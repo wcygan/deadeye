@@ -1,0 +1,1866 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadeye v2 · 3D Fullscreen Broadcast HUD (JTs-Hud Horizontal)</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="replay.css">
+<style>
+  /* ---------- Real Local Fonts (Oswald + Montserrat) ---------- */
+  @font-face {
+    font-family: 'Oswald';
+    font-style: normal;
+    font-weight: 200 700;
+    font-display: swap;
+    src: url('assets/hud/fonts/Oswald-Variable.ttf') format('truetype');
+  }
+  @font-face {
+    font-family: 'Montserrat';
+    font-style: normal;
+    font-weight: 600;
+    font-display: swap;
+    src: url('assets/hud/fonts/Montserrat-SemiBold.ttf') format('truetype');
+  }
+  @font-face {
+    font-family: 'Montserrat';
+    font-style: normal;
+    font-weight: 700;
+    font-display: swap;
+    src: url('assets/hud/fonts/Montserrat-Bold.ttf') format('truetype');
+  }
+
+  :root {
+    /* Exact Real JTs-Hud Palette (spec-jts.css) */
+    --jt-panel: rgba(17, 17, 20, 0.93);
+    --jt-panel-deep: rgba(13, 13, 16, 0.96);
+    --jt-panel-dead: rgba(17, 17, 20, 0.68);
+    --jt-ct: #1A91E8;
+    --jt-ct-light: #4AB8FF;
+    --jt-ct-dark: #106BB2;
+    --jt-gradient-ct: linear-gradient(to left, #20A0F4 0%, #106CB4 100%);
+    --jt-t: #EAB308;
+    --jt-t-light: #FACC15;
+    --jt-t-dark: #B88606;
+    --jt-gradient-t: linear-gradient(to right, #F2B705 0%, #B88606 100%);
+    --jt-money: #48ff00;
+    --jt-bomb: #ff344f;
+    --jt-radius: 8px;
+    --jt-font: 'Oswald', 'Montserrat', sans-serif;
+
+    /* Crisp vector CSS color filters for official monochrome Valve SVGs */
+    --ico-white: brightness(0) invert(1);
+    --ico-muted: brightness(0) invert(72%);
+    --ico-ct: brightness(0) saturate(100%) invert(52%) sepia(90%) saturate(1850%) hue-rotate(179deg) brightness(102%) contrast(96%);
+    --ico-t: brightness(0) saturate(100%) invert(74%) sepia(88%) saturate(1350%) hue-rotate(3deg) brightness(102%) contrast(98%);
+    --ico-bomb: brightness(0) saturate(100%) invert(32%) sepia(94%) saturate(3800%) hue-rotate(338deg) brightness(102%) contrast(102%);
+  }
+
+  /* ---------- Full-Bleed Edge-to-Edge 3D Stage ---------- */
+  .fs-stage {
+    position: relative;
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    background: #07080A;
+    overflow: hidden;
+    user-select: none;
+    --hud-scale: 0.75;
+  }
+
+  .fs-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center 44%;
+    display: block;
+    transition: filter 200ms ease;
+  }
+
+  .fs-stage.xray-off .fs-img {
+    filter: saturate(0.95) contrast(1.04);
+  }
+
+  .fs-vignette {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      linear-gradient(180deg, rgba(6, 7, 10, 0.44) 0%, transparent 16%, transparent 74%, rgba(6, 7, 10, 0.70) 100%);
+  }
+
+  /* ---------- True 1920x1080 Proportional Broadcast HUD Layer ---------- */
+  .jt-hud-layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: calc(100% / var(--hud-scale));
+    height: calc(100% / var(--hud-scale));
+    transform: scale(var(--hud-scale));
+    transform-origin: 0 0;
+    font-family: var(--jt-font);
+    line-height: 1.25;
+    color: #fff;
+    pointer-events: none;
+    z-index: 12;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ---------- Top-Left Quiet Deadeye Nav Pill (Native Scale) ---------- */
+  .hud-nav-float {
+    position: absolute;
+    top: 12px;
+    left: 16px;
+    z-index: 26;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 5px;
+    border-radius: 9px;
+    background: rgba(12, 13, 17, 0.78);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    transition: opacity 220ms ease;
+  }
+
+  .fs-stage.controls-hidden .hud-nav-float {
+    opacity: 0.46;
+  }
+  .fs-stage.controls-hidden .hud-nav-float:hover,
+  .fs-stage.controls-hidden .hud-nav-float:focus-within {
+    opacity: 1;
+  }
+
+  /* ---------- Top-Left Map Strip + Frameless SimpleRadar (#radar_maps_container) ---------- */
+  .jt-radar-wrap {
+    position: absolute;
+    top: calc(54px / var(--hud-scale));
+    left: 16px;
+    width: 316px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    pointer-events: auto;
+  }
+
+  .jt-maps-bar {
+    width: 100%;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 6px;
+    background: var(--jt-panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.48);
+  }
+
+  .jt-maps-bo {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #fff;
+    white-space: nowrap;
+  }
+
+  .jt-maps-veto {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .jt-map-entry {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: #fff;
+    opacity: 0.42;
+  }
+
+  .jt-map-entry.active {
+    opacity: 1;
+  }
+
+  .jt-radar-box {
+    position: relative;
+    width: 310px;
+    height: 310px;
+    margin-left: 2px;
+  }
+
+  .jt-radar-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    filter: drop-shadow(0 5px 14px rgba(0, 0, 0, 0.72));
+    pointer-events: none;
+  }
+
+  .jt-radar-fx {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .jt-radar-pins {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+  }
+
+  .jt-pin {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 2px solid rgba(10, 12, 16, 0.85);
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--jt-font);
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: #fff;
+    cursor: pointer;
+    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.70);
+    transition: transform 110ms ease, box-shadow 110ms ease;
+    z-index: 4;
+  }
+
+  .jt-pin.ct {
+    background: var(--jt-ct);
+    color: #fff;
+  }
+
+  .jt-pin.t {
+    background: var(--jt-t);
+    color: #fff;
+  }
+
+  .jt-pin.has-bomb {
+    background: #e12d39;
+    color: #fff;
+  }
+
+  .jt-pin:hover {
+    transform: translate(-50%, -50%) scale(1.16);
+    z-index: 8;
+  }
+
+  .jt-pin.focused {
+    border-color: #ffffff;
+    box-shadow: 0 0 0 2.5px #ffffff, 0 0 12px rgba(255, 255, 255, 0.65), 0 3px 10px rgba(0, 0, 0, 0.85);
+    transform: translate(-50%, -50%) scale(1.12);
+    z-index: 9;
+  }
+
+  .jt-pin-cone {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 44px;
+    height: 44px;
+    margin-left: -22px;
+    margin-top: -22px;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  .jt-pin-dead {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--jt-font);
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95), 0 0 2px #000;
+    z-index: 3;
+    opacity: 0.90;
+  }
+
+  .jt-pin-dead.ct { color: var(--jt-ct-light); }
+  .jt-pin-dead.t  { color: var(--jt-t-light); }
+  .jt-pin-dead.focused { opacity: 1; transform: translate(-50%, -50%) scale(1.25); }
+
+  /* ---------- Top-Center Bold Split-Color Scoreboard (#matchbar compact) ---------- */
+  .jt-matchbar-wrap {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    pointer-events: none;
+  }
+
+  .jt-matchbar {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    height: 68px;
+    border-radius: var(--jt-radius);
+    overflow: hidden;
+    background: var(--jt-panel);
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.56);
+    pointer-events: auto;
+  }
+
+  .jt-mb-team {
+    display: flex;
+    align-items: center;
+    height: 68px;
+    position: relative;
+  }
+
+  .jt-mb-team.left {
+    flex-direction: row;
+    border-radius: var(--jt-radius) 0 0 var(--jt-radius);
+    background: linear-gradient(90deg, #138CE0 0%, #106BB2 34%, var(--jt-panel) 62%);
+  }
+
+  .jt-mb-team.right {
+    flex-direction: row-reverse;
+    border-radius: 0 var(--jt-radius) var(--jt-radius) 0;
+    background: linear-gradient(-90deg, #E8B007 0%, #B88606 34%, var(--jt-panel) 62%);
+  }
+
+  .jt-mb-logo {
+    width: 80px;
+    height: 68px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .jt-mb-logo .team-logo {
+    width: 48px !important;
+    height: 48px !important;
+  }
+
+  .jt-mb-logo img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.45));
+  }
+
+  .jt-mb-score-col {
+    width: 86px;
+    height: 68px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .jt-mb-score {
+    font-size: 38px;
+    font-weight: 700;
+    line-height: 0.92;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .jt-mb-score.ct { color: #22A2F7; }
+  .jt-mb-score.t  { color: #F2B705; }
+
+  .jt-mb-series-bar {
+    width: 30px;
+    height: 4px;
+    border-radius: 2px;
+  }
+  .jt-mb-series-bar.ct { background: var(--jt-ct); box-shadow: 0 0 6px rgba(26, 145, 232, 0.65); }
+  .jt-mb-series-bar.t  { background: var(--jt-t);  box-shadow: 0 0 6px rgba(234, 179, 8, 0.55); }
+
+  .jt-mb-timer {
+    width: 124px;
+    height: 68px;
+    background: var(--jt-panel-deep);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .jt-mb-round {
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1;
+    color: rgba(255, 255, 255, 0.88);
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .jt-mb-clock {
+    font-size: 34px;
+    font-weight: 700;
+    line-height: 1;
+    color: #ffffff;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Bomb / Action Progress Track below right side of Scoreboard (exact spec-jts.css) */
+  .jt-bomb-strip {
+    position: relative;
+    width: 456px;
+    height: 36px;
+    pointer-events: none;
+  }
+
+  .jt-plant-track {
+    position: absolute;
+    top: 8px;
+    right: 0;
+    width: 232px;
+    height: 9px;
+    border-radius: 5px;
+    background: rgba(0, 0, 0, 0.48);
+    overflow: visible;
+    display: flex;
+    align-items: center;
+  }
+
+  .jt-plant-fill {
+    height: 100%;
+    border-radius: 5px;
+    background: linear-gradient(90deg, #D99B04 0%, #FACC15 100%);
+    box-shadow: 0 0 8px rgba(234, 179, 8, 0.45);
+    transition: width 180ms linear;
+  }
+
+  .jt-plant-badge {
+    position: absolute;
+    top: -31px;
+    right: -13px;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: var(--jt-panel-deep);
+    border: 2px solid var(--jt-t);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.65);
+  }
+
+  .jt-plant-badge img {
+    width: 17px;
+    height: 17px;
+    object-fit: contain;
+    filter: var(--ico-t);
+  }
+
+  .jt-plant-caption {
+    position: absolute;
+    top: 13px;
+    left: 0;
+    width: 100%;
+    text-align: center;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #ffffff;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.90), 0 0 8px rgba(0, 0, 0, 0.55);
+    white-space: nowrap;
+  }
+
+  /* ---------- Top-Right Alive Counter (3 VS 5) + Edged Killfeed ---------- */
+  .jt-top-right {
+    position: absolute;
+    top: 10px;
+    right: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 12px;
+    pointer-events: none;
+  }
+
+  .jt-players-alive {
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    height: 62px;
+    border-radius: var(--jt-radius);
+    overflow: hidden;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+  }
+
+  .jt-alive-panel {
+    width: 48px;
+    height: 62px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 32px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .jt-alive-panel.ct {
+    background: linear-gradient(135deg, #21A2F7 0%, #106BB2 100%);
+    color: #0B1622;
+  }
+
+  .jt-alive-panel.t {
+    background: linear-gradient(135deg, #F5BE0B 0%, #BD8904 100%);
+    color: #1A1303;
+  }
+
+  .jt-alive-vs {
+    width: 42px;
+    height: 62px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--jt-panel);
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: rgba(255, 255, 255, 0.55);
+  }
+
+  .jt-killfeed {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+  }
+
+  .jt-kf-row {
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 4px;
+    background: rgba(14, 14, 18, 0.82);
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .jt-kf-row.highlight {
+    border: 2px solid #E03138;
+    box-shadow: 0 0 12px rgba(224, 49, 56, 0.35), 0 4px 14px rgba(0, 0, 0, 0.55);
+  }
+
+  .jt-kf-name.t  { color: #F5C32E; }
+  .jt-kf-name.ct { color: #4FB8FF; }
+  .jt-kf-plus    { color: rgba(255, 255, 255, 0.72); font-weight: 600; margin: 0 -2px; }
+
+  .jt-kf-wpn {
+    height: 22px;
+    width: auto;
+    object-fit: contain;
+    filter: var(--ico-white);
+    margin: 0 2px;
+  }
+
+  .jt-kf-mod {
+    height: 20px;
+    width: auto;
+    object-fit: contain;
+    filter: var(--ico-white);
+  }
+
+  .jt-kf-assist-ico {
+    height: 18px;
+    width: auto;
+    object-fit: contain;
+    filter: var(--ico-white);
+    opacity: 0.92;
+  }
+
+  /* ---------- Bottom-Edge Signature JT Horizontal 10-Player Strip + Observed Bar ---------- */
+  .jt-bottom-group {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 12px;
+    height: 200px;
+    pointer-events: none;
+    transition: transform 230ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Cleanly lift entire horizontal strip above the auto-revealed playback dock with zero overlap */
+  .fs-stage:not(.controls-hidden) .jt-bottom-group {
+    transform: translateY(calc(-94px / var(--hud-scale)));
+  }
+
+  /* Team Horizontal Containers (Exact spec-jts.css positioning around centered observed bar) */
+  .jt-teambox {
+    position: absolute;
+    bottom: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-end;
+    gap: 8px;
+    pointer-events: auto;
+  }
+
+  .jt-teambox.left {
+    left: 50%;
+    transform: translateX(-100%) translateX(-214px);
+  }
+
+  .jt-teambox.right {
+    left: 50%;
+    transform: translateX(214px);
+  }
+
+  /* Player Horizontal Card (140px exact from spec-jts.css) */
+  .jt-player-card {
+    position: relative;
+    width: 140px;
+    padding: 0;
+    border: 2.5px solid transparent;
+    border-radius: var(--jt-radius);
+    background: var(--jt-panel);
+    color: #fff;
+    font-family: var(--jt-font);
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+    cursor: pointer;
+    box-shadow: 0 5px 18px rgba(0, 0, 0, 0.58);
+    transition: transform 150ms ease, border-color 150ms ease, background 150ms ease;
+  }
+
+  .jt-player-card:hover {
+    background: rgba(24, 24, 30, 0.96);
+  }
+
+  .jt-player-card.active {
+    border-color: #ffffff;
+    transform: translateY(-5px);
+    box-shadow: 0 0 18px rgba(255, 255, 255, 0.22), 0 8px 24px rgba(0, 0, 0, 0.72);
+    z-index: 6;
+  }
+
+  /* Real Transparent CS2 Operator Cutout peeking cleanly above card — ZERO box! */
+  .jt-card-avatar-sec {
+    position: relative;
+    height: 44px;
+    width: 100%;
+    overflow: visible;
+    pointer-events: none;
+  }
+
+  .jt-operator-cutout {
+    position: absolute;
+    bottom: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 84px;
+    height: 84px;
+    object-fit: contain;
+    object-position: bottom center;
+    pointer-events: none;
+    z-index: 2;
+    filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.60));
+  }
+
+  /* Slot Number (top-left, bare bold team-colored digit like spec-jts.css) */
+  .jt-slot-num {
+    position: absolute;
+    top: 4px;
+    left: 7px;
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1;
+    z-index: 3;
+    font-variant-numeric: tabular-nums;
+  }
+  .jt-player-card.ct .jt-slot-num { color: var(--jt-ct-light); }
+  .jt-player-card.t  .jt-slot-num { color: var(--jt-t-light); }
+
+  /* Defuser Kit / C4 Indicator (top-right inside avatar section) */
+  .jt-card-equip-ind {
+    position: absolute;
+    top: 5px;
+    right: 6px;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .jt-card-equip-ind img {
+    width: 18px;
+    height: 18px;
+    object-fit: contain;
+  }
+  .jt-card-equip-ind.kit img { filter: var(--ico-ct); }
+  .jt-card-equip-ind.c4 img  { filter: var(--ico-bomb); }
+
+  /* Iconic Tilted Round-Kills Playing Card (.round_kills_card from spec-jts.css) */
+  .jt-rk-card {
+    position: absolute;
+    top: -38px;
+    right: 6px;
+    width: 21px;
+    height: 31px;
+    background: var(--jt-panel-deep);
+    border-radius: 3px;
+    border: 1.5px solid #fff;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 1.5px 2px;
+    box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.65);
+    z-index: 10;
+    transform: rotate(12deg);
+    pointer-events: none;
+  }
+
+  .jt-rk-card.ct { border-color: var(--jt-ct-light); color: var(--jt-ct-light); }
+  .jt-rk-card.t  { border-color: var(--jt-t-light);  color: var(--jt-t-light); }
+
+  .jt-rk-corner {
+    display: flex;
+    line-height: 1;
+  }
+  .jt-rk-corner.br { justify-content: flex-end; }
+  .jt-rk-corner img {
+    width: 6px;
+    height: 6px;
+    object-fit: contain;
+  }
+  .jt-rk-card.ct .jt-rk-corner img { filter: var(--ico-ct); }
+  .jt-rk-card.t  .jt-rk-corner img { filter: var(--ico-t); }
+
+  .jt-rk-count {
+    text-align: center;
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 0.95;
+  }
+
+  /* Info Section (Name + Armor/HP, K/D + Neon Green Cash) */
+  .jt-card-info {
+    padding: 1px 7px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .jt-name-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .jt-player-name {
+    font-size: 18px;
+    font-weight: 700;
+    line-height: 1.15;
+    color: #ffffff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+  }
+
+  .jt-hp-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .jt-armor-ico {
+    width: 14px;
+    height: 14px;
+    object-fit: contain;
+  }
+  .jt-player-card.ct .jt-armor-ico { filter: var(--ico-ct); }
+  .jt-player-card.t  .jt-armor-ico { filter: var(--ico-t); }
+
+  .jt-hp-num {
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1;
+    color: #ffffff;
+    font-variant-numeric: tabular-nums;
+    min-width: 22px;
+    text-align: right;
+  }
+
+  .jt-stats-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .jt-kd-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .jt-stat-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1;
+    color: #e6e6ea;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .jt-stat-ico {
+    width: 13px;
+    height: 13px;
+    object-fit: contain;
+  }
+  .jt-player-card.ct .jt-stat-ico { filter: var(--ico-ct); }
+  .jt-player-card.t  .jt-stat-ico { filter: var(--ico-t); }
+
+  .jt-money {
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1;
+    color: var(--jt-money);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Bottom Team-Gradient HP Bar holding Primary Weapon SVG + Grenade SVGs */
+  .jt-weapons-bar {
+    position: relative;
+    height: 28px;
+    width: 100%;
+    padding: 0 7px;
+    border-radius: 0 0 6px 6px;
+    background: rgba(0, 0, 0, 0.48);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .jt-hp-fill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 1;
+    transition: width 220ms ease-out;
+  }
+  .jt-player-card.ct .jt-hp-fill { background: var(--jt-gradient-ct); }
+  .jt-player-card.t  .jt-hp-fill { background: var(--jt-gradient-t); }
+
+  .jt-primary-wpn {
+    position: relative;
+    z-index: 3;
+    height: 19px;
+    max-width: 72px;
+    width: auto;
+    object-fit: contain;
+    filter: var(--ico-white) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+  }
+
+  .jt-grenade-strip {
+    position: relative;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 3px;
+  }
+
+  .jt-grenade-ico {
+    height: 15px;
+    width: auto;
+    object-fit: contain;
+    filter: var(--ico-white) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+  }
+
+  /* ---------- Dead Player Card (Shorter Translucent Rounded Tile + Centered Skull) ---------- */
+  .jt-player-card.dead {
+    height: 90px;
+    background: var(--jt-panel-dead);
+    border-color: transparent;
+    justify-content: space-between;
+    padding: 7px 7px 6px;
+    gap: 2px;
+    opacity: 0.80;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+  }
+
+  .jt-player-card.dead:hover {
+    background: rgba(24, 24, 30, 0.82);
+    opacity: 0.94;
+  }
+
+  .jt-player-card.dead.active {
+    border-color: rgba(255, 255, 255, 0.85);
+    opacity: 0.96;
+    transform: translateY(-4px);
+  }
+
+  .jt-dead-skull-wrap {
+    height: 36px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .jt-dead-skull-wrap img {
+    width: 34px;
+    height: 34px;
+    object-fit: contain;
+    filter: var(--ico-muted);
+    opacity: 0.72;
+  }
+
+  .jt-dead-name {
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1.22;
+    color: #b8b8c0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .jt-dead-stats {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .jt-dead-stats .jt-stat-item {
+    color: #a6a6ae;
+    font-size: 14px;
+  }
+
+  .jt-dead-stats .jt-stat-ico {
+    filter: var(--ico-muted) !important;
+    width: 12px;
+    height: 12px;
+  }
+
+  .jt-dead-money {
+    font-size: 14px;
+    font-weight: 700;
+    color: #a6a6ae;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- Bottom-Center Observed Player Bar (.observed from spec-jts.css) ---------- */
+  .jt-observed {
+    position: absolute;
+    bottom: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 380px;
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+    pointer-events: auto;
+    z-index: 8;
+  }
+
+  .jt-obs-operator {
+    position: absolute;
+    bottom: 48px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 132px;
+    height: 132px;
+    object-fit: contain;
+    object-position: bottom center;
+    pointer-events: none;
+    z-index: 9;
+    filter: drop-shadow(0 5px 14px rgba(0, 0, 0, 0.65));
+  }
+
+  .jt-observed .jt-rk-card {
+    top: -48px;
+    right: 54px;
+    width: 24px;
+    height: 35px;
+    transform: rotate(12deg);
+  }
+  .jt-observed .jt-rk-count {
+    font-size: 17px;
+  }
+
+  .jt-obs-main {
+    height: 46px;
+    background: var(--jt-panel);
+    border-radius: var(--jt-radius) var(--jt-radius) 0 0;
+    display: flex;
+    align-items: center;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.65);
+    position: relative;
+    z-index: 5;
+  }
+
+  .jt-obs-hp {
+    width: 112px;
+    padding-left: 14px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .jt-obs-hp img {
+    width: 19px;
+    height: 19px;
+    object-fit: contain;
+  }
+  .jt-observed.ct .jt-obs-hp img { filter: var(--ico-ct); }
+  .jt-observed.t  .jt-obs-hp img { filter: var(--ico-t); }
+  .jt-observed.dead .jt-obs-hp img { filter: var(--ico-muted); }
+
+  .jt-obs-hp-val {
+    font-size: 25px;
+    font-weight: 700;
+    line-height: 1;
+    color: #ffffff;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 1px 1px 3px rgba(0, 0, 0, 0.75);
+  }
+
+  .jt-obs-name {
+    flex: 1;
+    text-align: center;
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.1;
+    color: #ffffff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 0 6px;
+  }
+
+  .jt-obs-ammo {
+    width: 112px;
+    padding-right: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+  }
+
+  .jt-obs-ammo-vals {
+    display: inline-flex;
+    align-items: baseline;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .jt-obs-clip {
+    font-size: 22px;
+    line-height: 1;
+    color: #ffffff;
+  }
+
+  .jt-obs-div {
+    font-size: 14px;
+    margin: 0 2px;
+    opacity: 0.45;
+  }
+
+  .jt-obs-res {
+    font-size: 16px;
+    line-height: 1;
+  }
+  .jt-observed.ct .jt-obs-res { color: var(--jt-ct-light); }
+  .jt-observed.t  .jt-obs-res { color: var(--jt-t-light); }
+
+  .jt-obs-bullets {
+    width: 16px;
+    height: 16px;
+    object-fit: contain;
+    margin-left: 2px;
+  }
+  .jt-observed.ct .jt-obs-bullets { filter: var(--ico-ct); }
+  .jt-observed.t  .jt-obs-bullets { filter: var(--ico-t); }
+
+  .jt-obs-hpbar-track {
+    width: 100%;
+    height: 4px;
+    background: rgba(0, 0, 0, 0.45);
+    border-radius: 0 0 var(--jt-radius) var(--jt-radius);
+    overflow: hidden;
+    position: relative;
+    z-index: 5;
+  }
+
+  .jt-obs-hpbar-fill {
+    height: 100%;
+    transition: width 220ms ease-out;
+  }
+  .jt-observed.ct .jt-obs-hpbar-fill { background: var(--jt-gradient-ct); }
+  .jt-observed.t  .jt-obs-hpbar-fill { background: var(--jt-gradient-t); }
+  .jt-observed.dead .jt-obs-hpbar-fill { background: rgba(180, 180, 190, 0.35); }
+
+  /* ---------- Auto-Hide Floating Bottom Playback Dock (Native Scale) ---------- */
+  .hover-zone {
+    position: absolute;
+    left: 26%;
+    right: 26%;
+    bottom: 0;
+    height: 28px;
+    z-index: 16;
+    pointer-events: none;
+  }
+
+  .fs-stage.controls-hidden .hover-zone {
+    pointer-events: auto;
+  }
+
+  .floating-deck {
+    position: absolute;
+    left: 50%;
+    bottom: 10px;
+    transform: translateX(-50%);
+    z-index: 28;
+    width: min(740px, calc(100% - 28px));
+    padding: 8px 14px 7px;
+    border-radius: 11px;
+    background: rgba(13, 14, 18, 0.93);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: opacity 200ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .fs-stage.controls-hidden .floating-deck {
+    opacity: 0;
+    transform: translate(-50%, 20px);
+    pointer-events: none;
+  }
+
+  .fd-scrubber { display: flex; align-items: center; gap: 10px; height: 22px; }
+  .fd-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; height: 28px; }
+  .fd-grp { display: flex; align-items: center; gap: 6px; }
+
+  .time-readout { font: 500 12px/1 var(--font-mono); color: var(--ink-secondary); margin-left: 4px; }
+  .time-readout span { color: var(--ink-muted); }
+
+  /* Onboarding / Progress stage overlay */
+  .fs-center-wrap {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 42%, #15171D 0%, #090A0C 75%);
+    z-index: 15;
+  }
+</style>
+</head>
+<body class="app-page">
+
+<div class="proto-bar">
+  <span class="proto-title">Deadeye v2</span>
+  <span class="proto-sep"></span>
+  <div class="seg">
+    <a href="index.html">Hub</a>
+    <a href="00-system.html">0 · System</a>
+    <a href="01-library.html">1 · Library</a>
+    <a href="02-overview.html">2a · Overview</a>
+    <a href="05-settings.html">2b · Settings</a>
+    <a href="03-replay-2d.html">3a · 2D</a>
+    <a href="04-replay-3d.html" aria-current="page">3b · 3D</a>
+  </div>
+  <div class="proto-right">
+    <span class="proto-label">Scenario</span>
+    <div class="seg" id="scenToggle">
+      <button type="button" data-s="hud-clean" aria-selected="true">In-Game HUD</button>
+      <button type="button" data-s="hud-controls" aria-selected="false">Controls Shown</button>
+      <button type="button" data-s="onboarding" aria-selected="false">Onboarding</button>
+      <button type="button" data-s="downloading" aria-selected="false">Downloading</button>
+    </div>
+  </div>
+</div>
+
+<div class="proto-stage" id="protoStage">
+  <div class="app-frame" id="appFrame">
+    <main class="fs-stage controls-hidden" id="fsStage"></main>
+    <div id="toastHost" style="position:absolute;top:76px;left:50%;transform:translateX(-50%);z-index:50;pointer-events:none;"></div>
+  </div>
+</div>
+
+<script src="logos.js"></script>
+<script src="modals.js"></script>
+<script>
+/* Real official Valve CS2 asset mappings */
+const WEAPON_SRC = {
+  'FAMAS': 'assets/hud/weapons/famas.svg',
+  'AWP':   'assets/hud/weapons/awp.svg',
+  'AK-47': 'assets/hud/weapons/ak47.svg',
+  'USP-S': 'assets/hud/weapons/usp_silencer.svg',
+  'Glock': 'assets/hud/weapons/glock.svg'
+};
+
+const UTIL_SRC = {
+  smoke: 'assets/hud/weapons/smokegrenade.svg',
+  flash: 'assets/hud/weapons/flashbang.svg',
+  he:    'assets/hud/weapons/hegrenade.svg',
+  molo:  'assets/hud/weapons/molotov.svg',
+  inc:   'assets/hud/weapons/incgrenade.svg'
+};
+
+const CT_PLAYERS = [
+  { id: 'ax1le',      slot: 1, label: '1', name: 'Ax1Le',      hp: 0,   armor: 0,   helmet: false, kit: false, k: 3, d: 2, rk: 0, cash: 2100, wpn: 'Eliminated', ammo: 0,  reserve: 0,  util: [],                    dead: true,  x: 33, y: 21, deg: 145 },
+  { id: 'nafany',     slot: 2, label: '2', name: 'nafany',     hp: 100, armor: 100, helmet: true,  kit: true,  k: 4, d: 1, rk: 1, cash: 2250, wpn: 'FAMAS',      ammo: 25, reserve: 90, util: ['smoke','flash','he'], dead: false, x: 24, y: 17, deg: 145 },
+  { id: 'artfr0st',   slot: 3, label: '3', name: 'ArtFr0st',   hp: 100, armor: 95,  helmet: true,  kit: false, k: 5, d: 1, rk: 0, cash: 400,  wpn: 'AWP',        ammo: 5,  reserve: 30, util: ['flash','he'],         dead: false, x: 45, y: 26, deg: 185 },
+  { id: 'fame',       slot: 4, label: '4', name: 'fame',       hp: 100, armor: 100, helmet: true,  kit: true,  k: 2, d: 1, rk: 0, cash: 2250, wpn: 'FAMAS',      ammo: 21, reserve: 90, util: ['smoke','inc'],        dead: false, x: 79, y: 17, deg: 210 },
+  { id: 'belchonokk', slot: 5, label: '5', name: 'BELCHONOKK', hp: 0,   armor: 0,   helmet: false, kit: false, k: 1, d: 2, rk: 0, cash: 1950, wpn: 'Eliminated', ammo: 0,  reserve: 0,  util: [],                    dead: true,  x: 45, y: 34, deg: 170 }
+];
+
+const T_PLAYERS = [
+  { id: 'spinx',   slot: 6,  label: '6', name: 'Spinx',   hp: 100, armor: 100, helmet: true,  c4: false, k: 3, d: 1, rk: 0, cash: 50,  wpn: 'AK-47', ammo: 30, reserve: 90, util: ['smoke','flash'], dead: false, x: 46, y: 42, deg: -15 },
+  { id: 'pr',      slot: 7,  label: '7', name: 'PR',      hp: 100, armor: 100, helmet: true,  c4: false, k: 2, d: 2, rk: 0, cash: 50,  wpn: 'AK-47', ammo: 27, reserve: 90, util: ['flash','he'],    dead: false, x: 20, y: 45, deg: -10 },
+  { id: 'torzsi',  slot: 8,  label: '8', name: 'torzsi',  hp: 43,  armor: 88,  helmet: true,  c4: false, k: 4, d: 1, rk: 1, cash: 400, wpn: 'AK-47', ammo: 18, reserve: 60, util: ['smoke'],         dead: false, x: 38, y: 40, deg: -35 },
+  { id: 'xertion', slot: 9,  label: '9', name: 'xertioN', hp: 44,  armor: 87,  helmet: true,  c4: false, k: 1, d: 2, rk: 0, cash: 0,   wpn: 'AK-47', ammo: 24, reserve: 90, util: ['smoke','flash'], dead: false, x: 57, y: 41, deg: 15 },
+  { id: 'xelex',   slot: 10, label: '0', name: 'xelex',   hp: 6,   armor: 83,  helmet: true,  c4: true,  k: 3, d: 1, rk: 1, cash: 300, wpn: 'AK-47', ammo: 11, reserve: 60, util: ['flash','molo'],  dead: false, x: 14, y: 33, deg: 10 }
+];
+
+const ROUNDS_WIN = ['ct','ct','t','ct','ct','t','t','ct','ct','t','ct','ct','t','t','ct','t','ct','ct','t','t','ct','t','ct','ct'];
+const SPEEDS = ['0.25×', '0.5×', '1×', '2×', '4×'];
+
+const state = {
+  scenario: 'hud-clean', // hud-clean | hud-controls | onboarding | downloading
+  controlsPinned: false,
+  focus: 'nafany',
+  cam: 'eyes',
+  xray: true,
+  muted: false,
+  round: 3,
+  pct: 40,
+  playing: false,
+  speedIdx: 2,
+  roundPopOpen: false,
+  dlPct: 48,
+  dlStep: 2,
+  dlDetail: 'Downloading Dust II chunks…',
+  dlTimer: null
+};
+
+let idleTimer = null;
+let playTimer = null;
+
+function allPlayers() { return [...CT_PLAYERS, ...T_PLAYERS]; }
+
+/* ---------- True 1920x1080 Proportional HUD Scaling ---------- */
+function syncHudScale() {
+  const stage = document.getElementById('fsStage');
+  if (!stage) return;
+  const r = stage.getBoundingClientRect();
+  if (r.width > 0 && r.height > 0) {
+    const scale = Math.min(r.width / 1920, r.height / 1080);
+    stage.style.setProperty('--hud-scale', String(Math.max(0.25, scale)));
+  }
+}
+
+const stageResizeObserver = new ResizeObserver(syncHudScale);
+
+function revealControlsTemporarily() {
+  if (state.scenario === 'onboarding' || state.scenario === 'downloading') return;
+  const stage = document.getElementById('fsStage');
+  if (!stage) return;
+  stage.classList.remove('controls-hidden');
+  clearTimeout(idleTimer);
+  if (!state.controlsPinned && !state.roundPopOpen) {
+    idleTimer = setTimeout(() => {
+      const s = document.getElementById('fsStage');
+      if (s && !state.controlsPinned && !state.roundPopOpen) {
+        s.classList.add('controls-hidden');
+      }
+    }, 2400);
+  }
+}
+
+function setScenario(s) {
+  clearInterval(state.dlTimer);
+  clearTimeout(idleTimer);
+  state.scenario = s;
+  state.controlsPinned = (s === 'hud-controls');
+  document.querySelectorAll('#scenToggle button').forEach(b => b.setAttribute('aria-selected', b.dataset.s === s ? 'true' : 'false'));
+  render();
+}
+
+function formatClock(pct) {
+  const sec = Math.round(144 * pct / 100);
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+}
+
+function renderRoundKillsCard(rk, side) {
+  if (!rk || rk <= 0) return '';
+  return `
+    <div class="jt-rk-card ${side}" title="${rk} kill${rk > 1 ? 's' : ''} this round">
+      <div class="jt-rk-corner"><img src="assets/hud/icons/icon_skull_default.svg" alt="" draggable="false"></div>
+      <div class="jt-rk-count">${rk}</div>
+      <div class="jt-rk-corner br"><img src="assets/hud/icons/icon_skull_default.svg" alt="" draggable="false"></div>
+    </div>
+  `;
+}
+
+function renderHorizontalCard(p, side) {
+  const active = p.id === state.focus;
+
+  if (p.dead) {
+    return `
+      <button class="jt-player-card ${side} dead ${active ? 'active' : ''}" data-pid="${p.id}" aria-selected="${active}" title="${p.name} (Eliminated · ${p.k}/${p.d} · $${p.cash})">
+        <div class="jt-dead-skull-wrap">
+          <img src="assets/hud/outcomes/skull.svg" alt="Eliminated" draggable="false">
+        </div>
+        <div class="jt-dead-name">${p.name}</div>
+        <div class="jt-dead-stats">
+          <div class="jt-kd-group">
+            <span class="jt-stat-item"><img class="jt-stat-ico" src="assets/hud/icons/kills.svg" alt="K" draggable="false">${p.k}</span>
+            <span class="jt-stat-item"><img class="jt-stat-ico" src="assets/hud/icons/icon_skull_default.svg" alt="D" draggable="false">${p.d}</span>
+          </div>
+          <span class="jt-dead-money">$${p.cash}</span>
+        </div>
+      </button>
+    `;
+  }
+
+  const agentSrc = side === 'ct' ? 'assets/hud/agents/ct_default.png' : 'assets/hud/agents/t_default.png';
+  const wpnSrc = WEAPON_SRC[p.wpn] || WEAPON_SRC['AK-47'];
+  const grenadesHtml = p.util.slice(0, 3).map(u => {
+    const src = UTIL_SRC[u];
+    return src ? `<img class="jt-grenade-ico" src="${src}" alt="${u}" draggable="false">` : '';
+  }).join('');
+
+  const equipInd = p.c4
+    ? `<span class="jt-card-equip-ind c4" title="Carrying C4"><img src="assets/hud/weapons/c4.svg" alt="C4" draggable="false"></span>`
+    : (p.kit
+      ? `<span class="jt-card-equip-ind kit" title="Defuse Kit"><img src="assets/hud/weapons/defuser.svg" alt="Defuse Kit" draggable="false"></span>`
+      : '');
+
+  return `
+    <button class="jt-player-card ${side} alive ${active ? 'active' : ''}" data-pid="${p.id}" aria-selected="${active}" title="${p.name} · ${p.hp} HP · ${p.wpn} · $${p.cash}">
+      ${renderRoundKillsCard(p.rk, side)}
+      <div class="jt-card-avatar-sec">
+        <span class="jt-slot-num">${p.label}</span>
+        <img class="jt-operator-cutout" src="${agentSrc}" alt="" draggable="false">
+        ${equipInd}
+      </div>
+      <div class="jt-card-info">
+        <div class="jt-name-row">
+          <span class="jt-player-name">${p.name}</span>
+          <span class="jt-hp-group">
+            ${p.armor > 0 ? `<img class="jt-armor-ico" src="assets/hud/icons/icon_armor_helmet_default.svg" alt="Armor" draggable="false">` : ''}
+            <span class="jt-hp-num">${p.hp}</span>
+          </span>
+        </div>
+        <div class="jt-stats-row">
+          <div class="jt-kd-group">
+            <span class="jt-stat-item"><img class="jt-stat-ico" src="assets/hud/icons/kills.svg" alt="K" draggable="false">${p.k}</span>
+            <span class="jt-stat-item"><img class="jt-stat-ico" src="assets/hud/icons/icon_skull_default.svg" alt="D" draggable="false">${p.d}</span>
+          </div>
+          <span class="jt-money">$${p.cash}</span>
+        </div>
+      </div>
+      <div class="jt-weapons-bar">
+        <div class="jt-hp-fill" style="width:${p.hp}%"></div>
+        <img class="jt-primary-wpn" src="${wpnSrc}" alt="${p.wpn}" draggable="false">
+        <div class="jt-grenade-strip">${grenadesHtml}</div>
+      </div>
+    </button>
+  `;
+}
+
+function renderRadarPins() {
+  return allPlayers().map(p => {
+    const side = p.slot <= 5 ? 'ct' : 't';
+    const focused = p.id === state.focus;
+    if (p.dead) {
+      return `
+        <button class="jt-pin-dead ${side} ${focused ? 'focused' : ''}" data-pid="${p.id}" style="left:${p.x}%;top:${p.y}%;" title="${p.name} (Eliminated)" aria-label="${p.name} eliminated">×</button>
+      `;
+    }
+    const cone = `
+      <svg class="jt-pin-cone" viewBox="0 0 44 44" style="transform:rotate(${p.deg}deg)">
+        <path d="M22 22 L12 3 A20 20 0 0 1 32 3 Z" fill="${focused ? 'rgba(255,255,255,0.56)' : 'rgba(255,255,255,0.22)'}"/>
+      </svg>
+    `;
+    return `
+      <button class="jt-pin ${side} ${p.c4 ? 'has-bomb' : ''} ${focused ? 'focused' : ''}" data-pid="${p.id}" style="left:${p.x}%;top:${p.y}%;" title="${p.name} (${p.hp} HP · ${p.wpn})" aria-label="Spectate ${p.name}">
+        ${cone}
+        <span>${p.label}</span>
+      </button>
+    `;
+  }).join('');
+}
+
+function render() {
+  const stage = document.getElementById('fsStage');
+  const focused = allPlayers().find(p => p.id === state.focus) || CT_PLAYERS[1];
+  const fSide = focused.slot <= 5 ? 'ct' : 't';
+  const fAgent = fSide === 'ct' ? 'assets/hud/agents/ct_default.png' : 'assets/hud/agents/t_default.png';
+  const clockStr = formatClock(state.pct);
+
+  const ctAlive = CT_PLAYERS.filter(p => !p.dead).length;
+  const tAlive = T_PLAYERS.filter(p => !p.dead).length;
+
+  stage.classList.toggle('controls-hidden', state.scenario === 'hud-clean');
+  stage.classList.toggle('xray-off', !state.xray);
+
+  const navPill = `
+    <div class="hud-nav-float">
+      <a href="01-library.html" class="back-crumb" style="height:24px;padding:0 5px;" title="Back to Library">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 3.5L5.5 8 10 12.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </a>
+      <nav class="seg" aria-label="Match view" style="background:rgba(0,0,0,0.35);">
+        <a href="02-overview.html">Overview</a>
+        <a href="03-replay-2d.html">2D</a>
+        <a href="04-replay-3d.html" aria-current="page">3D</a>
+      </nav>
+      <a href="05-settings.html" class="btn-icon" style="width:26px;height:26px;" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M8.6 2.5h2.8l.4 2.1a5.7 5.7 0 011.6.9l2-.8 1.4 2.4-1.6 1.4c.1.5.1 1.1 0 1.6l1.6 1.4-1.4 2.4-2-.8a5.7 5.7 0 01-1.6.9l-.4 2.1H8.6l-.4-2.1a5.7 5.7 0 01-1.6-.9l-2 .8-1.4-2.4 1.6-1.4a6.4 6.4 0 010-1.6L3.2 7.1l1.4-2.4 2 .8a5.7 5.7 0 011.6-.9l.4-2.1z"/><circle cx="10" cy="10" r="2.6"/></svg>
+      </a>
+    </div>
+  `;
+
+  if (state.scenario === 'onboarding') {
+    stage.innerHTML = `
+      ${navPill}
+      <div class="fs-center-wrap">
+        <div class="stage-card">
+          <div class="stage-card-head">
+            ${DEADEYE_LOGOS.mapLogo('dust2', 38)}
+            <div>
+              <h2>Set up CS2 Assets</h2>
+              <span style="font-size:12px;color:var(--ink-muted)">All 7 competitive maps · ~5.8 GB · No Steam login</span>
+            </div>
+          </div>
+          <p style="margin:0;font-size:13px;color:var(--ink-secondary);line-height:1.5;">
+            One guided download unlocks Realistic Metal 3 3D maps, 2D calibrated radars, agents, animated weapons, volumetric smoke, and spatial audio.
+          </p>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
+            <button class="btn btn-primary" id="startDlBtn">Download all CS2 assets</button>
+            <div style="display:flex;gap:8px;">
+              <a href="05-settings.html" class="btn btn-sm" style="flex:1;">Asset settings</a>
+              <a href="03-replay-2d.html" class="btn btn-sm btn-ghost" style="flex:1;">Return to 2D</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('startDlBtn').addEventListener('click', simulateGuidedDownload);
+    return;
+  }
+
+  if (state.scenario === 'downloading') {
+    const doneGb = (5.82 * state.dlPct / 100).toFixed(2);
+    stage.innerHTML = `
+      ${navPill}
+      <div class="fs-center-wrap">
+        <div class="stage-card">
+          <div class="stage-card-head">
+            ${DEADEYE_LOGOS.mapLogo('dust2', 36)}
+            <div>
+              <h2>Setting up CS2 Assets</h2>
+              <span style="font-size:12px;color:var(--ink-muted)">Step ${state.dlStep} of 3 · Downloading &amp; packing</span>
+            </div>
+          </div>
+          <div class="progress-track" style="height:6px;"><div class="progress-fill" style="width:${state.dlPct}%"></div></div>
+          <div style="display:flex;justify-content:space-between;font-size:12.5px;">
+            <span class="mono" style="font-weight:600;">${state.dlPct}%</span>
+            <span class="mono" style="color:var(--ink-secondary)">${doneGb} / 5.82 GB</span>
+          </div>
+          <div style="font-size:12px;color:var(--ink-muted)">${state.dlDetail}</div>
+          <div style="display:flex;gap:8px;margin-top:2px;">
+            <button class="btn btn-sm" id="cancelStageDl">Cancel</button>
+            <a href="03-replay-2d.html" class="btn btn-sm btn-ghost">Return to 2D</a>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('cancelStageDl').addEventListener('click', () => { setScenario('onboarding'); showToast('Setup paused — resumable anytime'); });
+    return;
+  }
+
+  stage.innerHTML = `
+    <img class="fs-img" src="assets/preview-3d.jpg" alt="Dust II Fullscreen 3D Viewport" draggable="false">
+    <div class="fs-vignette"></div>
+
+    ${navPill}
+
+    <!-- True 1920x1080 Proportional JTs-Hud Horizontal Broadcast Overlay -->
+    <div class="jt-hud-layer" id="jtHudLayer">
+
+      <!-- Top-Left Map Strip + Frameless SimpleRadar Dust II -->
+      <aside class="jt-radar-wrap" aria-label="Dust II live minimap">
+        <div class="jt-maps-bar">
+          <span class="jt-maps-bo">BEST OF 3</span>
+          <div class="jt-maps-veto">
+            <span class="jt-map-entry active">DUST II</span>
+            <span class="jt-map-entry">MIRAGE</span>
+            <span class="jt-map-entry">INFERNO</span>
+          </div>
+        </div>
+        <div class="jt-radar-box">
+          <img class="jt-radar-img" src="assets/hud/radar/dust2-simpleradar.png" alt="Dust II SimpleRadar minimap" draggable="false">
+          <svg class="jt-radar-fx" viewBox="0 0 100 100" fill="none">
+            <circle cx="45" cy="32" r="5.8" fill="rgba(186,196,210,0.34)" stroke="rgba(235,242,250,0.52)" stroke-width="0.7" stroke-dasharray="2 1.4"/>
+          </svg>
+          <div class="jt-radar-pins" id="radarPins">
+            ${renderRadarPins()}
+          </div>
+        </div>
+      </aside>
+
+      <!-- Top-Center Bold Split-Color Scoreboard -->
+      <header class="jt-matchbar-wrap" aria-label="Match scoreboard">
+        <div class="jt-matchbar">
+          <div class="jt-mb-team left" title="The One (CT)">
+            <div class="jt-mb-logo">${DEADEYE_LOGOS.teamLogo('The One', 48)}</div>
+            <div class="jt-mb-score-col">
+              <span class="jt-mb-score ct">2</span>
+              <span class="jt-mb-series-bar ct"></span>
+            </div>
+          </div>
+
+          <div class="jt-mb-timer">
+            <span class="jt-mb-round" id="sbRound">Round ${state.round}/24</span>
+            <span class="jt-mb-clock" id="sbClock">${clockStr}</span>
+          </div>
+
+          <div class="jt-mb-team right" title="MOUZ (T)">
+            <div class="jt-mb-logo">${DEADEYE_LOGOS.teamLogo('MOUZ', 48)}</div>
+            <div class="jt-mb-score-col">
+              <span class="jt-mb-score t">0</span>
+              <span class="jt-mb-series-bar t"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="jt-bomb-strip">
+          <div class="jt-plant-track">
+            <div class="jt-plant-fill" style="width: 58%"></div>
+            <div class="jt-plant-badge" title="C4 Explosive">
+              <img src="assets/hud/weapons/c4.svg" alt="C4" draggable="false">
+            </div>
+            <div class="jt-plant-caption">C4 CARRIED · XELEX</div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Top-Right 3 VS 5 Alive Counter + Edged Killfeed -->
+      <div class="jt-top-right">
+        <div class="jt-players-alive" aria-label="${ctAlive} Counter-Terrorists versus ${tAlive} Terrorists alive">
+          <div class="jt-alive-panel ct">${ctAlive}</div>
+          <div class="jt-alive-vs">VS</div>
+          <div class="jt-alive-panel t">${tAlive}</div>
+        </div>
+
+        <div class="jt-killfeed" aria-label="Recent eliminations">
+          <div class="jt-kf-row highlight">
+            <span class="jt-kf-name t">xelex</span>
+            <span class="jt-kf-plus">+</span>
+            <img class="jt-kf-assist-ico" src="assets/hud/killfeed/flashbang_assist.svg" alt="Flash assist" draggable="false">
+            <span class="jt-kf-name t">torzsi</span>
+            <img class="jt-kf-wpn" src="assets/hud/weapons/ak47.svg" alt="AK-47" draggable="false">
+            <img class="jt-kf-mod" src="assets/hud/killfeed/smoke_kill.svg" alt="Through smoke" draggable="false">
+            <img class="jt-kf-mod" src="assets/hud/killfeed/headshot.svg" alt="Headshot" draggable="false">
+            <span class="jt-kf-name ct">Ax1Le</span>
+          </div>
+          <div class="jt-kf-row">
+            <span class="jt-kf-name t">torzsi</span>
+            <img class="jt-kf-wpn" src="assets/hud/weapons/ak47.svg" alt="AK-47" draggable="false">
+            <img class="jt-kf-mod" src="assets/hud/killfeed/headshot.svg" alt="Headshot" draggable="false">
+            <span class="jt-kf-name ct">BELCHONOKK</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom-Edge Signature JT Horizontal 10-Player Strip + Centered Observed Bar -->
+      <section class="jt-bottom-group" aria-label="Live player strip">
+        <div class="jt-teambox left" aria-label="The One (Counter-Terrorists)">
+          ${CT_PLAYERS.map(p => renderHorizontalCard(p, 'ct')).join('')}
+        </div>
+
+        <div class="jt-observed ${fSide} ${focused.dead ? 'dead' : ''}" aria-label="Observed player ${focused.name}">
+          ${!focused.dead ? `<img class="jt-obs-operator" src="${fAgent}" alt="" draggable="false">` : ''}
+          ${!focused.dead ? renderRoundKillsCard(focused.rk, fSide) : ''}
+          <div class="jt-obs-main">
+            <div class="jt-obs-hp">
+              <img src="${focused.dead ? 'assets/hud/outcomes/skull.svg' : 'assets/hud/icons/icon_armor_helmet_default.svg'}" alt="" draggable="false">
+              <span class="jt-obs-hp-val">${focused.dead ? 'DEAD' : focused.hp}</span>
+            </div>
+            <div class="jt-obs-name">${focused.name}</div>
+            <div class="jt-obs-ammo">
+              ${focused.dead
+                ? `<span class="jt-obs-res" style="color:#a6a6ae;">SPEC</span>`
+                : `
+                  <div class="jt-obs-ammo-vals">
+                    <span class="jt-obs-clip">${focused.ammo}</span>
+                    <span class="jt-obs-div">/</span>
+                    <span class="jt-obs-res">${focused.reserve}</span>
+                  </div>
+                  <img class="jt-obs-bullets" src="assets/hud/icons/icon_bullets_default.svg" alt="Ammo" draggable="false">
+                `}
+            </div>
+          </div>
+          <div class="jt-obs-hpbar-track">
+            <div class="jt-obs-hpbar-fill" style="width:${focused.dead ? 100 : focused.hp}%"></div>
+          </div>
+        </div>
+
+        <div class="jt-teambox right" aria-label="MOUZ (Terrorists)">
+          ${T_PLAYERS.map(p => renderHorizontalCard(p, 't')).join('')}
+        </div>
+      </section>
+
+    </div>
+
+    <!-- Bottom-edge trigger zone to wake auto-hidden playback dock -->
+    <div class="hover-zone" id="hoverZone"></div>
+
+    <!-- Auto-Hide Floating Playback Dock -->
+    <div class="floating-deck" id="floatingDeck">
+      <div class="fd-scrubber">
+        <button class="round-btn" id="roundPickerBtn">R${state.round} <span style="font-size:9px;color:var(--ink-muted)">▾</span></button>
+        <div class="scrubber-wrap" id="scrubber">
+          <div class="scrubber-track">
+            <div class="scrubber-freeze"></div>
+            <div class="scrubber-fill" id="scrubFill" style="width:${state.pct}%"></div>
+            <div class="scrubber-ticks">
+              <span class="ev-tick t" style="left:34%"></span>
+              <span class="ev-tick t" style="left:58%"></span>
+            </div>
+            <div class="scrubber-head" id="scrubHead" style="left:${state.pct}%"></div>
+          </div>
+        </div>
+        <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">2:24</span>
+      </div>
+
+      <div class="fd-row">
+        <div class="fd-grp">
+          <button class="play-btn" id="playBtn" title="Play / Pause (Space)" aria-label="Play">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" id="playIcon">
+              ${state.playing
+                ? '<rect x="3.5" y="2.8" width="3.2" height="10.4" rx="0.8"/><rect x="9.3" y="2.8" width="3.2" height="10.4" rx="0.8"/>'
+                : '<path d="M4.5 2.8l8.5 5.2-8.5 5.2V2.8z"/>'}
+            </svg>
+          </button>
+          <button class="btn btn-sm btn-ghost" id="back5">−5s</button>
+          <button class="btn btn-sm btn-ghost" id="fwd5">+5s</button>
+          <span class="time-readout"><strong id="curTime">${clockStr}</strong> <span>/ 2:24</span></span>
+        </div>
+
+        <div class="fd-grp">
+          <button class="btn btn-sm ${state.xray ? 'btn-selected' : ''}" id="xrayBtn">X-ray</button>
+          <div class="seg" id="camSeg">
+            <button type="button" data-cam="follow" aria-selected="${state.cam==='follow'}">Follow</button>
+            <button type="button" data-cam="eyes" aria-selected="${state.cam==='eyes'}">Eyes</button>
+            <button type="button" data-cam="free" aria-selected="${state.cam==='free'}">Free</button>
+          </div>
+          <button class="btn btn-sm mono" id="speedBtn">${SPEEDS[state.speedIdx]} ▾</button>
+          <button class="btn-icon" style="width:26px;height:26px;" id="muteBtn" aria-pressed="${state.muted}" title="Mute audio (M)" aria-label="Audio">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M3 6.2h2.5L9 3.5v9l-3.5-2.7H3V6.2z" stroke-linejoin="round"/>
+              ${state.muted
+                ? '<path d="M11 6l3 4M14 6l-3 4" stroke-linecap="round"/>'
+                : '<path d="M11.5 5.6a3.5 3.5 0 010 4.8" stroke-linecap="round"/>'}
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="round-popover" id="roundPopover" style="left:0;bottom:calc(100% + 10px);z-index:40;" ${state.roundPopOpen ? '' : 'hidden'}>
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+          <strong>Select round</strong>
+          <span style="color:var(--ink-muted)">Blue = The One · Gold = MOUZ</span>
+        </div>
+        <div class="rp-grid">
+          ${ROUNDS_WIN.map((w, i) => `
+            <button class="rp-cell ${w}" data-r="${i+1}" aria-selected="${i+1 === state.round}"><span>${i+1}</span><span class="bar"></span></button>
+          `).join('')}
+        </div>
+      </div>
+    </div>
+  `;
+
+  syncHudScale();
+
+  // Wire HUD interactions (player cards + radar pins)
+  stage.querySelectorAll('[data-pid]').forEach(el => {
+    el.addEventListener('click', e => {
+      e.stopPropagation();
+      state.focus = el.dataset.pid;
+      render();
+    });
+  });
+
+  document.getElementById('hoverZone').addEventListener('mouseenter', revealControlsTemporarily);
+  document.getElementById('floatingDeck').addEventListener('mousemove', revealControlsTemporarily);
+
+  document.getElementById('playBtn').addEventListener('click', () => {
+    state.playing = !state.playing;
+    clearInterval(playTimer);
+    if (state.playing) playTimer = setInterval(() => { state.pct = (state.pct + 0.6) % 100; syncScrubOnly(); }, 120);
+    render();
+    revealControlsTemporarily();
+  });
+
+  document.getElementById('scrubber').addEventListener('click', e => {
+    const r = e.currentTarget.getBoundingClientRect();
+    state.pct = Math.max(0, Math.min(100, ((e.clientX - r.left) / r.width) * 100));
+    syncScrubOnly();
+    revealControlsTemporarily();
+  });
+
+  document.getElementById('back5').addEventListener('click', () => { state.pct = Math.max(0, state.pct - 5); syncScrubOnly(); revealControlsTemporarily(); });
+  document.getElementById('fwd5').addEventListener('click', () => { state.pct = Math.min(100, state.pct + 5); syncScrubOnly(); revealControlsTemporarily(); });
+  document.getElementById('xrayBtn').addEventListener('click', () => { state.xray = !state.xray; render(); revealControlsTemporarily(); });
+  stage.querySelectorAll('#camSeg button').forEach(b => b.addEventListener('click', () => { state.cam = b.dataset.cam; render(); revealControlsTemporarily(); }));
+  document.getElementById('speedBtn').addEventListener('click', () => { state.speedIdx = (state.speedIdx + 1) % SPEEDS.length; render(); revealControlsTemporarily(); });
+  document.getElementById('muteBtn').addEventListener('click', () => { state.muted = !state.muted; render(); revealControlsTemporarily(); });
+  document.getElementById('roundPickerBtn').addEventListener('click', () => { state.roundPopOpen = !state.roundPopOpen; render(); revealControlsTemporarily(); });
+  stage.querySelectorAll('.rp-cell').forEach(b => b.addEventListener('click', () => { state.round = Number(b.dataset.r); state.roundPopOpen = false; render(); revealControlsTemporarily(); }));
+}
+
+function syncScrubOnly() {
+  const fill = document.getElementById('scrubFill');
+  const head = document.getElementById('scrubHead');
+  const t1 = document.getElementById('curTime');
+  const t2 = document.getElementById('sbClock');
+  const str = formatClock(state.pct);
+  if (fill) fill.style.width = state.pct + '%';
+  if (head) head.style.left = state.pct + '%';
+  if (t1) t1.textContent = str;
+  if (t2) t2.textContent = str;
+}
+
+function simulateGuidedDownload() {
+  state.dlStep = 1; state.dlPct = 10; state.dlDetail = 'Installing verified DepotDownloader 3.4.0…';
+  setScenario('downloading');
+  const seq = [
+    { step: 2, pct: 35, detail: 'Packing Dust II & Mirage…' },
+    { step: 2, pct: 68, detail: 'Packing Nuke, Ancient, Anubis & Cache…' },
+    { step: 3, pct: 96, detail: 'Verifying packs & cleaning staging…' }
+  ];
+  let i = 0;
+  state.dlTimer = setInterval(() => {
+    const next = seq[i++];
+    if (!next) {
+      clearInterval(state.dlTimer);
+      setScenario('hud-clean');
+      showToast('All CS2 assets ready — switched to fullscreen 3D');
+      return;
+    }
+    state.dlStep = next.step; state.dlPct = next.pct; state.dlDetail = next.detail;
+    render();
+  }, 650);
+}
+
+function showToast(msg) {
+  const host = document.getElementById('toastHost');
+  host.innerHTML = `<div class="toast"><span class="pill-dot" style="color:var(--accent)"></span>${msg}</div>`;
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { host.innerHTML = ''; }, 2400);
+}
+
+// Single stage-level mousemove listener for bottom-edge dock reveal
+const fsStageEl = document.getElementById('fsStage');
+stageResizeObserver.observe(fsStageEl);
+window.addEventListener('resize', syncHudScale);
+
+fsStageEl.addEventListener('mousemove', e => {
+  const stage = e.currentTarget;
+  if (state.scenario === 'onboarding' || state.scenario === 'downloading') return;
+  const r = stage.getBoundingClientRect();
+  if (r.bottom - e.clientY < 26) revealControlsTemporarily();
+});
+
+document.querySelectorAll('#scenToggle button').forEach(b => b.addEventListener('click', () => setScenario(b.dataset.s)));
+
+document.addEventListener('keydown', e => {
+  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+  const k = e.key.toLowerCase();
+  if (k === 'v') window.location.href = '03-replay-2d.html';
+  if (k === 'x') { state.xray = !state.xray; render(); }
+  if (k === 'm') { state.muted = !state.muted; render(); }
+  if (k === 'b' && window.DEADEYE_MODALS) {
+    const focused = allPlayers().find(p => p.id === state.focus) || CT_PLAYERS[1];
+    window.DEADEYE_MODALS.openBookmark({ round: state.round, tick: 16862 + Math.round(state.pct * 45), player: focused.name, map: 'dust2', mapName: 'Dust II' }, () => showToast('Bookmark saved'));
+  }
+  if (e.key === ' ') {
+    e.preventDefault();
+    if (state.scenario === 'hud-clean' || state.scenario === 'hud-controls') {
+      state.playing = !state.playing;
+      clearInterval(playTimer);
+      if (state.playing) playTimer = setInterval(() => { state.pct = (state.pct + 0.6) % 100; syncScrubOnly(); }, 120);
+      render();
+      revealControlsTemporarily();
+    }
+  }
+  if (e.key === 'ArrowLeft') { state.pct = Math.max(0, state.pct - 5); syncScrubOnly(); revealControlsTemporarily(); }
+  if (e.key === 'ArrowRight') { state.pct = Math.min(100, state.pct + 5); syncScrubOnly(); revealControlsTemporarily(); }
+  if (/^[0-9]$/.test(e.key)) {
+    const idx = e.key === '0' ? 9 : Number(e.key) - 1;
+    const p = allPlayers()[idx];
+    if (p) { state.focus = p.id; render(); }
+  }
+});
+
+const initHash = (location.hash || '').replace('#', '');
+if (['hud-clean', 'hud-controls', 'onboarding', 'downloading'].includes(initHash)) {
+  setScenario(initHash);
+} else {
+  render();
+}
+</script>
+</body>
+</html>

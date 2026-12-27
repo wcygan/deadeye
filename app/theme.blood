@@ -1,22 +1,43 @@
 namespace deadeye
 
-const RAIL: u32 = 0x101114
-const CANVAS: u32 = 0x151619
-const SURFACE: u32 = 0x1C1E22
-const RAISED: u32 = 0x26292F
-const LINE: u32 = 0x30333A
-const STROKE: u32 = 0x42464F
-const ACTION: u32 = 0xFF824C
-const SOFT: u32 = 0x39261F
-const INK: u32 = 0xF4F4F5
-const SUB: u32 = 0xC4C7CE
-const DIM: u32 = 0x9DA3AF
-const CT: u32 = 0x7BC4FF
-const T: u32 = 0xFFD17A
-const GOOD: u32 = 0x66D5A0
-const DANGER: u32 = 0xFF818A
+// Deadeye v2 Design Tokens — neutral charcoal ramp, single Deadeye Crimson accent
+const RAIL: u32 = 0x0B0C0E
+const CANVAS: u32 = 0x101114
+const SURFACE: u32 = 0x16181D
+const RAISED: u32 = 0x1E2128
+const LINE: u32 = 0x262932
+const STROKE: u32 = 0x353944
+const ACTION: u32 = 0xE53E49
+const ACTION_HOVER: u32 = 0xF04D58
+const SOFT: u32 = 0x292D36
+const INK: u32 = 0xF3F4F6
+const SUB: u32 = 0xA8AFBC
+const DIM: u32 = 0x737B8A
+const CT: u32 = 0x6CB6FF
+const T: u32 = 0xF2C46D
+const GOOD: u32 = 0x4BD38E
+const DANGER: u32 = 0xF2545E
+
+// CS2LENS 2D Replay architectural palette
+const LENS_BG: u32 = 0x1B1D1F
+const LENS_BAR: u32 = 0x16181A
+const LENS_CT_BAR: u32 = 0x31647E
+const LENS_CT_PIN: u32 = 0x49A8E0
+const LENS_CT_TAG: u32 = 0x4790BA
+const LENS_T_BAR: u32 = 0x826430
+const LENS_T_PIN: u32 = 0xE59A2E
+const LENS_T_TAG: u32 = 0xBE8430
+
+// JTs-Hud Fullscreen 3D Broadcast palette
+const JT_PANEL: u32 = 0x111216
+const JT_CT: u32 = 0x1B9AE8
+const JT_CT_DARK: u32 = 0x106CB4
+const JT_T: u32 = 0xE5A317
+const JT_T_DARK: u32 = 0xB88606
+const JT_MONEY: u32 = 0x48FF00
 
 fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn rgba(hex: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(hex, alpha) }
 fn px(n: f32) -> ui.Sizing { ui.Sizing.fixed(n) }
 
 fn color_box<Msg>(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
@@ -26,4 +47,3 @@ fn color_box<Msg>(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
 fn type_style<Msg>(mut v: ui.View<Msg>, size: f32, color: u32, face: u8) -> ui.StyleId {
     v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
 }
-

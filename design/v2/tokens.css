@@ -1,0 +1,126 @@
+/* ==========================================================================
+   Deadeye v2 Design System — Layer 0: Semantic Tokens
+   Maps 1:1 to app/theme.blood once finalized.
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* Surface Ramp (true-neutral charcoal; no muddy blue-gray cast) */
+  --bg-canvas:    #0B0C0E;   /* App canvas / stage void */
+  --bg-chrome:    #101114;   /* Topbar / outer chrome */
+  --bg-surface:   #15171B;   /* Cards, sheets, grouped containers */
+  --bg-recessed:  #0D0E11;   /* Segmented tracks, inputs, wells */
+  --bg-elevated:  #1C1F25;   /* Buttons, popovers, raised controls */
+  --bg-hover:     #23272F;   /* Interactive hover fill */
+  --bg-selected:  #292D36;   /* Calm neutral selected state (NOT loud accent!) */
+
+  /* Hairlines & Elevation */
+  --hairline:       rgba(255, 255, 255, 0.065);
+  --border-control: rgba(255, 255, 255, 0.11);
+  --border-hover:   rgba(255, 255, 255, 0.19);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-card:    0 4px 20px rgba(0, 0, 0, 0.35);
+
+  /* Ink Hierarchy */
+  --ink-primary:   #F3F4F6;
+  --ink-secondary: #A6ACB8;
+  --ink-muted:     #6E7583;
+  --ink-faint:     #4C525E;
+
+  /* Primary Brand Accent — Default: Deadeye Crimson (matches logo mark)
+     Strictly reserved for: 1 primary CTA per view, playhead, focus ring. */
+  --accent:        #E53E49;
+  --accent-hover:  #F2545E;
+  --accent-ink:    #FFFFFF;
+  --accent-soft:   rgba(229, 62, 73, 0.15);
+  --accent-border: rgba(229, 62, 73, 0.42);
+  --focus-ring:    0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent);
+
+  /* Semantic Data Colors (strictly separated from chrome) */
+  --ct:         #6CB6FF;
+  --ct-soft:    rgba(108, 182, 255, 0.14);
+  --t:          #F2C46D;
+  --t-soft:     rgba(242, 196, 109, 0.14);
+  --good:       #4CC38A;
+  --good-soft:  rgba(76, 195, 138, 0.13);
+  --warn:       #E8B55B;
+  --warn-soft:  rgba(232, 181, 91, 0.13);
+  --danger:     #F16670;
+  --danger-soft:rgba(241, 102, 112, 0.14);
+
+  /* Typography */
+  --font-ui:      -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+  --font-mono:    "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --text-xs:   11px;   /* Micro labels, keyboard hints, table captions */
+  --text-sm:   12px;   /* Secondary metadata, column headers, pills */
+  --text-base: 13px;   /* Default UI controls, inputs, compact body */
+  --text-md:   14px;   /* Primary list titles, readable descriptions */
+  --text-lg:   19px;   /* Page titles */
+  --text-xl:   26px;   /* Scoreboard & timers */
+
+  /* Spacing & Geometry */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-pill: 999px;
+
+  /* Shell Metrics */
+  --topbar-h: 48px;
+  --control-h: 30px;
+  --control-h-sm: 26px;
+}
+
+/* Base Reset */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #060708;
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-base);
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
+}

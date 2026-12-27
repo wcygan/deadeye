@@ -338,7 +338,7 @@ test "App FetchPack, live progress, CancelPack, hot-reload and DeleteMapPack tra
     }
 }
 
-test "guided 3D onboarding, live progress bar, Assets dialog and Settings 3D Assets pass layout and clicks at 1080x700 and 1440x900" {
+test "guided 3D onboarding, live progress bar and Settings CS2 Assets pass layout and clicks at 1080x700 and 1440x900" {
     provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
         defer w.close()
@@ -347,11 +347,11 @@ test "guided 3D onboarding, live progress bar, Assets dialog and Settings 3D Ass
         defer sh.close()
 
         for (width, height) in [(1080.0f32, 700.0f32), (1440.0, 900.0)] {
-            // A. Guided 3D onboarding card: tool missing
+            // A. Guided 3D onboarding card on fullscreen World view: tool missing
             let s = App { root: "", resources: "", page: .World, review: onboarding_review() }
             w.input(mut s, .Resize { width, height })
             onboarding_assert_layout(mut w, mut s, mut sh, "world-onboarding-no-tool-${width}")
-            let card = onboarding_content_id().child("stage").child("center").child("onboarding").child("card")
+            let card = onboarding_content_id().child("world-fullscreen").child("onboarding").child("card")
             s.tasks.clear()
             onboarding_click(mut w, mut s, card.child("primary-actions").child("download"))
             assert s.tasks.len() == 1
@@ -372,7 +372,7 @@ test "guided 3D onboarding, live progress bar, Assets dialog and Settings 3D Ass
             let .FetchPack { map: m2, install_tool: it2 } = s.tasks[0] else { assert false; return }
             assert m2 == "de_nuke" && !it2
 
-            // C. Live download progress bar card on 3D view (48%, Step 2 of 5)
+            // C. Live download progress bar card on fullscreen 3D view (48%, Step 2 of 5)
             s.pack_state = PackState {
                 active: true,
                 map: "de_nuke",
@@ -385,19 +385,7 @@ test "guided 3D onboarding, live progress bar, Assets dialog and Settings 3D Ass
                 detail: "Downloading pak01_022.vpk",
             }
             onboarding_assert_layout(mut w, mut s, mut sh, "world-progress-${width}")
-            if std.sys.Env.var("DEADEYE_CAPTURE_ONBOARDING_DIR") is .Some(cap_dir) && !cap_dir.is_empty() {
-                let rsh = ui.Window.open(width, height, "Deadeye", .Dark, .Headless { scale: .Retina2x })
-                if rsh.is_open() {
-                    defer rsh.close()
-                    let rw = ui.Scene.open<Msg>(1024, width, height)
-                    defer rw.close()
-                    rw.prefer(.Instant)
-                    let kind = rw.step_host(s, mut rsh)
-                    let _ = rsh.present_offscreen(mut rw, kind, false)
-                    let _ = capture(rsh, "$cap_dir/progress-${width.to_u32()}x${height.to_u32()}-2x.png")
-                }
-            }
-            let pcard = onboarding_content_id().child("stage").child("center").child("pack-progress").child("card")
+            let pcard = onboarding_content_id().child("world-fullscreen").child("pack-progress").child("card")
             s.tasks.clear()
             onboarding_click(mut w, mut s, pcard.child("actions").child("cancel"))
             assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
@@ -406,7 +394,7 @@ test "guided 3D onboarding, live progress bar, Assets dialog and Settings 3D Ass
             s.navigate(.Radar)
             s.pack_state.active = false
             onboarding_assert_layout(mut w, mut s, mut sh, "radar-empty-${width}")
-            let rcard = onboarding_content_id().child("stage").child("center").child("radar-empty").child("card")
+            let rcard = onboarding_content_id().child("arena").child("stage").child("center").child("radar-empty").child("card")
             s.tasks.clear()
             onboarding_click(mut w, mut s, rcard.child("actions").child("download-radar"))
             assert s.tasks.len() == 1
@@ -416,25 +404,9 @@ test "guided 3D onboarding, live progress bar, Assets dialog and Settings 3D Ass
             s.pack_state.active = true
             onboarding_assert_layout(mut w, mut s, mut sh, "radar-progress-${width}")
 
-            // E. Assets dialog: active progress bar + idle CTA
-            s.dialog = .Assets
-            onboarding_assert_layout(mut w, mut s, mut sh, "assets-dialog-active-${width}")
-            let dlg = ui.key("root").child("overlay").child("dialog")
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, dlg.child("pack-live").child("top").child("cancel"))
-            assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
-
+            // E. Settings all-or-nothing CS2 Assets card: idle (partial Active Duty incl. Cache) and active progress
             s.pack_state.active = false
             s.assets.depot_available = false
-            onboarding_assert_layout(mut w, mut s, mut sh, "assets-dialog-idle-${width}")
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, dlg.child("settings").child("fetch-pack"))
-            assert s.tasks.len() == 1
-            let .FetchPack { map: dm, install_tool: dit } = s.tasks[0] else { assert false; return }
-            assert dm == "de_nuke" && dit
-
-            // F. Settings 3D Assets section: idle (with installed + uninstalled maps) and active progress
-            s.dialog = .None
             s.assets.installed_maps = [
                 InstalledMap { map: "de_dust2", bytes: 327_500_000, has_radar: true },
                 InstalledMap { map: "de_cache", bytes: 210_000_000, has_radar: false },
@@ -442,39 +414,22 @@ test "guided 3D onboarding, live progress bar, Assets dialog and Settings 3D Ass
             s.assets.total_pack_bytes = 537_500_000
             s.navigate(.Settings)
             onboarding_assert_layout(mut w, mut s, mut sh, "settings-assets-idle-${width}")
-            let list = onboarding_content_id().child("settings").child("list")
-            assert w.rect_of(list.child("assets-3d-head")).is_some()
-            assert w.rect_of(list.child("shared-summary")).is_some()
-            let .Some(del_r) = w.rect_of(list.child("map-de_dust2").child("delete")) else { assert false; return }
-            let .Some(dl_r) = w.rect_of(list.child("map-de_mirage").child("download")) else { assert false; return }
-            let .Some(extra_r) = w.rect_of(list.child("map-de_cache").child("delete")) else { assert false; return }
-            assert del_r.w > 0.0 && del_r.h > 0.0 && dl_r.w > 0.0 && dl_r.h > 0.0 && extra_r.w > 0.0 && extra_r.h > 0.0
-            let .Some(list_r) = w.rect_of(list) else { assert false; return }
-            // Scroll the Settings list so the 3D Assets rows are inside the visible viewport, then click them.
-            let scroll_dy = (dl_r.y - list_r.y) - list_r.h * 0.4
-            if scroll_dy > 0.0 {
-                w.input(mut s, .Wheel { x: list_r.x + list_r.w * 0.5, y: list_r.y + list_r.h * 0.5, dy: scroll_dy })
-                onboarding_show(mut w, mut s, mut sh)
-            }
+            let card_set = onboarding_content_id().child("settings").child("list").child("assets-card")
+            assert w.rect_of(card_set.child("assets-3d-head")).is_some()
+            assert w.rect_of(card_set.child("shared-summary")).is_some()
+            assert w.rect_of(card_set.child("map-chips").child("chip-de_cache")).is_some()
             s.tasks.clear()
-            onboarding_click(mut w, mut s, list.child("map-de_dust2").child("delete"))
+            onboarding_click(mut w, mut s, card_set.child("assets-cta").child("fetch-all"))
             assert s.tasks.len() == 1
-            let .DeleteMapPack { map: del_m } = s.tasks[0] else { assert false; return }
-            assert del_m == "de_dust2"
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, list.child("map-de_mirage").child("download"))
-            assert s.tasks.len() == 1
-            let .FetchPack { map: dl_m, install_tool: dl_it } = s.tasks[0] else { assert false; return }
-            assert dl_m == "de_mirage" && dl_it
+            let .FetchAllAssets { install_tool: dl_it } = s.tasks[0] else { assert false; return }
+            assert dl_it
 
             s.pack_state.active = true
             s.pack_state.map = "de_mirage"
             onboarding_assert_layout(mut w, mut s, mut sh, "settings-assets-active-${width}")
-            let .Some(canc_r) = w.rect_of(list.child("assets-live").child("top").child("cancel")) else { assert false; return }
-            assert canc_r.w > 0.0 && canc_r.h > 0.0
-            assert w.rect_of(list.child("map-de_mirage").child("download")).is_none()
+            let canc_id = card_set.child("assets-live").child("top").child("cancel")
             s.tasks.clear()
-            onboarding_click(mut w, mut s, list.child("assets-live").child("top").child("cancel"))
+            onboarding_click(mut w, mut s, canc_id)
             assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
         }
     }

@@ -108,8 +108,11 @@ fn import_one(
     if rebuild { cmd.args.push(request.rebuilding.clone()) }
     cmd.stdout = .Null
     cmd.stderr = .Inherit
+    let t_import_start = std.perf.now_ns()
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let t_spawn0 = std.perf.now_ns()
     let .Ok(child) = try std.sys.spawn_io(cmd, options) else { return failed_job(request.id, "Could not start the import worker.") }
+    let child_spawn_ns = std.perf.now_ns() - t_spawn0
     defer deadeye.ingest.cleanup_job(root, request.job)
     let progress: u64 = 0
     loop {
@@ -127,7 +130,7 @@ fn import_one(
             progress = report.progress
             let _ = replies.try_send(Receipt { id: request.id, report: report.clone() })
         }
-        std.time.sleep(std.time.millis(20))
+        std.time.sleep(std.time.millis(2))
     }
     let waited = try std.sys.IoChild.wait(move child)
     let .Some(report) = deadeye.ingest.read_job(root, request.job) else {
@@ -136,6 +139,9 @@ fn import_one(
     if !report.complete || (report.success && !(waited is .Ok(.Code { code: 0 }))) {
         return failed_job(request.id, "Import interrupted. Choose the demo again to retry.")
     }
+    report.profile.child_spawn_ns = child_spawn_ns
+    report.profile.total_import_ns = std.perf.now_ns() - t_import_start
+    if report.profile.start_ns == 0 { report.profile.start_ns = t_import_start }
     Receipt { id: request.id, complete: true, report: move report }
 }
 
@@ -202,6 +208,16 @@ struct World3DLoaded {
     order: u64
     world: deadeye.render3d.World
     cache: deadeye.render3d.WorldCache
+}
+
+struct AvatarRequest {
+    root: str
+    steam_id: u64
+}
+
+struct AvatarResult {
+    steam_id: u64
+    path: str
 }
 
 priv fn push_unique_dir(mut out: Vec<str>, move dir: str) needs { std.sys.Fs } {
@@ -333,7 +349,11 @@ priv fn load_recording(root: str, req: OpenRequest) -> Loaded needs { std.sys.Fs
     r.selected = if r.summary.player_index(e.player).is_some() { e.player }
         else if !r.summary.players.is_empty() { r.summary.players[0].id } else { 0 }
     if e.reviewed > 0 && r.summary.round_at(e.tick) is .Some(i) { r.seek(i, e.tick) }
-    else { r.goto_round(0, false) }
+    else {
+        r.goto_round(0, false)
+        let _ = r.ensure_pose(false)
+        r.mark_dirty = false
+    }
     r.rebuild_events()
     result.review = move r
     result
@@ -410,6 +430,8 @@ linear struct Lanes {
     pack_updates: std.sync.Channel<PackProgress>
     world3d_reqs: std.sync.Channel<World3DRequest>
     world3d_ready: std.sync.Channel<World3DLoaded>
+    avatar_reqs: std.sync.Channel<AvatarRequest>
+    avatar_done: std.sync.Channel<AvatarResult>
     cancel: std.sync.Atomic<u64>
     cancel0: std.sync.Atomic<u64>
     cancel1: std.sync.Atomic<u64>
@@ -426,6 +448,7 @@ fn Lanes.new() -> Lanes {
         opens: std.sync.Channel.new(1), loaded: std.sync.Channel.new(1)
         pack_reqs: std.sync.Channel.new(1), pack_updates: std.sync.Channel.unbounded()
         world3d_reqs: std.sync.Channel.new(1), world3d_ready: std.sync.Channel.new(1)
+        avatar_reqs: std.sync.Channel.new(64), avatar_done: std.sync.Channel.unbounded()
         cancel: std.sync.Atomic.new(0),
         cancel0: std.sync.Atomic.new(0), cancel1: std.sync.Atomic.new(0),
         cancel2: std.sync.Atomic.new(0), cancel3: std.sync.Atomic.new(0),
@@ -776,6 +799,20 @@ fn world3d_work(reqs: std.sync.Channel<World3DRequest>, ready: std.sync.Channel<
     }
 }
 
+fn avatar_work(reqs: std.sync.Channel<AvatarRequest>, done: std.sync.Channel<AvatarResult>)
+    needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let .Ok(req) = try reqs.recv() else { break }
+        if reqs.is_closed() { break }
+        if !valid_steam_id(req.steam_id) { continue }
+        if fetch_steam_avatar(req.root, req.steam_id) is .Some(path) {
+            if !path.is_empty() && !reqs.is_closed() {
+                let _ = done.send(AvatarResult { steam_id: req.steam_id, path })
+            }
+        }
+    }
+}
+
 fn Lanes.finish(j: Lanes) {
     j.stop.store(std.u64.MAX, .Release)
     j.cancel.store(std.u64.MAX, .Release)
@@ -788,10 +825,13 @@ fn Lanes.finish(j: Lanes) {
     std.sync.Channel.close(j.pack_updates)
     std.sync.Channel.close(j.world3d_reqs)
     std.sync.Channel.close(j.world3d_ready)
+    std.sync.Channel.close(j.avatar_reqs)
+    std.sync.Channel.close(j.avatar_done)
 }
 
 fn Lanes.release(move j: Lanes) {
     let Lanes { scans, lists, imports, receipts, opens, loaded, pack_reqs, pack_updates, world3d_reqs, world3d_ready,
+        avatar_reqs, avatar_done,
         cancel: _, cancel0: _, cancel1: _, cancel2: _, cancel3: _, stop: _, pack_cancel: _ } = move j
     std.sync.Channel.release(move scans)
     std.sync.Channel.release(move lists)
@@ -803,4 +843,6 @@ fn Lanes.release(move j: Lanes) {
     std.sync.Channel.release(move pack_updates)
     std.sync.Channel.release(move world3d_reqs)
     std.sync.Channel.release(move world3d_ready)
+    std.sync.Channel.release(move avatar_reqs)
+    std.sync.Channel.release(move avatar_done)
 }

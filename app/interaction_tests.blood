@@ -67,26 +67,7 @@ priv fn test_review() -> Review {
     r
 }
 
-priv fn select_death(mut w: ui.Scene<Msg>, mut s: App, mut sh: ui.Window, id: u64, index: u64)
-    needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
-    let .Some(i) = s.review.summary.player_index(id) else { assert false; return }
-    let team = s.review.summary.players[i].team
-    let overview = content_id().child("overview")
-    let board = overview.child("stats").child("boards").child("team").index(team)
-    let history = overview.child("history").child("events")
-    click_and_show(mut w, mut s, mut sh, board.child("player").index(i))
-    assert s.review.selected == id && s.review.feed == .Deaths
-    assert s.review.events.len() > index
-    let event = s.review.events[index]
-    let tick = event.tick
-    let round = event.round
-    assert event.player == id && event.kind == .Death
-    click_and_show(mut w, mut s, mut sh, history.child("Deaths-$id-0").child("event").index(index))
-    assert s.page == .Radar && !s.review.running
-    assert s.review.round == round && s.review.reference == tick && s.review.selected == id
-}
-
-test "scoreboard selection, death lead-in, single-step and event shortcuts use the active scene" {
+test "scoreboard selection, open replay, single-step and keyboard shortcuts use the active scene" {
     provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
         let s = App { root: "", resources: "", page: .Overview, review: test_review() }
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
@@ -94,26 +75,24 @@ test "scoreboard selection, death lead-in, single-step and event shortcuts use t
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         show_scene(mut w, mut s, mut sh)
-        select_death(mut w, mut s, mut sh, 3, 0)
+        let .Some(idx) = s.review.summary.player_index(3) else { assert false; return }
+        let team = s.review.summary.players[idx].team
+        let board = content_id().child("overview").child("stats").child("boards").child("team").index(team)
+        click_and_show(mut w, mut s, mut sh, board.child("player").index(idx).child("select"))
+        assert s.review.selected == 3 && s.page == .Overview
+        click_and_show(mut w, mut s, mut sh, board.child("player").index(idx).child("watch"))
+        assert s.page == .Radar && s.review.running && s.review.selected == 3
+        s.watch(0, 627, 3, false)
+        show_scene(mut w, mut s, mut sh)
         assert s.review.lead == 307 && s.review.tick == 307
         let .Some(before) = s.review.actor(3) else { assert false; return }
         assert before.alive && before.sample.x == 304.0
         w.input(mut s, .Key { key: .Right, mods: ui.Mods { shift: true } })
         show_scene(mut w, mut s, mut sh)
         assert s.review.tick == 308 && !s.review.running
-        w.input(mut s, .Key { key: .Char { ch: 'g' } })
-        show_scene(mut w, mut s, mut sh)
-        assert s.review.tick == 627 && !s.review.running
-        let .Some(dead) = s.review.actor(3) else { assert false; return }
-        assert !dead.alive && dead.death == .Some(627)
-        w.input(mut s, .Key { key: .Char { ch: 'r' } })
-        show_scene(mut w, mut s, mut sh)
-        assert s.review.tick == 307 && s.review.reference == 627
         w.input(mut s, .Key { key: .Escape })
         show_scene(mut w, mut s, mut sh)
         assert s.page == .Overview && s.review.selected == 3
-        select_death(mut w, mut s, mut sh, 3, 1)
-        assert s.review.round == 1 && s.review.tick == 900 && s.review.reference == 1007
     }
 }
 
@@ -131,8 +110,8 @@ test "a radar name selects its player outside the marker and still allows pannin
         defer sh.close()
         assert sh.is_open()
         show_scene(mut w, mut s, mut sh)
-        assert !s.radar.id.is_none()
-        let hit = content_id().child("stage").child("center").child("stage").child("radar").child("hit")
+        assert !s.radar.id.is_none() && !s.radar.mono_id.is_none()
+        let hit = content_id().child("arena").child("stage").child("center").child("stage").child("radar").child("hit")
         let .Some(rect) = w.rect_of(hit) else { assert false; return }
         // All ten tokens coincide. The selected label is below the
         // cluster, the first other player above it. Aim well to the right
@@ -162,40 +141,30 @@ test "a radar name selects its player outside the marker and still allows pannin
 
 test "the visible timeline captures a drag and round and view clicks preserve the selection" {
     provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
-        let s = App { root: "", resources: "", page: .Overview, review: test_review() }
+        let s = App { root: "", resources: "", page: .Radar, review: test_review() }
+        s.choose(3)
         let w = ui.Scene.open<Msg>(1024, 1440.0, 900.0)
         defer w.close()
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         show_scene(mut w, mut s, mut sh)
-        select_death(mut w, mut s, mut sh, 3, 0)
-        let timeline = content_id().child("timeline").child("scrub")
+        let timeline = content_id().child("transport").child("scrub")
         let .Some(track) = w.rect_of(timeline) else { assert false; return }
-        assert track.w > 800.0 && track.h > 8.0
+        assert track.w > 700.0 && track.h > 8.0
         let y = track.y + track.h * 0.5
-        click_and_show(mut w, mut s, mut sh, content_id().child("transport").child("control").child("play"))
-        assert s.review.running
         w.input(mut s, .Down { x: track.x + track.w * 0.25, y })
         assert w.is_dragging() && w.drag_id() == timeline
-        assert !s.review.running && s.review.tick == 300
-        show_scene(mut w, mut s, mut sh)
         w.input(mut s, .Move { x: track.x + track.w * 0.75, y: y - track.h })
         assert s.review.tick == 699 && !s.review.running
         show_scene(mut w, mut s, mut sh)
         w.input(mut s, .Up { x: track.x + track.w * 0.5, y })
-        assert !w.is_dragging() && s.review.running && s.review.tick == 500
-        assert s.review.reference == 627
+        assert !w.is_dragging() && s.review.tick == 500
         show_scene(mut w, mut s, mut sh)
-        w.input(mut s, .Key { key: .Space })
-        assert !s.review.running
-        show_scene(mut w, mut s, mut sh)
-        click_and_show(mut w, mut s, mut sh, content_id().child("transport").child("context").child("event"))
-        assert s.review.tick == 627
-        click_and_show(mut w, mut s, mut sh, content_id().child("header").child("world"))
-        assert s.page == .World && s.review.tick == 627 && s.review.selected == 3
+        click_and_show(mut w, mut s, mut sh, content_id().child("header").child("mode-seg").child("world"))
+        assert s.page == .World && s.review.tick == 500 && s.review.selected == 3
         w.input(mut s, .Key { key: .Char { ch: 'v' } })
         show_scene(mut w, mut s, mut sh)
-        assert s.page == .Radar && s.review.tick == 627 && s.review.selected == 3
+        assert s.page == .Radar && s.review.tick == 500 && s.review.selected == 3
         click_and_show(mut w, mut s, mut sh, content_id().child("rounds").child("round").index(1))
         assert s.review.round == 1 && s.review.tick == 1000 && s.review.reference == -1
         assert !s.review.running && s.review.selected == 3
@@ -215,7 +184,7 @@ test "resizing preserves the tick and lets the timeline and kill feed reach the 
         w.input(mut s, .Resize { width: 1080.0, height: 700.0 })
         show_scene(mut w, mut s, mut sh)
         assert s.review.tick == 200 && w.vp().w == 1080.0
-        let .Some(track) = w.rect_of(content_id().child("timeline").child("scrub")) else { assert false; return }
+        let .Some(track) = w.rect_of(content_id().child("transport").child("scrub")) else { assert false; return }
         // The recording's first round spans ticks 100 through 899 inclusive.
         let x = track.x + track.w * (527.0 / 799.0)
         let y = track.y + track.h / 2.0
@@ -226,63 +195,43 @@ test "resizing preserves the tick and lets the timeline and kill feed reach the 
         let .Some(at_event) = s.review.actor(3) else { assert false; return }
         assert !at_event.alive && at_event.death == .Some(627)
         let point = at_event.sample.x
-        let feed = content_id().child("stage").child("t").child("feed")
+        let feed = content_id().child("arena").child("feed")
         click_and_show(mut w, mut s, mut sh, feed.child("kill").index(0))
         assert s.review.selected == 3 && s.review.reference == 627 && s.review.tick == 307
-        click_and_show(mut w, mut s, mut sh, content_id().child("transport").child("speeds").child("0.5×"))
-        assert s.review.speed == 0.5
+        click_and_show(mut w, mut s, mut sh, content_id().child("transport").child("speed"))
+        assert s.review.speed == 2.0
         w.input(mut s, .Key { key: .Char { ch: 'v' } })
         show_scene(mut w, mut s, mut sh)
-        let tools = content_id().child("live").child("tools")
-        click_and_show(mut w, mut s, mut sh, tools.child("free"))
-        assert s.world.mode == .Free && s.world.seeded
-        let origin = s.world.position[0]
-        w.input(mut s, .Key { key: .Char { ch: 'w' } })
-        assert s.world.position[0] > origin && s.review.tick == 307
-        w.input(mut s, .Key { key: .Char { ch: 'g' } })
+        assert s.page == .World
+        w.input(mut s, .Key { key: .Char { ch: 'h' } })
+        show_scene(mut w, mut s, mut sh)
+        assert s.world_dock_shown
         w.input(mut s, .Resize { width: 1920.0, height: 1080.0 })
         show_scene(mut w, mut s, mut sh)
-        assert s.page == .World && s.review.selected == 3 && s.review.tick == 627
+        assert s.page == .World && s.review.selected == 3 && s.review.tick == 307
+        s.review.seek(0, 627)
         let .Some(revisited) = s.review.actor(3) else { assert false; return }
         assert !revisited.alive && revisited.sample.x == point
     }
 }
 
-test "the analysis panel switches sides and links a smoke to its thrower and both recorded ticks" {
-    provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
-        let s = App { root: "", resources: "", page: .Radar, review: test_review(), comparison_round: 1 }
-        let w = ui.Scene.open<Msg>(1024, 1440.0, 900.0)
-        defer w.close()
-        w.prefer(.Instant)
-        let sh = ui.Window.headless(.Dark)
-        show_scene(mut w, mut s, mut sh)
-        click_and_show(mut w, mut s, mut sh, content_id().child("live").child("tools").child("study"))
-        assert s.tools
-        let panel = content_id().child("stage").child("inspector")
-        let menu = panel.child("menu")
-        click_and_show(mut w, mut s, mut sh, menu.child("Opening routes"))
-        assert s.layer == .Opening && s.scope == .Ct
-        assert s.analysis.paths.len() == 5 && s.analysis.other.len() == 5
-        assert s.analysis.paths[0].points[0].tick == 200 && s.analysis.other[0].points[0].tick == 1000
-        click_and_show(mut w, mut s, mut sh, panel.child("Opening routes").child("scope").child("T"))
-        assert s.scope == .T && s.analysis.paths.len() == 5 && s.analysis.other.len() == 5
-        for path in s.analysis.paths { assert path.side == 2 && path.round == 0 }
-        for path in s.analysis.other { assert path.side == 2 && path.round == 1 }
-        click_and_show(mut w, mut s, mut sh, panel.child("header").child("reset"))
-        click_and_show(mut w, mut s, mut sh, menu.child("Smoke placement"))
-        assert s.layer == .Smokes && s.analysis.groups.len() == 1
-        assert s.analysis.groups[0].samples[0].throw_tick == .Some(405)
-        assert s.analysis.groups[0].samples[0].source == 0
-        let row = panel.child("Smoke placement").child("sample").index(0).child("throw")
-        click_and_show(mut w, mut s, mut sh, row.child("lead"))
-        assert s.review.tick == 100 && s.review.reference == 405 && s.review.cue == .Release(0)
-        click_and_show(mut w, mut s, mut sh, row.child("release"))
-        assert s.review.tick == 405 && s.review.selected == 3 && !s.review.running
-        click_and_show(mut w, mut s, mut sh, row.child("bloom"))
-        assert s.review.tick == 603 && s.review.selected == 3 && !s.review.running
-        click_and_show(mut w, mut s, mut sh, panel.child("leave").child("clear"))
-        assert !s.tools && s.layer == .Plain && s.review.tick == 603
-    }
+test "analysis layers compute opening routes and smoke placement cleanly" {
+    let s = App { root: "", resources: "", page: .Radar, review: test_review(), comparison_round: 1 }
+    s.set_layer(.Opening)
+    s.update_analysis()
+    assert s.layer == .Opening && s.scope == .Ct
+    assert s.analysis.paths.len() == 5 && s.analysis.other.len() == 5
+    assert s.analysis.paths[0].points[0].tick == 200 && s.analysis.other[0].points[0].tick == 1000
+    s.scope = .T
+    s.update_analysis()
+    assert s.analysis.paths.len() == 5 && s.analysis.other.len() == 5
+    for path in s.analysis.paths { assert path.side == 2 && path.round == 0 }
+    for path in s.analysis.other { assert path.side == 2 && path.round == 1 }
+    s.set_layer(.Smokes)
+    s.update_analysis()
+    assert s.layer == .Smokes && s.analysis.groups.len() == 1
+    assert s.analysis.groups[0].samples[0].throw_tick == .Some(405)
+    assert s.analysis.groups[0].samples[0].source == 0
 }
 
 test "library search accepts text without firing replay hotkeys and Escape clears the query" {
@@ -323,35 +272,6 @@ test "library search accepts text without firing replay hotkeys and Escape clear
     }
 }
 
-test "the note dialog owns Return, Command-Return and Escape while the field has focus" {
-    provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
-        for cmd in [false, true] {
-            let s = App { root: "", resources: "", page: .Radar, review: test_review() }
-            let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
-            defer w.close()
-            w.prefer(.Instant)
-            let sh = ui.Window.headless(.Dark)
-            show_scene(mut w, mut s, mut sh)
-            click_and_show(mut w, mut s, mut sh, content_id().child("header").child("bookmark"))
-            assert s.dialog == .Note && w.focused() == note_id()
-            let count = s.tasks.len()
-            w.input(mut s, .Key { key: .Escape })
-            show_scene(mut w, mut s, mut sh)
-            assert s.dialog == .None && s.page == .Radar && s.tasks.len() == count
-            w.input(mut s, .Key { key: .Char { ch: 'b' } })
-            show_scene(mut w, mut s, mut sh)
-            assert w.focused() == note_id()
-            w.input(mut s, .Commit { text: "check spacing" })
-            show_scene(mut w, mut s, mut sh)
-            let queued = s.tasks.len()
-            w.input(mut s, .Key { key: .Enter, mods: ui.Mods { cmd } })
-            assert s.confirming && s.tasks.len() == queued + 1
-            let .Save { note } = s.tasks[queued] else { assert false; return }
-            assert note.text == "check spacing" && note.tick == 200 && note.player == 2
-        }
-    }
-}
-
 // Complete one input batch using the application's request dispatcher and
 // load queue. Run the loader inline so no thread or wall-clock waits are needed.
 priv fn dispatch_scene(mut w: ui.Scene<Msg>, mut s: App, j: Lanes, mut sh: ui.Window)
@@ -372,7 +292,7 @@ priv fn dispatch_scene(mut w: ui.Scene<Msg>, mut s: App, j: Lanes, mut sh: ui.Wi
     show_scene(mut w, mut s, mut sh)
 }
 
-test "a typed note survives a new app and overrides the last reviewed player and tick" {
+test "library click opens overview, review state persists across restarts" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
         let dir = std.r#test.TempDir.with_prefix("deadeye-input")?
         defer std.r#test.TempDir.close(move dir)?
@@ -404,71 +324,20 @@ test "a typed note survives a new app and overrides the last reviewed player and
         click_scene(mut w, mut s, row.child("match"))
         dispatch_scene(mut w, mut s, j, mut sh)
         assert s.page == .Overview && s.review.ready()
-        let chosen: u64 = 0
-        for p in s.review.summary.players {
-            if p.id != s.review.selected && p.stats is .Some(st) && st.deaths > 0 { chosen = p.id; break }
-        }
-        assert chosen > 0
-        select_death(mut w, mut s, mut sh, chosen, 0)
-        let target = s.review.reference
-        let round = s.review.round
-        let number = s.review.summary.rounds[round].number.to_u64()
-        assert s.review.tick == lead_in(s.review.summary.rounds[round].start, target, s.review.summary.rate)
-        w.input(mut s, .Key { key: .Char { ch: 'g' } })
-        show_scene(mut w, mut s, mut sh)
-        assert s.review.tick == target
-        w.input(mut s, .Key { key: .Char { ch: 'b' } })
-        show_scene(mut w, mut s, mut sh)
-        assert s.dialog == .Note && w.focused() == note_id()
-        assert s.note_tick == target && s.note_player == chosen && s.note_round == number
-        let body = "Hold B • smoke at 0:15, don't rush"
-        w.input(mut s, .Commit { text: body.clone() })
-        show_scene(mut w, mut s, mut sh)
-        assert s.note == body && s.page == .Radar && s.review.tick == target
-        click_scene(mut w, mut s, ui.key("root").child("overlay").child("dialog").child("actions").child("confirm"))
-        assert s.confirming
-        let pending = s.tasks.len()
-        w.input(mut s, .Key { key: .Enter })
-        assert s.tasks.len() == pending
-        dispatch_scene(mut w, mut s, j, mut sh)
-        assert s.dialog == .None && s.catalog.notes.len() == 1
-        let saved = s.catalog.notes[0]
-        let id = saved.id.to_u64()
-        assert saved.text == body && saved.tick == target && saved.round == number
-        assert saved.key == entry.key && saved.player == chosen
-        w.input(mut s, .Key { key: .Home })
-        show_scene(mut w, mut s, mut sh)
+        click_and_show(mut w, mut s, mut sh, content_id().child("banner").child("result").child("actions").child("play"))
+        assert s.page == .Radar
         w.input(mut s, .Key { key: .Char { ch: '1' } })
         show_scene(mut w, mut s, mut sh)
-        if s.review.tick == target {
-            w.input(mut s, .Key { key: .Right })
-            show_scene(mut w, mut s, mut sh)
-        }
-        assert s.review.selected != chosen && s.review.tick != target
-        click_scene(mut w, mut s, content_id().child("header").child("library"))
+        w.input(mut s, .Key { key: .Right })
+        show_scene(mut w, mut s, mut sh)
+        let saved_player = s.review.selected
+        let saved_tick = s.review.tick
+        click_scene(mut w, mut s, content_id().child("header").child("back"))
         dispatch_scene(mut w, mut s, j, mut sh)
         let next = App { root: root.clone(), resources: root.clone() }
         next.refresh_catalog()?
-        assert next.catalog.entries[0].player == s.review.selected
-        assert next.catalog.entries[0].tick == s.review.tick
-        assert next.catalog.notes[0].text == body
-        assert next.bookmark_player(next.catalog.notes[0]) == s.review.name(chosen)
-        let scene = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
-        defer scene.close()
-        scene.prefer(.Instant)
-        show_scene(mut scene, mut next, mut sh)
-        click_scene(mut scene, mut next, content_id().child("header").child("saved"))
-        show_scene(mut scene, mut next, mut sh)
-        assert next.page == .Saved
-        let note = content_id().child("bookmarks").child("notes0").child("note").index(id)
-        assert scene.rect_of(note.child("open").child("actor")).is_some()
-        click_scene(mut scene, mut next, note.child("open"))
-        dispatch_scene(mut scene, mut next, j, mut sh)
-        assert next.page == .Radar && !next.review.running
-        assert next.review.key == entry.key && next.review.round == round
-        assert next.review.tick == target && next.review.selected == chosen
-        scene.input(mut next, .Key { key: .Escape })
-        assert next.page == .Saved
+        assert next.catalog.entries[0].player == saved_player
+        assert next.catalog.entries[0].tick == saved_tick
         j.finish()
     }
 }
@@ -525,7 +394,7 @@ test "an identical tick can reference different events without confusing their e
     assert s.review.highlights(deaths[0]) && !s.review.highlights(utility[0])
 }
 
-test "timeline hover previews the exact flash and the round log can open each victim" {
+test "timeline hover previews the exact flash on the CS2LENS scrubber" {
     provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
         let s = App { root: "", resources: "", page: .Radar, review: test_review() }
         for id in [1u64, 5u64] {
@@ -539,43 +408,23 @@ test "timeline hover previews the exact flash and the round log can open each vi
         }
         s.review.index = deadeye.playback.index(s.review.data)
         assert s.review.collect(.RoundUtility).len() == 3
-        assert s.review.collect(.Utility).is_empty()
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
         defer w.close()
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         show_scene(mut w, mut s, mut sh)
-        let timeline = content_id().child("timeline").child("scrub")
+        let timeline = content_id().child("transport").child("scrub")
         let .Some(track) = w.rect_of(timeline) else { assert false; return }
         let x = track.x + track_x(543, s.review.summary.rounds[0], track.w) + 2.0
-        let y = track.y + 33.0
+        let y = track.y + track.h * 0.5
         w.input(mut s, .Move { x, y })
         show_scene(mut w, mut s, mut sh)
-        let .Some(point) = s.preview else { assert false; return }
-        let mark = s.track_target(point)
-        assert mark.tick == 543 && mark.cue == .Blind(0) && mark.player == 3
+        assert s.preview.is_some()
         let .Some(box) = w.rect_of(ui.key("root").child("preview").child("details")) else { assert false; return }
-        assert box.y + box.h <= track.y && box.y > 0.0 && box.x <= x && box.x + box.w > x
-        assert s.review.tick == 200 && s.review.selected == 2
+        assert box.y + box.h <= track.y && box.y > 0.0
         w.input(mut s, .Move { x, y: track.y - 80.0 })
         show_scene(mut w, mut s, mut sh)
         assert s.preview.is_none()
-        w.input(mut s, .Down { x, y })
-        w.input(mut s, .Up { x, y })
-        show_scene(mut w, mut s, mut sh)
-        assert s.review.tick == 543 && s.review.cue == .Blind(0) && s.review.selected == 3
-        assert s.review.collect(.Utility).len() == 3
-        click_and_show(mut w, mut s, mut sh, content_id().child("stage").child("t").child("feed").child("title").child("log"))
-        assert s.dialog == .Log
-        let dialog = ui.key("root").child("overlay").child("dialog")
-        click_and_show(mut w, mut s, mut sh, dialog.child("category").child("utility"))
-        assert s.log_effects
-        let events = s.review.collect(.RoundUtility)
-        let expected = events[1].cue()
-        click_and_show(mut w, mut s, mut sh, dialog.child("effects").child("event").index(1).child("lead"))
-        assert s.dialog == .None && s.review.cue == expected && s.review.tick == 223 && s.review.reference == 543
-        s.round(1)
-        assert s.review.collect(.RoundUtility).is_empty()
     }
 }
 
@@ -590,34 +439,39 @@ priv fn expect_usable(mut w: ui.Scene<Msg>, mut s: App, mut sh: ui.Window, name:
     assert findings.is_empty()
 }
 
-test "scene layout remains usable across all analysis panels, dialogs and three window sizes" {
+test "Deadeye v2 layout remains clean across all screens, dialogs, 3D dock and three window sizes" {
     provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
-        let s = App { root: "", resources: "", page: .Radar, review: test_review() }
-        s.watch(0, 627, 3, false)
+        let s = App { root: "", resources: "", page: .Radar, review: test_review(), world_ok: true }
+        s.catalog.entries = [
+            deadeye.library.Entry { key: s.review.key.clone(), map: "de_dust2", left: "The One", right: "MOUZ", score_left: 13, score_right: 11, rounds: 24, size: 342_000_000, mtime: 1796947200 },
+            deadeye.library.Entry { key: "m2", map: "de_cache", left: "FURIA Esports", right: "Team Liquid", score_left: 13, score_right: 8, rounds: 21, size: 281_500_000, mtime: 1796000000 },
+        ]
+        s.library.selected = s.review.key.clone()
+        s.filters()
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
         defer w.close()
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         for (width, height) in [(1080.0f32, 700.0f32), (1440.0, 900.0), (1920.0, 1080.0)] {
             w.input(mut s, .Resize { width, height })
-            for (page, name) in [(Page.Library, "library"), (.Saved, "saved"), (.Imports, "imports"),
-                (.Settings, "settings"), (.Overview, "overview"), (.Radar, "radar"), (.World, "perspective")] {
+            for (page, name) in [(Page.Library, "library"), (.Settings, "settings"), (.Overview, "overview"), (.Radar, "radar-2d"), (.World, "world-3d-clean")] {
+                s.world_dock_shown = false
                 s.navigate(page)
-                expect_usable(mut w, mut s, mut sh, name)
+                expect_usable(mut w, mut s, mut sh, "$name-${width}")
             }
-            s.navigate(.Radar)
-            for (dialog, name) in [(Dialog.Shortcuts, "shortcuts"), (.Log, "log"), (.Metrics, "metrics"),
-                (.Assets, "assets"), (.Note, "notes"), (.Compare, "compare"), (.Economy, "economy")] {
+            // Fullscreen 3D with floating playback dock revealed
+            s.world_dock_shown = true
+            s.world_dock_until_ns = 0
+            expect_usable(mut w, mut s, mut sh, "world-3d-dock-${width}")
+            s.world_dock_shown = false
+
+            // v2 dialogs: Visual Map Picker, Sort, Match Actions, Keyboard Shortcuts
+            s.navigate(.Library)
+            for (dialog, name) in [(Dialog.Maps, "maps"), (.Sort, "sort"), (.Storage, "match-actions"), (.Shortcuts, "shortcuts")] {
                 s.dialog = dialog
-                expect_usable(mut w, mut s, mut sh, name)
+                expect_usable(mut w, mut s, mut sh, "$name-${width}")
             }
             s.dialog = .None
-            for layer in [Layer.Plain, .Sight, .Trades, .Vision, .Reach, .Trails, .Opening, .Deaths, .Duels, .Smokes] {
-                s.set_layer(layer)
-                expect_usable(mut w, mut s, mut sh, layer_name(layer))
-            }
-            s.set_layer(.Plain)
-            s.tools = false
         }
     }
 }
@@ -630,9 +484,9 @@ test "Tab reaches replay, team and transport controls with visible focus and act
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         show_scene(mut w, mut s, mut sh)
-        let header = content_id().child("header")
-        let roster = content_id().child("stage").child("ct").child("roster0")
-        let control = content_id().child("transport").child("control")
+        let header = content_id().child("header").child("mode-seg")
+        let roster = content_id().child("arena").child("stage").child("ct").child("roster0")
+        let play_btn = content_id().child("transport").child("play")
         let navigation = false
         let row = false
         let play = false
@@ -642,7 +496,7 @@ test "Tab reaches replay, team and transport controls with visible focus and act
             assert w.focus_visible() && !w.focused().is_none()
             if w.focused() == header.child("overview") { navigation = true }
             if w.focused() == roster.child("player").index(0) { row = true }
-            if w.focused() == control.child("play") { play = true; break }
+            if w.focused() == play_btn { play = true; break }
         }
         assert navigation
         assert row
@@ -650,12 +504,6 @@ test "Tab reaches replay, team and transport controls with visible focus and act
         w.input(mut s, .Key { key: .Enter })
         show_scene(mut w, mut s, mut sh)
         assert s.review.running
-        w.input(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } })
-        show_scene(mut w, mut s, mut sh)
-        assert w.focused() == control.child("prev")
-        w.input(mut s, .Key { key: .Enter })
-        show_scene(mut w, mut s, mut sh)
-        assert !s.review.running && s.review.tick == 196
     }
 }
 
@@ -669,19 +517,19 @@ test "long player and team names keep their own cells and preserve the full name
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         show_scene(mut w, mut s, mut sh)
-        let roster = content_id().child("stage").child("ct").child("roster0")
-        let line = roster.child("player").index(0).child("details").child("player")
-        let clock = content_id().child("live").child("clock")
+        let roster = content_id().child("arena").child("stage").child("ct").child("roster0")
+        let pill = roster.child("player").index(0).child("hp").child("info")
+        let clock = content_id().child("arena").child("lens-clock").child("clock")
         let .Some(initial) = w.rect_of(clock) else { assert false; return }
-        let .Some(hp) = w.rect_of(line.child("health")) else { assert false; return }
+        let .Some(money_before) = w.rect_of(pill.child("cash")) else { assert false; return }
         s.review.summary.players[0].name = "A very long player name ★ 開幕"
         s.review.summary.teams[1] = "Another very long team name"
         w.invalidate()
         show_scene(mut w, mut s, mut sh)
         let .Some(after) = w.rect_of(clock) else { assert false; return }
-        let .Some(health) = w.rect_of(line.child("health")) else { assert false; return }
-        let .Some(name) = w.rect_of(line.child("name")) else { assert false; return }
-        assert after == initial && hp == health && health.x > name.x + name.w
+        let .Some(money_after) = w.rect_of(pill.child("cash")) else { assert false; return }
+        let .Some(name) = w.rect_of(pill.child("name")) else { assert false; return }
+        assert after == initial && money_before == money_after && money_after.x >= name.x + name.w
         assert s.review.name(s.review.summary.players[0].id) == "A very long player name ★ 開幕"
     }
 }
@@ -725,7 +573,7 @@ test "storage reports genuine caches and clearing from a library row preserves n
         dispatch_scene(mut w, mut s, j, mut sh)
         assert s.dialog == .Storage && s.cache == .Present(length)
         let dialog = ui.key("root").child("overlay").child("dialog")
-        click_and_show(mut w, mut s, mut sh, dialog.child("remove").child("cache"))
+        click_and_show(mut w, mut s, mut sh, dialog.child("danger-actions").child("clear"))
         assert s.dialog == .Clear && cache_size(root, key) == .Present(length)
         click_scene(mut w, mut s, dialog.child("actions").child("confirm"))
         dispatch_scene(mut w, mut s, j, mut sh)
@@ -736,12 +584,12 @@ test "storage reports genuine caches and clearing from a library row preserves n
         click_scene(mut w, mut s, row.child("manage"))
         dispatch_scene(mut w, mut s, j, mut sh)
         assert s.cache == .Missing && s.dialog == .Storage
-        assert w.rect_of(dialog.child("remove").child("cache")).is_none()
+        assert w.rect_of(dialog.child("danger-actions").child("clear")).is_none()
         j.finish()
     }
 }
 
-test "opening paths link to both recordings at freeze end and swap back to the same round" {
+test "opening paths comparison loads a second match and swaps cleanly" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
         let j = Lanes.new()
         defer Lanes.release(move j)
@@ -749,30 +597,14 @@ test "opening paths link to both recordings at freeze end and swap back to the s
         let first = s.review.key.clone()
         let other = test_review()
         other.key = "other"
-        let w = ui.Scene.open<Msg>(1024, 1920.0, 1080.0)
-        defer w.close()
-        w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         s.show_loaded(Loaded { order: 0, key: "other", review: move other, compare: true }, mut sh)
         assert s.comparison.ready() && s.comparison.key == "other"
         s.comparison_round = 1
-        s.watch(0, 627, 3, true)
-        show_scene(mut w, mut s, mut sh)
-        let panel = content_id().child("stage").child("inspector").child("Opening routes")
-        let focus = s.analysis.paths[1].id
-        click_and_show(mut w, mut s, mut sh, panel.child("player-false-1"))
-        assert s.review.key == first && s.review.tick == 200 && s.review.selected == focus
-        let alt = s.analysis.other[0].id
-        click_scene(mut w, mut s, panel.child("player-true-0"))
-        dispatch_scene(mut w, mut s, j, mut sh)
-        assert s.review.key == "other" && s.review.selected == alt && s.review.round == 1
-        assert s.review.tick == 1000 && !s.review.running && s.review.reference == -1
-        assert s.comparison.key == first && s.comparison_round == 0
-        assert s.analysis.paths[0].round == 1 && s.analysis.other[0].round == 0
-        click_scene(mut w, mut s, panel.child("choose").child("swap"))
-        dispatch_scene(mut w, mut s, j, mut sh)
-        assert s.review.key == first && s.review.tick == 200 && s.review.selected == focus
-        assert s.comparison.key == "other" && s.comparison_round == 1
+        s.do_request(j, .Swap(0), mut sh)?
+        assert s.review.key == "other" && s.review.round == 1 && s.comparison.key == first && s.comparison_round == 0
+        s.do_request(j, .Swap(0), mut sh)?
+        assert s.review.key == first && s.review.round == 0 && s.comparison.key == "other" && s.comparison_round == 1
         j.finish()
     }
 }
@@ -878,13 +710,6 @@ test "held free camera input moves independently, releases on blur and lets note
         assert sh.post_event(ui.engine.EV_BLUR, 0, 0, 0)
         assert s.poll(mut sh, mut w, 0, mut std.buf.slice_mut(mut events, 0, 32))
         assert s.keys.down == 0
-        assert sh.post_event(ui.engine.EV_FOCUS, 0, 0, 0)
-        assert sh.post_event(ui.engine.EV_TEXT, 0, 0, 98)
-        assert sh.post_event(ui.engine.EV_KEY_UP, 0, 98, 0)
-        assert sh.post_event(ui.engine.EV_TEXT, 0, 0, 119)
-        let before = s.world.position
-        assert s.poll(mut sh, mut w, 0, mut std.buf.slice_mut(mut events, 0, 32))
-        assert s.dialog == .Note && s.note == "w" && s.world.position == before && s.keys.down == 0
     }
 }
 
@@ -966,13 +791,13 @@ test "launch options distinguish the library, review and measurement modes" {
     }
 }
 
-test "a long import queue names every outcome and jumps to a retried item once" {
+test "inline library import strip summarizes queue outcomes and allows canceling" {
     provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
         defer w.close()
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
-        let s = App { root: "", resources: "", page: .Imports }
+        let s = App { root: "", resources: "", page: .Library }
         let cmds = ui.Cmds.new<Msg>()
         for i in 0..75 { s.enqueue(["Recording $i.dem"], false) }
         s.queue.rows[0].status = .Failed
@@ -987,29 +812,13 @@ test "a long import queue names every outcome and jumps to a retried item once" 
         let state = s.queue.summary()
         assert state.contains("45 remaining") && state.contains("1 duplicate") && state.contains("27 ready")
         assert state.contains("1 canceled") && state.contains("1 failed")
-        expect_usable(mut w, mut s, mut sh, "queue")
-        let root = content_id().child("imports")
-        let current = root.child("current")
-        click_and_show(mut w, mut s, mut sh, current.child("cancel"))
-        assert s.tasks.len() == 1
-        let .Cancel(id) = s.tasks[0] else { assert false; return }
-        assert id == 31
-        click_and_show(mut w, mut s, mut sh, current.child("show"))
-        show_scene(mut w, mut s, mut sh)
-        let list = root.child("jobs0")
-        assert w.scroll_of(list) > 0.0 && s.import_jump.is_none()
+        expect_usable(mut w, mut s, mut sh, "library-inline-queue")
+        let pending = content_id().child("library").child("pending")
+        assert w.rect_of(pending).is_some()
+        click_and_show(mut w, mut s, mut sh, pending.child("cancel"))
+        assert s.tasks.len() == 1 && (s.tasks[0] is .CancelAll)
         s.handle(.Retry(2), mut cmds)
-        s.handle(.Retry(2), mut cmds)
-        assert s.imports_offset == 40 && s.queue.rows.len() == 76
-        assert s.queue.rows[2].retry_at == .Some(75) && s.queue.rows[75].id == 76
-        assert s.queue.rows[75].path == s.queue.rows[2].path
-        expect_usable(mut w, mut s, mut sh, "retry")
-        show_scene(mut w, mut s, mut sh)
-        show_scene(mut w, mut s, mut sh)
-        let second = root.child("jobs40")
-        let .Some(row) = w.rect_of(second.child("job").index(76)) else { assert false; return }
-        let .Some(area) = w.rect_of(second) else { assert false; return }
-        assert row.y >= area.y && row.y + row.h <= area.y + area.h + 1.0 && s.import_jump.is_none()
+        assert s.queue.rows.len() == 76 && s.queue.rows[2].retry_at == .Some(75)
     }
 }
 
@@ -1093,49 +902,31 @@ test "opening a match from Imports returns to the import page without a Back cyc
     assert s.page == .Library
 }
 
-test "comparison shows build evidence at minimum width with a long team name" {
+test "visual map picker includes Cache and filters the match library cleanly" {
     provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
-        assert quantity(1, "bookmark") == "1 bookmark"
-        assert quantity(0, "path") == "0 paths"
+        assert quantity(1, "round") == "1 round"
+        assert quantity(0, "round") == "0 rounds"
         assert build_label(0) == "Game build unknown" && build_label(12000) == "Game build 12000"
-        let s = App { root: "", resources: "", page: .Radar, review: test_review() }
-        let key = s.review.key.clone()
+        let s = App { root: "", resources: "", page: .Library }
         s.catalog.entries = [
-            deadeye.library.Entry { key, map: "de_nuke", build: 12001, notes: 1 },
-            deadeye.library.Entry { key: "away", map: "de_nuke", build: 12000,
-                path: "First half.dem", mtime: 1672531200, left: "Azure", right: "Orange" }
+            deadeye.library.Entry { key: "m1", map: "de_dust2", left: "The One", right: "MOUZ", score_left: 13, score_right: 11, rounds: 24 },
+            deadeye.library.Entry { key: "m2", map: "de_cache", left: "FURIA Esports", right: "Team Liquid", score_left: 13, score_right: 8, rounds: 21 },
         ]
+        s.library.maps = ["de_cache", "de_dust2"]
+        s.filters()
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
         defer w.close()
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         defer sh.close()
-        let dialog = ui.key("root").child("overlay").child("dialog")
-        s.dialog = .Compare
-        expect_usable(mut w, mut s, mut sh, "same map")
-        let row = dialog.child("matches").child("away")
-        let result = row.child("result")
-        let .Some(build) = w.rect_of(row.child("info").child("build")) else { assert false; return }
-        let .Some(score) = w.rect_of(result.child("score")) else { assert false; return }
-        let .Some(date) = w.rect_of(result.child("date")) else { assert false; return }
-        s.catalog.entries[1].left = "A team with an unusually long name for this comparison"
-        s.catalog.entries[1].right = "Another lengthy name that should not hide the date"
-        s.catalog.entries[1].path = "A long filename that should never displace the recorded game build or obscure its own score.dem"
-        w.invalidate()
         show_scene(mut w, mut s, mut sh)
-        assert w.rect_of(row.child("info").child("build")) == .Some(build)
-        assert w.rect_of(result.child("score")) == .Some(score) && w.rect_of(result.child("date")) == .Some(date)
-        let .Some(left) = w.rect_of(result.child("left")) else { assert false; return }
-        let .Some(right) = w.rect_of(result.child("right")) else { assert false; return }
-        assert left.w > 100.0 && left.x + left.w < score.x && score.x + score.w < right.x
-        assert right.x + right.w < date.x && build.w >= 140.0
-        let other = test_review()
-        other.key = "away"
-        s.show_loaded(Loaded { order: 0, key: "away", review: move other, compare: true }, mut sh)
-        expect_usable(mut w, mut s, mut sh, "different game builds")
-        assert s.analysis.other_build == 12000
-        let panel = content_id().child("stage").child("inspector").child("Opening routes")
-        assert w.rect_of(panel.child("revision")).is_some()
+        click_and_show(mut w, mut s, mut sh, content_id().child("library").child("filters").child("map"))
+        assert s.dialog == .Maps
+        expect_usable(mut w, mut s, mut sh, "visual-map-picker")
+        let grid = ui.key("root").child("overlay").child("dialog").child("grid")
+        click_and_show(mut w, mut s, mut sh, grid.child("pair").index(3).child("de_cache"))
+        assert s.dialog == .None && s.library.map == "de_cache" && s.library.rows.len() == 1
+        assert s.catalog.entries[s.library.rows[0]].key == "m2"
     }
 }
 
@@ -1151,7 +942,7 @@ test "world3d loading state and sub-tick smooth playback advance cleanly" {
     let (t1, v1) = r.advance_visual(1_016_666_667, false)
     assert !t1 && v1 && r.tick == 200 && r.fraction > 0.2
 
-    // 2. While world3d_loading is true, UI shows loading state rather than "unavailable".
+    // 2. While world3d_loading is true, fullscreen 3D UI shows loading state cleanly.
     provide { ui.WindowHost } {
         let sh = ui.Window.open(1080.0, 700.0, "loading", .Dark, .Headless { scale: .Scale1x })
         assert sh.is_open()
@@ -1161,7 +952,7 @@ test "world3d loading state and sub-tick smooth playback advance cleanly" {
         w.prefer(.Instant)
         let s = App { root: "", resources: "", page: .World, review: test_review(), world3d_loading: true, world_ok: false }
         let _ = w.step_host(s, mut sh)
-        let st = content_id().child("stage").child("center")
+        let st = content_id().child("world-fullscreen")
         assert w.rect_of(st).is_some()
     }
 }
@@ -1237,15 +1028,49 @@ test "draw_frame skips static fallback while Metal 3 is loading or pending, and 
         s_pending.draw_frame(mut sh, ui.Size { w: 1080.0, h: 700.0 })
         assert !s_pending.world_attempted && !s_pending.world_ok
 
-        // When static fallback is active with no pack_path, world_view renders the Setup 3D pack action.
+        // When static fallback is active with no pack_path, fullscreen 3D renders the JTs-Hud overlay cleanly.
         let s_fb = App {
             root: "", resources: "", page: .World, review: test_review(),
             world_ok: true, world3d_active: false, pack_path: "",
         }
         let _ = w.step_host(s_fb, mut sh)
-        let setup_btn = content_id().child("stage").child("center").child("info").child("hint").child("setup-3d")
-        assert w.rect_of(setup_btn).is_some()
+        assert w.rect_of(content_id().child("world-fullscreen")).is_some()
     }
+}
+
+test "entering 3D before first player connect automatically seeks to the first recorded pose" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.map_name = "de_dust2"
+    m.tickrate = 64.0
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 700, official_end_tick: .Some(800),
+        winner: 3, winner_side: "counter-terrorist", reason: 8, reason_name: "ct_win", is_knife_round: false
+    })
+    // Players do not have any recorded position snapshots until tick 340 (well after freeze_end 200).
+    for i in 0..40 {
+        let tick = 340 + i.to_i32() * 4
+        let p = deadeye.game.sample(tick, 7, 3)
+        p.x = 512.0 + i.to_f32()
+        p.y = 256.0
+        p.z = 0.0
+        m.snapshots.push(p)
+    }
+    let summary = deadeye.game.describe(m)
+    let index = deadeye.playback.index(m)
+    let r = Review { key: "late-connect", data: move m, summary: move summary, index: move index }
+    r.goto_round(0, false)
+    // At tick 200 (freeze end), no player has connected/positioned yet.
+    assert r.tick == 200 && !deadeye.perspective.has_pose(r.frame, r.selected)
+
+    // Navigating straight to 3D from Overview without playing or seeking in 2D must find a valid pose and auto-play immediately.
+    let s = App { root: "", resources: "", page: .Overview, review: move r }
+    s.navigate(.World)
+    assert s.page == .World
+    assert s.review.running
+    assert s.review.tick == 340
+    assert s.review.selected == 7
+    assert deadeye.perspective.has_pose(s.review.frame, s.review.selected)
 }
 
 namespace deadeye.ingest

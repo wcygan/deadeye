@@ -12,6 +12,22 @@ fn overlaps(a: ui.Rect, b: ui.Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
+priv fn lens_pin_color(side: u8) -> u32 {
+    if side == 3 { LENS_CT_PIN } else if side == 2 { LENS_T_PIN } else { DIM }
+}
+
+priv fn lens_tag_bg(side: u8, active: bool) -> u32 {
+    if active {
+        if side == 3 { 0x2D7EB0 } else if side == 2 { 0xC27B1A } else { ACTION }
+    } else {
+        if side == 3 { LENS_CT_TAG } else if side == 2 { LENS_T_TAG } else { SURFACE }
+    }
+}
+
+priv fn lens_tag_ink(side: u8, active: bool) -> u32 {
+    if active { INK } else if side == 3 { 0x0B141A } else if side == 2 { 0x1A1205 } else { INK }
+}
+
 fn MapView.visible(m: MapView, p: ui.canvas.Pt, side: f32, pad: f32) -> bool {
     p.x >= -pad && p.x <= side + pad && p.y >= -pad && p.y <= m.height(side) + pad
 }
@@ -40,20 +56,36 @@ fn App.token_radius(s: App, id: u64, p: ui.canvas.Pt, side: f32, base: f32) -> f
 
 fn App.direction(s: App, mut c: ui.canvas.Ctx, side: f32, base: f32) {
     let r = s.review
-    for a in r.frame.players {
-        let .Some(p) = s.pos(a, side) else { continue }
-        if !a.alive || !std.f32.is_finite(a.sample.yaw) { continue }
-        let size = s.token_radius(a.id, p, side, base)
-        let (sn, cs) = std.f32.sin_cos(-a.sample.yaw * 0.017453293)
-        let active = a.id == r.selected
-        let color = if active { ACTION } else { slot_color(a.sample.side) }
-        let distance = size + if active { 15.0 } else { std.num.min(size, 10.0) }
-        let q = ui.canvas.Pt.new(p.x + cs * distance, p.y + sn * distance)
-        let loc = ui.canvas.Pt.new(p.x + cs * (size - 3.0), p.y + sn * (size - 3.0))
-        let wing = std.num.min(6.0, size * 0.65)
-        let left = ui.canvas.Pt.new(loc.x - sn * wing, loc.y + cs * wing)
-        let right = ui.canvas.Pt.new(loc.x + sn * wing, loc.y - cs * wing)
-        c.tri_solid(q, left, right, rgb(color), 0)
+    for active in [false, true] {
+        for a in r.frame.players {
+            if (a.id == r.selected) != active { continue }
+            let .Some(p) = s.pos(a, side) else { continue }
+            if !a.alive || !std.f32.is_finite(a.sample.yaw) { continue }
+            let size = s.token_radius(a.id, p, side, base)
+            let (sn, cs) = std.f32.sin_cos(-a.sample.yaw * 0.017453293)
+            let fill = lens_pin_color(a.sample.side)
+            let dist = size + if active { 10.5 } else { std.num.min(size * 0.88, 9.0) }
+            let ratio = size / dist
+            let base_out = size * ratio
+            let wing_out = size * std.f32.sqrt(std.num.max(0.0, 1.0 - ratio * ratio))
+            let q_out = ui.canvas.Pt.new(p.x + cs * dist, p.y + sn * dist)
+            let loc_out = ui.canvas.Pt.new(p.x + cs * base_out, p.y + sn * base_out)
+            let left_out = ui.canvas.Pt.new(loc_out.x - sn * wing_out, loc_out.y + cs * wing_out)
+            let right_out = ui.canvas.Pt.new(loc_out.x + sn * wing_out, loc_out.y - cs * wing_out)
+            c.tri_solid(q_out, left_out, right_out, rgb(INK), 0)
+
+            let border: f32 = 1.8
+            let inner = std.num.max(1.5, size - border)
+            let dist_in = std.num.max(inner + 1.0, dist - border / std.num.max(0.15, ratio))
+            let ratio_in = std.num.min(0.95, inner / dist_in)
+            let base_in = inner * ratio_in
+            let wing_in = inner * std.f32.sqrt(std.num.max(0.0, 1.0 - ratio_in * ratio_in))
+            let q_in = ui.canvas.Pt.new(p.x + cs * dist_in, p.y + sn * dist_in)
+            let loc_in = ui.canvas.Pt.new(p.x + cs * base_in, p.y + sn * base_in)
+            let left_in = ui.canvas.Pt.new(loc_in.x - sn * wing_in, loc_in.y + cs * wing_in)
+            let right_in = ui.canvas.Pt.new(loc_in.x + sn * wing_in, loc_in.y - cs * wing_in)
+            c.tri_solid(q_in, left_in, right_in, rgb(fill), 0)
+        }
     }
 }
 
@@ -88,14 +120,14 @@ fn App.utility(s: App, mut v: ui.View<Msg>, side: f32, mut occupied: Vec<ui.Rect
             let p = view.xy(e.x, e.y, side)
             if !e.path.is_empty() {
                 let color = if e.kind == "flashbang" { INK } else if e.kind == "hegrenade" { DANGER } else { T }
-                bordered(mut v, around(p, 4.0), 4.0, rgb(color), 1.4, rgb(SHADE))
+                bordered(mut v, around(p, 4.0), 4.0, rgb(color), 1.4, rgb(LENS_BG))
                 continue
             }
             let smoke = e.kind == "smoke"
             let radius = view.radius(if smoke { deadeye.spatial.SMOKE_RADIUS } else { deadeye.spatial.FIRE_RADIUS }, side)
             if !view.visible(p, side, radius) { continue }
             let color: u32 = if smoke { 0xC5D0D7 } else { 0xFF7237 }
-            bordered(mut v, around(p, radius), radius, ui.Color.from_rgb(color, if smoke { 0.54 } else { 0.43 }), 1.25, rgb(color))
+            bordered(mut v, around(p, radius), radius, ui.Color.from_rgb(color, if smoke { 0.44 } else { 0.40 }), 1.25, rgb(color))
             let left = std.f64.ceil((e.end - r.tick).to_f64() / r.summary.rate).to_i32()
             if left > 0 && radius >= 12.0 {
                 let timer = ui.Rect { x: p.x - 12.0, y: p.y - 8.0, w: 24.0, h: 16.0 }
@@ -157,19 +189,20 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
             if (a.id == r.selected) != active { continue }
             let .Some(p) = s.pos(a, side) else { continue }
             let circle = a.sample.side == 3
-            let player = slot_color(a.sample.side)
+            let pin = lens_pin_color(a.sample.side)
             let radius = s.token_radius(a.id, p, side, base)
             let corner = if circle { radius } else { std.num.min(radius * 0.39, 4.0) }
-            if active {
-                bordered(mut v, around(p, radius + 4.0), corner + 4.0, ui.Color.clear(), 2.5, rgb(ACTION))
+            if active && a.alive {
+                bordered(mut v, around(p, radius + 4.5), corner + 4.5, rgba(INK, 0.16), 2.0, rgb(ACTION))
             }
             if a.flash > 0.0 && a.alive {
-                bordered(mut v, around(p, radius + 6.0), corner + 6.0, ui.Color.clear(), 1.8, rgb(INK))
+                bordered(mut v, around(p, radius + 6.5), corner + 6.5, ui.Color.clear(), 1.8, rgb(INK))
             }
             if a.alive {
-                bordered(mut v, around(p, radius), corner, rgb(player), 1.5, rgb(RAIL))
+                bordered(mut v, around(p, radius), corner, rgb(pin), 1.8, rgb(INK))
                 if r.summary.player_index(a.id) is .Some(i) {
-                    mark_text(mut v, "${i + 1}", p.x - radius, p.y - radius, radius * 2.0, radius * 2.0, std.num.min(11.5, radius * 1.32), RAIL)
+                    mark_text(mut v, "${i + 1}", p.x - radius, p.y - radius, radius * 2.0, radius * 2.0,
+                        std.num.min(11.0, radius * 1.25), RAIL)
                 }
                 if bomb.id == a.id && (bomb.state == "carried" || bomb.state == "planting") {
                     let x = p.x + radius - 3.0
@@ -180,8 +213,15 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
                     mark_text(mut v, "C4", x, y, 19.0, 13.0, 9.5, T)
                 }
             } else {
-                bordered(mut v, around(p, 8.0), 8.0, ui.Color.from_rgb(RAIL, 0.84), 0.0, rgb(RAIL))
-                mark_text(mut v, "×", p.x - 9.0, p.y - 10.0, 18.0, 19.0, 17.0, player)
+                if active {
+                    bordered(mut v, around(p, 10.0), 10.0, ui.Color.clear(), 1.8, rgb(ACTION))
+                }
+                let _ = v.paint_text("×", ui.PaintText {
+                    at: ui.Rect { x: p.x - 9.0, y: p.y - 10.0, w: 18.0, h: 19.0 },
+                    font: ui.Font.aligned(16.0, ui.FACE_BOLD, .Center),
+                    color: rgba(pin, 0.62),
+                    trim_cap: true,
+                })
             }
         }
     }
@@ -191,16 +231,19 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
             if (a.id == r.selected) != active || (!a.alive && !active) { continue }
             let .Some(p) = s.pos(a, side) else { continue }
             let name = r.name(a.id)
-            let width = std.num.clamp(10.0 + v.measure_text(name, ui.Font.sized(11.0, ui.FACE_SEMIBOLD)), 24.0, 116.0)
+            let width = std.num.clamp(12.0 + v.measure_text(name, ui.Font.sized(10.5, ui.FACE_SEMIBOLD)), 24.0, 116.0)
             let placement = s.radar.view.label_rect(p, base, width, side, occupied.view_of())
             if !active && placement.is_none() { continue }
             let rect = placement ?? ui.Rect { x: std.num.clamp(p.x - width * 0.5, 0.0, side - width),
                 y: std.num.clamp(p.y + base + 6.0, 0.0, s.radar.view.height(side) - 17.0), w: width, h: 17.0 }
             occupied.push(rect)
             labels.push(PlayerLabel { rect, id: a.id })
-            let color = if active { ACTION } else { INK }
-            bordered(mut v, rect, 3.5, ui.Color.from_rgb(SHADE, 0.88), 0.0, rgb(RAIL))
-            mark_text(mut v, name, rect.x, rect.y, rect.w, rect.h, 11.0, color)
+            let bg = lens_tag_bg(a.sample.side, active)
+            let fg = lens_tag_ink(a.sample.side, active)
+            let border_w: f32 = if active { 1.5 } else { 0.0 }
+            let border_col = if active { rgb(INK) } else { ui.Color.clear() }
+            bordered(mut v, rect, 3.5, rgb(bg), border_w, border_col)
+            mark_text(mut v, name, rect.x, rect.y, rect.w, rect.h, 10.5, fg)
         }
     }
 }
@@ -232,9 +275,10 @@ fn App.radar_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
     let size = s.radar.view.dimensions(layout)
     let side = size.w
     let radius = std.num.clamp(layout.side * 0.017, 9.0, 13.0)
-    let style = v.style(ui.Style { clip_children: true, bg: .Some(rgb(SHADE)) })
+    let style = v.style(ui.Style { clip_children: true, bg: .Some(rgb(LENS_BG)) })
+    let tex = if !s.radar.mono_id.is_none() { s.radar.mono_id } else { s.radar.id }
     v.stack("radar", ui.Box { w: px(side), h: px(size.h), style }) { mut v =>
-        v.image("art", size, s.radar.id)
+        v.image("art", size, tex)
         if s.layer != .Plain { s.layer_view(mut v, side) }
         if s.prefs.arcs { v.canvas("arcs", size) { mut c, _ => s.grenades(mut c, side) } }
         let occupied: Vec<ui.Rect> = []
@@ -246,4 +290,3 @@ fn App.radar_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
         stage_input(mut v, "Radar. Select a marker or name, or drag to pan.", labels.view_of())
     }
 }
-

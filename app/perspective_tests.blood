@@ -54,7 +54,7 @@ test "perspective respects recorded yaw, pitch and crouch without extrapolating 
     assert viewpoint(c, a.visibility, f, 11).is_none()
     f.players[0].alive = false
     assert viewpoint(c, a.visibility, f, 42).is_none()
-    assert viewpoint(Camera {}, a.visibility, f, 42).is_some()
+    assert viewpoint(Camera { mode: .Follow }, a.visibility, f, 42).is_some()
     f.players[0].sample.has_pos = false
     assert viewpoint(c, a.visibility, f, 42).is_none()
     c.select(.Free, f, 42)
@@ -71,7 +71,7 @@ test "perspective respects recorded yaw, pitch and crouch without extrapolating 
 test "perspective clips the follow camera before walls and moves free cameras independently" {
     let a = studio()
     let f = recorded()
-    let c = Camera {}
+    let c = Camera { mode: .Follow }
     if viewpoint(c, a.visibility, f, 42) is .Some(v) {
         assert v.eye[0] > -64.0 && v.eye[0] < -48.0
         assert a.visibility.is_visible(eyes(f.players[0].sample), v.eye)

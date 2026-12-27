@@ -14,46 +14,141 @@ fn buy_label(v: str) -> str {
 }
 
 fn round_view_width(n: u64, available: f32) -> f32 {
-    std.num.clamp((available - 16.0) / std.num.max(1u64, n).to_f32() - 4.0, 20.0, 38.0)
+    std.num.clamp((available - 16.0) / std.num.max(1u64, n).to_f32() - 3.0, 26.0, 32.0)
+}
+
+priv fn pad_round(num: i32) -> str {
+    if num >= 0 && num < 10 { "0$num" } else { "$num" }
+}
+
+priv fn half_splits(m: deadeye.game.Summary) -> str {
+    if m.rounds.is_empty() { return "—" }
+    let h1_a: i32 = 0
+    let h1_b: i32 = 0
+    let h2_a: i32 = 0
+    let h2_b: i32 = 0
+    let ot_a: i32 = 0
+    let ot_b: i32 = 0
+    let has_h2 = false
+    let has_ot = false
+    let swaps: u64 = 0
+    for i in 0..m.rounds.len() {
+        let rnd = m.rounds[i]
+        if i > 0 && rnd.ct != m.rounds[i - 1].ct { swaps += 1 }
+        let phase: u64 = if swaps == 0 {
+            if i < 12 { 0 } else if i < 24 { 1 } else { 2 }
+        } else if swaps == 1 && i < 24 {
+            1
+        } else {
+            2
+        }
+        if phase == 1 { has_h2 = true }
+        if phase == 2 { has_ot = true }
+        if !rnd.confirmed { continue }
+        let team0_won = (rnd.winner == 3 && rnd.ct == 0) || (rnd.winner == 2 && rnd.ct == 1)
+        let team1_won = (rnd.winner == 3 && rnd.ct == 1) || (rnd.winner == 2 && rnd.ct == 0)
+        if !team0_won && !team1_won { continue }
+        if phase == 0 {
+            if team0_won { h1_a += 1 } else { h1_b += 1 }
+        } else if phase == 1 {
+            if team0_won { h2_a += 1 } else { h2_b += 1 }
+        } else {
+            if team0_won { ot_a += 1 } else { ot_b += 1 }
+        }
+    }
+    if has_ot { "$h1_a–$h1_b · $h2_a–$h2_b · $ot_a–$ot_b" }
+    else if has_h2 { "$h1_a–$h1_b · $h2_a–$h2_b" }
+    else { "$h1_a–$h1_b" }
 }
 
 fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
     let r = s.review
     let n = r.summary.rounds.len()
-    let room = v.width() - 228.0
-    let shown = std.num.min(n, ((room - 20.0) / 25.0).to_u64())
-    let first = std.num.min(n - shown, if r.round > shown / 2 { r.round - shown / 2 } else { 0 })
-    let width = round_view_width(shown, room)
-    let current = r.summary.rounds[r.round]
-    v.row("rounds", ui.Box { h: px(height), gap: 4.0, align: .Center, justify: .Center, style: color_box(mut v, RAIL) }) { mut v =>
-        icon_button(mut v, "prev", "chevron.left", "Previous round", .Quiet, .ChangeRound(-1))
-        cell(mut v, "current", "R${current.number}", px(44.0), 13.0, INK, ui.FACE_SEMIBOLD, .Center)
+    if n == 0 { return }
+    let on_radar = s.page == .Radar
+    let bg = if on_radar { LENS_BAR } else { RAIL }
+
+    let total_swaps: u64 = 0
+    for i in 1..n {
+        if r.summary.rounds[i].ct != r.summary.rounds[i - 1].ct { total_swaps += 1 }
+    }
+
+    let side_chrome: f32 = if on_radar { 68.0 } else { 0.0 }
+    let base_room = std.num.max(200.0, v.width() - 32.0 - side_chrome)
+    let swap_room = total_swaps.to_f32() * 19.0
+    let needed_min = n.to_f32() * 26.0 + (n - 1).to_f32() * 3.0 + swap_room
+    let needs_nav = needed_min > base_room
+
+    let shown = if !needs_nav {
+        n
+    } else {
+        let nav_room = std.num.max(120.0, base_room - 76.0)
+        let cap = std.num.max(1u64, ((nav_room - 38.0) / 31.0).to_u64())
+        std.num.min(n, cap)
+    }
+    let first = if !needs_nav {
+        0u64
+    } else {
+        std.num.min(n - shown, if r.round > shown / 2 { r.round - shown / 2 } else { 0 })
+    }
+
+    let visible_swaps: u64 = 0
+    for i in (first + 1)..(first + shown) {
+        if r.summary.rounds[i].ct != r.summary.rounds[i - 1].ct { visible_swaps += 1 }
+    }
+    let strip_room = if needs_nav { std.num.max(120.0, base_room - 76.0) } else { base_room }
+    let width = std.num.clamp(
+        (strip_room - visible_swaps.to_f32() * 19.0 - (shown - 1).to_f32() * 3.0) / std.num.max(1u64, shown).to_f32(),
+        26.0,
+        32.0,
+    )
+
+    v.row("rounds", ui.Box { h: px(height), gap: 3.0, align: .Center, justify: .Center,
+        pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, bg) }) { mut v =>
+        if on_radar {
+            badge(mut v, s, r.summary.map, 22.0)
+            v.space()
+        }
+        if needs_nav {
+            icon_button(mut v, "prev", "chevron.left", "Previous round", .Quiet, .ChangeRound(-1))
+        }
         for i in first..(first + shown) {
             let rnd = r.summary.rounds[i]
             let active = i == r.round
-            let winner = if rnd.confirmed { rnd.winner } else { 0 }
-            let color = slot_color(winner)
+            let winner: u8 = if rnd.confirmed { rnd.winner } else { 0 }
             if i > first && rnd.ct != r.summary.rounds[i - 1].ct {
-                divider(mut v, "swap$i", 23.0)
+                v.spacer("swap$i", px(16.0), px(1.0))
             }
-            let used = r.tick >= rnd.start && r.tick <= rnd.last
+            let active_bg: u32 = if winner == 3 { LENS_CT_BAR } else if winner == 2 { LENS_T_BAR } else { SOFT }
+            let active_hover: u32 = if winner == 3 { 0x3A7491 } else if winner == 2 { 0x947339 } else { 0x353A46 }
+            let pip_col: u32 = if winner == 3 { LENS_CT_PIN } else if winner == 2 { LENS_T_PIN } else { DIM }
             let style = v.style(ui.Style {
-                bg: .Some(rgb(if active { SOFT } else { SURFACE }))
-                border_w: if active { 1.0 } else { 0.0 }, border: .Some(rgb(ACTION))
-                pressed_border: .Some(rgb(ACTION)), hover_bg: .Some(rgb(STROKE)), radius: 4.0
+                bg: .Some(if active { rgb(active_bg) } else { ui.Color.clear() })
+                hover_bg: .Some(rgb(if active { active_hover } else { 0x262A30 }))
+                pressed_bg: .Some(rgb(if active { active_bg } else { STROKE }))
+                radius: 4.0
             })
-            v.col_at("round", i, ui.Box { w: px(width), h: px(28.0), style, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+            v.col_at("round", i, ui.Box { w: px(width), h: px(30.0), style, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
                 v.on_click(.Round(i))
                 let team = if winner == 3 { r.summary.teams[rnd.ct] } else if winner == 2 { r.summary.teams[1 - rnd.ct] } else { "Unknown" }
                 v.describe(0, "Round ${rnd.number}, $team   ${rnd.reason}")
-                text(mut v, "n", "${rnd.number}", 12.0, if used { ACTION } else { SUB }, ui.FACE_SEMIBOLD)
-                v.rect("side", ui.Box { w: px(width - 10.0), h: px(3.0), style: color_box(mut v, color) })
+                text(mut v, "n", pad_round(rnd.number), 12.0, if active { INK } else { DIM },
+                    if active { ui.FACE_BOLD } else { ui.FACE_TABULAR_MONO })
+                if active {
+                    v.spacer("side", px(10.0), px(2.0))
+                } else {
+                    v.rect("side", ui.Box { w: px(10.0), h: px(2.0),
+                        style: v.style(ui.Style { bg: .Some(rgba(pip_col, 0.72)), radius: 1.0 }) })
+                }
             }
         }
-        icon_button(mut v, "next", "chevron.right", "Next round", .Quiet, .ChangeRound(1))
-        divider(mut v, "split", 18.0)
-        text(mut v, "ct", "CT", 11.0, CT, ui.FACE_BOLD)
-        text(mut v, "t", "T", 11.0, T, ui.FACE_BOLD)
+        if needs_nav {
+            icon_button(mut v, "next", "chevron.right", "Next round", .Quiet, .ChangeRound(1))
+        }
+        if on_radar {
+            v.space()
+            v.spacer("balance", px(22.0), px(1.0))
+        }
     }
 }
 
@@ -71,37 +166,40 @@ fn App.banner_view(s: App, mut v: ui.View<Msg>, h: f32) {
     let m = r.summary
     let w = v.width()
     let tight = w < 1260.0
-    let end: f32 = if tight { 194.0 } else { 248.0 }
+    let end: f32 = if tight { 196.0 } else { 248.0 }
+    let font: f32 = if tight { 16.0 } else { 19.0 }
+    let count = quantity(m.rounds.len(), "round")
+    let sub = if m.partial { "Partial · $count" } else { move count }
+    let status = if m.partial { "PARTIAL" } else if m.rounds.len() > 24 { "FINAL · OT" } else { "FINAL" }
+    let splits = half_splits(m)
     v.stack("banner", ui.Box { h: px(h), style: color_box(mut v, SURFACE) }) { mut v =>
         if !s.banner.is_none() {
             v.image("map", ui.Size { w, h }, s.banner)
             let style = v.style(ui.Style { gradient: .Some(ui.Gradient {
-                from: ui.Color.from_rgb(SHADE, 0.54), to: ui.Color.from_rgb(SHADE, 0.84), vertical: true }) })
+                from: rgba(SHADE, 0.62), to: rgba(SHADE, 0.88), vertical: true }) })
             v.rect("shade", ui.Box { h: .Fill, style })
         }
-        v.row("result", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(23.0, 0.0), gap: 14.0 }) { mut v =>
+        v.row("result", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(20.0, 0.0), gap: 12.0 }) { mut v =>
             v.row("map", ui.Box { w: px(end), align: .Center, gap: 12.0 }) { mut v =>
-                badge(mut v, s, m.map, if tight { 42.0 } else { 54.0 })
-                v.col("name", ui.Box { gap: 4.0 }) { mut v =>
+                badge(mut v, s, m.map, if tight { 40.0 } else { 48.0 })
+                v.col("name", ui.Box { gap: 3.0 }) { mut v =>
                     cell(mut v, "map", map_name(m.map), .Fill, 18.0, INK, ui.FACE_BOLD, .Left)
-                    text(mut v, "rounds", quantity(m.rounds.len(), "round"), 13.0, SUB, ui.FACE_MEDIUM)
+                    cell(mut v, "rounds", sub, .Fill, 12.5, SUB, ui.FACE_MEDIUM, .Left)
                 }
             }
-            let font: f32 = if tight { 18.0 } else { 21.0 }
-            cell(mut v, "left", m.teams[0], .Fill, font, INK, ui.FACE_SEMIBOLD, .Right)
-            v.col("score", ui.Box { w: px(129.0), align: .Center, gap: 3.0 }) { mut v =>
-                let label = if m.partial { "PARTIAL" } else if m.rounds.len() > 24 { "FINAL  ·  OT" } else { "FINAL" }
-                text(mut v, "label", label, 11.0, if m.partial { T } else { SUB }, ui.FACE_BOLD)
-                v.row("numbers", ui.Box { h: px(40.0), align: .Center, justify: .Center, gap: 9.0 }) { mut v =>
-                    cell(mut v, "a", "${m.scores[0]}", px(46.0), 32.0, INK, ui.FACE_BOLD, .Right)
-                    text(mut v, "dash", "–", 23.0, DIM, ui.FACE_REGULAR)
-                    cell(mut v, "b", "${m.scores[1]}", px(46.0), 32.0, INK, ui.FACE_BOLD, .Left)
+            cell(mut v, "left", m.teams[0], .Fill, font, if m.scores[0] >= m.scores[1] { INK } else { SUB }, ui.FACE_SEMIBOLD, .Right)
+            v.row("score", ui.Box { w: .Hug, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                cell(mut v, "a", "${m.scores[0]}", px(48.0), 30.0, CT, ui.FACE_BOLD, .Right)
+                v.col("pill", ui.Box { w: .Hug, align: .Center, justify: .Center, gap: 3.0,
+                    pad: ui.Insets.xy(12.0, 6.0), style: panel(mut v, 0x0B0C0E, STROKE, 8.0) }) { mut v =>
+                    text(mut v, "label", status, 10.5, if m.partial { T } else { SUB }, ui.FACE_BOLD)
+                    text(mut v, "halves", splits, 11.5, INK, ui.FACE_TABULAR_MONO)
                 }
+                cell(mut v, "b", "${m.scores[1]}", px(48.0), 30.0, T, ui.FACE_BOLD, .Left)
             }
-            cell(mut v, "right", m.teams[1], .Fill, font, INK, ui.FACE_SEMIBOLD, .Left)
-            v.row("actions", ui.Box { w: px(end), align: .Center, justify: .End, gap: 10.0 }) { mut v =>
-                icon_button(mut v, "source", "info.circle", "Match and asset information", .Button, .Dialog(.Assets))
-                action(mut v, "play", "Open replay", .Primary, .Go(.Radar))
+            cell(mut v, "right", m.teams[1], .Fill, font, if m.scores[1] >= m.scores[0] { INK } else { SUB }, ui.FACE_SEMIBOLD, .Left)
+            v.row("actions", ui.Box { w: px(end), align: .Center, justify: .End }) { mut v =>
+                action(mut v, "play", "Open Replay →", .Primary, .Go(.Radar))
             }
         }
     }

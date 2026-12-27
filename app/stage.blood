@@ -17,6 +17,26 @@ fn App.map_controls(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn upper_ascii(src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for ch in src.chars() {
+        let up: u32 = if ch >= 97u32 && ch <= 122u32 { ch - 32u32 } else { ch }
+        if up < 128u32 { out.push_byte(up.to_u8()) }
+    }
+    if out.is_empty() { return src.clone() }
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+priv fn jt_side_color(side: u8) -> u32 {
+    if side == 3 { JT_CT } else if side == 2 { JT_T } else { DIM }
+}
+
+priv fn jt_event_color(side: Option<str>) -> u32 {
+    if side == .Some("counter-terrorist") { JT_CT }
+    else if side == .Some("terrorist") { JT_T }
+    else { DIM }
+}
+
 priv fn eyes_crosshair(mut v: ui.View<Msg>, layout: Stage) {
     let cx = std.f32.floor(layout.center * 0.5)
     let cy = std.f32.floor(layout.height * 0.5)
@@ -52,14 +72,15 @@ priv struct TagBox {
 priv fn world_player_tags(s: App, mut v: ui.View<Msg>, layout: Stage) {
     if !s.prefs.names || s.world.mode == .Eyes || s.world3d.last_tags.is_empty() { return }
     let pill_h: f32 = 19.0
-    let max_y = std.f32.max(4.0, layout.height - pill_h - 38.0)
+    let bottom_pad: f32 = if s.world_dock_shown { 196.0 } else { 112.0 }
+    let max_y = std.f32.max(68.0, layout.height - pill_h - bottom_pad)
     let boxes = Vec.with_capacity<TagBox>(s.world3d.last_tags.len())
     for tag in s.world3d.last_tags {
         let name = s.review.name(tag.id)
         let short = if name.len() > 14 { name[0..name.floor_char_boundary(14)].clone() } else { move name }
         let pill_w: f32 = std.f32.clamp(42.0 + short.len().to_f32() * 6.4, 72.0, 142.0)
         let px_x = std.f32.clamp(tag.x_norm * layout.center - pill_w * 0.5, 4.0, std.f32.max(4.0, layout.center - pill_w - 4.0))
-        let px_y = std.f32.clamp(tag.y_norm * layout.height - pill_h - 4.0, 4.0, max_y)
+        let px_y = std.f32.clamp(tag.y_norm * layout.height - pill_h - 4.0, 68.0, max_y)
         boxes.push(TagBox { x: px_x, y: px_y, w: pill_w, h: pill_h, tag, short: move short })
     }
     // Sort by x ascending so overlap-avoidance nudges nearby teammate tags cleanly without jitter.
@@ -79,7 +100,7 @@ priv fn world_player_tags(s: App, mut v: ui.View<Msg>, layout: Stage) {
                 if a.x < b.x + b.w + 3.0 && a.x + a.w + 3.0 > b.x
                     && a.y < b.y + b.h + 2.0 && a.y + a.h + 2.0 > b.y {
                     let up = b.y - a.h - 2.0
-                    boxes[i].y = if up >= 4.0 { up } else { std.f32.min(max_y, b.y + b.h + 2.0) }
+                    boxes[i].y = if up >= 68.0 { up } else { std.f32.min(max_y, b.y + b.h + 2.0) }
                     break true
                 }
             } else { false }
@@ -89,8 +110,8 @@ priv fn world_player_tags(s: App, mut v: ui.View<Msg>, layout: Stage) {
     v.col("world-tags", ui.Box.fill()) { mut v =>
         for b in boxes {
             let tag = b.tag
-            let accent = if tag.selected { ACTION } else { slot_color(tag.side) }
-            let hp_col = if tag.health < 30 { DANGER } else { slot_color(tag.side) }
+            let accent = if tag.selected { ACTION } else { jt_side_color(tag.side) }
+            let hp_col = if tag.health < 30 { DANGER } else { jt_side_color(tag.side) }
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect { x: b.x, y: b.y, w: b.w, h: b.h },
                 fill: ui.Color.from_rgb(0x121317, 0.84),
@@ -271,9 +292,432 @@ priv fn App.radar_empty_card(s: App, mut v: ui.View<Msg>, layout: Stage) {
     }
 }
 
+priv fn jt_nav_seg(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(rgb(if active { INK } else { SUB }))
+        hover_color: .Some(rgb(INK))
+        bg: .Some(if active { rgb(SOFT) } else { ui.Color.clear() })
+        hover_bg: .Some(rgb(if active { 0x333844 } else { WASH }))
+        pressed_bg: .Some(rgb(STROKE))
+        border: .Some(rgb(if active { 0x454B59 } else { LINE }))
+        border_w: if active { 1.0 } else { 0.0 }
+        radius: 5.0
+        pad: ui.Insets.xy(9.0, 0.0)
+    })
+    v.button_box(key, label, .Hug, px(22.0), style, move msg)
+}
+
+priv fn jt_nav_icon(mut v: ui.View<Msg>, key: str, icon: str, label: str, active: bool, msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if active { rgba(ACTION, 0.22) } else { ui.Color.clear() })
+        hover_bg: .Some(rgba(0xFFFFFF, 0.10))
+        pressed_bg: .Some(rgba(0xFFFFFF, 0.16))
+        radius: 6.0
+    })
+    v.row(key, ui.Box { w: px(24.0), h: px(24.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(0, label)
+        symbol(mut v, "icon", icon, 12.5, if active { INK } else { SUB })
+    }
+}
+
+priv fn App.jt_nav_pill(s: App, mut v: ui.View<Msg>) {
+    let pill_style = v.style(ui.Style {
+        bg: .Some(rgba(0x0D0E12, 0.78))
+        border: .Some(rgba(0xFFFFFF, 0.12))
+        border_w: 1.0
+        radius: 9.0
+    })
+    let seg_style = v.style(ui.Style {
+        bg: .Some(rgba(0x000000, 0.35))
+        radius: 6.0
+    })
+    v.col("jt-nav", ui.Box { h: .Fill, align: .Start, justify: .Start, pad: ui.Insets { left: 14.0, top: 12.0 } }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: px(32.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(5.0, 3.0), style: pill_style }) { mut v =>
+            jt_nav_icon(mut v, "library", "chevron.left", "Back to Match library", false, .Go(.Library))
+            v.row("mode-seg", ui.Box { w: .Hug, h: px(26.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(2.0, 2.0), style: seg_style }) { mut v =>
+                jt_nav_seg(mut v, "overview", "Overview", false, .Go(.Overview))
+                jt_nav_seg(mut v, "replay", "2D", false, .Go(.Radar))
+                jt_nav_seg(mut v, "world", "3D", true, .Go(.World))
+            }
+            if s.world_ok {
+                jt_nav_icon(mut v, "controls", "slider.horizontal.3", "Toggle playback controls (H)", s.world_dock_shown, .WorldDock(!s.world_dock_shown))
+            }
+            jt_nav_icon(mut v, "settings", "gearshape", "Settings", false, .Go(.Settings))
+        }
+    }
+}
+
+priv fn App.jt_mini_radar(s: App, mut v: ui.View<Msg>, compact: bool) {
+    if s.radar.id.is_none() || s.radar.view.crop.size == 0 { return }
+    let r = s.review
+    let rnd = r.summary.rounds[r.round]
+    let map_sz: f32 = if compact { 148.0 } else { 184.0 }
+    let raw_h = s.radar.view.height(map_sz)
+    let fit_w = if raw_h > map_sz && raw_h > 0.0 { map_sz * map_sz / raw_h } else { map_sz }
+    let fit_h = s.radar.view.height(fit_w)
+    let bar_style = v.style(ui.Style {
+        bg: .Some(rgba(JT_PANEL, 0.90))
+        border: .Some(rgba(0xFFFFFF, 0.10))
+        border_w: 1.0
+        radius: 5.0
+    })
+    let box_style = v.style(ui.Style {
+        bg: .Some(rgba(0x0B0C0F, 0.62))
+        border: .Some(rgba(0xFFFFFF, 0.10))
+        border_w: 1.0
+        radius: 6.0
+        clip_children: true
+    })
+    v.col("jt-radar", ui.Box { h: .Fill, align: .Start, justify: .Start, pad: ui.Insets { left: 14.0, top: 52.0 }, gap: 4.0 }) { mut v =>
+        v.row("map-strip", ui.Box { w: px(map_sz), h: px(22.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: bar_style }) { mut v =>
+            cell(mut v, "map", upper_ascii(map_name(r.summary.map)), .Fill, 10.5, INK, ui.FACE_BOLD, .Left)
+            text(mut v, "round", "R${rnd.number}", 10.5, SUB, ui.FACE_TABULAR_MONO)
+        }
+        v.stack("radar-box", ui.Box { w: px(fit_w), h: px(fit_h), style: box_style }) { mut v =>
+            v.image("art", ui.Size { w: fit_w, h: fit_h }, s.radar.id)
+            v.col("pins", ui.Box.fill()) { mut v =>
+                let bomb = r.frame.bomb
+                if bomb.has_pos && s.radar.view.transform.lower(bomb.z) == s.camera.lower
+                    && (bomb.state == "planted" || bomb.state == "dropped") {
+                    let bp = s.radar.view.xy(bomb.x, bomb.y, fit_w)
+                    if bp.x >= 0.0 && bp.x <= fit_w && bp.y >= 0.0 && bp.y <= fit_h {
+                        let bcol = if bomb.state == "planted" { DANGER } else { JT_T }
+                        bordered(mut v, around(bp, 4.0), 2.0, rgb(bcol), 1.0, rgb(0x0A0C10))
+                    }
+                }
+                for active in [false, true] {
+                    for a in r.frame.players {
+                        if (a.id == r.selected) != active { continue }
+                        let p = a.sample
+                        if !p.has_pos || s.radar.view.transform.lower(p.z) != s.camera.lower { continue }
+                        let pt = s.radar.view.xy(p.x, p.y, fit_w)
+                        if pt.x < -6.0 || pt.x > fit_w + 6.0 || pt.y < -6.0 || pt.y > fit_h + 6.0 { continue }
+                        let is_ct = p.side == 3
+                        let col = if a.alive && bomb.id == a.id && (bomb.state == "carried" || bomb.state == "planting") { DANGER }
+                            else { jt_side_color(p.side) }
+                        if a.alive {
+                            let rad: f32 = if compact { 4.2 } else { 5.0 }
+                            let corner: f32 = if is_ct { rad } else { 1.5 }
+                            if active {
+                                bordered(mut v, around(pt, rad + 2.5), corner + 2.5, ui.Color.clear(), 1.8, rgb(INK))
+                            }
+                            bordered(mut v, around(pt, rad), corner, rgb(col), 1.2, rgba(0x0A0C10, 0.90))
+                        } else {
+                            mark_text(mut v, "×", pt.x - 6.0, pt.y - 7.0, 12.0, 14.0, 12.0, jt_side_color(p.side))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn App.jt_scoreboard(s: App, mut v: ui.View<Msg>, compact: bool) {
+    let r = s.review
+    let m = r.summary
+    let rnd = m.rounds[r.round]
+    let scores = rnd.score(r.tick)
+    let ct = rnd.ct
+    let t = 1 - ct
+    let b = r.frame.bomb
+    let danger = b.state == "planted" || b.defusing != 0
+    let cap_w: f32 = if compact { 96.0 } else { 116.0 }
+    let ct_label = short_label(m.teams[ct], if compact { 9 } else { 12 })
+    let t_label = short_label(m.teams[t], if compact { 9 } else { 12 })
+    let bar_style = v.style(ui.Style {
+        bg: .Some(rgba(JT_PANEL, 0.92))
+        border: .Some(rgba(0xFFFFFF, 0.12))
+        border_w: 1.0
+        radius: 8.0
+        clip_children: true
+    })
+    let ct_cap_style = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: rgb(JT_CT), to: rgb(JT_CT_DARK), vertical: true })
+    })
+    let t_cap_style = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: rgb(JT_T), to: rgb(JT_T_DARK), vertical: true })
+    })
+    let score_bg = v.style(ui.Style { bg: .Some(rgba(JT_PANEL, 0.94)) })
+    let clock_bg = v.style(ui.Style { bg: .Some(rgba(0x0B0C10, 0.96)) })
+    v.col("jt-scoreboard", ui.Box { h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { top: 10.0 }, gap: 5.0 }) { mut v =>
+        v.row("bar", ui.Box { w: .Hug, h: px(52.0), align: .Center, style: bar_style }) { mut v =>
+            v.row("ct-cap", ui.Box { w: px(cap_w), h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(5.0, 0.0), style: ct_cap_style }) { mut v =>
+                cell(mut v, "team", ct_label, .Fill, 11.0, 0x08131E, ui.FACE_BOLD, .Center)
+            }
+            v.col("ct-score", ui.Box { w: px(46.0), h: .Fill, align: .Center, justify: .Center, gap: 2.0, style: score_bg }) { mut v =>
+                text(mut v, "val", "${scores[ct]}", 22.0, JT_CT, ui.FACE_BOLD)
+                v.rect("pip", ui.Box { w: px(22.0), h: px(2.5), style: v.style(ui.Style { bg: .Some(rgb(JT_CT)), radius: 1.25 }) })
+            }
+            v.col("clock", ui.Box { w: px(106.0), h: .Fill, align: .Center, justify: .Center, gap: 0.0, style: clock_bg }) { mut v =>
+                cell(mut v, "rd", "Round ${rnd.number}/${m.rounds.len()}", px(98.0), 10.0, SUB, ui.FACE_SEMIBOLD, .Center)
+                text(mut v, "time", timestamp(r.clock_at(r.tick)), 20.0, if danger { DANGER } else { INK }, ui.FACE_TABULAR_MONO)
+            }
+            v.col("t-score", ui.Box { w: px(46.0), h: .Fill, align: .Center, justify: .Center, gap: 2.0, style: score_bg }) { mut v =>
+                text(mut v, "val", "${scores[t]}", 22.0, JT_T, ui.FACE_BOLD)
+                v.rect("pip", ui.Box { w: px(22.0), h: px(2.5), style: v.style(ui.Style { bg: .Some(rgb(JT_T)), radius: 1.25 }) })
+            }
+            v.row("t-cap", ui.Box { w: px(cap_w), h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(5.0, 0.0), style: t_cap_style }) { mut v =>
+                cell(mut v, "team", t_label, .Fill, 11.0, 0x1C1403, ui.FACE_BOLD, .Center)
+            }
+        }
+        let has_c4 = b.state == "planted" || b.state == "planting" || b.defusing != 0 || b.state == "carried"
+        if has_c4 {
+            let c4_text = if b.defusing != 0 { "DEFUSING · ${b.site}" }
+                else if b.state == "planted" { "C4 PLANTED · ${b.site}" }
+                else if b.state == "planting" { "PLANTING · ${b.site}" }
+                else { "C4 CARRIED · ${r.name(b.id)}" }
+            let c4_tint = if danger { DANGER } else { JT_T }
+            let c4_w = std.f32.clamp(22.0 + c4_text.len().to_f32() * 6.4, 108.0, 214.0)
+            let c4_style = v.style(ui.Style {
+                bg: .Some(rgba(0x0D0E12, 0.88))
+                border: .Some(rgb(c4_tint))
+                border_w: 1.0
+                radius: 5.0
+            })
+            v.row("c4-pill", ui.Box { w: px(c4_w), h: px(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 0.0), style: c4_style }) { mut v =>
+                cell(mut v, "label", c4_text, .Fill, 10.5, c4_tint, ui.FACE_BOLD, .Center)
+            }
+        }
+    }
+}
+
+priv fn App.jt_top_right(s: App, mut v: ui.View<Msg>, compact: bool) {
+    let r = s.review
+    let alive_style = v.style(ui.Style {
+        bg: .Some(rgba(JT_PANEL, 0.92))
+        border: .Some(rgba(0xFFFFFF, 0.12))
+        border_w: 1.0
+        radius: 7.0
+        clip_children: true
+    })
+    let ct_box = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgb(JT_CT), to: rgb(JT_CT_DARK), vertical: true }) })
+    let vs_box = v.style(ui.Style { bg: .Some(rgba(JT_PANEL, 0.96)) })
+    let t_box = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgb(JT_T), to: rgb(JT_T_DARK), vertical: true }) })
+    let kf_w: f32 = if compact { 246.0 } else { 290.0 }
+    v.col("jt-top-right", ui.Box { h: .Fill, align: .End, justify: .Start, pad: ui.Insets { right: 14.0, top: 10.0 }, gap: 8.0 }) { mut v =>
+        v.row("alive", ui.Box { w: .Hug, h: px(42.0), align: .Center, style: alive_style }) { mut v =>
+            v.row("ct", ui.Box { w: px(38.0), h: .Fill, align: .Center, justify: .Center, style: ct_box }) { mut v =>
+                text(mut v, "n", alive_count(r, 3), 20.0, 0x08131E, ui.FACE_BOLD)
+            }
+            v.row("vs", ui.Box { w: px(32.0), h: .Fill, align: .Center, justify: .Center, style: vs_box }) { mut v =>
+                text(mut v, "lbl", "VS", 11.5, SUB, ui.FACE_BOLD)
+            }
+            v.row("t", ui.Box { w: px(38.0), h: .Fill, align: .Center, justify: .Center, style: t_box }) { mut v =>
+                text(mut v, "n", alive_count(r, 2), 20.0, 0x1C1403, ui.FACE_BOLD)
+            }
+        }
+        let n = r.frame.kills.len()
+        let shown = std.num.min(n, 3u64)
+        if shown > 0 {
+            v.col("killfeed", ui.Box { w: .Hug, align: .End, gap: 5.0 }) { mut v =>
+                for i in 0..shown {
+                    let index = r.frame.kills[n - 1 - i]
+                    let k = r.data.kills[index]
+                    let attacker = k.attacker_name ?? "World"
+                    let target = k.victim_name ?? "Unknown"
+                    let gun = deadeye.playback.label(k.weapon)
+                    let involved = k.attacker_steamid == .Some(r.selected) || k.victim_steamid == .Some(r.selected)
+                    let edge = if involved { ACTION } else { jt_event_color(k.attacker_side) }
+                    let row_style = v.style(ui.Style {
+                        bg: .Some(rgba(0x0E0F14, 0.84))
+                        border: .Some(rgb(edge))
+                        border_w: 1.0
+                        radius: 4.0
+                    })
+                    v.row_at("kf", index, ui.Box { w: px(kf_w), h: px(26.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0), style: row_style }) { mut v =>
+                        cell(mut v, "att", attacker, .Fill, 11.5, jt_event_color(k.attacker_side), ui.FACE_SEMIBOLD, .Right)
+                        cell(mut v, "wpn", gun, px(54.0), 10.5, SUB, ui.FACE_MEDIUM, .Center)
+                        cell(mut v, "vic", target, .Fill, 11.5, jt_event_color(k.victim_side), ui.FACE_SEMIBOLD, .Left)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn App.jt_player_card(s: App, mut v: ui.View<Msg>, i: u64, slot_num: u64, side: u8, card_w: f32) {
+    let r = s.review
+    let player = r.summary.players[i]
+    let a = r.actor(player.id)
+    let active = r.selected == player.id
+    let alive = if a is .Some(person) { person.alive } else { false }
+    let slot_str = if slot_num == 10 { "0" } else { "$slot_num" }
+    let team_col = jt_side_color(side)
+    let border_col = if active { INK } else { LINE }
+    if !alive {
+        let dead_style = v.style(ui.Style {
+            bg: .Some(rgba(JT_PANEL, 0.72))
+            hover_bg: .Some(rgba(0x1B1D24, 0.86))
+            border: .Some(rgb(border_col))
+            border_w: 1.0
+            radius: 6.0
+            clip_children: true
+        })
+        let cash_str = if a is .Some(person) { cash(.Some(person.sample.money)) } else { "—" }
+        v.col_at("jt-card", i, ui.Box { w: px(card_w), h: px(68.0), pad: ui.Insets.xy(5.0, 4.0), gap: 1.0, style: dead_style }) { mut v =>
+            v.on_click(.Player(player.id))
+            v.describe(0, "Spectate ${player.name} (Eliminated)")
+            v.row("top", ui.Box { h: px(18.0), align: .Center, gap: 3.0 }) { mut v =>
+                text(mut v, "dead", "DEAD", 10.0, DIM, ui.FACE_BOLD)
+                v.space()
+                text(mut v, "slot", slot_str, 10.5, DIM, ui.FACE_BOLD)
+            }
+            cell(mut v, "name", player.name, .Fill, 11.0, SUB, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "cash", cash_str, .Fill, 10.5, DIM, ui.FACE_TABULAR_MONO, .Left)
+        }
+        return
+    }
+    let alive_style = v.style(ui.Style {
+        bg: .Some(rgba(JT_PANEL, 0.92))
+        hover_bg: .Some(rgba(0x1A1C23, 0.96))
+        border: .Some(rgb(border_col))
+        border_w: 1.0
+        radius: 6.0
+        clip_children: true
+    })
+    let hp: i32 = if a is .Some(person) { std.num.clamp(person.sample.health, 0, 100) } else { 0 }
+    let cash_str = if a is .Some(person) { cash(.Some(person.sample.money)) } else { "—" }
+    let wpn_str = if a is .Some(person) { deadeye.playback.weapon(person.sample.active_weapon) } else { "" }
+    let has_c4 = r.frame.bomb.id == player.id && (r.frame.bomb.state == "carried" || r.frame.bomb.state == "planting")
+    let has_kit = if a is .Some(person) { side == 3 && (person.sample.status_bits & 2) != 0 } else { false }
+    let av_sz: f32 = if card_w < 92.0 { 22.0 } else { 25.0 }
+    let fill_w = card_w * hp.to_f32() / 100.0
+    let hp_bg = v.style(ui.Style { bg: .Some(rgba(0x000000, 0.52)), clip_children: true })
+    let hp_fill = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: rgb(if side == 3 { JT_CT } else { JT_T }),
+            to: rgb(if side == 3 { JT_CT_DARK } else { JT_T_DARK }),
+            vertical: false,
+        })
+    })
+    v.col_at("jt-card", i, ui.Box { w: px(card_w), h: px(88.0), style: alive_style }) { mut v =>
+        v.on_click(.Player(player.id))
+        v.describe(0, "Spectate ${player.name}, $hp HP")
+        v.row("top", ui.Box { h: px(29.0), pad: ui.Insets.xy(5.0, 0.0), gap: 3.0, align: .Center }) { mut v =>
+            text(mut v, "slot", slot_str, 11.0, team_col, ui.FACE_BOLD)
+            player_avatar(mut v, s, player.id, player.name, side, av_sz, true)
+            cell(mut v, "hp", "$hp", .Fill, 11.5, if hp < 30 { DANGER } else { INK }, ui.FACE_TABULAR_MONO, .Right)
+        }
+        v.row("name-row", ui.Box { h: px(19.0), pad: ui.Insets.xy(5.0, 0.0), align: .Center }) { mut v =>
+            cell(mut v, "name", player.name, .Fill, 11.0, INK, ui.FACE_SEMIBOLD, .Left)
+        }
+        v.row("cash-row", ui.Box { h: px(19.0), pad: ui.Insets.xy(5.0, 0.0), gap: 3.0, align: .Center }) { mut v =>
+            if has_c4 {
+                text(mut v, "c4", "C4", 10.0, DANGER, ui.FACE_BOLD)
+            } else if has_kit {
+                text(mut v, "kit", "KIT", 9.5, JT_CT, ui.FACE_BOLD)
+            }
+            cell(mut v, "cash", cash_str, .Fill, 10.5, JT_MONEY, ui.FACE_TABULAR_MONO, if has_c4 || has_kit { .Right } else { .Left })
+        }
+        v.stack("hp-bar", ui.Box { w: px(card_w), h: px(21.0), style: hp_bg }) { mut v =>
+            if fill_w >= 1.0 {
+                v.rect("fill", ui.Box { w: px(fill_w), h: .Fill, style: hp_fill })
+            }
+            v.row("wpn-row", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+                cell(mut v, "wpn", wpn_str, .Fill, 10.0, INK, ui.FACE_BOLD, .Left)
+            }
+        }
+    }
+}
+
+priv fn App.jt_observed_bar(s: App, mut v: ui.View<Msg>, obs_w: f32) {
+    let r = s.review
+    let f_id = r.selected
+    let f_name = r.name(f_id)
+    let a = r.actor(f_id)
+    let f_alive = if a is .Some(person) { person.alive } else { false }
+    let f_side: u8 = if a is .Some(person) { person.sample.side } else { 3 }
+    let f_hp: i32 = if a is .Some(person) && f_alive { std.num.clamp(person.sample.health, 0, 100) } else { 0 }
+    let team_col = if !f_alive { DIM } else { jt_side_color(f_side) }
+    let gear_str = if a is .Some(person) {
+        if f_alive {
+            let wpn = deadeye.playback.weapon(person.sample.active_weapon)
+            let util = loadout(person.sample)
+            if util == "No grenades" { wpn } else { "$wpn  ·  $util" }
+        } else { "Eliminated  ·  Spectating" }
+    } else { "No live sample" }
+    let cap_style = v.style(ui.Style {
+        bg: .Some(rgba(JT_PANEL, 0.94))
+        border: .Some(rgba(0xFFFFFF, 0.14))
+        border_w: 1.0
+        radius: 8.0
+        clip_children: true
+    })
+    let fill_w = if !f_alive { obs_w } else { obs_w * f_hp.to_f32() / 100.0 }
+    let bar_bg = v.style(ui.Style { bg: .Some(rgba(0x000000, 0.45)) })
+    let bar_fill = v.style(ui.Style { bg: .Some(rgb(team_col)) })
+    v.col("jt-observed", ui.Box { w: px(obs_w), h: px(66.0), style: cap_style }) { mut v =>
+        v.row("main", ui.Box { h: px(62.0), pad: ui.Insets.xy(10.0, 6.0), gap: 9.0, align: .Center }) { mut v =>
+            player_avatar(mut v, s, f_id, f_name, f_side, 34.0, f_alive)
+            v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                v.row("head", ui.Box { h: px(22.0), gap: 6.0, align: .Center }) { mut v =>
+                    cell(mut v, "name", f_name, .Fill, 14.0, INK, ui.FACE_BOLD, .Left)
+                    text(mut v, "hp", if f_alive { "$f_hp" } else { "DEAD" }, 14.0,
+                        if !f_alive { DIM } else if f_hp < 30 { DANGER } else { team_col }, ui.FACE_TABULAR_MONO)
+                }
+                cell(mut v, "gear", gear_str, .Fill, 11.0, SUB, ui.FACE_MEDIUM, .Left)
+            }
+        }
+        v.stack("hp-track", ui.Box { w: px(obs_w), h: px(4.0), style: bar_bg }) { mut v =>
+            if fill_w >= 1.0 {
+                v.rect("fill", ui.Box { w: px(fill_w), h: .Fill, style: bar_fill })
+            }
+        }
+    }
+}
+
+priv fn App.jt_bottom_strip(s: App, mut v: ui.View<Msg>, w: f32) {
+    let r = s.review
+    let rnd = r.summary.rounds[r.round]
+    let ct_team = rnd.ct
+    let t_team = 1 - ct_team
+    let compact = w < 1260.0
+    let pad_x: f32 = 12.0
+    let card_gap: f32 = if compact { 3.0 } else if w >= 1600.0 { 6.0 } else { 5.0 }
+    let grp_gap: f32 = if compact { 6.0 } else if w >= 1600.0 { 12.0 } else { 10.0 }
+    let obs_w: f32 = if compact { 212.0 } else if w >= 1600.0 { 276.0 } else { 256.0 }
+    let avail = w - 2.0 * pad_x
+    let card_w = std.f32.clamp(std.f32.floor((avail - obs_w - 8.0 * card_gap - 2.0 * grp_gap) / 10.0), 76.0, 112.0)
+    let bottom: f32 = if s.world_dock_shown { 96.0 } else { 14.0 }
+    v.col("jt-bottom", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: pad_x, right: pad_x, bottom } }) { mut v =>
+        v.row("strip", ui.Box { w: .Hug, gap: grp_gap, align: .End, justify: .Center }) { mut v =>
+            v.row("ct-team", ui.Box { w: .Hug, gap: card_gap, align: .End }) { mut v =>
+                let ct_slot: u64 = 0
+                for i in 0..r.summary.players.len() {
+                    if r.summary.players[i].team == ct_team && ct_slot < 5 {
+                        ct_slot += 1
+                        s.jt_player_card(mut v, i, ct_slot, 3, card_w)
+                    }
+                }
+            }
+            s.jt_observed_bar(mut v, obs_w)
+            v.row("t-team", ui.Box { w: .Hug, gap: card_gap, align: .End }) { mut v =>
+                let t_slot: u64 = 0
+                for i in 0..r.summary.players.len() {
+                    if r.summary.players[i].team == t_team && t_slot < 5 {
+                        t_slot += 1
+                        s.jt_player_card(mut v, i, 5 + t_slot, 2, card_w)
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn App.world_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
     if s.world_ok {
         v.image("world", ui.Size { w: layout.center, h: layout.height }, deadeye.perspective.image())
+        let top_vig = v.style(ui.Style { gradient: .Some(ui.Gradient {
+            from: rgba(0x06070A, 0.42), to: rgba(0x06070A, 0.0), vertical: true }) })
+        let bot_vig = v.style(ui.Style { gradient: .Some(ui.Gradient {
+            from: rgba(0x06070A, 0.0), to: rgba(0x06070A, 0.64), vertical: true }) })
+        v.col("vignette", ui.Box.fill()) { mut v =>
+            v.rect("top", ui.Box { h: px(84.0), style: top_vig })
+            v.space()
+            v.rect("bot", ui.Box { h: px(120.0), style: bot_vig })
+        }
         if s.world.mode == .Eyes && s.world3d_active && !s.world3d.last_scoped {
             eyes_crosshair(mut v, layout)
         }
@@ -281,29 +725,6 @@ fn App.world_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
             world_player_tags(s, mut v, layout)
         }
         stage_input(mut v, "3D view. Drag to turn the free or follow camera.", [])
-        v.col("info", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets.xy(8.0, 12.0) }) { mut v =>
-            let hint = if s.world3d_active {
-                match s.world.mode {
-                    .Eyes => "Realistic 3D   ·   First-person view"
-                    .Free => "Realistic 3D   ·   Free camera   ·   Drag to look   ·   WASD to move   ·   Q/E for height"
-                    .Follow => "Realistic 3D   ·   Follow camera   ·   Drag to orbit   ·   Scroll to zoom"
-                }
-            } else {
-                match s.world.mode {
-                    .Eyes => "Static collision fallback   ·   Reconstructed eye position"
-                    .Free => "Static collision fallback   ·   Free camera   ·   WASD to move"
-                    .Follow => "Static collision fallback   ·   Follow camera   ·   Drag to orbit"
-                }
-            }
-            let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(RAIL, 0.87)), radius: 5.0 })
-            v.row("hint", ui.Box { w: .Hug, gap: 10.0, align: .Center, style, pad: ui.Insets.xy(11.0, 6.0) }) { mut v =>
-                text(mut v, "label", hint, 12.0, SUB, ui.FACE_MEDIUM)
-                if !s.world3d_active && s.pack_path.is_empty() {
-                    small(mut v, "setup-3d", "Set up 3D pack", .Button, .Dialog(.Assets))
-                }
-            }
-        }
-        s.map_controls(mut v)
     } else if s.pack_state.active {
         s.pack_progress_card(mut v, layout, true)
     } else if s.world3d_loading {
@@ -328,32 +749,60 @@ fn App.world_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
 
 fn App.replay(s: App, mut v: ui.View<Msg>) {
     if !s.review.ready() { return }
-    let layout = stage(v.width(), v.height())
-    s.live_score(mut v, layout)
-    v.row("stage", ui.Box { h: px(layout.height), align: .Center, style: color_box(mut v, SHADE) }) { mut v =>
-        s.rail(mut v, layout, true)
-        v.stack("center", ui.Box { w: px(layout.center), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-            if s.page == .World {
-                s.world_view(mut v, layout)
-            } else if s.radar.id.is_none() {
-                if s.pack_state.active && !s.radar.images.rejected {
-                    s.pack_progress_card(mut v, layout, false)
-                } else if s.radar.images.rejected {
-                    empty_state(mut v, EmptyState { icon: "map", heading: if s.camera.lower { "Lower radar unavailable" } else { "Radar unavailable" },
-                        info: "Recorded positions do not fit this radar. Check the map version." }, "Open settings", .Go(.Settings))
-                } else {
-                    s.radar_empty_card(mut v, layout)
+    if s.page == .World {
+        let w = v.width()
+        let h = v.height()
+        let compact = w < 1260.0
+        let full = Stage { side: std.num.min(w, h), rail: 0.0, center: w, height: h, width: w, compact: h < 760.0 }
+        v.stack("world-fullscreen", ui.Box { h: .Fill, style: color_box(mut v, SHADE) }) { mut v =>
+            s.world_view(mut v, full)
+            if s.world_ok {
+                if !s.world_dock_shown {
+                    v.col("dock-wake", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                        v.rect("zone", ui.Box { h: px(36.0) })
+                        v.on_input { move e =>
+                            match e.kind {
+                                .Move => .Send(.WorldDock(true))
+                                _ => .Pass
+                            }
+                        }
+                    }
                 }
-            } else {
-                v.row("stage", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => s.radar_view(mut v, layout) }
-                s.map_controls(mut v)
+                s.jt_mini_radar(mut v, compact)
+                s.jt_scoreboard(mut v, compact)
+                s.jt_top_right(mut v, compact)
+                s.jt_bottom_strip(mut v, w)
+                if s.world_dock_shown {
+                    s.world_floating_dock(mut v, w)
+                }
             }
+            s.jt_nav_pill(mut v)
         }
-        if s.tools && s.page == .Radar { s.inspector(mut v, layout) }
-        else { s.rail(mut v, layout, false) }
+        return
+    }
+    let layout = stage(v.width(), v.height())
+    v.stack("arena", ui.Box { h: .Fill, style: color_box(mut v, LENS_BG) }) { mut v =>
+        v.row("stage", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            s.rail(mut v, layout, true)
+            v.stack("center", ui.Box { w: px(layout.center), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                if s.radar.id.is_none() {
+                    if s.pack_state.active && !s.radar.images.rejected {
+                        s.pack_progress_card(mut v, layout, false)
+                    } else if s.radar.images.rejected {
+                        empty_state(mut v, EmptyState { icon: "map", heading: if s.camera.lower { "Lower radar unavailable" } else { "Radar unavailable" },
+                            info: "Recorded positions do not fit this radar. Check the map version." }, "Open settings", .Go(.Settings))
+                    } else {
+                        s.radar_empty_card(mut v, layout)
+                    }
+                } else {
+                    v.row("stage", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => s.radar_view(mut v, layout) }
+                }
+            }
+            s.rail(mut v, layout, false)
+        }
+        s.lens_clock_pill(mut v)
+        s.lens_killfeed(mut v)
     }
     s.round_strip(mut v, ROUNDS_H)
-    s.timeline(mut v, layout)
     s.transport(mut v, layout)
 }
-

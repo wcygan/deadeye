@@ -43,6 +43,29 @@ fn Pace.report(mut p: Pace) needs { std.sys.Stdio } {
     report_times("tick_to_submit", mut p.steps)
 }
 
+priv fn view_mode_code(page: Page) -> u8 {
+    match page {
+        .Radar => deadeye.telemetry.VIEW_RADAR_2D
+        .World => deadeye.telemetry.VIEW_WORLD_3D
+        _ => deadeye.telemetry.VIEW_OTHER
+    }
+}
+
+priv fn layer_bitmask(layer: Layer) -> u32 {
+    match layer {
+        .Plain => 0u32
+        .Sight => 1u32
+        .Trades => 2u32
+        .Vision => 4u32
+        .Reach => 8u32
+        .Trails => 16u32
+        .Opening => 32u32
+        .Deaths => 64u32
+        .Duels => 128u32
+        .Smokes => 256u32
+    }
+}
+
 priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, mut pixels: [u8], scrub: bool)
     -> bool needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, std.sys.Stdio } {
     let timeline = ui.key("root").child("content").child("timeline").child("scrub")
@@ -56,9 +79,14 @@ priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, co
     s.review.running = !scrub
     s.review.last_ns = base
     let sample: u64 = 0
+    let vm = view_mode_code(s.page)
+    let lmask = layer_bitmask(s.layer)
+    let map_name = s.review.summary.map.clone()
+    let prev_frame_ns: u64 = 0
     for i in 0..count {
         // Visit the whole track non-sequentially, without random ambient state.
         let x = track.x + track.w * (1 + ((i * 1613 + 857) % 4093)).to_f32() / 4095.0
+        let prev_tick = s.review.tick
         let start = std.perf.now_ns()
         if scrub {
             w.input(mut s, .Down { x, y })
@@ -73,12 +101,14 @@ priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, co
         }
         let now = std.perf.now_ns()
         s.sync_world3d(mut sh, w.vp())
+        let t_scene = std.perf.now_ns()
         s.prepare_scene(mut w, mut sh)
         if !s.can_measure() {
             std.sys.Stdio.eprintln("View unavailable at tick ${s.review.tick}. Stopped before timing a fallback screen.")
             return false
         }
         let kind = w.step_host(s, mut sh)
+        let t_layout = std.perf.now_ns()
         if kind is .Idle && !sh.has_pending_offscreen() { return false }
         let _ = sh.present_offscreen(mut w, kind, false)
         let sent = std.perf.now_ns()
@@ -87,6 +117,29 @@ priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, co
         state.push(now - start)
         submitted.push(sent - start)
         completed.push(end - start)
+        let tick_delta = s.review.tick - prev_tick
+        let rss_mib = ((std.perf.rss_bytes() ?? 0) / 1_048_576).to_u32()
+        let fs = deadeye.telemetry.FrameSample {
+            tick_resolve_ns: now - start,
+            ui_layout_ns: t_layout - t_scene,
+            gpu_encode_ns: (t_scene - now) + (sent - t_layout),
+            gpu_complete_ns: end - sent,
+            frame_interval_ns: if prev_frame_ns > 0 { end - prev_frame_ns } else { 0 },
+            rss_mib,
+        }
+        prev_frame_ns = end
+        if scrub {
+            s.frame_ring.record_seek(end - start, fs, map_name, tick_delta, lmask, vm)
+        } else {
+            s.frame_ring.record_frame(fs, map_name, tick_delta, lmask, vm)
+        }
+    }
+    if scrub {
+        s.bench_seek_submit = submitted.clone()
+        s.bench_seek_complete = completed.clone()
+    } else {
+        s.bench_play_submit = submitted.clone()
+        s.bench_play_complete = completed.clone()
     }
     report_times("${label}_state", mut state)
     report_times("${label}_submit", mut submitted)
@@ -109,7 +162,8 @@ fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, 
     if n == 0 || n > 155_000_000 { return false }
     let pixels: Vec<u8> = Vec.filled(n, 0)
     if sh.read_pixels(mut pixels.items.slice_mut(0, n)) != n { return false }
-    let first = (std.perf.now_ns() - start) / 1000
+    s.first_frame_ns = std.perf.now_ns() - start
+    let first = s.first_frame_ns / 1000
     std.sys.Stdio.eprintln("first_frame_us=$first  pixels=${size.w}x${size.h}  rounds=${s.review.summary.rounds.len()}")
     let initial = s.review.tick
     let focus = s.review.selected
@@ -131,4 +185,69 @@ fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, 
     s.review.subject = subject
     s.camera = camera
     s.measure_pass(mut w, mut sh, count, mut pixels.items.slice_mut(0, n), false)
+}
+
+fn App.emit_telemetry(s: App, opt: Start, mode: str, t0_ns: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    if !opt.profile_json && opt.trace_path.is_empty() && opt.compare_baseline.is_empty() {
+        return 0
+    }
+    let now_ns = std.perf.now_ns()
+    let wall_ns = if s.import_wall_start_ns > 0 && now_ns >= s.import_wall_start_ns {
+        now_ns - s.import_wall_start_ns
+    } else if now_ns >= t0_ns {
+        now_ns - t0_ns
+    } else {
+        0
+    }
+    let report = deadeye.telemetry.ProfileReport {
+        mode: mode.clone(),
+        cpu_cores: std.tasks.Tasks.width(),
+        peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0,
+        import_summary: deadeye.telemetry.summarize_imports(s.import_profiles.view_of(), wall_ns),
+        sqlite: s.sqlite_tracker.snapshot(),
+        frame_summary: deadeye.telemetry.summarize_frames(
+            s.frame_ring,
+            s.first_frame_ns,
+            s.bench_seek_submit.view_of(),
+            s.bench_seek_complete.view_of(),
+            s.bench_play_submit.view_of(),
+            s.bench_play_complete.view_of(),
+        ),
+    }
+    if opt.profile_json {
+        let json = "${std.json.encode(report)}\n"
+        try { std.sys.Stdio.write_out(std.bytes.of_str(json).view_of())? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("Warning: could not write --profile-json to stdout.")
+        }
+    }
+    if !opt.trace_path.is_empty() {
+        let trace_json = deadeye.telemetry.encode_chrome_trace(s.import_traces.view_of(), s.frame_ring, t0_ns)
+        if (try std.sys.Fs.write_atomic(opt.trace_path, std.bytes.of_str(trace_json).view_of())) is .Err(_) {
+            std.sys.Stdio.eprintln("Could not write trace file to ${opt.trace_path}.")
+            return 8
+        }
+    }
+    if !opt.compare_baseline.is_empty() {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(opt.compare_baseline)
+        let .Some(raw) = move raw_opt else {
+            std.sys.Stdio.eprintln("Could not read baseline file ${opt.compare_baseline}.")
+            return 8
+        }
+        let .Ok(base) = (try std.json.decode<deadeye.telemetry.ProfileReport>(raw)) else {
+            std.sys.Stdio.eprintln("Baseline file ${opt.compare_baseline} is not a valid Deadeye profile JSON.")
+            return 8
+        }
+        let cmp = deadeye.telemetry.compare_baseline(report, base)
+        if !cmp.passed {
+            std.sys.Stdio.eprintln("Performance regression detected against baseline:")
+            for f in cmp.failures {
+                std.sys.Stdio.eprintln("  - $f")
+            }
+            return 8
+        }
+        std.sys.Stdio.eprintln("Baseline check passed (within +10% p95 latency, +5% RSS, 0 sequential fallbacks).")
+    }
+    0
 }

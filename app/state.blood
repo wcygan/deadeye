@@ -46,6 +46,8 @@ enum Request {
     ChoosePath { spatial: bool, reset: bool = false }
     ChoosePacks { reset: bool = false }
     FetchPack { map: str, install_tool: bool = false }
+    FetchAllAssets { install_tool: bool = false }
+    FetchAvatars { ids: Vec<u64> }
     CancelPack
     DeleteMapPack { map: str }
     RefreshAssets
@@ -117,6 +119,8 @@ enum Msg {
     CompareRound(i32)
     Names
     SelectSlot(u64)
+    WorldDock(bool)
+    CycleSpeed
 }
 
 struct Preferences {
@@ -145,6 +149,7 @@ struct LibraryView {
     offset: u64 = 0
     selected: str = ""
     badges: Map<str, ui.ImageId> = Map.new()
+    map_banners: Map<str, ui.ImageId> = Map.new()
 }
 
 struct Queue {
@@ -225,6 +230,10 @@ struct App {
     resources: str
     logo: ui.ImageId = ui.ImageId.none()
     banner: ui.ImageId = ui.ImageId.none()
+    avatars: Map<u64, ui.ImageId> = Map.new()
+    avatar_requested: Map<u64, bool> = Map.new()
+    world_dock_shown: bool = false
+    world_dock_until_ns: u64 = 0
     page: Page = .Library
     prior: Page = .Library
     origin: Page = .Library
@@ -303,6 +312,18 @@ struct App {
     import_jump: Option<u64> = .None
     selection_dirty: bool = false
     last_save_ns: u64 = 0
+    dev_mode: bool = false
+    restore_session: Option<SessionState> = .None
+    frame_ring: deadeye.telemetry.FrameRing = deadeye.telemetry.FrameRing.new()
+    sqlite_tracker: deadeye.telemetry.SqliteTracker = deadeye.telemetry.SqliteTracker {}
+    import_profiles: Vec<deadeye.telemetry.ImportProfile> = []
+    import_traces: Vec<deadeye.telemetry.ImportTraceItem> = []
+    import_wall_start_ns: u64 = 0
+    first_frame_ns: u64 = 0
+    bench_seek_submit: Vec<u64> = []
+    bench_seek_complete: Vec<u64> = []
+    bench_play_submit: Vec<u64> = []
+    bench_play_complete: Vec<u64> = []
 }
 
 fn Page.playback(p: Page) -> bool { p == .Radar || p == .World }
@@ -345,10 +366,17 @@ fn App.navigate(mut s: App, page: Page) {
         if !page.playback() {
             s.review.pause()
             s.checkpoint()
+        } else if !s.page.playback() {
+            // Auto-play whenever entering 2D Replay or 3D View from Overview, Library, or Settings.
+            s.review.running = true
+            s.review.last_ns = 0
         }
         if page.playback() { s.review.changed = true }
-        if page == .World && !s.world_loaded { s.world_attempted = false }
-        if page == .World && !s.world3d.ready && !s.world3d_loading { s.world3d_attempted = false }
+        if page == .World {
+            let _ = s.review.ensure_pose(s.world.mode == .Eyes)
+            if !s.world_loaded { s.world_attempted = false }
+            if !s.world3d.ready && !s.world3d_loading { s.world3d_attempted = false }
+        }
         if page == .Settings { s.tasks.push(.Storage); s.tasks.push(.RefreshAssets) }
         s.page = page
         s.keys = CameraKeys {}
@@ -430,10 +458,13 @@ fn App.watch(mut s: App, round: u64, tick: i32, id: u64, exact: bool) {
 }
 
 fn App.round(mut s: App, i: u64) {
+    let was_running = s.review.running
     s.dialog = .None
     s.review.goto_round(i, s.prefs.freeze)
+    if s.page == .World { let _ = s.review.ensure_pose(s.world.mode == .Eyes) }
     s.selection_dirty = true
     if !s.page.playback() { s.navigate(.Radar) }
+    else if was_running { s.review.running = true; s.review.last_ns = 0 }
 }
 
 fn App.scrub(mut s: App, drag: ui.DragEvent) {
@@ -693,5 +724,18 @@ fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Names => s.change_pref(.Names)
         .SelectSlot(i) => if i < s.review.summary.players.len() { s.choose(s.review.summary.players[i].id) }
+        .WorldDock(show) => {
+            s.world_dock_shown = show
+            s.world_dock_until_ns = if show { std.perf.now_ns() + 2_600_000_000 } else { 0 }
+        }
+        .CycleSpeed => {
+            let next: f64 = if s.review.speed < 0.4 { 0.5 }
+                else if s.review.speed < 0.9 { 1.0 }
+                else if s.review.speed < 1.5 { 2.0 }
+                else if s.review.speed < 3.0 { 4.0 }
+                else { 0.25 }
+            s.review.speed = next
+            s.review.last_ns = 0
+        }
     }
 }

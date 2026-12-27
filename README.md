@@ -66,7 +66,7 @@ blood build --opt 3 --lto thin -o ./deadeye
 
 [Testing](TESTING.md) includes real recordings, screenshots, offline verification, interruption tests and measurements. [Architecture](ARCHITECTURE.md) explains the worker, SQLite library, replay clock and Metal renderer.
 
-[package.blood](package.blood) pins the [Bloodhound library](https://github.com/wcygan/bloodhound/tree/decbcf718b75e3dfe0e8890469e4c755e40cb3fa/lib) by commit. Keep [package.lock](package.lock) with it. A build has no dependency on local checkouts outside this repository.
+[package.blood](package.blood) pins the [Bloodhound library](https://github.com/wcygan/bloodhound/tree/e3a8a9cf4f37d09999045bb850428c8c5d54157f/lib) by commit. Keep [package.lock](package.lock) with it. A build has no dependency on local checkouts outside this repository.
 
 [Product spec](SPEC.md) · [User stories](STORIES.md) · [Interface guide](design/README.md) · [Original interactive study](design/review.html) · [Implementation plan](PLAN.md)
 

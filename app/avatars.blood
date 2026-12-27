@@ -1,0 +1,118 @@
+namespace deadeye
+
+const STEAM_ID64_MIN: u64 = 76_561_197_960_265_728u64
+const STEAM_ID64_MAX: u64 = 76_561_202_255_233_023u64
+const AVATAR_XML_MAX_BYTES: u64 = 262_144
+const AVATAR_IMG_MAX_BYTES: u64 = 512_000
+const AVATAR_TIMEOUT_NS: u64 = 6_000_000_000
+
+fn valid_steam_id(steam_id: u64) -> bool {
+    steam_id >= STEAM_ID64_MIN && steam_id <= STEAM_ID64_MAX
+}
+
+fn avatar_cache_path(root: str, steam_id: u64) -> str {
+    if root.is_empty() || !valid_steam_id(steam_id) { return "" }
+    std.path.join(std.path.join(std.path.join(root, "cache"), "avatars"), "$steam_id.jpg")
+}
+
+priv fn valid_avatar_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 || url.len() > 1024 { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_avatar_tag(xml: str, open: str, close: str) -> Option<str> {
+    let .Ok(start) = try std.text.find(xml, open) else { return .None }
+    let body_start = start + open.len()
+    if body_start >= xml.len() { return .None }
+    let .Ok(end) = try std.text.find_from(xml, close, body_start) else { return .None }
+    if end < body_start { return .None }
+    let inner = xml[body_start..end].clone().trim()
+    let stripped = if inner.starts_with("<![CDATA[") {
+        let rest = inner[9..inner.len()].clone()
+        if rest.ends_with("]]>") { rest[0..rest.len() - 3].clone() } else { return .None }
+    } else {
+        move inner
+    }
+    let url = stripped.trim()
+    if !valid_avatar_url(url) { return .None }
+    .Some(move url)
+}
+
+fn parse_steam_avatar_url(xml: str) -> Option<str> {
+    let medium = extract_avatar_tag(xml, "<avatarMedium>", "</avatarMedium>")
+    if medium.is_some() { return medium }
+    extract_avatar_tag(xml, "<avatarFull>", "</avatarFull>")
+}
+
+priv fn is_avatar_image(bytes: [u8]) -> bool {
+    if bytes.len() < 4 || bytes.len() > AVATAR_IMG_MAX_BYTES { return false }
+    let jpeg = bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8
+    let png = bytes[0] == 0x89u8 && bytes[1] == 0x50u8
+    let webp = bytes[0] == 0x52u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 && bytes[3] == 0x46u8
+    jpeg || png || webp
+}
+
+fn fetch_steam_avatar(root: str, steam_id: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let dest = avatar_cache_path(root, steam_id)
+    if dest.is_empty() { return .None }
+    if (try std.sys.Fs.exists(dest)) is .Ok(true) { return .Some(move dest) }
+
+    let .Ok(parent) = try std.path.parent(dest) else { return .None }
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() { return .None }
+
+    let xml_cmd = std.sys.Command {
+        program: "/usr/bin/curl",
+        args: [
+            "-fsSL",
+            "--max-time", "4",
+            "--connect-timeout", "2",
+            "https://steamcommunity.com/profiles/$steam_id/?xml=1",
+        ],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: AVATAR_TIMEOUT_NS,
+    }
+    let .Ok(xml_out) = try std.sys.run_bytes(xml_cmd, AVATAR_XML_MAX_BYTES) else { return .None }
+    if xml_out.timed_out || xml_out.truncated || xml_out.spawn.is_some() || !(xml_out.status is .Code { code: 0 }) {
+        return .None
+    }
+    let xml = std.text.from_utf8_lossy(xml_out.stdout.view_of())
+    let .Some(url) = parse_steam_avatar_url(xml) else { return .None }
+
+    let img_cmd = std.sys.Command {
+        program: "/usr/bin/curl",
+        args: [
+            "-fsSL",
+            "--max-time", "4",
+            "--connect-timeout", "2",
+            move url,
+        ],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: AVATAR_TIMEOUT_NS,
+    }
+    let .Ok(img_out) = try std.sys.run_bytes(img_cmd, AVATAR_IMG_MAX_BYTES) else { return .None }
+    if img_out.timed_out || img_out.truncated || img_out.spawn.is_some() || !(img_out.status is .Code { code: 0 }) {
+        return .None
+    }
+    let bytes = img_out.stdout.view_of()
+    if !is_avatar_image(bytes) { return .None }
+
+    let .Ok(af) = try std.sys.AtomicFile.create(dest, 384) else { return .None }
+    if (try af.write_all(bytes)).is_err() {
+        std.sys.AtomicFile.abort(move af)
+        return .None
+    }
+    if (try std.sys.AtomicFile.commit_durable(move af, .Ordered)).is_err() {
+        return .None
+    }
+    .Some(move dest)
+}

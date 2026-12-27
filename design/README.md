@@ -1,25 +1,23 @@
 # Deadeye interface guide
 
-Open [the interactive study](review.html) in a browser. Select **Sable → Review death**. Use the three time buttons or the arrow keys to compare the approach, contact and death. Select another player to locate them without moving the clock. Escape returns to the overview.
+Open [the interactive v2 prototype](v2/index.html) in a browser to inspect the complete Deadeye v2 design system (`00-system.html`), Match Library (`01-library.html`), Match Overview (`02-overview.html`), CS2LENS 2D Replay (`03-replay-2d.html`), JTs-Hud Fullscreen 3D Broadcast HUD (`04-replay-3d.html`), and Settings (`05-settings.html`).
 
-The study uses fictional match data and three hand-placed snapshots of round eight. The round strip gives context only. Continuous playback, seeking and file import belong to the [native app](../docs/guide.md). It makes no network requests and includes no map assets. Without radar artwork, the scoreboards and event controls still work.
+The native macOS Blood UI implements these exact layout, token, and interaction conventions across all screens.
 
 ## Layout and interaction conventions
 
-The native app implements these layout and interaction conventions in Blood UI.
-
-| Player question | Screen and action |
+| Screen | Design & primary task |
 | --- | --- |
-| Which match was it? | Library rows pair a small badge with the map name, date, teams and score. Search and map filters stay in place on return. Open the row for Overview or use Replay to bypass it. |
-| Where did I struggle? | Overview places the final score over a darkened scene. Align both rosters by statistic. Selecting a player reveals their events in place. Give the selected event one prominent action. |
-| How far behind was the next player? | Replay centers the clock between the live scores. Keep players on either side of the radar. Fit both floors to the available space with equal horizontal and vertical scale. Select a roster row to highlight the matching numbered marker. Keep the original death as the reference when focus changes. |
-| What happened next? | Put round outcomes above the transport. In the app, distinguish the playhead, selected event and lead-up interval. Keep current round, clock and score synchronized. Back restores the originating view. |
+| **Match Library** | Single `48 px` topbar (`Import demo`, Shortcuts, standard Settings gear). Spacious `74 px` match rows with `44 px` map crests, bold team names, tabular score pill, size/date, and a trailing `…` Match Actions menu. Filter via search, custom 2-column visual Map Picker (Active Duty incl. Cache), and Sort. Inline import progress strip when importing. |
+| **Match Overview** | Full-width map hero banner with high-contrast dark `FINAL` / half-split pill and a single primary `Open Replay →` CTA. Direct `01–24` horizontal round strip below the hero, followed by clean full-width CT & T scoreboards with native cached Steam profile avatars. |
+| **2D Replay (CS2LENS)** | Seamless matte charcoal canvas (`#1B1D1F`) with hanging centered round clock pill, frameless monochrome architectural radar with directional CT-blue / T-amber teardrop pins & pill nametags, floating vertically-centered CT & T HP pills with weapon/equipment sub-rows, direct `01–24` round strip, and single-line media scrubber. |
+| **3D View (JTs-Hud)** | Edge-to-edge fullscreen Metal 3 viewport with zero permanent sidebars or chrome bars. Floating JTs-Hud horizontal overlay: quiet top-left nav pill (`< Overview \| 2D \| 3D ⚙`), top-left frameless mini-radar, top-center split-color broadcast scoreboard + C4 pill, top-right `CT VS T` alive counter + edged killfeed, bottom-edge 10-player horizontal strip + centered focused player capsule with Steam avatars, and an auto-hiding floating playback dock (`H` or bottom-edge hover). |
+| **Settings** | Grouped macOS Settings cards: all-or-nothing **CS2 Assets** guided onboarding card (7 Active Duty maps incl. Cache, shared packs status, live step progress), **Playback & Rendering** switches and segmented controls, and **Local Folders & Storage**. |
 
 ## Visual rules
 
-- Use graphite for the shell `#101114`, canvas `#151619` and grouped surfaces `#1C1E22`. Divide rows with `#30333A`. Reserve raised `#26292F` surfaces for controls.
-- Use primary text `#F4F4F5` and secondary text `#C4C7CE`. Use the system sans at 14 px, short 11–12 px captions and tabular figures. Give scores and timers 26–32 px. Align numeric columns to the right.
-- Keep crimson in the Deadeye mark. Use apricot `#FF824C` with dark text for the main action, outline keyboard focus, and underline active tabs. Keep the selected row visible when focus moves.
-- Pair CT blue `#7BC4FF` with circles and T gold `#FFD17A` with squares. Repeat the roster number on the map. An elimination changes both the marker and the roster label. Never infer a position from missing samples.
-- Start at 1440 × 900. At 1080 × 700 keep score, ten players, map and transport visible. Move secondary tools into a drawer before shrinking names. Truncate names visually only and keep full names available to assistive technology.
-- Preserve map aspect ratio and floor. Missing artwork must leave the title and next action available. If the radar is unavailable, hide the markers and explain why.
+- Use neutral charcoal surfaces: chrome `#0B0C0E`, canvas `#101114`, surface `#16181D`, elevated `#1E2128`, hairline `#262932`, control border `#353944`, and neutral selected pills `#292D36`.
+- Reserve **Deadeye Crimson `#E53E49`** strictly for the Deadeye mark, primary CTAs, timeline playhead, active toggles, and focus rings.
+- Use primary ink `#F3F4F6`, secondary `#A8AFBC`, muted `#737B8A`, and tabular figures for scores, clocks, cash, and scoreboard columns.
+- Pair CT blue (`#6CB6FF` / `#49A8E0` / `#1B9AE8`) with circles and T gold (`#F2C46D` / `#E59A2E` / `#E5A317`) with squares. Never infer a position from missing samples.
+- Validate both `1440 × 900` and `1080 × 700` Retina captures with `ui.lint_layout`, including long player/team names and missing assets.

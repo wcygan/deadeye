@@ -9,58 +9,6 @@ fn App.bookmark_player(s: App, note: deadeye.library.Note) -> str {
     ""
 }
 
-fn App.bookmarks_view(s: App, mut v: ui.View<Msg>) {
-    let n = s.catalog.notes.len()
-    let first = s.saved_offset
-    let pad = page_pad(v.width())
-    let wide = v.width() > 1260.0
-    v.col("bookmarks", ui.Box { h: .Fill, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
-        if n == 0 {
-            empty_state(mut v, EmptyState { icon: "bookmark", heading: "No bookmarks yet",
-                info: "Press B during a review to save the tick, player and an optional note." }, "Browse matches", .Go(.Library))
-        } else {
-            v.row("heading", ui.Box { h: px(76.0), gap: 12.0, align: .Center }) { mut v =>
-                title(mut v, "Bookmarks")
-                caption(mut v, "count", quantity(n, "moment"))
-                v.space()
-                caption(mut v, "hint", "Select a bookmark to return to that exact tick.")
-            }
-            line(mut v, "rule")
-            v.scroll("notes$first", ui.Box.fill()) { mut v =>
-                for i in first..std.num.min(n, first + BATCH_SIZE) {
-                    let note = s.catalog.notes[i]
-                    let .Some(index) = s.catalog.find(note.key) else { continue }
-                    let e = s.catalog.entries[index]
-                    let title = if note.text.is_empty() { "Round ${note.round} on ${map_name(e.map)}" } else { note.text }
-                    let date = deadeye.library.file_date(e.mtime)
-                    let player = s.bookmark_player(note)
-                    let detail = "${map_name(e.map)}    ·    ${e.left}  ${e.score_left} – ${e.score_right}  ${e.right}    ·    $date"
-                    v.row_at("note", note.id.to_u64(), ui.Box { h: px(71.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0),
-                        style: band(mut v, false, i + 1) }) { mut v =>
-                        v.row("open", ui.Box { h: .Fill, align: .Center, gap: 16.0 }) { mut v =>
-                            v.on_click(.Request(.Open { key: note.key.clone(), page: .Radar, bookmark: note.id }))
-                            v.describe(0, "Open bookmark $title   $player   $detail")
-                            badge(mut v, s, e.map, 38.0)
-                            v.col("note", ui.Box { gap: 3.0 }) { mut v =>
-                                cell(mut v, "title", title, .Fill, 15.0, INK, ui.FACE_SEMIBOLD, .Left)
-                                cell(mut v, "detail", detail, .Fill, 12.0, DIM, ui.FACE_MEDIUM, .Left)
-                            }
-                            cell(mut v, "actor", player, px(if wide { 146.0 } else { 102.0 }), 13.0, SUB, ui.FACE_MEDIUM, .Right)
-                            cell(mut v, "round", "R${note.round}", px(52.0), 14.0, ACTION, ui.FACE_SEMIBOLD, .Right)
-                            cell(mut v, "tick", "Tick ${note.tick}", px(106.0), 13.0, SUB, ui.FACE_TABULAR_MONO, .Right)
-                            symbol(mut v, "play", "play.fill", 12.0, DIM)
-                        }
-                        icon_button(mut v, "edit", "pencil", "Edit bookmark", .Bare, .EditNote(note.id))
-                        icon_button(mut v, "delete", "trash", "Delete bookmark", .Quiet, .Delete(note.id))
-                    }
-                    line(mut v, "rule$i")
-                }
-            }
-            page_bar(mut v, first, n, "Bookmarks are stored locally and survive cache rebuilds.")
-        }
-    }
-}
-
 fn status_text(row: Row) -> str {
     match row.status {
         .Waiting => "Queued"
@@ -72,282 +20,300 @@ fn status_text(row: Row) -> str {
     }
 }
 
-fn App.imports_view(s: App, mut v: ui.View<Msg>) {
-    let n = s.queue.rows.len()
-    let first = s.imports_offset
-    let pad = page_pad(v.width())
-    v.col("imports", ui.Box { h: .Fill, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
-        if n == 0 && !s.queue.pending() {
-            empty_state(mut v, EmptyState { icon: "tray.and.arrow.down", heading: "No imports this session",
-                info: "Choose one or more .dem files, or drop a whole folder." },
-                "Choose demos or folders", .Request(.Browse))
-        } else {
-            v.row("heading", ui.Box { h: px(76.0), gap: 12.0, align: .Center }) { mut v =>
-                title(mut v, "Imports")
-                cell(mut v, "progress", s.queue.summary(), .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left)
-                if s.queue.pending() {
-                    action(mut v, "cancel-all", "Cancel remaining", .Button, .Request(.CancelAll))
-                }
-                action(mut v, "library", "View library", .Button, .Go(.Library))
-            }
-            if s.queue.cursor < n && s.queue.rows[s.queue.cursor].status == .Importing {
-                s.current_job(mut v)
-            }
-            line(mut v, "rule")
-            v.scroll("jobs$first", ui.Box.fill()) { mut v =>
-                for i in first..std.num.min(n, first + BATCH_SIZE) {
-                    let row = s.queue.rows[i]
-                    let color = match row.status { .Ready => GOOD, .Importing => ACTION, .Failed => DANGER, _ => SUB }
-                    let icon = match row.status {
-                        .Ready => "checkmark.circle.fill"
-                        .Duplicate => "square.on.square"
-                        .Failed => "exclamationmark.triangle"
-                        .Importing => "arrow.down.circle"
-                        .Waiting => "clock"
-                        .Canceled => "xmark.circle"
-                    }
-                    v.row_at("job", row.id, ui.Box { h: px(65.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0),
-                        gap: 14.0, style: band(mut v, row.status == .Importing, i + 1) }) { mut v =>
-                        symbol(mut v, "icon", icon, 16.0, color)
-                        cell(mut v, "status", status_text(row), px(85.0), 13.0, color, ui.FACE_SEMIBOLD, .Left)
-                        v.col("path", ui.Box { gap: 3.0 }) { mut v =>
-                            cell(mut v, "file", row.file, .Fill, 14.0, INK, ui.FACE_MEDIUM, .Left)
-                            if !row.details.is_empty() {
-                                cell(mut v, "status", row.details, .Fill, 12.0,
-                                    if row.status == .Failed { DANGER } else { DIM }, ui.FACE_REGULAR, .Left)
-                            }
-                        }
-                        if row.retry_at is .Some(next) {
-                            action(mut v, "show", "View retry", .Button, .ShowJob(next))
-                        } else if !row.key.is_empty() && s.catalog.find(row.key).is_some() {
-                            action(mut v, "open", "Open", .Button, .Request(.Open { key: row.key.clone(), page: .Overview }))
-                        } else if row.status == .Failed || row.status == .Canceled {
-                            action(mut v, "retry", "Retry", .Button, .Retry(i))
-                        }
-                        icon_button(mut v, "finder", "folder", "Show in Finder", .Quiet, .Request(.Reveal { path: row.path.clone() }))
-                    }
-                    line(mut v, "line$i")
-                }
-            }
-            page_bar(mut v, first, n, "Identical recordings share a library entry. Your originals stay in place.")
-        }
-    }
-}
-
-fn toggle_setting(mut v: ui.View<Msg>, key: str, label: str, detail: str, on: bool, p: Preference) {
-    v.row(key, ui.Box { h: px(62.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: band(mut v, false, 0) }) { mut v =>
-        v.on_click(.Preference(p))
-        v.describe_switch(on)
-        v.col("label", ui.Box { gap: 4.0 }) { mut v =>
-            text(mut v, "name", label, 14.0, INK, ui.FACE_SEMIBOLD)
-            caption(mut v, "detail", detail)
-        }
-        v.row("toggle", ui.Box { w: px(43.0), h: px(24.0), align: .Center, justify: if on { .End } else { .Start },
-            style: panel(mut v, if on { ACTION } else { STROKE }, if on { ACTION } else { STROKE }, 12.0),
-            pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
-            v.rect("knob", ui.Box { w: px(18.0), h: px(18.0), style: v.style(ui.Style { radius: 9.0, bg: .Some(rgb(if on { RAIL } else { INK })) }) })
-        }
-    }
-    line(mut v, "line-$key")
-}
-
-fn path_setting_view(mut v: ui.View<Msg>, label: str, value: str, spatial: bool) {
-    v.row(label, ui.Box { h: px(65.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
-        v.col("details", ui.Box { gap: 2.0 }) { mut v =>
-            text(mut v, "name", label, 14.0, INK, ui.FACE_SEMIBOLD)
-            cell(mut v, "location", if value.is_empty() { "Automatic local discovery" } else { value }, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
-        }
-        if !value.is_empty() { small(mut v, "reset", "Reset", .Bare, .Request(.ChoosePath { spatial, reset: true })) }
-        action(mut v, "choose", "Choose folder", .Button, .Request(.ChoosePath { spatial }))
-    }
-    line(mut v, "rule-$label")
-}
-
-fn packs_setting_view(mut v: ui.View<Msg>, value: str, discovered: str) {
-    let location = if !value.is_empty() {
-        value
-    } else if !discovered.is_empty() {
-        "Automatic · $discovered"
-    } else {
-        "Automatic local discovery (maps-v1)"
-    }
-    v.row("3d-packs", ui.Box { h: px(65.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
-        v.col("details", ui.Box { gap: 2.0 }) { mut v =>
-            text(mut v, "name", "3D map packs (.pack)", 14.0, INK, ui.FACE_SEMIBOLD)
-            cell(mut v, "location", location, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
-        }
-        if !value.is_empty() { small(mut v, "reset", "Reset", .Bare, .Request(.ChoosePacks { reset: true })) }
-        action(mut v, "choose", "Choose folder", .Button, .Request(.ChoosePacks { reset: false }))
-    }
-    line(mut v, "rule-3d-packs")
-}
-
-fn audio_volume_view(mut v: ui.View<Msg>, muted: bool, volume: f32) {
-    let pct = std.f32.round(volume * 100.0).to_u64()
-    v.row("audio-volume", ui.Box { h: px(65.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
-        v.col("details", ui.Box { gap: 2.0 }) { mut v =>
-            text(mut v, "name", "Replay audio volume", 14.0, INK, ui.FACE_SEMIBOLD)
-            caption(mut v, "detail", "Spatialized gunshots, footsteps, grenades, and C4 cues (M to mute).")
-        }
-        v.row("levels", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            for p in [25u64, 50u64, 75u64, 100u64] {
-                let diff = if pct >= p { pct - p } else { p - pct }
-                let active = !muted && diff <= 12
-                small(mut v, "vol-$p", "$p%", if active { .Selected } else { .Button }, .AudioVolume(p.to_f32() / 100.0))
-            }
-        }
-    }
-    line(mut v, "rule-audio-volume")
-}
-
-fn quality_setting_view(mut v: ui.View<Msg>, current: u32) {
-    v.row("3d-quality", ui.Box { h: px(65.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
-        v.col("details", ui.Box { gap: 2.0 }) { mut v =>
-            text(mut v, "name", "3D rendering quality", 14.0, INK, ui.FACE_SEMIBOLD)
-            caption(mut v, "detail", "Controls Metal 3 MSAA, ambient occlusion, shadows, and reflections.")
-        }
-        v.row("levels", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            for q in [0u32, 1u32, 2u32, 3u32] {
-                let label = deadeye.render3d.quality_label(q)
-                small(mut v, "q-$q", label, if current == q { .Selected } else { .Button }, .Quality(q))
-            }
-        }
-    }
-    line(mut v, "rule-3d-quality")
-}
-
-priv fn competitive_maps(installed: [InstalledMap]) -> Vec<str> {
-    let maps: Vec<str> = [
+priv fn settings_active_maps() -> Vec<str> {
+    [
         "de_dust2",
         "de_mirage",
         "de_inferno",
         "de_nuke",
         "de_ancient",
         "de_anubis",
-        "de_overpass",
-        "de_vertigo",
-        "de_train",
+        "de_cache",
     ]
-    for item in installed {
-        if !maps.contains(item.map) { maps.push(item.map.clone()) }
-    }
-    maps
 }
 
-priv fn App.assets_section_view(s: App, mut v: ui.View<Msg>, width: f32) {
-    let usage_str = if s.assets.total_pack_bytes > 0 { file_size(s.assets.total_pack_bytes) } else { "0.0 MB" }
-    let tool_str = if s.assets.depot_available {
-        "DepotDownloader ready"
-    } else if s.assets.local_cs2 {
-        "Local CS2 detected"
+priv fn settings_card_style(mut v: ui.View<Msg>, border: u32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(SURFACE))
+        border: .Some(rgb(border))
+        border_w: 1.0
+        radius: 10.0
+        clip_children: true
+    })
+}
+
+priv fn settings_row_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(SURFACE))
+        hover_bg: .Some(rgb(WASH))
+        pressed_bg: .Some(rgb(RAISED))
+    })
+}
+
+priv fn settings_section_label(mut v: ui.View<Msg>, key: str, label: str) {
+    v.row(key, ui.Box { h: px(32.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        text(mut v, "label", label, 13.0, SUB, ui.FACE_SEMIBOLD)
+    }
+}
+
+priv fn toggle_setting(mut v: ui.View<Msg>, key: str, label: str, detail: str, on: bool, p: Preference, divider_after: bool) {
+    v.row(key, ui.Box { h: px(60.0), gap: 16.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: settings_row_style(mut v) }) { mut v =>
+        v.on_click(.Preference(p))
+        v.describe_switch(on)
+        v.col("label", ui.Box { gap: 3.0 }) { mut v =>
+            cell(mut v, "name", label, .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "detail", detail, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
+        }
+        v.row("toggle", ui.Box { w: px(40.0), h: px(22.0), align: .Center, justify: if on { .End } else { .Start },
+            style: panel(mut v, if on { ACTION } else { RAIL }, if on { ACTION } else { STROKE }, 11.0),
+            pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+            v.rect("knob", ui.Box { w: px(16.0), h: px(16.0),
+                style: v.style(ui.Style { radius: 8.0, bg: .Some(rgb(if on { INK } else { SUB })) }) })
+        }
+    }
+    if divider_after { line(mut v, "line-$key") }
+}
+
+priv fn audio_volume_view(mut v: ui.View<Msg>, muted: bool, volume: f32) {
+    let pct = std.f32.round(volume * 100.0).to_u64()
+    v.row("audio-volume", ui.Box { h: px(64.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
+        v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+            cell(mut v, "name", "Replay audio volume", .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "detail", "Spatialized gunshots, footsteps, grenades, and C4 cues (M to mute).", .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
+        }
+        v.row("levels", ui.Box { w: .Hug, h: px(32.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(3.0, 0.0),
+            style: panel(mut v, RAIL, LINE, 8.0) }) { mut v =>
+            for p in [25u64, 50u64, 75u64, 100u64] {
+                let diff = if pct >= p { pct - p } else { p - pct }
+                let active = !muted && diff <= 12
+                seg_button(mut v, "vol-$p", "$p%", active, .AudioVolume(p.to_f32() / 100.0))
+            }
+        }
+    }
+    line(mut v, "line-audio-volume")
+}
+
+priv fn quality_setting_view(mut v: ui.View<Msg>, current: u32) {
+    v.row("3d-quality", ui.Box { h: px(64.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
+        v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+            cell(mut v, "name", "3D rendering quality", .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "detail", "Controls Metal 3 MSAA, ambient occlusion, shadows, and reflections.", .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
+        }
+        v.row("levels", ui.Box { w: .Hug, h: px(32.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(3.0, 0.0),
+            style: panel(mut v, RAIL, LINE, 8.0) }) { mut v =>
+            for q in [0u32, 1u32, 2u32, 3u32] {
+                let label = deadeye.render3d.quality_label(q)
+                seg_button(mut v, "q-$q", label, current == q, .Quality(q))
+            }
+        }
+    }
+}
+
+priv fn folder_icon_well(mut v: ui.View<Msg>, icon: str, fill: u32, border: u32, tint: u32) {
+    v.row("icon", ui.Box { w: px(34.0), h: px(34.0), align: .Center, justify: .Center,
+        style: panel(mut v, fill, border, 8.0) }) { mut v =>
+        symbol(mut v, "sym", icon, 15.0, tint)
+    }
+}
+
+priv struct FolderRow {
+    key: str
+    icon: str
+    label: str
+    value: str
+    spatial: bool
+}
+
+priv fn path_setting_view(mut v: ui.View<Msg>, row: FolderRow) {
+    let location = if row.value.is_empty() { "Automatic local discovery" } else { row.value }
+    v.row(row.key, ui.Box { h: px(64.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
+        folder_icon_well(mut v, row.icon, RAISED, LINE, SUB)
+        v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+            cell(mut v, "name", row.label, .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "location", location, .Fill, 12.0, DIM, ui.FACE_TABULAR_MONO, .Left)
+        }
+        if !row.value.is_empty() { small(mut v, "reset", "Reset", .Bare, .Request(.ChoosePath { spatial: row.spatial, reset: true })) }
+        small(mut v, "choose", "Choose…", .Button, .Request(.ChoosePath { spatial: row.spatial }))
+    }
+    line(mut v, "line-${row.key}")
+}
+
+priv fn packs_setting_view(mut v: ui.View<Msg>, value: str, discovered: str) {
+    let location = if !value.is_empty() {
+        value
+    } else if !discovered.is_empty() {
+        "Automatic  ·  $discovered"
     } else {
-        "DepotDownloader installs on demand"
+        "Automatic local discovery (maps-v1)"
     }
-    v.row("assets-3d-head", ui.Box { h: px(54.0), align: .Center, gap: 14.0 }) { mut v =>
-        text(mut v, "title", "3D Assets", 16.0, INK, ui.FACE_SEMIBOLD)
-        cell(mut v, "usage", usage_str, px(90.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Left)
-        v.space()
-        caption(mut v, "tool", tool_str)
-    }
-    v.row("shared-summary", ui.Box { h: px(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0),
-        style: color_box(mut v, SURFACE) }) { mut v =>
-        text(mut v, "label", "Shared assets", 13.0, INK, ui.FACE_SEMIBOLD)
-        v.space()
-        status_pill(mut v, "agents", "Agents", if s.assets.has_players { GOOD } else { DIM })
-        status_pill(mut v, "weapons", "Weapons", if s.assets.has_viewmodel { GOOD } else { DIM })
-        status_pill(mut v, "effects", "Effects", if s.assets.has_effects { GOOD } else { DIM })
-        status_pill(mut v, "audio", "Audio", if s.assets.has_cues { GOOD } else { DIM })
-    }
-    line(mut v, "rule-shared-summary")
-    if s.pack_state.active {
-        let step = if s.pack_state.step == 0 { 1u32 } else { s.pack_state.step }
-        let total = if s.pack_state.total_steps == 0 { 5u32 } else { s.pack_state.total_steps }
-        let pct = std.num.min(s.pack_state.percent, 100u32)
-        let bytes_str = pack_bytes_label(s.pack_state)
-        let detail_str = if s.pack_state.detail.is_empty() { "Working…" } else { s.pack_state.detail }
-        let bar_w = std.f32.max(120.0, width - 32.0)
-        v.col("assets-live", ui.Box { pad: ui.Insets.xy(16.0, 12.0), gap: 8.0,
-            style: color_box(mut v, SURFACE) }) { mut v =>
-            v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                cell(mut v, "title", "Preparing ${map_name(s.pack_state.map)}   ·   Step $step of $total · ${phase_label(s.pack_state.phase)}", .Fill, 13.0, INK, ui.FACE_SEMIBOLD, .Left)
-                cell(mut v, "pct", "$pct%", px(42.0), 13.0, ACTION, ui.FACE_TABULAR_MONO, .Right)
-                small(mut v, "cancel", "Cancel", .Button, .Request(.CancelPack))
-            }
-            pack_progress_bar(mut v, "bar", s.pack_state, bar_w)
-            v.row("sub", ui.Box { h: px(18.0), gap: 10.0, align: .Center }) { mut v =>
-                cell(mut v, "detail", detail_str, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
-                if !bytes_str.is_empty() {
-                    cell(mut v, "bytes", bytes_str, px(140.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
-                }
-            }
+    v.row("3d-packs", ui.Box { h: px(64.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
+        folder_icon_well(mut v, "folder.fill", 0x261B1D, 0x4A262B, ACTION)
+        v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+            cell(mut v, "name", "3D map packs (.pack)", .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "location", location, .Fill, 12.0, DIM, ui.FACE_TABULAR_MONO, .Left)
         }
-        line(mut v, "rule-assets-live")
+        if !value.is_empty() { small(mut v, "reset", "Reset", .Bare, .Request(.ChoosePacks { reset: true })) }
+        small(mut v, "choose", "Choose…", .Button, .Request(.ChoosePacks { reset: false }))
     }
-    let maps = competitive_maps(s.assets.installed_maps.view_of())
-    let needs_tool = s.assets.needs_tool()
+    line(mut v, "line-3d-packs")
+}
+
+priv fn App.assets_card_view(s: App, mut v: ui.View<Msg>, width: f32) {
+    let maps = settings_active_maps()
+    let installed_count: u64 = 0
     for i in 0..maps.len() {
-        let m = maps[i]
-        let installed = s.assets.find_map(m)
-        let busy_this = s.pack_state.active && s.pack_state.map == m
-        v.row("map-$m", ui.Box { h: px(46.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0),
-            style: band(mut v, busy_this, i + 1) }) { mut v =>
-            cell(mut v, "name", map_name(m), px(150.0), 14.0, INK, ui.FACE_SEMIBOLD, .Left)
-            if installed is .Some(idx) {
-                let inst = s.assets.installed_maps[idx]
-                let radar_tag = if inst.has_radar { "   ·   Radar" } else { "" }
-                cell(mut v, "status", "Installed   ·   ${file_size(inst.bytes)}$radar_tag", .Fill, 12.0, GOOD, ui.FACE_TABULAR_MONO, .Left)
-                if !s.pack_state.active {
-                    small(mut v, "delete", "Delete", .Quiet, .Request(.DeleteMapPack { map: m.clone() }))
-                }
+        if s.assets.find_map(maps[i]).is_some() { installed_count += 1 }
+    }
+    let all_ready = installed_count >= 7 && s.assets.shared_ready()
+    let usage_str = if s.assets.total_pack_bytes > 0 { file_size(s.assets.total_pack_bytes) } else { "0.0 MB" }
+    let bar_w = std.f32.max(120.0, width - 42.0)
+
+    v.col("assets-card", ui.Box { pad: ui.Insets.xy(20.0, 18.0), gap: 14.0,
+        style: panel(mut v, SURFACE, STROKE, 10.0) }) { mut v =>
+        v.row("assets-3d-head", ui.Box { h: px(28.0), align: .Center, gap: 10.0 }) { mut v =>
+            text(mut v, "title", "CS2 Assets", 16.0, INK, ui.FACE_BOLD)
+            if s.pack_state.active {
+                status_pill(mut v, "state", "Downloading", ACTION)
+            } else if all_ready {
+                status_pill(mut v, "state", "Ready", GOOD)
             } else {
-                let pct = std.num.min(s.pack_state.percent, 100u32)
-                let lbl = if busy_this { "Downloading ($pct%)" } else { "Not installed" }
-                cell(mut v, "status", lbl, .Fill, 12.0, if busy_this { ACTION } else { DIM }, ui.FACE_MEDIUM, .Left)
-                if !s.pack_state.active {
-                    small(mut v, "download", "Download", .Button, .Request(.FetchPack { map: m.clone(), install_tool: needs_tool }))
+                status_pill(mut v, "state", "$installed_count / 7 maps", DIM)
+            }
+            v.space()
+            text(mut v, "usage", usage_str, 12.0, SUB, ui.FACE_TABULAR_MONO)
+        }
+
+        cell(mut v, "desc",
+            if all_ready { "All 7 Active Duty maps, calibrated 2D radars, 3D geometry, agents, weapons, and spatial audio are ready offline." }
+            else { "Install all 7 Active Duty maps, calibrated 2D radars, 3D geometry, agents, weapons, and spatial audio together." },
+            .Fill, 12.5, SUB, ui.FACE_REGULAR, .Left)
+
+        v.row("shared-summary", ui.Box { h: px(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0),
+            style: panel(mut v, RAIL, LINE, 7.0) }) { mut v =>
+            text(mut v, "label", "Shared packs", 12.0, SUB, ui.FACE_SEMIBOLD)
+            v.space()
+            status_pill(mut v, "agents", "Agents", if s.assets.has_players { GOOD } else { DIM })
+            status_pill(mut v, "weapons", "Weapons", if s.assets.has_viewmodel { GOOD } else { DIM })
+            status_pill(mut v, "effects", "Effects", if s.assets.has_effects { GOOD } else { DIM })
+            status_pill(mut v, "audio", "Audio", if s.assets.has_cues { GOOD } else { DIM })
+        }
+
+        v.row("map-chips", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            for i in 0..maps.len() {
+                let m = maps[i]
+                let installed = s.assets.find_map(m).is_some()
+                let busy = s.pack_state.active && s.pack_state.map == m
+                let tile_bg = if busy { 0x221719 } else { RAIL }
+                let tile_border = if busy { ACTION } else if installed { 0x264A39 } else { LINE }
+                let dot_col = if busy { ACTION } else if installed { GOOD } else { DIM }
+                let name_col = if busy { INK } else if installed { GOOD } else { DIM }
+                v.col("chip-$m", ui.Box { h: px(76.0), align: .Center, justify: .Center, gap: 6.0,
+                    pad: ui.Insets.xy(6.0, 8.0), style: panel(mut v, tile_bg, tile_border, 8.0) }) { mut v =>
+                    badge(mut v, s, m, 30.0)
+                    v.row("lbl", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        v.rect("dot", ui.Box { w: px(6.0), h: px(6.0),
+                            style: v.style(ui.Style { bg: .Some(rgb(dot_col)), radius: 3.0 }) })
+                        text(mut v, "name", map_name(m), 11.5, name_col, ui.FACE_SEMIBOLD)
+                    }
                 }
             }
         }
-        line(mut v, "rule-map-$m")
+
+        line(mut v, "rule-assets-foot")
+
+        if s.pack_state.active {
+            let step = if s.pack_state.step == 0 { 1u32 } else { s.pack_state.step }
+            let total = if s.pack_state.total_steps == 0 { 5u32 } else { s.pack_state.total_steps }
+            let pct = std.num.min(s.pack_state.percent, 100u32)
+            let bytes_str = pack_bytes_label(s.pack_state)
+            let detail_str = if s.pack_state.detail.is_empty() { "Working…" } else { s.pack_state.detail }
+            let heading = if s.pack_state.map.is_empty() {
+                "Step $step of $total  ·  ${phase_label(s.pack_state.phase)}"
+            } else {
+                "${map_name(s.pack_state.map)}  ·  Step $step of $total  ·  ${phase_label(s.pack_state.phase)}"
+            }
+            v.col("assets-live", ui.Box { gap: 8.0 }) { mut v =>
+                v.row("top", ui.Box { h: px(28.0), gap: 10.0, align: .Center }) { mut v =>
+                    cell(mut v, "title", heading, .Fill, 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+                    cell(mut v, "pct", "$pct%", px(44.0), 13.0, ACTION, ui.FACE_TABULAR_MONO, .Right)
+                    small(mut v, "cancel", "Cancel", .Button, .Request(.CancelPack))
+                }
+                pack_progress_bar(mut v, "bar", s.pack_state, bar_w)
+                v.row("sub", ui.Box { h: px(22.0), gap: 10.0, align: .Center }) { mut v =>
+                    cell(mut v, "detail", detail_str, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
+                    if !bytes_str.is_empty() {
+                        cell(mut v, "bytes", bytes_str, px(150.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+                    }
+                }
+            }
+        } else {
+            v.row("assets-cta", ui.Box { h: px(36.0), gap: 12.0, align: .Center }) { mut v =>
+                cell(mut v, "helper", "No Steam login required  ·  DepotDownloader 3.4.0 verified automatically",
+                    .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
+                if all_ready {
+                    action(mut v, "refresh-assets", "Verify / Refresh assets", .Button, .Request(.RefreshAssets))
+                } else {
+                    action(mut v, "fetch-all", "Download all CS2 assets", .Primary,
+                        .Request(.FetchAllAssets { install_tool: s.assets.needs_tool() }))
+                }
+            }
+        }
     }
 }
 
 fn App.settings_view(s: App, mut v: ui.View<Msg>) {
-    let width = std.num.min(950.0, v.width() - 96.0)
+    let width = std.num.min(860.0, v.width() - 72.0)
     v.col("settings", ui.Box { h: .Fill, align: .Center }) { mut v =>
         v.scroll("list", ui.Box { w: px(width), h: .Fill }) { mut v =>
-            v.row("heading", ui.Box { h: px(73.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.row("heading", ui.Box { h: px(68.0), align: .Center, gap: 12.0 }) { mut v =>
                 icon_button(mut v, "back", "chevron.left", "Back", .Bare, .Back)
                 title(mut v, "Settings")
                 v.space()
-                action(mut v, "keys", "Keyboard shortcuts", .Button, .Help)
+                action(mut v, "keys", "Keyboard shortcuts  ⌘/", .Button, .Help)
             }
-            toggle_setting(mut v, "freeze", "Play freeze time", "Start each round at the buy phase. You can always scrub back to it.", s.prefs.freeze, .Freeze)
-            toggle_setting(mut v, "names", "Show player names", "Keep names next to numbered markers when there is room.", s.prefs.names, .Names)
-            toggle_setting(mut v, "arcs", "Draw grenade trails", "Show the recorded path behind each airborne grenade.", s.prefs.arcs, .Arcs)
-            toggle_setting(mut v, "auto", "Automatic floor", "Choose the selected player’s floor when you select a player or round.", s.prefs.auto_floor, .AutoFloor)
-            toggle_setting(mut v, "xray", "3D X-ray outlines", "Show team-colored player silhouettes through walls and smoke in 3D view (X).", s.prefs.xray, .Xray)
-            toggle_setting(mut v, "audio", "3D replay audio", "Play distance-attenuated stereo game cues during live playback (M to mute).", !s.prefs.audio_muted, .Audio)
-            audio_volume_view(mut v, s.prefs.audio_muted, s.prefs.audio_volume)
-            v.row("assets", ui.Box { h: px(54.0), align: .Center, gap: 16.0 }) { mut v =>
-                text(mut v, "title", "Local assets", 16.0, INK, ui.FACE_SEMIBOLD)
-                caption(mut v, "note", "Use trusted folders. Changing a source closes the current review.")
+
+            s.assets_card_view(mut v, width)
+
+            v.spacer("gap-playback", px(1.0), px(18.0))
+            settings_section_label(mut v, "sec-playback", "Playback & Rendering")
+            v.col("playback-card", ui.Box { style: settings_card_style(mut v, LINE) }) { mut v =>
+                toggle_setting(mut v, "freeze", "Play freeze time",
+                    "Start each round at the buy phase. You can always scrub back to it.", s.prefs.freeze, .Freeze, true)
+                toggle_setting(mut v, "names", "Show player names",
+                    "Keep names next to numbered markers when there is room.", s.prefs.names, .Names, true)
+                toggle_setting(mut v, "arcs", "Draw grenade trails",
+                    "Show the recorded path behind each airborne grenade.", s.prefs.arcs, .Arcs, true)
+                toggle_setting(mut v, "auto", "Automatic floor",
+                    "Choose the selected player’s floor when you select a player or round.", s.prefs.auto_floor, .AutoFloor, true)
+                toggle_setting(mut v, "xray", "3D X-ray outlines",
+                    "Show team-colored player silhouettes through walls and smoke in 3D view (X).", s.prefs.xray, .Xray, true)
+                toggle_setting(mut v, "audio", "3D replay audio",
+                    "Play distance-attenuated stereo game cues during live playback (M to mute).", !s.prefs.audio_muted, .Audio, true)
+                audio_volume_view(mut v, s.prefs.audio_muted, s.prefs.audio_volume)
+                quality_setting_view(mut v, s.prefs.quality)
             }
-            path_setting_view(mut v, "Radar images and overview metadata", s.prefs.maps, false)
-            path_setting_view(mut v, "Navigation and collision geometry", s.prefs.geometry, true)
-            packs_setting_view(mut v, s.prefs.packs, s.prefs.discovered_packs)
-            quality_setting_view(mut v, s.prefs.quality)
-            s.assets_section_view(mut v, width)
-            v.row("storage", ui.Box { h: px(74.0), align: .Center, gap: 14.0 }) { mut v =>
-                v.col("location", ui.Box { gap: 3.0 }) { mut v =>
-                    text(mut v, "data", s.usage_label(), 14.0, INK, ui.FACE_SEMIBOLD)
-                    cell(mut v, "path", s.root, .Fill, 12.0, DIM, ui.FACE_MEDIUM, .Left)
+
+            v.spacer("gap-storage", px(1.0), px(18.0))
+            settings_section_label(mut v, "sec-storage", "Local Folders & Storage")
+            v.col("storage-card", ui.Box { style: settings_card_style(mut v, LINE) }) { mut v =>
+                path_setting_view(mut v, FolderRow { key: "radar-path", icon: "map", label: "Radar artwork & metadata", value: s.prefs.maps.clone(), spatial: false })
+                path_setting_view(mut v, FolderRow { key: "spatial-path", icon: "cube.transparent", label: "Navigation & collision geometry", value: s.prefs.geometry.clone(), spatial: true })
+                packs_setting_view(mut v, s.prefs.packs, s.prefs.discovered_packs)
+                v.row("storage", ui.Box { h: px(68.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0),
+                    style: color_box(mut v, SURFACE) }) { mut v =>
+                    folder_icon_well(mut v, "folder", 0x1A2633, 0x2A435C, CT)
+                    v.col("location", ui.Box { gap: 3.0 }) { mut v =>
+                        cell(mut v, "data", s.usage_label(), .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
+                        cell(mut v, "path", s.root, .Fill, 12.0, DIM, ui.FACE_TABULAR_MONO, .Left)
+                    }
+                    icon_button(mut v, "measure", "arrow.clockwise", "Refresh storage usage", .Quiet, .Request(.Storage))
+                    action(mut v, "reveal", "Show in Finder", .Button, .Request(.Reveal { path: s.root.clone() }))
                 }
-                icon_button(mut v, "measure", "arrow.clockwise", "Refresh storage usage", .Quiet, .Request(.Storage))
-                action(mut v, "reveal", "Show in Finder", .Button, .Request(.Reveal { path: s.root.clone() }))
             }
-            caption(mut v, "hint", "Use the menu at the end of a library row to manage its cache. Deadeye 0.1.0 works offline.")
-            v.spacer("bottom", px(1.0), px(20.0))
+
+            v.spacer("gap-foot", px(1.0), px(12.0))
+            caption(mut v, "hint", "Use the actions menu at the end of a library row to manage its cache. Deadeye 0.1.0 works offline.")
+            v.spacer("bottom", px(1.0), px(24.0))
         }
     }
 }

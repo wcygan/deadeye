@@ -1,6 +1,6 @@
 # Deadeye architecture
 
-Deadeye is one native Blood executable. The main process owns the window and the SQLite catalog. A child of that executable handles a recording. The [manifest](package.blood) uses Bloodhound’s public library at commit `decbcf718b75e3dfe0e8890469e4c755e40cb3fa`. The [lockfile](package.lock) records the source commits and package hashes. No sibling checkout participates in a build.
+Deadeye is one native Blood executable. The main process owns the window and the SQLite catalog. A child of that executable handles a recording. The [manifest](package.blood) uses Bloodhound’s public library at commit `e3a8a9cf4f37d09999045bb850428c8c5d54157f`. The [lockfile](package.lock) records the source commits and package hashes. No sibling checkout participates in a build.
 
 ```text
 Finder, picker, drop, command line

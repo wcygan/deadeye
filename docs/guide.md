@@ -2,61 +2,34 @@
 
 Open **Deadeye.app** on an Apple Silicon Mac. If you have the source checkout, follow the [build instructions](../README.md#run-on-a-mac). Reviews work offline with CS2 closed. The app reads local, uncompressed CS2 `.dem` files.
 
-## Find your first death
+## Review a match
 
-1. Drop one recording into the **Library** window or press **⌘O** to choose it. In Finder you can also use **Open With → Deadeye**. Wait for **Overview** to show the final score.
-2. Click your name in either team table. Choose **Deaths** and click an event. Deadeye opens **2D Replay** paused five seconds before the death, or at round start if there is less footage.
-3. Press **Space** to watch the approach. The header identifies the selected fight. The apricot band on the timeline runs from the lead-in to the event.
-4. Press **R** to repeat the approach. Click a teammate, then press **G**. The tick now matches the death exactly, even if it falls between player samples. Selecting another player leaves the original event marked.
-5. Press **B** to save the current tick and focused player. Add an optional note, such as “Check the gap from short,” and press **Return**. Open **Bookmarks** to return to it later, even after restarting.
-6. Press **Esc** to close an open tool or dialog, then go back. Back restores your original player and event list. Choose **Overview** directly to keep the player you were inspecting instead.
+1. Drop one recording into the **Library** window or press **⌘O** to choose it. In Finder you can also use **Open With → Deadeye**.
+2. In **Match Overview**, inspect the final score, half splits, round win strip (`01–24`), and side-by-side CT/T stat tables with player Steam profile pictures (cached locally when online; clean monogram fallback offline).
+3. Click any player's play arrow, any round number, or **Open Replay →** (or press **Space**) to enter **2D Replay**.
+4. In **2D Replay**, scrub the single-line timeline, click any round (`01–24`), click a floating kill-feed row to jump five seconds before an elimination, or select any player on the monochrome radar or floating CT/T HP pills.
+5. Press **V** (or switch to **3D** in the segmented control) to jump into the **Fullscreen 3D Broadcast HUD** at the exact same tick and focused player. Move the pointer to the bottom edge or press **H** to reveal the auto-hiding floating playback & camera dock (`Follow`, `Eyes`, `Free`, `X-ray`, speed, mute).
 
 ## Organize recordings
 
-**Import demo** accepts several files or folders. The folder scan includes subfolders and skips hidden entries and symbolic links. Extract archives first. A single import opens automatically from Library or Imports. If a review is already open, you can keep watching while another demo imports.
+**Import demo** accepts several files or folders. The folder scan includes subfolders and skips hidden entries and symbolic links. Extract archives first. Active imports show inline inside **Match Library** with live progress and a **Cancel** action. Identical recordings deduplicate cleanly while keeping your original `.dem` files untouched.
 
-**Imports** shows this session’s attempts. The current file stays above the list. Percentages mark parsing stages. Use **Show current** to find it in the list, **Cancel file** to skip it or **Cancel remaining** to stop the batch. **Retry** queues a fresh attempt. Completed recordings stay in the library. An identical file updates its location while preserving favorites and notes.
+Press **⌘F** to search by map, team, player, or filename, and press **Return** to open the top match. Use the **All maps** visual picker (Active Duty maps including Cache) and **Sort** menu to narrow the list. Click any row to open **Overview**, or click **…** at the end of a row for the lightweight **Match Actions** menu (`Open Overview`, `Open 2D Replay`, `Open 3D View`, `Show demo in Finder`, `Locate moved demo…`, `Rebuild replay cache`, `Clear replay cache…`, `Remove from library…`).
 
-Press **⌘F** and type terms such as `mirage 2026-09` or a team and player. Each term can match a different part of a row, including the filename. Press **Return** to open the first result. The date comes from the file’s modification time. It can differ from match day. Use the star for favorites, the map menu to narrow the list and **Sort by** for recently reviewed matches, map, file date or round count. Settings and library filters survive a normal quit.
+## Read 2D Replay & Fullscreen 3D
 
-Click a match for Overview or choose **Replay** or **Resume** to go straight to its last review position. Bookmarks restore a specific point even after the resume position moves. The pencil changes a note's text. The trash button asks before removing the bookmark.
+### 2D Replay (CS2LENS layout)
 
-## Read the match
+- Seamless matte charcoal canvas with a hanging centered round clock pill (`00:58`) and a frameless monochrome radar so player markers pop cleanly.
+- Blue circles with white directional pointers are CTs; gold squares with white directional pointers are Ts. Click a marker, its colored pill nametag, or a floating roster pill to focus that player. Press **N** to toggle nametags, **Z**/scroll to zoom, and **C** to reset the view.
+- Floating CT (left) and T (right) rosters show proportional HP bars, cash, armor, active weapon, and utility/kit/C4 indicators.
+- Click any round (`01–24`) directly in the horizontal round strip, or drag/hover the single-line scrubber beneath it. Click `x1` to cycle playback speeds (`0.25×`–`4×`).
 
-The scoreboard keeps team identities together through halftime and overtime. The small colored bars below the round numbers show the winning side. Click a round to start replay at its live start. Turn on **Play freeze time** in Settings to begin with the buy phase. **Economy** compares the two teams’ equipment at each round start. Click a row to review it. **Metrics** explains the columns. A partial result counts only confirmed points. A dash means the statistic is unavailable or has no valid denominator. See [metric definitions and round rules](metrics.md).
+### Fullscreen 3D View (JTs-Hud Broadcast HUD)
 
-**Deaths**, **Kills** and **Utility** follow the selected player. **Bomb** lists the match’s bomb events. In replay, choose **Round events** beneath the right roster to see combat and objective events or individual flash victims, smoke blooms and fires. Click a row for the lead-in or its tick for the event itself.
-
-### Read the radar
-
-- Blue circles are CTs. Gold squares are Ts. Numbers match the roster, wedges show facing and an apricot ring marks focus. Click a marker, the name beside it or a roster row to change focus. If players overlap, the selected name gets priority. Press **N** to hide the other names.
-- A cross marks a death at a known position. Missing samples and positions stay unknown. An up or down arrow beside a player points to another floor. Use **L** to switch levels. Selecting a player or following them can switch floors automatically. A manual floor choice holds until you enable Follow or re-enable automatic floor selection.
-- **F** follows the focused player. Drag to pan, scroll to zoom around the pointer, and press **C** to return to a fitted view. Turn names or grenade trails on or off in **Settings**.
-- The roster shows health, armor, active weapon and cash. The focus panel shows carried weapons and grenades. **C4** indicates a carrier or known bomb location. A dropped position may be the carrier’s position at release. A flash adds a light ring. Gray smoke and orange fire show estimated coverage and remaining seconds.
-- The top clock counts down freeze time, the live round or the bomb fuse. Event times count from freeze end. If server durations are unavailable, the clock assumes 115 seconds for a round and 40 for the fuse. The recorded results and event ticks decide what happened.
-
-Hover over the timeline for a preview. Click a marker to snap to it, or drag to scrub freely, including into freeze time. Team-colored marks identify kills, green marks identify bookmarks, red marks show bomb actions and the small dots mark smoke, fire and flash effects. Choose a speed from **0.25×** to **4×**. Movement can be smoothed during playback. Pausing or seeking resolves the last available sample plus intervening events.
-
-## Investigate a decision
-
-Open **Analyze** on the radar. Select a tool and inspect the figures alongside the drawing. Closing the panel keeps its layer visible. Use **Clear layer** or the × beside the layer name to remove it.
-
-| Question | What to inspect |
-| --- | --- |
-| Who was close enough to help? | **Movement trails** draws up to five seconds of recorded movement. **Sightlines** gives the closest teammate, distance, a possible route and a 90° view cone. Check for flashes, smoke, different floors and blocked lines. |
-| Was the death traded? | Open a death, then **Trade review**. It starts one tick before the loss. Compare the killer’s recorded fate with the support lines at the displayed tick. A route is an estimate. A line through open space cannot establish perception or reaction time. |
-| Which approach was open? | **Vision control** estimates coverage at navigation area centers. **Reachability** estimates arrival over walkable links. Both summarize the whole mesh, including other floors. |
-| Did we repeat the same start? | **Opening routes** aligns up to 15 seconds from freeze end. Pick CT or T, use the arrows for the dashed comparison round, or open **Same match** to choose another recording on this map. Check the score, file date, filename and game build in the picker. The same map name can cover different layouts. Select a name to watch the original route. **Swap** exchanges the two rounds. |
-| Where did fights recur? | **Death locations** groups victims’ positions. **Kill positions** groups attackers’ positions. Select a spot, then follow the listed evidence back to the tick. These counts have no adjustment for how long anyone spent there. |
-| When was this smoke thrown? | In **Smoke placement**, select a cluster. Use **Throw** and **Bloom** when both are recorded. **Lead-in** starts before release when the throw is known. A circle estimates coverage and cannot reconstruct gaps in smoke. |
-
-The information button beside the map shows the recording and map sources. Consult [spatial evidence](spatial.md) for inputs, assumptions and limits. Decide what the player could reasonably have known by watching the sequence.
-
-## Switch to 3D
-
-Press **V** to keep the player, tick and playback state while changing views. **Follow** orbits a player. **Eyes** reconstructs a living player’s viewpoint. **Free** lets you fly independently while paused or playing. Drag to look around in Follow or Free. Use **WASD** to move in Free and **Q/E** to descend or rise. Press **C** to reset the current camera.
-
-When a matching `NADESPK` v5 map `.pack` is available, Deadeye renders realistic CS2 3D on Metal 3 with PBR map materials, lightmaps, skybox, shadows, skinned CT and T agents carrying held third-person weapons, a first-person weapon viewmodel (with shoot, reload and draw animations plus `pov-v1.pack` finish lookup), CS2 sniper/rifle scope overlays with zoom FOV, first-person flashbang whiteout, `32³` voxel flood-filled volumetric smoke clouds with HE blast holes, fire flipbooks, 60 ms bullet tracers and muzzle glows, and physical Retina resolution (look for the **Realistic 3D** label at the bottom of the viewport). Press **X** (or use the toolbar / **Settings**) to toggle wall-only **3D X-ray outlines**, press **N** to toggle stacked floating **3D Name + HP tags** in Follow and Free, and activate **Sightlines**, **Trade review** or **Movement trails** under **Analyze** to project 3D tactical rays directly into the scene. When `shared/cues-v2.pack` is present, interactive 1× playback also plays distance-attenuated, stereo-panned 3D replay audio; press **M** to mute or adjust volume in **Settings**. Choose **Low**, **Medium**, **High** (default) or **Ultra** under **Settings → 3D rendering quality** (or pass `--quality`). If no `.pack` is installed for a map, Deadeye automatically falls back to static collision surfaces. Moving doors, destructible objects, weapon recoil and actual player vision may still differ from live CS2. See [3D cameras](perspective.md).
+- Edge-to-edge Metal 3 3D viewport with realistic CS2 PBR materials, lightmaps, skybox, shadows, skinned agents, animated first-person weapon viewmodels, sniper scope overlays, volumetric voxel smoke with HE blast holes, bullet tracers, and spatialized CoreAudio cues.
+- Floating broadcast HUD: quiet top-left nav pill (`< Overview | 2D | 3D ⚙`), top-left frameless mini-radar, top-center split-color scoreboard + C4 status pill, top-right `CT VS T` alive counter + killfeed, and a bottom-docked 10-player horizontal strip + centered focused player bar with cached Steam profile pictures.
+- Hover near the bottom edge (or press **H**) to reveal the auto-hiding floating playback dock (`R#`, scrubber, Play/Pause, `−5s/+5s`, `X-ray`, `Follow | Eyes | Free`, speed, and mute). Press **X** to toggle 3D X-ray outlines, **N** to toggle 3D Name+HP tags, and **WASD / Q E** in Free camera mode.
 
 ## Map files
 
@@ -82,17 +55,15 @@ Use assets you are licensed to use, from a trusted local source matching the gam
 | Keys | Action |
 | --- | --- |
 | **⌘O**, **⌘F**, **⌘,**, **⌘/** | Import, search, settings, shortcut guide |
-| **⌘1** through **⌘6** | Library, Bookmarks, Imports, Overview, 2D Replay, 3D View |
-| **Tab**, **Shift Tab**, **Return**, **Esc** | Focus next or previous control, activate or save, close or go back |
+| **⌘1** through **⌘4** | Library, Overview, 2D Replay, 3D View |
+| **Tab**, **Shift Tab**, **Return**, **Esc** | Focus next or previous control, activate, close or go back |
 | **1–9**, **0** | Focus slots 1 through 10 |
 | **Space**, **←**, **→** | Play or pause, move five seconds within the round |
 | **Shift ←**, **Shift →** or **,**, **.** | Step to the previous or next player sample |
-| **[**, **]**, **R**, **G** | Previous or next marker this round, lead-in, exact event |
 | **↑**, **↓**, **Home** | Previous round, next round, restart round |
-| **F**, **N**, **L**, **A**, **V** | Follow, names (and 3D Name+HP tags), level, analysis, change view |
-| **X**, **M** | Toggle 3D X-ray outlines, mute/unmute 3D replay audio |
+| **N**, **L**, **V**, **H** | Names (and 3D Name+HP tags), floor level, switch 2D/3D, toggle 3D playback dock |
+| **X**, **M** | Toggle 3D X-ray outlines, mute/unmute replay audio |
 | **−**, **=**, **C** | Zoom out, zoom in, reset view |
-| **B**, **Return** | Bookmark and save |
 | **⌃⌘F**, **⌘Q** | Full screen, quit |
 
 ## Repair a review

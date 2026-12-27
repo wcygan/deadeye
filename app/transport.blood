@@ -16,6 +16,58 @@ fn track_x(tick: i32, rnd: deadeye.game.Round, width: f32) -> f32 {
 
 fn in_round(tick: i32, rnd: deadeye.game.Round) -> bool { tick >= rnd.start && tick <= rnd.last }
 
+priv fn speed_label(speed: f64, lens: bool) -> str {
+    if speed < 0.4 { if lens { "x0.25" } else { "0.25×" } }
+    else if speed < 0.9 { if lens { "x0.5" } else { "0.5×" } }
+    else if speed < 1.5 { if lens { "x1" } else { "1×" } }
+    else if speed < 3.0 { if lens { "x2" } else { "2×" } }
+    else { if lens { "x4" } else { "4×" } }
+}
+
+priv fn kill_tick_color(side: Option<str>) -> u32 {
+    if side == .Some("counter-terrorist") { LENS_CT_PIN }
+    else if side == .Some("terrorist") { LENS_T_PIN }
+    else { SUB }
+}
+
+priv fn App.scrubber_marks(s: App, mut v: ui.View<Msg>, w: f32, h: f32, fill_col: ui.Color, thumb_col: u32) {
+    let r = s.review
+    let rnd = r.summary.rounds[r.round]
+    let cy = h * 0.5
+    let head = track_x(r.tick, rnd, w)
+    mark_rect(mut v, 0.0, cy - 1.0, w, 2.0, 1.0, rgba(0xFFFFFF, 0.22))
+    if head >= 1.0 {
+        mark_rect(mut v, 0.0, cy - 1.0, head, 2.0, 1.0, fill_col)
+    }
+    if in_round(r.reference, rnd) {
+        let lead = track_x(r.lead, rnd, w)
+        let ev = track_x(r.reference, rnd, w)
+        if ev > lead {
+            mark_rect(mut v, lead, cy - 4.0, ev - lead, 8.0, 2.0, rgba(ACTION, 0.28))
+        }
+        mark_rect(mut v, ev - 1.0, cy - 6.0, 2.0, 12.0, 1.0, rgb(ACTION))
+    }
+    for k in r.data.kills {
+        if k.tick < rnd.live || k.tick > rnd.last { continue }
+        let x = track_x(k.tick, rnd, w)
+        mark_rect(mut v, x - 1.0, cy - 5.0, 2.0, 10.0, 1.0, rgb(kill_tick_color(k.attacker_side)))
+    }
+    for b in r.data.bomb {
+        if !in_round(b.tick, rnd) || b.event.contains("pickup") || b.event.contains("drop") { continue }
+        let x = track_x(b.tick, rnd, w)
+        mark_rect(mut v, x - 1.25, cy - 4.0, 2.5, 8.0, 1.0, rgb(DANGER))
+    }
+    for note in s.catalog.notes {
+        if note.key == r.key && in_round(note.tick, rnd) {
+            let x = track_x(note.tick, rnd, w)
+            mark_rect(mut v, x - 1.25, cy - 4.0, 2.5, 8.0, 1.0, rgb(GOOD))
+        }
+    }
+    let tx = std.f32.clamp(head, 6.0, std.f32.max(6.0, w - 6.0))
+    mark_rect(mut v, tx - 8.0, cy - 8.0, 16.0, 16.0, 8.0, rgba(thumb_col, 0.22))
+    mark_rect(mut v, tx - 6.0, cy - 6.0, 12.0, 12.0, 6.0, rgb(thumb_col))
+}
+
 fn App.track_marks(s: App, mut v: ui.View<Msg>, w: f32) {
     let r = s.review
     let rnd = r.summary.rounds[r.round]
@@ -97,52 +149,191 @@ fn speed_option(mut v: ui.View<Msg>, current: f64, speed: f64, label: str) {
     small(mut v, label, label, if current == speed { .Selected } else { .Bare }, .Speed(speed))
 }
 
+priv fn lens_tool_button(mut v: ui.View<Msg>, key: str, icon: str, label: str, active: bool, msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if active { rgba(LENS_CT_PIN, 0.14) } else { ui.Color.clear() })
+        hover_bg: .Some(rgba(0xFFFFFF, 0.08))
+        pressed_bg: .Some(rgba(0xFFFFFF, 0.14))
+        radius: 5.0
+    })
+    v.row(key, ui.Box { w: px(28.0), h: px(28.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(0, label)
+        symbol(mut v, "icon", icon, 14.0, if active { LENS_CT_PIN } else { DIM })
+    }
+}
+
 fn App.transport(s: App, mut v: ui.View<Msg>, layout: Stage) {
     let r = s.review
-    let compact = layout.width < 1260.0
-    v.row("transport", ui.Box { h: px(BUTTONS_H), gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), align: .Center,
-        style: color_box(mut v, SURFACE) }) { mut v =>
-        v.row("context", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            text(mut v, "tick", "Tick ${r.tick}", 12.0, SUB, ui.FACE_TABULAR_MONO)
-            if r.reference >= 0 {
-                divider(mut v, "rule", 18.0)
-                small(mut v, "lead", "Lead-in", if r.tick == r.lead { .Selected } else { .Button }, .Reference(false))
-                small(mut v, "event", "Event", if r.tick == r.reference { .Selected } else { .Button }, .Reference(true))
-                text(mut v, "offset", r.offset(), 12.0, ACTION, ui.FACE_TABULAR_MONO)
-            } else {
-                caption(mut v, "rate", "·   ${rounded(r.summary.rate.to_f32())} Hz")
-                if !compact {
-                    divider(mut v, "rule", 18.0)
-                    small(mut v, "events", "Round events", .Bare, .Dialog(.Log))
-                }
+    let track_w = std.f32.max(120.0, layout.width - 296.0)
+    let speed_style = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Center)
+        color: .Some(rgb(SUB))
+        hover_color: .Some(rgb(INK))
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(rgba(0xFFFFFF, 0.08))
+        pressed_bg: .Some(rgba(0xFFFFFF, 0.14))
+        radius: 5.0
+        pad: ui.Insets.xy(2.0, 0.0)
+    })
+    let play_tint = if r.running { ACTION } else { GOOD }
+    let play_style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(rgba(play_tint, 0.16))
+        pressed_bg: .Some(rgba(play_tint, 0.24))
+        radius: 14.0
+    })
+    v.row("transport", ui.Box { h: px(BUTTONS_H), gap: 12.0, pad: ui.Insets.xy(16.0, 0.0), align: .Center,
+        style: color_box(mut v, LENS_BAR) }) { mut v =>
+        v.button_box("speed", speed_label(r.speed, true), px(46.0), px(26.0), speed_style, .CycleSpeed)
+        v.row("play", ui.Box { w: px(28.0), h: px(28.0), align: .Center, justify: .Center, style: play_style }) { mut v =>
+            v.on_click(.Play)
+            v.describe(0, if r.running { "Pause (Space)" } else { "Play (Space)" })
+            symbol(mut v, "icon", if r.running { "pause.fill" } else { "play.fill" }, 14.0, play_tint)
+        }
+        v.col("scrub", ui.Box { w: px(track_w), h: px(28.0) }) { mut v =>
+            v.on_drag { d => .Some(Msg.Scrub(d)) }
+            v.describe(0, "Round timeline, tick ${r.tick}")
+            s.scrubber_marks(mut v, track_w, 28.0, rgba(0xFFFFFF, 0.85), LENS_CT_PIN)
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Move => .Send(Msg.Preview(.Some(TrackPoint { x: e.x, y: e.y, width: e.rect.w })))
+                .Leave | .Cancel => .Send(Msg.Preview(.None))
+                _ => .Pass
             }
         }
-        v.row("control", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-            icon_button(mut v, "start", "backward.end.fill", "Restart round", .Bare, .Round(r.round))
-            action(mut v, "back", "−5 s", .Bare, .Shift(-5))
-            icon_button(mut v, "prev", "backward.frame.fill", "Previous sample", .Bare, .Step(false))
-            icon_button(mut v, "play", if r.running { "pause.fill" } else { "play.fill" },
-                if r.running { "Pause" } else { "Play" }, .Primary, .Play)
-            icon_button(mut v, "next", "forward.frame.fill", "Next sample", .Bare, .Step(true))
-            action(mut v, "forward", "+5 s", .Bare, .Shift(5))
-            icon_button(mut v, "end", "forward.end.fill", "Next round", .Bare, .ChangeRound(1))
-        }
-        v.row("speeds", ui.Box { gap: 3.0, align: .Center, justify: .End }) { mut v =>
-            if !compact { caption(mut v, "label", "Speed") }
-            speed_option(mut v, r.speed, 0.25, "0.25×")
-            speed_option(mut v, r.speed, 0.5, "0.5×")
-            speed_option(mut v, r.speed, 1.0, "1×")
-            speed_option(mut v, r.speed, 2.0, "2×")
-            speed_option(mut v, r.speed, 4.0, "4×")
-            icon_button(mut v, "mute", if s.prefs.audio_muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },
-                if s.prefs.audio_muted { "Unmute audio (M)" } else { "Mute audio (M)" },
-                if s.prefs.audio_muted { .Quiet } else { .Bare }, .Mute)
-            icon_button(mut v, "help", "questionmark.circle", "Timeline key and shortcuts", .Bare, .Help)
+        cell(mut v, "clock", timestamp_padded(r.clock_at(r.tick)), px(50.0), 13.0, INK, ui.FACE_TABULAR_MONO, .Right)
+        v.row("tools", ui.Box { w: px(92.0), h: px(28.0), gap: 4.0, align: .Center, justify: .End }) { mut v =>
+            lens_tool_button(mut v, "names", "tag.fill", if s.prefs.names { "Hide player names (N)" } else { "Show player names (N)" }, s.prefs.names, .Names)
+            lens_tool_button(mut v, "mute", if s.prefs.audio_muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },
+                if s.prefs.audio_muted { "Unmute audio (M)" } else { "Mute audio (M)" }, s.prefs.audio_muted, .Mute)
+            lens_tool_button(mut v, "zoom", "magnifyingglass", "Reset radar zoom (C)", false, .Center)
         }
     }
 }
 
- 
+priv fn dock_seg_button(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(rgb(if active { INK } else { SUB }))
+        hover_color: .Some(rgb(INK))
+        bg: .Some(if active { rgb(SOFT) } else { ui.Color.clear() })
+        hover_bg: .Some(rgb(if active { 0x333844 } else { WASH }))
+        pressed_bg: .Some(rgb(STROKE))
+        border: .Some(rgb(if active { 0x454B59 } else { LINE }))
+        border_w: if active { 1.0 } else { 0.0 }
+        radius: 5.0
+        pad: ui.Insets.xy(9.0, 0.0)
+    })
+    v.button_box(key, label, .Hug, px(24.0), style, move msg)
+}
+
+priv fn dock_icon_button(mut v: ui.View<Msg>, key: str, icon: str, label: str, muted: bool, msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(rgba(0xFFFFFF, 0.10))
+        pressed_bg: .Some(rgba(0xFFFFFF, 0.16))
+        radius: 6.0
+    })
+    v.row(key, ui.Box { w: px(26.0), h: px(26.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(0, label)
+        symbol(mut v, "icon", icon, 13.0, if muted { DIM } else { SUB })
+    }
+}
+
+fn App.world_floating_dock(s: App, mut v: ui.View<Msg>, w: f32) {
+    let r = s.review
+    let rnd = r.summary.rounds[r.round]
+    let cap_w = std.num.min(720.0, std.f32.max(320.0, w - 32.0))
+    let inner_w = cap_w - 28.0
+    let round_w: f32 = 94.0
+    let end_w: f32 = 46.0
+    let track_w = std.f32.max(120.0, inner_w - round_w - end_w - 16.0)
+    let cap_style = v.style(ui.Style {
+        bg: .Some(rgba(0x0D0E12, 0.90))
+        border: .Some(rgba(0xFFFFFF, 0.14))
+        border_w: 1.0
+        radius: 12.0
+    })
+    let play_style = v.style(ui.Style {
+        bg: .Some(rgb(ACTION))
+        hover_bg: .Some(rgb(ACTION_HOVER))
+        pressed_bg: .Some(rgb(ACTION))
+        radius: 14.0
+    })
+    let chev_style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(rgba(0xFFFFFF, 0.10))
+        pressed_bg: .Some(rgba(0xFFFFFF, 0.16))
+        radius: 5.0
+    })
+    let cam_seg_style = v.style(ui.Style {
+        bg: .Some(rgba(0x08090C, 0.85))
+        border: .Some(rgba(0xFFFFFF, 0.10))
+        border_w: 1.0
+        radius: 7.0
+    })
+    v.col("world-dock-wrap", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+        v.col("world-dock", ui.Box { w: px(cap_w), pad: ui.Insets.xy(14.0, 8.0), gap: 6.0, style: cap_style }) { mut v =>
+            v.on_input { move e =>
+                match e.kind {
+                    .Move => .Send(.WorldDock(true))
+                    _ => .Pass
+                }
+            }
+            v.row("dock-top", ui.Box { h: px(26.0), gap: 8.0, align: .Center }) { mut v =>
+                v.row("round-nav", ui.Box { w: px(round_w), h: px(24.0), gap: 2.0, align: .Center }) { mut v =>
+                    v.row("prev", ui.Box { w: px(24.0), h: px(24.0), align: .Center, justify: .Center, style: chev_style }) { mut v =>
+                        v.on_click(.ChangeRound(-1))
+                        v.describe(0, "Previous round")
+                        symbol(mut v, "icon", "chevron.left", 11.0, SUB)
+                    }
+                    cell(mut v, "num", "R${rnd.number}", px(42.0), 12.0, INK, ui.FACE_SEMIBOLD, .Center)
+                    v.row("next", ui.Box { w: px(24.0), h: px(24.0), align: .Center, justify: .Center, style: chev_style }) { mut v =>
+                        v.on_click(.ChangeRound(1))
+                        v.describe(0, "Next round")
+                        symbol(mut v, "icon", "chevron.right", 11.0, SUB)
+                    }
+                }
+                v.col("scrub", ui.Box { w: px(track_w), h: px(24.0) }) { mut v =>
+                    v.on_drag { d => .Some(Msg.Scrub(d)) }
+                    v.describe(0, "Round timeline, tick ${r.tick}")
+                    s.scrubber_marks(mut v, track_w, 24.0, rgb(ACTION), ACTION)
+                }
+                cell(mut v, "end", elapsed(r, r.round, rnd.last), px(end_w), 11.5, DIM, ui.FACE_TABULAR_MONO, .Right)
+            }
+            v.row("dock-controls", ui.Box { h: px(30.0), gap: 8.0, align: .Center }) { mut v =>
+                v.row("left", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.row("play", ui.Box { w: px(28.0), h: px(28.0), align: .Center, justify: .Center, style: play_style }) { mut v =>
+                        v.on_click(.Play)
+                        v.describe(0, if r.running { "Pause (Space)" } else { "Play (Space)" })
+                        symbol(mut v, "icon", if r.running { "pause.fill" } else { "play.fill" }, 13.0, INK)
+                    }
+                    small(mut v, "back5", "−5s", .Bare, .Shift(-5))
+                    small(mut v, "fwd5", "+5s", .Bare, .Shift(5))
+                    let time_str = "${timestamp(r.clock_at(r.tick))} / ${elapsed(r, r.round, rnd.last)}"
+                    cell(mut v, "time", time_str, px(92.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Left)
+                }
+                v.space()
+                v.row("right", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    small(mut v, "xray", "X-ray", if s.prefs.xray { .Selected } else { .Bare }, .Xray)
+                    v.row("cam-seg", ui.Box { w: .Hug, h: px(28.0), align: .Center, gap: 2.0, pad: ui.Insets.xy(2.0, 2.0), style: cam_seg_style }) { mut v =>
+                        dock_seg_button(mut v, "follow", "Follow", s.world.mode == .Follow, .Camera(.Follow))
+                        dock_seg_button(mut v, "eyes", "Eyes", s.world.mode == .Eyes, .Camera(.Eyes))
+                        dock_seg_button(mut v, "free", "Free", s.world.mode == .Free, .Camera(.Free))
+                    }
+                    small(mut v, "speed", speed_label(r.speed, false), .Button, .CycleSpeed)
+                    dock_icon_button(mut v, "mute", if s.prefs.audio_muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },
+                        if s.prefs.audio_muted { "Unmute audio (M)" } else { "Mute audio (M)" }, s.prefs.audio_muted, .Mute)
+                    dock_icon_button(mut v, "hide", "xmark", "Hide playback controls (H)", false, .WorldDock(false))
+                }
+            }
+        }
+    }
+}
+
 @derive(Copy)
 struct TrackPoint { x: f32, y: f32, width: f32 }
 
@@ -165,8 +356,8 @@ fn App.hover_track(s: App, mut v: ui.View<Msg>) {
     let at = elapsed(r, r.round, mark.tick)
     let event = mark.cue != .Point
     let width: f32 = if event { 274.0 } else { 166.0 }
-    let x = std.num.clamp(82.0 + point.x - width * 0.5, 10.0, v.width() - width - 10.0)
-    let bottom = BUTTONS_H + TRACK_H + 3.0
+    let x = std.num.clamp(114.0 + point.x - width * 0.5, 10.0, v.width() - width - 10.0)
+    let bottom = BUTTONS_H + 6.0
     v.col("preview", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: x, bottom } }) { mut v =>
         v.col("details", ui.Box { w: px(width), style: panel(mut v, RAISED, STROKE, 6.0), gap: 2.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
             let (kind, label) = s.describe_cue(mark, false)

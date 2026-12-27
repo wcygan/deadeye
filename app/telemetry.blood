@@ -1,0 +1,799 @@
+namespace deadeye.telemetry
+
+/// Bloodhound commit pinned in `package.blood` and `worker/cache.blood`.
+pub const BLOODHOUND_REV: str = "e3a8a9cf4f37d09999045bb850428c8c5d54157f"
+
+/// Hitch thresholds (nanoseconds): 16.6 ms for frames, 10.0 ms for seeks.
+pub const FRAME_HITCH_NS: u64 = 16_600_000
+pub const SEEK_HITCH_NS: u64 = 10_000_000
+
+/// Fixed ring capacities (power of 2 for cheap masking).
+pub const FRAME_RING_CAP: u64 = 512
+pub const HITCH_RING_CAP: u64 = 32
+
+/// View mode codes for zero-alloc hitch snapshots.
+pub const VIEW_OTHER: u8 = 0
+pub const VIEW_RADAR_2D: u8 = 1
+pub const VIEW_WORLD_3D: u8 = 2
+
+/// Compact, PII-free phase-split profile for one demo import.
+/// Contains no file paths, demo filenames, player names, SteamIDs, or keys.
+@derive(Copy, Eq, std.Json)
+pub struct ImportProfile {
+    pub child_spawn_ns: u64 = 0
+    pub mmap_ns: u64 = 0
+    pub fingerprint_ns: u64 = 0
+    pub bh_prep_ns: u64 = 0
+    pub bh_keyframe_scan_ns: u64 = 0
+    pub bh_parse_ns: u64 = 0
+    pub bh_merge_ns: u64 = 0
+    pub bh_stats_ns: u64 = 0
+    pub bh_l2_ns: u64 = 0
+    pub bhc_encode_ns: u64 = 0
+    pub bhc_write_ns: u64 = 0
+    pub stage_write_ns: u64 = 0
+    pub duckdb_append_ns: u64 = 0
+    pub sqlite_commit_ns: u64 = 0
+    pub total_import_ns: u64 = 0
+    pub input_bytes: u64 = 0
+    pub decompressed_bytes: u64 = 0
+    pub bhc_bytes: u64 = 0
+    pub stage_bytes: u64 = 0
+    pub child_peak_rss_bytes: u64 = 0
+    pub worker_count: u64 = 0
+    pub worker_min_ns: u64 = 0
+    pub worker_p50_ns: u64 = 0
+    pub worker_max_ns: u64 = 0
+    pub entity_updates: u64 = 0
+    pub fast_skips_limit0: u64 = 0
+    pub peak_scratch_bytes: u64 = 0
+    pub schema_cache_hits: u64 = 0
+    pub schema_cache_misses: u64 = 0
+    pub schema_compile_ns: u64 = 0
+    pub fallback_sequential: bool = false
+    pub cached: bool = false
+    pub start_ns: u64 = 0
+}
+
+pub fn ImportProfile.bh_total_ns(p: ImportProfile) -> u64 {
+    p.bh_prep_ns + p.bh_parse_ns + p.bh_merge_ns + p.bh_stats_ns + p.bh_l2_ns
+}
+
+/// Ratio `total_import_ns / bh_parse_ns` (0.0 when `bh_parse_ns == 0`).
+pub fn ImportProfile.import_wrapper_tax(p: ImportProfile) -> f64 {
+    if p.bh_parse_ns == 0 { 0.0 } else { p.total_import_ns.to_f64() / p.bh_parse_ns.to_f64() }
+}
+
+/// Bloodhound core parse throughput in GB/s (`bytes / ns == GB/s`).
+pub fn ImportProfile.parse_gb_s(p: ImportProfile) -> f64 {
+    let tot = p.bh_total_ns()
+    if tot == 0 { 0.0 } else { p.input_bytes.to_f64() / tot.to_f64() }
+}
+
+/// End-to-end Deadeye import throughput in GB/s.
+pub fn ImportProfile.import_gb_s(p: ImportProfile) -> f64 {
+    if p.total_import_ns == 0 { 0.0 } else { p.input_bytes.to_f64() / p.total_import_ns.to_f64() }
+}
+
+/// Worker straggler ratio `worker_max_ns / worker_p50_ns`.
+pub fn ImportProfile.straggler_ratio(p: ImportProfile) -> f64 {
+    if p.worker_p50_ns == 0 { 0.0 } else { p.worker_max_ns.to_f64() / p.worker_p50_ns.to_f64() }
+}
+
+/// Cache size amplification `bhc_bytes / input_bytes`.
+pub fn ImportProfile.bhc_amplification(p: ImportProfile) -> f64 {
+    if p.input_bytes == 0 { 0.0 } else { p.bhc_bytes.to_f64() / p.input_bytes.to_f64() }
+}
+
+/// JSON-serializable mirror of `bloodhound.profile.WorkerSpan` (strictly PII-free).
+@derive(Copy, Eq, std.Json)
+pub struct WorkerSpanRecord {
+    pub worker_id: u32 = 0
+    pub seg_idx: u32 = 0
+    pub start_ns: u64 = 0
+    pub dur_ns: u64 = 0
+    pub decompressed_bytes: u64 = 0
+    pub entity_updates: u64 = 0
+    pub fast_skips_limit0: u64 = 0
+}
+
+pub fn WorkerSpanRecord.from_bh(s: bloodhound.profile.WorkerSpan) -> WorkerSpanRecord {
+    WorkerSpanRecord {
+        worker_id: s.worker_id,
+        seg_idx: s.seg_idx,
+        start_ns: s.start_ns,
+        dur_ns: s.dur_ns,
+        decompressed_bytes: s.decompressed_bytes,
+        entity_updates: s.entity_updates,
+        fast_skips_limit0: s.fast_skips_limit0,
+    }
+}
+
+/// DuckDB analytical query telemetry (for dual-store #12 integration).
+@derive(Eq, std.Json)
+pub struct QueryProfile {
+    pub query_name: str = ""
+    pub elapsed_ns: u64 = 0
+    pub row_groups_total: u64 = 0
+    pub row_groups_pruned: u64 = 0
+    pub rows_scanned: u64 = 0
+    pub rows_returned: u64 = 0
+    pub uncompacted_stage_files: u64 = 0
+}
+
+/// SQLite catalog & WAL telemetry.
+@derive(Copy, Eq, std.Json)
+pub struct SqliteProfile {
+    pub wal_bytes: u64 = 0
+    pub catalog_load_ns: u64 = 0
+    pub commit_count: u64 = 0
+    pub commit_p50_ns: u64 = 0
+    pub commit_p95_ns: u64 = 0
+    pub commit_max_ns: u64 = 0
+    pub busy_retries: u64 = 0
+}
+
+/// Rolling SQLite commit tracker (lives in main process).
+pub struct SqliteTracker {
+    pub wal_bytes: u64 = 0
+    pub catalog_load_ns: u64 = 0
+    pub busy_retries: u64 = 0
+    pub commit_samples_ns: Vec<u64> = []
+}
+
+pub fn SqliteTracker.record_commit(mut t: SqliteTracker, elapsed_ns: u64, busy_retries: u64) {
+    t.commit_samples_ns.push(elapsed_ns)
+    t.busy_retries += busy_retries
+}
+
+pub fn SqliteTracker.snapshot(t: SqliteTracker) -> SqliteProfile {
+    let stats = percentiles_ns(t.commit_samples_ns.view_of())
+    SqliteProfile {
+        wal_bytes: t.wal_bytes,
+        catalog_load_ns: t.catalog_load_ns,
+        commit_count: t.commit_samples_ns.len(),
+        commit_p50_ns: stats.p50_ns,
+        commit_p95_ns: stats.p95_ns,
+        commit_max_ns: stats.max_ns,
+        busy_retries: t.busy_retries,
+    }
+}
+
+/// Single frame sample stored in the fixed 512-frame ring (zero heap allocations).
+@derive(Copy, Eq)
+pub struct FrameSample {
+    pub tick_resolve_ns: u64 = 0
+    pub fog_of_war_ns: u64 = 0
+    pub smoke_sim_ns: u64 = 0
+    pub ui_layout_ns: u64 = 0
+    pub gpu_encode_ns: u64 = 0
+    pub gpu_complete_ns: u64 = 0
+    pub frame_interval_ns: u64 = 0
+    pub dropped_frames: u32 = 0
+    pub vram_mib: u32 = 0
+    pub rss_mib: u32 = 0
+    pub hiz_culled_pct: u8 = 0
+}
+
+pub fn FrameSample.work_ns(s: FrameSample) -> u64 {
+    s.tick_resolve_ns + s.fog_of_war_ns + s.smoke_sim_ns + s.ui_layout_ns + s.gpu_encode_ns + s.gpu_complete_ns
+}
+
+/// Fixed-size, zero-alloc hitch snapshot (no heap strings, strictly PII-free).
+@derive(Copy, Eq)
+pub struct HitchSnapshot {
+    pub map_name: [u8; 32] = [0; 32]
+    pub map_len: u8 = 0
+    pub tick_delta: i32 = 0
+    pub active_layers: u32 = 0
+    pub view_mode: u8 = VIEW_OTHER
+    pub is_seek: bool = false
+    pub frame_ns: u64 = 0
+    pub tick_resolve_ns: u64 = 0
+    pub fog_of_war_ns: u64 = 0
+    pub smoke_sim_ns: u64 = 0
+    pub ui_layout_ns: u64 = 0
+    pub gpu_encode_ns: u64 = 0
+    pub gpu_complete_ns: u64 = 0
+    pub rss_mib: u32 = 0
+}
+
+pub fn HitchSnapshot.map_str(h: HitchSnapshot) -> str {
+    let n = std.num.min(h.map_len.to_u64(), 32u64)
+    if n == 0 { return "" }
+    std.text.from_utf8_slice(h.map_name[0..n]) ?? ""
+}
+
+priv fn pack_map_name(map: str) -> ([u8; 32], u8) {
+    let buf: [u8; 32] = [0; 32]
+    let n = std.num.min(map.len(), 32u64)
+    for i in 0..n {
+        buf[i] = map.byte(i)
+    }
+    (buf, n.to_u8())
+}
+
+/// Zero-alloc 512-frame ring buffer + 32-slot auto-hitch snapshotter.
+pub struct FrameRing {
+    pub samples: [FrameSample; 512]
+    pub head: u64 = 0
+    pub count: u64 = 0
+    pub total_recorded: u64 = 0
+    pub total_dropped: u64 = 0
+    pub hitches: [HitchSnapshot; 32]
+    pub hitch_head: u64 = 0
+    pub hitch_count: u64 = 0
+    pub total_hitches: u64 = 0
+}
+
+pub fn FrameRing.new() -> FrameRing {
+    FrameRing {
+        samples: [FrameSample {}; 512],
+        hitches: [HitchSnapshot {}; 32],
+    }
+}
+
+priv fn FrameRing.push_hitch(mut r: FrameRing, h: HitchSnapshot) {
+    r.hitches[r.hitch_head] = h
+    r.hitch_head = (r.hitch_head + 1) & (HITCH_RING_CAP - 1)
+    if r.hitch_count < HITCH_RING_CAP { r.hitch_count += 1 }
+    r.total_hitches += 1
+}
+
+/// Record one rendered frame into the 512-slot ring. Zero heap allocations.
+/// Automatically freezes a hitch snapshot when `frame_interval_ns > 16.6 ms`
+/// or total frame work exceeds `16.6 ms`.
+pub fn FrameRing.record_frame(
+    mut r: FrameRing,
+    sample: FrameSample,
+    map: str,
+    tick_delta: i32,
+    active_layers: u32,
+    view_mode: u8,
+) {
+    r.samples[r.head] = sample
+    r.head = (r.head + 1) & (FRAME_RING_CAP - 1)
+    if r.count < FRAME_RING_CAP { r.count += 1 }
+    r.total_recorded += 1
+    r.total_dropped += sample.dropped_frames.to_u64()
+    let work = sample.work_ns()
+    let observed = if sample.frame_interval_ns > work { sample.frame_interval_ns } else { work }
+    if observed > FRAME_HITCH_NS {
+        let (map_name, map_len) = pack_map_name(map)
+        r.push_hitch(HitchSnapshot {
+            map_name,
+            map_len,
+            tick_delta,
+            active_layers,
+            view_mode,
+            is_seek: false,
+            frame_ns: observed,
+            tick_resolve_ns: sample.tick_resolve_ns,
+            fog_of_war_ns: sample.fog_of_war_ns,
+            smoke_sim_ns: sample.smoke_sim_ns,
+            ui_layout_ns: sample.ui_layout_ns,
+            gpu_encode_ns: sample.gpu_encode_ns,
+            gpu_complete_ns: sample.gpu_complete_ns,
+            rss_mib: sample.rss_mib,
+        })
+    }
+}
+
+/// Record one seek operation. Zero heap allocations.
+/// Automatically freezes a hitch snapshot when `elapsed_ns > 10.0 ms`.
+pub fn FrameRing.record_seek(
+    mut r: FrameRing,
+    elapsed_ns: u64,
+    sample: FrameSample,
+    map: str,
+    tick_delta: i32,
+    active_layers: u32,
+    view_mode: u8,
+) {
+    if elapsed_ns > SEEK_HITCH_NS {
+        let (map_name, map_len) = pack_map_name(map)
+        r.push_hitch(HitchSnapshot {
+            map_name,
+            map_len,
+            tick_delta,
+            active_layers,
+            view_mode,
+            is_seek: true,
+            frame_ns: elapsed_ns,
+            tick_resolve_ns: sample.tick_resolve_ns,
+            fog_of_war_ns: sample.fog_of_war_ns,
+            smoke_sim_ns: sample.smoke_sim_ns,
+            ui_layout_ns: sample.ui_layout_ns,
+            gpu_encode_ns: sample.gpu_encode_ns,
+            gpu_complete_ns: sample.gpu_complete_ns,
+            rss_mib: sample.rss_mib,
+        })
+    }
+}
+
+// ── Percentile & summary helpers ────────────────────────────────────────
+
+@derive(Copy, Eq, std.Json)
+pub struct LatencyStats {
+    pub count: u64 = 0
+    pub p50_ns: u64 = 0
+    pub p95_ns: u64 = 0
+    pub p99_ns: u64 = 0
+    pub max_ns: u64 = 0
+}
+
+pub fn percentiles_ns(samples: [u64]) -> LatencyStats {
+    let n = samples.len()
+    if n == 0 { return LatencyStats {} }
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    for v in samples { sorted.push(v) }
+    sorted.sort()
+    LatencyStats {
+        count: n,
+        p50_ns: sorted[(n - 1) / 2],
+        p95_ns: sorted[(95 * n + 99) / 100 - 1],
+        p99_ns: sorted[(99 * n + 99) / 100 - 1],
+        max_ns: sorted[n - 1],
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct HitchJson {
+    pub map_name: str = ""
+    pub tick_delta: i32 = 0
+    pub active_layers: u32 = 0
+    pub view_mode: str = "other"
+    pub is_seek: bool = false
+    pub frame_ns: u64 = 0
+    pub tick_resolve_ns: u64 = 0
+    pub fog_of_war_ns: u64 = 0
+    pub smoke_sim_ns: u64 = 0
+    pub ui_layout_ns: u64 = 0
+    pub gpu_encode_ns: u64 = 0
+    pub gpu_complete_ns: u64 = 0
+    pub rss_mib: u32 = 0
+}
+
+priv fn view_mode_label(code: u8) -> str {
+    match code {
+        1 => "radar_2d"
+        2 => "world_3d"
+        _ => "other"
+    }
+}
+
+pub fn FrameRing.hitches_json(r: FrameRing) -> Vec<HitchJson> {
+    let out: Vec<HitchJson> = Vec.with_capacity(r.hitch_count)
+    let start = if r.hitch_count < HITCH_RING_CAP { 0 } else { r.hitch_head }
+    for i in 0..r.hitch_count {
+        let idx = (start + i) & (HITCH_RING_CAP - 1)
+        let h = r.hitches[idx]
+        out.push(HitchJson {
+            map_name: h.map_str(),
+            tick_delta: h.tick_delta,
+            active_layers: h.active_layers,
+            view_mode: view_mode_label(h.view_mode),
+            is_seek: h.is_seek,
+            frame_ns: h.frame_ns,
+            tick_resolve_ns: h.tick_resolve_ns,
+            fog_of_war_ns: h.fog_of_war_ns,
+            smoke_sim_ns: h.smoke_sim_ns,
+            ui_layout_ns: h.ui_layout_ns,
+            gpu_encode_ns: h.gpu_encode_ns,
+            gpu_complete_ns: h.gpu_complete_ns,
+            rss_mib: h.rss_mib,
+        })
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct ImportSummary {
+    pub demo_count: u64 = 0
+    pub cached_count: u64 = 0
+    pub fallback_sequential_count: u64 = 0
+    pub wall_ns: u64 = 0
+    pub total_input_bytes: u64 = 0
+    pub total_decompressed_bytes: u64 = 0
+    pub total_bhc_bytes: u64 = 0
+    pub total_stage_bytes: u64 = 0
+    pub max_child_peak_rss_bytes: u64 = 0
+    pub wall_throughput_gb_s: f64 = 0.0
+    pub per_demo_import_gb_s: f64 = 0.0
+    pub bh_parse_gb_s: f64 = 0.0
+    pub import_wrapper_tax: f64 = 0.0
+    pub bhc_amplification: f64 = 0.0
+    pub straggler_ratio_max: f64 = 0.0
+    pub schema_cache_hits: u64 = 0
+    pub schema_cache_misses: u64 = 0
+    pub total_import_ns: LatencyStats = LatencyStats {}
+    pub child_spawn_ns: LatencyStats = LatencyStats {}
+    pub mmap_ns: LatencyStats = LatencyStats {}
+    pub fingerprint_ns: LatencyStats = LatencyStats {}
+    pub bh_prep_ns: LatencyStats = LatencyStats {}
+    pub bh_keyframe_scan_ns: LatencyStats = LatencyStats {}
+    pub bh_parse_ns: LatencyStats = LatencyStats {}
+    pub bh_merge_ns: LatencyStats = LatencyStats {}
+    pub bh_stats_ns: LatencyStats = LatencyStats {}
+    pub bh_l2_ns: LatencyStats = LatencyStats {}
+    pub bhc_encode_ns: LatencyStats = LatencyStats {}
+    pub bhc_write_ns: LatencyStats = LatencyStats {}
+    pub stage_write_ns: LatencyStats = LatencyStats {}
+    pub duckdb_append_ns: LatencyStats = LatencyStats {}
+    pub sqlite_commit_ns: LatencyStats = LatencyStats {}
+}
+
+pub fn summarize_imports(profiles: [ImportProfile], wall_ns: u64) -> ImportSummary {
+    let n = profiles.len()
+    if n == 0 { return ImportSummary { wall_ns } }
+    let s_total: Vec<u64> = Vec.with_capacity(n)
+    let s_spawn: Vec<u64> = Vec.with_capacity(n)
+    let s_mmap: Vec<u64> = Vec.with_capacity(n)
+    let s_fp: Vec<u64> = Vec.with_capacity(n)
+    let s_prep: Vec<u64> = Vec.with_capacity(n)
+    let s_scan: Vec<u64> = Vec.with_capacity(n)
+    let s_parse: Vec<u64> = Vec.with_capacity(n)
+    let s_merge: Vec<u64> = Vec.with_capacity(n)
+    let s_stats: Vec<u64> = Vec.with_capacity(n)
+    let s_l2: Vec<u64> = Vec.with_capacity(n)
+    let s_enc: Vec<u64> = Vec.with_capacity(n)
+    let s_write: Vec<u64> = Vec.with_capacity(n)
+    let s_stage: Vec<u64> = Vec.with_capacity(n)
+    let s_duck: Vec<u64> = Vec.with_capacity(n)
+    let s_sql: Vec<u64> = Vec.with_capacity(n)
+
+    let cached_count: u64 = 0
+    let fallback_count: u64 = 0
+    let total_input: u64 = 0
+    let total_decomp: u64 = 0
+    let total_bhc: u64 = 0
+    let total_stage: u64 = 0
+    let max_rss: u64 = 0
+    let sum_total_ns: u64 = 0
+    let sum_bh_parse_ns: u64 = 0
+    let sum_bh_total_ns: u64 = 0
+    let max_straggler: f64 = 0.0
+    let sc_hits: u64 = 0
+    let sc_misses: u64 = 0
+
+    for p in profiles {
+        if p.cached { cached_count += 1 }
+        if p.fallback_sequential { fallback_count += 1 }
+        total_input += p.input_bytes
+        total_decomp += p.decompressed_bytes
+        total_bhc += p.bhc_bytes
+        total_stage += p.stage_bytes
+        if p.child_peak_rss_bytes > max_rss { max_rss = p.child_peak_rss_bytes }
+        sum_total_ns += p.total_import_ns
+        sum_bh_parse_ns += p.bh_parse_ns
+        sum_bh_total_ns += p.bh_total_ns()
+        let sr = p.straggler_ratio()
+        if sr > max_straggler { max_straggler = sr }
+        sc_hits += p.schema_cache_hits
+        sc_misses += p.schema_cache_misses
+
+        s_total.push(p.total_import_ns)
+        s_spawn.push(p.child_spawn_ns)
+        s_mmap.push(p.mmap_ns)
+        s_fp.push(p.fingerprint_ns)
+        s_prep.push(p.bh_prep_ns)
+        s_scan.push(p.bh_keyframe_scan_ns)
+        s_parse.push(p.bh_parse_ns)
+        s_merge.push(p.bh_merge_ns)
+        s_stats.push(p.bh_stats_ns)
+        s_l2.push(p.bh_l2_ns)
+        s_enc.push(p.bhc_encode_ns)
+        s_write.push(p.bhc_write_ns)
+        s_stage.push(p.stage_write_ns)
+        s_duck.push(p.duckdb_append_ns)
+        s_sql.push(p.sqlite_commit_ns)
+    }
+
+    let agg = ImportProfile {
+        bh_prep_ns: sum_bh_total_ns - sum_bh_parse_ns,
+        bh_parse_ns: sum_bh_parse_ns,
+        total_import_ns: sum_total_ns,
+        input_bytes: total_input,
+        bhc_bytes: total_bhc,
+    }
+
+    ImportSummary {
+        demo_count: n,
+        cached_count,
+        fallback_sequential_count: fallback_count,
+        wall_ns,
+        total_input_bytes: total_input,
+        total_decompressed_bytes: total_decomp,
+        total_bhc_bytes: total_bhc,
+        total_stage_bytes: total_stage,
+        max_child_peak_rss_bytes: max_rss,
+        wall_throughput_gb_s: if wall_ns == 0 { 0.0 } else { total_input.to_f64() / wall_ns.to_f64() },
+        per_demo_import_gb_s: agg.import_gb_s(),
+        bh_parse_gb_s: agg.parse_gb_s(),
+        import_wrapper_tax: agg.import_wrapper_tax(),
+        bhc_amplification: agg.bhc_amplification(),
+        straggler_ratio_max: max_straggler,
+        schema_cache_hits: sc_hits,
+        schema_cache_misses: sc_misses,
+        total_import_ns: percentiles_ns(s_total.view_of()),
+        child_spawn_ns: percentiles_ns(s_spawn.view_of()),
+        mmap_ns: percentiles_ns(s_mmap.view_of()),
+        fingerprint_ns: percentiles_ns(s_fp.view_of()),
+        bh_prep_ns: percentiles_ns(s_prep.view_of()),
+        bh_keyframe_scan_ns: percentiles_ns(s_scan.view_of()),
+        bh_parse_ns: percentiles_ns(s_parse.view_of()),
+        bh_merge_ns: percentiles_ns(s_merge.view_of()),
+        bh_stats_ns: percentiles_ns(s_stats.view_of()),
+        bh_l2_ns: percentiles_ns(s_l2.view_of()),
+        bhc_encode_ns: percentiles_ns(s_enc.view_of()),
+        bhc_write_ns: percentiles_ns(s_write.view_of()),
+        stage_write_ns: percentiles_ns(s_stage.view_of()),
+        duckdb_append_ns: percentiles_ns(s_duck.view_of()),
+        sqlite_commit_ns: percentiles_ns(s_sql.view_of()),
+    }
+}
+
+@derive(std.Json)
+pub struct FrameSummary {
+    pub frames_recorded: u64 = 0
+    pub dropped_frames: u64 = 0
+    pub hitch_count: u64 = 0
+    pub first_frame_ns: u64 = 0
+    pub frame_interval_ns: LatencyStats = LatencyStats {}
+    pub tick_resolve_ns: LatencyStats = LatencyStats {}
+    pub ui_layout_ns: LatencyStats = LatencyStats {}
+    pub gpu_encode_ns: LatencyStats = LatencyStats {}
+    pub gpu_complete_ns: LatencyStats = LatencyStats {}
+    pub seek_submit_ns: LatencyStats = LatencyStats {}
+    pub seek_complete_ns: LatencyStats = LatencyStats {}
+    pub playback_submit_ns: LatencyStats = LatencyStats {}
+    pub playback_complete_ns: LatencyStats = LatencyStats {}
+    pub hitches: Vec<HitchJson> = []
+}
+
+pub fn summarize_frames(
+    ring: FrameRing,
+    first_frame_ns: u64,
+    seek_submit: [u64],
+    seek_complete: [u64],
+    playback_submit: [u64],
+    playback_complete: [u64],
+) -> FrameSummary {
+    let n = ring.count
+    let intervals: Vec<u64> = Vec.with_capacity(n)
+    let ticks: Vec<u64> = Vec.with_capacity(n)
+    let layouts: Vec<u64> = Vec.with_capacity(n)
+    let encs: Vec<u64> = Vec.with_capacity(n)
+    let comps: Vec<u64> = Vec.with_capacity(n)
+    let start = if n < FRAME_RING_CAP { 0 } else { ring.head }
+    for i in 0..n {
+        let idx = (start + i) & (FRAME_RING_CAP - 1)
+        let s = ring.samples[idx]
+        if s.frame_interval_ns > 0 { intervals.push(s.frame_interval_ns) }
+        ticks.push(s.tick_resolve_ns)
+        layouts.push(s.ui_layout_ns)
+        encs.push(s.gpu_encode_ns)
+        comps.push(s.gpu_complete_ns)
+    }
+    FrameSummary {
+        frames_recorded: ring.total_recorded,
+        dropped_frames: ring.total_dropped,
+        hitch_count: ring.total_hitches,
+        first_frame_ns,
+        frame_interval_ns: percentiles_ns(intervals.view_of()),
+        tick_resolve_ns: percentiles_ns(ticks.view_of()),
+        ui_layout_ns: percentiles_ns(layouts.view_of()),
+        gpu_encode_ns: percentiles_ns(encs.view_of()),
+        gpu_complete_ns: percentiles_ns(comps.view_of()),
+        seek_submit_ns: percentiles_ns(seek_submit),
+        seek_complete_ns: percentiles_ns(seek_complete),
+        playback_submit_ns: percentiles_ns(playback_submit),
+        playback_complete_ns: percentiles_ns(playback_complete),
+        hitches: ring.hitches_json(),
+    }
+}
+
+/// Top-level PII-free `--profile-json` report (safe to paste into `$bloodhound-feedback`).
+@derive(std.Json)
+pub struct ProfileReport {
+    pub schema_version: u32 = 1
+    pub bloodhound_rev: str = BLOODHOUND_REV
+    pub mode: str = ""
+    pub cpu_cores: u64 = 0
+    pub peak_rss_bytes: u64 = 0
+    pub import_summary: ImportSummary = ImportSummary {}
+    pub sqlite: SqliteProfile = SqliteProfile {}
+    pub duckdb_queries: Vec<QueryProfile> = []
+    pub frame_summary: FrameSummary = FrameSummary {}
+}
+
+/// Stored per-demo trace bundle for Chrome Trace / Perfetto export (strictly PII-free).
+pub struct ImportTraceItem {
+    pub profile: ImportProfile
+    pub spans: Vec<WorkerSpanRecord>
+}
+
+/// Build a Perfetto / Chrome Trace JSON document combining Deadeye host import
+/// phases, Bloodhound per-worker parse lanes, and replay/GPU frame spans.
+pub fn encode_chrome_trace(
+    imports: [ImportTraceItem],
+    ring: FrameRing,
+    t0_ns: u64,
+) -> str {
+    let events: Vec<bloodhound.profile.TraceEvent> = []
+    let lanes: Vec<(u32, str)> = []
+    lanes.push((1u32, "deadeye.import.host"))
+    lanes.push((2u32, "deadeye.storage"))
+
+    let max_worker_tid: u32 = 0
+    for idx in 0..imports.len() {
+        let item = imports[idx]
+        let p = item.profile
+        let base = if p.start_ns >= t0_ns { p.start_ns } else { t0_ns }
+        let cur = base
+        if p.child_spawn_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "child_spawn", cat: "host", tid: 1u32, start_ns: cur, dur_ns: p.child_spawn_ns,
+            })
+            cur += p.child_spawn_ns
+        }
+        if p.mmap_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "mmap", cat: "host", tid: 1u32, start_ns: cur, dur_ns: p.mmap_ns,
+            })
+            cur += p.mmap_ns
+        }
+        if p.fingerprint_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "fingerprint", cat: "host", tid: 1u32, start_ns: cur, dur_ns: p.fingerprint_ns,
+            })
+            cur += p.fingerprint_ns
+        }
+        if p.bh_prep_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "bh_prep", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bh_prep_ns,
+            })
+            cur += p.bh_prep_ns
+        }
+        if p.bh_parse_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "bh_parse", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bh_parse_ns,
+            })
+            cur += p.bh_parse_ns
+        }
+        if p.bh_merge_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "bh_merge", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bh_merge_ns,
+            })
+            cur += p.bh_merge_ns
+        }
+        if p.bh_stats_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "bh_stats", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bh_stats_ns,
+            })
+            cur += p.bh_stats_ns
+        }
+        if p.bhc_encode_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "bhc_encode", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bhc_encode_ns,
+            })
+            cur += p.bhc_encode_ns
+        }
+        if p.bhc_write_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "bhc_write", cat: "storage", tid: 2u32, start_ns: cur, dur_ns: p.bhc_write_ns,
+            })
+            cur += p.bhc_write_ns
+        }
+        if p.duckdb_append_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "duckdb_append", cat: "storage", tid: 2u32, start_ns: cur, dur_ns: p.duckdb_append_ns,
+            })
+            cur += p.duckdb_append_ns
+        }
+        if p.sqlite_commit_ns > 0 {
+            events.push(bloodhound.profile.TraceEvent {
+                name: "sqlite_commit", cat: "storage", tid: 2u32, start_ns: cur, dur_ns: p.sqlite_commit_ns,
+            })
+        }
+        for sp in item.spans {
+            let tid = 100u32 + sp.worker_id
+            if tid > max_worker_tid { max_worker_tid = tid }
+            events.push(bloodhound.profile.TraceEvent {
+                name: "bh_worker_seg",
+                cat: "bloodhound.worker",
+                tid,
+                start_ns: sp.start_ns,
+                dur_ns: sp.dur_ns,
+            })
+        }
+    }
+    if max_worker_tid >= 100u32 {
+        for tid in 100u32..=max_worker_tid {
+            lanes.push((tid, "bloodhound.worker.${tid - 100u32}"))
+        }
+    }
+
+    if ring.count > 0 {
+        lanes.push((200u32, "deadeye.frame"))
+        let start = if ring.count < FRAME_RING_CAP { 0 } else { ring.head }
+        let cursor = t0_ns
+        for i in 0..ring.count {
+            let idx = (start + i) & (FRAME_RING_CAP - 1)
+            let s = ring.samples[idx]
+            let f_cur = cursor
+            if s.tick_resolve_ns > 0 {
+                events.push(bloodhound.profile.TraceEvent {
+                    name: "tick_resolve", cat: "playback", tid: 200u32, start_ns: f_cur, dur_ns: s.tick_resolve_ns,
+                })
+                f_cur += s.tick_resolve_ns
+            }
+            if s.ui_layout_ns > 0 {
+                events.push(bloodhound.profile.TraceEvent {
+                    name: "ui_layout", cat: "ui", tid: 200u32, start_ns: f_cur, dur_ns: s.ui_layout_ns,
+                })
+                f_cur += s.ui_layout_ns
+            }
+            if s.gpu_encode_ns > 0 {
+                events.push(bloodhound.profile.TraceEvent {
+                    name: "gpu_encode", cat: "gpu", tid: 200u32, start_ns: f_cur, dur_ns: s.gpu_encode_ns,
+                })
+                f_cur += s.gpu_encode_ns
+            }
+            if s.gpu_complete_ns > 0 {
+                events.push(bloodhound.profile.TraceEvent {
+                    name: "gpu_complete", cat: "gpu", tid: 200u32, start_ns: f_cur, dur_ns: s.gpu_complete_ns,
+                })
+            }
+            let step = if s.frame_interval_ns > 0 { s.frame_interval_ns } else { std.num.max(s.work_ns(), 1u64) }
+            cursor += step
+        }
+    }
+
+    bloodhound.profile.encode_chrome_trace_events(events.view_of(), lanes.view_of(), t0_ns)
+}
+
+// ── Baseline regression latch (--compare-baseline) ──────────────────────
+
+pub struct BaselineResult {
+    pub passed: bool = true
+    pub failures: Vec<str> = []
+}
+
+priv fn check_latency(mut res: BaselineResult, label: str, cur_ns: u64, base_ns: u64) {
+    if base_ns == 0 || cur_ns == 0 { return }
+    // Fail on > 10% regression: cur > base * 1.10 -> cur * 100 > base * 110
+    if cur_ns * 100 > base_ns * 110 {
+        let pct = ((cur_ns - base_ns).to_f64() * 100.0) / base_ns.to_f64()
+        res.passed = false
+        res.failures.push("$label p95 regressed by +${std.f64.round(pct).to_u64()}% (${base_ns / 1000} us -> ${cur_ns / 1000} us, limit +10%)")
+    }
+}
+
+priv fn check_rss(mut res: BaselineResult, label: str, cur_bytes: u64, base_bytes: u64) {
+    if base_bytes == 0 || cur_bytes == 0 { return }
+    // Fail on > 5% RSS growth: cur * 100 > base * 105
+    if cur_bytes * 100 > base_bytes * 105 {
+        let pct = ((cur_bytes - base_bytes).to_f64() * 100.0) / base_bytes.to_f64()
+        res.passed = false
+        res.failures.push("$label regressed by +${std.f64.round(pct).to_u64()}% (${base_bytes / 1_048_576} MiB -> ${cur_bytes / 1_048_576} MiB, limit +5%)")
+    }
+}
+
+/// Compare current `ProfileReport` against a saved baseline JSON report.
+/// Fails on >10% p95 latency regression, >5% RSS growth, or `fallback_sequential`.
+pub fn compare_baseline(current: ProfileReport, baseline: ProfileReport) -> BaselineResult {
+    let res = BaselineResult {}
+    if current.import_summary.fallback_sequential_count > 0 {
+        res.passed = false
+        res.failures.push("fallback_sequential triggered on ${current.import_summary.fallback_sequential_count} demo(s)")
+    }
+    check_latency(mut res, "import.total_import_ns", current.import_summary.total_import_ns.p95_ns, baseline.import_summary.total_import_ns.p95_ns)
+    check_latency(mut res, "import.bh_parse_ns", current.import_summary.bh_parse_ns.p95_ns, baseline.import_summary.bh_parse_ns.p95_ns)
+    check_latency(mut res, "frame.frame_interval_ns", current.frame_summary.frame_interval_ns.p95_ns, baseline.frame_summary.frame_interval_ns.p95_ns)
+    check_latency(mut res, "frame.seek_submit_ns", current.frame_summary.seek_submit_ns.p95_ns, baseline.frame_summary.seek_submit_ns.p95_ns)
+    check_latency(mut res, "frame.playback_submit_ns", current.frame_summary.playback_submit_ns.p95_ns, baseline.frame_summary.playback_submit_ns.p95_ns)
+    check_rss(mut res, "peak_rss_bytes", current.peak_rss_bytes, baseline.peak_rss_bytes)
+    check_rss(mut res, "import.max_child_peak_rss_bytes", current.import_summary.max_child_peak_rss_bytes, baseline.import_summary.max_child_peak_rss_bytes)
+    res
+}

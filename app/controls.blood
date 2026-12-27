@@ -1,9 +1,9 @@
 namespace deadeye
 
-const HEADER_H: f32 = 52.0
-const WASH: u32 = 0x21242A
-const SELECT: u32 = 0x34251F
-const SHADE: u32 = 0x0B0C0F
+const HEADER_H: f32 = 48.0
+const WASH: u32 = 0x1D2027
+const SELECT: u32 = 0x292D36
+const SHADE: u32 = 0x090A0C
 
 @derive(Copy, Eq)
 enum Tone { Primary, Button, Bare, Selected, Danger, Quiet }
@@ -13,7 +13,7 @@ fn text(mut v: ui.View<Msg>, key: str, label: str, size: f32, color: u32, face: 
 }
 
 fn title(mut v: ui.View<Msg>, label: str) {
-    text(mut v, "title", label, 21.0, INK, ui.FACE_BOLD)
+    text(mut v, "title", label, 20.0, INK, ui.FACE_BOLD)
 }
 
 fn caption(mut v: ui.View<Msg>, key: str, label: str) {
@@ -36,8 +36,9 @@ fn panel(mut v: ui.View<Msg>, fill: u32, border: u32, radius: f32) -> ui.StyleId
 fn band(mut v: ui.View<Msg>, active: bool, row: u64) -> ui.StyleId {
     let odd = row % 2 != 0
     v.style(ui.Style {
-        bg: .Some(rgb(if active { SELECT } else if odd { 0x1F2126 } else { SURFACE }))
-        hover_bg: .Some(rgb(if active { 0x453127 } else { 0x2A2D34 })), pressed_bg: .Some(rgb(0x3C3532))
+        bg: .Some(rgb(if active { SELECT } else if odd { 0x181B21 } else { SURFACE }))
+        hover_bg: .Some(rgb(if active { 0x323742 } else { 0x22262E }))
+        pressed_bg: .Some(rgb(0x2D313B))
     })
 }
 
@@ -51,9 +52,9 @@ fn divider(mut v: ui.View<Msg>, key: str, h: f32) {
 
 fn input_style(mut v: ui.View<Msg>) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(rgb(CANVAS)), border_w: 1.0, border: .Some(rgb(STROKE)), radius: 6.0
+        bg: .Some(rgb(RAIL)), border_w: 1.0, border: .Some(rgb(STROKE)), radius: 7.0
         pressed_border: .Some(rgb(ACTION)), hover_border: .Some(rgb(DIM)), caret_ink: .Some(rgb(ACTION))
-        color: .Some(rgb(INK)), font: ui.Font.sized(14.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 8.0)
+        color: .Some(rgb(INK)), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 7.0)
     })
 }
 
@@ -63,28 +64,44 @@ fn control_style(mut v: ui.View<Msg>, tone: Tone, size: f32, pad: f32) -> ui.Sty
     let outline = tone == .Button || tone == .Selected
     let bg = if primary { rgb(accent) } else if tone == .Selected { rgb(SOFT) }
         else if tone == .Button { rgb(RAISED) } else { ui.Color.clear() }
-    let ink = if primary { RAIL } else if tone == .Selected { ACTION } else if tone == .Quiet { DIM }
+    let ink = if primary { INK } else if tone == .Selected { INK } else if tone == .Quiet { DIM }
         else if tone == .Bare { SUB } else { INK }
+    let hover = if primary { if tone == .Danger { 0xFF6B74 } else { ACTION_HOVER } }
+        else if tone == .Selected { 0x343945 } else { WASH }
     v.style(ui.Style {
         font: ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center)
-        color: .Some(rgb(ink)), hover_color: .Some(rgb(if primary { RAIL } else if tone == .Selected { 0xFFAB82 } else { INK }))
-        bg: .Some(bg), hover_bg: .Some(rgb(if primary { if tone == .Danger { 0xFF9A9F } else { 0xFF9E75 } }
-            else if tone == .Selected { 0x513024 } else { LINE }))
+        color: .Some(rgb(ink)), hover_color: .Some(rgb(INK))
+        bg: .Some(bg), hover_bg: .Some(rgb(hover))
         pressed_bg: .Some(rgb(if primary { accent } else { STROKE }))
-        border: .Some(rgb(if tone == .Selected { 0x85472D } else { STROKE }))
+        border: .Some(rgb(if tone == .Selected { 0x4A505E } else { STROKE }))
         border_w: if outline { 1.0 } else { 0.0 }, pressed_border: .Some(rgb(ACTION))
-        radius: 6.0, pad: ui.Insets.xy(pad, if size < 13.0 { 6.0 } else { 7.0 })
+        radius: 7.0, pad: ui.Insets.xy(pad, if size < 13.0 { 5.0 } else { 6.0 })
     })
 }
 
 fn action(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, move msg: Msg) {
     let style = control_style(mut v, tone, 13.0, 13.0)
-    v.button_box(key, label, .Hug, px(32.0), style, move msg)
+    v.button_box(key, label, .Hug, px(30.0), style, move msg)
 }
 
 fn small(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, move msg: Msg) {
     let style = control_style(mut v, tone, 12.0, 9.0)
-    v.button_box(key, label, .Hug, px(27.0), style, move msg)
+    v.button_box(key, label, .Hug, px(26.0), style, move msg)
+}
+
+fn seg_button(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(rgb(if active { INK } else { SUB }))
+        hover_color: .Some(rgb(INK))
+        bg: .Some(if active { rgb(SOFT) } else { ui.Color.clear() })
+        hover_bg: .Some(rgb(if active { 0x333844 } else { WASH }))
+        pressed_bg: .Some(rgb(STROKE))
+        border: .Some(rgb(if active { 0x454B59 } else { LINE }))
+        border_w: if active { 1.0 } else { 0.0 }
+        radius: 6.0, pad: ui.Insets.xy(11.0, 0.0)
+    })
+    v.button_box(key, label, .Hug, px(26.0), style, move msg)
 }
 
 fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: u32) {
@@ -93,10 +110,10 @@ fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: u32) {
 
 fn icon_button(mut v: ui.View<Msg>, key: str, name: str, label: str, tone: Tone, msg: Msg) {
     let style = control_style(mut v, tone, 13.0, 0.0)
-    v.row(key, ui.Box { w: px(32.0), h: px(32.0), align: .Center, justify: .Center, style, pad: ui.Insets.xy(0.0, 0.0) }) { mut v =>
+    v.row(key, ui.Box { w: px(30.0), h: px(30.0), align: .Center, justify: .Center, style, pad: ui.Insets.xy(0.0, 0.0) }) { mut v =>
         v.on_click(msg.clone())
         v.describe(0, label)
-        let color = if tone == .Selected { ACTION } else if tone == .Primary { RAIL } else if tone == .Quiet { DIM } else { INK }
+        let color = if tone == .Selected || tone == .Primary { INK } else if tone == .Quiet { DIM } else { SUB }
         symbol(mut v, "icon", name, 15.0, color)
     }
 }
@@ -134,6 +151,35 @@ fn slot(mut v: ui.View<Msg>, side: u8, number: u64, alive: bool) {
     }
 }
 
+fn initials_for(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "?" }
+    let out = std.bytes.Bytes.new()
+    for ch in trimmed.chars() {
+        let up: u32 = if ch >= 97u32 && ch <= 122u32 { ch - 32u32 } else { ch }
+        if (up >= 65u32 && up <= 90u32) || (up >= 48u32 && up <= 57u32) {
+            out.push_byte(up.to_u8())
+            if out.len() >= 2 { break }
+        }
+    }
+    if out.is_empty() { return "?" }
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+fn player_avatar(mut v: ui.View<Msg>, s: App, steam_id: u64, name: str, side: u8, size: f32, alive: bool) {
+    let border_col = if !alive { LINE } else if side == 3 { 0x3D6E96 } else if side == 2 { 0x8F7136 } else { STROKE }
+    let bg_col = if !alive { 0x1A1C21 } else if side == 3 { 0x1B2B3D } else if side == 2 { 0x332818 } else { WASH }
+    let style = v.style(ui.Style { bg: .Some(rgb(bg_col)), border: .Some(rgb(border_col)), border_w: 1.0, radius: 5.0, clip_children: true })
+    v.row("avatar", ui.Box { w: px(size), h: px(size), style, align: .Center, justify: .Center }) { mut v =>
+        if steam_id != 0 && s.avatars.lookup(steam_id) is .Some(img) && !img.is_none() {
+            v.image("img", ui.Size { w: size, h: size }, img)
+        } else {
+            let fg = if !alive { DIM } else { slot_color(side) }
+            text(mut v, "init", initials_for(name), std.f32.max(9.0, size * 0.42), fg, ui.FACE_BOLD)
+        }
+    }
+}
+
 struct EmptyState {
     icon: str
     heading: str
@@ -156,6 +202,15 @@ fn timestamp(seconds: i32) -> str {
     if rem < 10 { "${s / 60}:0$rem" } else { "${s / 60}:$rem" }
 }
 
+fn timestamp_padded(seconds: i32) -> str {
+    let s = std.num.max(0, seconds)
+    let mins = s / 60
+    let rem = s % 60
+    let m_str = if mins < 10 { "0$mins" } else { "$mins" }
+    let s_str = if rem < 10 { "0$rem" } else { "$rem" }
+    "$m_str:$s_str"
+}
+
 // Counts for labels with a regular English plural.
 fn quantity(n: u64, unit: str) -> str {
     if n == 1 { "1 $unit" } else { "$n ${unit}s" }
@@ -170,4 +225,3 @@ fn file_size(size: u64) -> str {
     if mb >= 10000 { "${mb / 10000}.${mb % 10000 / 1000} GB" }
     else { "${mb / 10}.${mb % 10} MB" }
 }
-

@@ -39,7 +39,7 @@ Package {
         }
     }
     deps: [
-        Dep { name: "bloodhound", source: .Git { url: "https://github.com/wcygan/bloodhound.git", rev: "decbcf718b75e3dfe0e8890469e4c755e40cb3fa", path: "lib" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "bloodhound", source: .Git { url: "https://github.com/wcygan/bloodhound.git", rev: "e3a8a9cf4f37d09999045bb850428c8c5d54157f", path: "lib" }, caps: [.Fs, .Scheduler] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "image", source: .Blood }

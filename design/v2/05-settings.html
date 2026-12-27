@@ -1,0 +1,987 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadeye v2 · Layer 2b: Settings</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<style>
+  .back-crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 8px 0 5px;
+    border-radius: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-secondary);
+    font: 500 var(--text-sm)/1 var(--font-ui);
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .back-crumb:hover { background: rgba(255, 255, 255, 0.06); color: var(--ink-primary); }
+
+  /* Two-Column Settings Shell */
+  .settings-shell {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    overflow: hidden;
+  }
+
+  .settings-nav {
+    background: var(--bg-chrome);
+    border-right: 1px solid var(--hairline);
+    padding: 16px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .settings-nav-label {
+    font: 600 10.5px/1 var(--font-ui);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-muted);
+    padding: 10px 10px 6px;
+  }
+
+  .snav-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    font: 500 13px/1 var(--font-ui);
+    cursor: pointer;
+    text-align: left;
+    transition: background 100ms ease, color 100ms ease;
+  }
+
+  .snav-btn:hover { background: rgba(255, 255, 255, 0.04); color: var(--ink-primary); }
+  .snav-btn:focus-visible { box-shadow: var(--focus-ring); }
+  .snav-btn[aria-selected="true"] {
+    background: var(--bg-selected);
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+
+  .snav-left { display: inline-flex; align-items: center; gap: 9px; white-space: nowrap; }
+  .snav-left svg { width: 15px; height: 15px; opacity: 0.85; }
+
+  .settings-content {
+    overflow-y: auto;
+    padding: 28px 36px 40px;
+  }
+
+  .settings-inner {
+    max-width: 740px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .section-head h1 {
+    margin: 0 0 5px;
+    font: 600 20px/1.2 var(--font-display);
+    letter-spacing: -0.02em;
+  }
+
+  .section-head p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--ink-secondary);
+  }
+
+  .group-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-xl);
+    overflow: hidden;
+  }
+
+  .pref-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .pref-row:last-child { border-bottom: 0; }
+
+  .pref-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .pref-text strong { font: 500 13.5px/1.25 var(--font-ui); color: var(--ink-primary); }
+  .pref-text span { font-size: 12px; color: var(--ink-muted); }
+
+  /* macOS Toggle Switch */
+  .switch {
+    position: relative;
+    width: 38px;
+    height: 22px;
+    border-radius: 999px;
+    border: 1px solid var(--border-control);
+    background: var(--bg-recessed);
+    cursor: pointer;
+    flex: none;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .switch::after {
+    content: '';
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 16px; height: 16px;
+    border-radius: 50%;
+    background: var(--ink-secondary);
+    transition: transform 140ms ease, background 140ms ease;
+  }
+  .switch[aria-checked="true"] { background: var(--accent); border-color: transparent; }
+  .switch[aria-checked="true"]::after { transform: translateX(16px); background: var(--accent-ink); }
+
+  /* ---------- All-or-Nothing Guided CS2 Assets Flow ---------- */
+  .bundle-hero {
+    border-radius: var(--radius-xl);
+    border: 1px solid var(--border-control);
+    background:
+      radial-gradient(520px 200px at 50% 0%, rgba(229, 62, 73, 0.10), transparent 70%),
+      var(--bg-surface);
+    padding: 26px 26px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .bundle-hero.ready-hero {
+    background:
+      radial-gradient(520px 200px at 50% 0%, rgba(76, 195, 138, 0.09), transparent 70%),
+      var(--bg-surface);
+  }
+
+  .bundle-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
+  .bundle-top h2 {
+    margin: 0 0 5px;
+    font: 600 18px/1.2 var(--font-display);
+    letter-spacing: -0.015em;
+  }
+
+  .bundle-top p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--ink-secondary);
+    max-width: 480px;
+    line-height: 1.5;
+  }
+
+  /* 7 Active-Duty Map Crest Strip */
+  .crest-strip {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .crest-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 12px 6px 10px;
+    border-radius: 10px;
+    background: var(--bg-recessed);
+    border: 1px solid var(--hairline);
+    position: relative;
+    transition: border-color 160ms ease, opacity 160ms ease, background 160ms ease;
+  }
+
+  .crest-tile span.cname {
+    font: 500 11px/1 var(--font-ui);
+    color: var(--ink-secondary);
+  }
+
+  .crest-tile.dim { opacity: 0.48; }
+  .crest-tile.active {
+    opacity: 1;
+    border-color: var(--accent-border);
+    background: rgba(229, 62, 73, 0.08);
+  }
+  .crest-tile.done {
+    opacity: 1;
+    border-color: rgba(76, 195, 138, 0.28);
+  }
+
+  .crest-check {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--good);
+    color: #08120D;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Included Feature Pills Row */
+  .includes-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .inc-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 11px 12px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid var(--hairline);
+  }
+
+  .inc-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    color: var(--ink-primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .inc-item strong { display: block; font-size: 12.5px; margin-bottom: 2px; }
+  .inc-item span { font-size: 11.5px; color: var(--ink-muted); line-height: 1.35; }
+
+  /* 3-Step Horizontal Stepper */
+  .stepper {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+
+  .step-pill {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg-recessed);
+    border: 1px solid var(--hairline);
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  .step-pill.current {
+    border-color: var(--accent-border);
+    color: var(--ink-primary);
+    font-weight: 500;
+  }
+
+  .step-pill.complete {
+    border-color: rgba(76, 195, 138, 0.25);
+    color: var(--good);
+  }
+
+  .step-num {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.08);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font: 700 10px/1 var(--font-mono);
+    flex: none;
+  }
+
+  .step-pill.current .step-num { background: var(--accent); color: #fff; }
+  .step-pill.complete .step-num { background: var(--good); color: #08120D; }
+
+  .bundle-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 14px;
+    border-top: 1px solid var(--hairline);
+  }
+
+  .bundle-footnote {
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  /* ---------- Redesigned macOS-Style Local Folders & Storage ---------- */
+  .storage-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-xl);
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .storage-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .storage-total {
+    font: 700 22px/1 var(--font-display);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+  }
+
+  .storage-bar {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--bg-recessed);
+    border: 1px solid var(--hairline);
+    display: flex;
+    overflow: hidden;
+    gap: 2px;
+    padding: 1px;
+  }
+
+  .sb-seg { height: 100%; border-radius: 999px; }
+  .sb-seg.assets { background: var(--accent); }
+  .sb-seg.cache  { background: var(--ct); }
+  .sb-seg.tools  { background: #6E7583; }
+
+  .storage-legend {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+
+  .sl-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .sl-dot { width: 8px; height: 8px; border-radius: 3px; }
+
+  .folder-card {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 15px 18px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .folder-card:last-child { border-bottom: 0; }
+
+  .folder-icon-well {
+    width: 38px;
+    height: 38px;
+    border-radius: 9px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--hairline);
+    color: var(--ink-primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .folder-icon-well.crimson {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-hover);
+  }
+
+  .folder-icon-well.blue {
+    background: var(--ct-soft);
+    border-color: rgba(108, 182, 255, 0.28);
+    color: var(--ct);
+  }
+
+  .folder-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .folder-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .folder-title-row strong {
+    font: 600 13.5px/1.2 var(--font-ui);
+    color: var(--ink-primary);
+  }
+
+  .path-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: var(--bg-recessed);
+    border: 1px solid var(--hairline);
+    font: 400 11.5px/1.2 var(--font-mono);
+    color: var(--ink-secondary);
+  }
+
+  .folder-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+
+  @media (max-width: 1180px) {
+    .settings-shell { grid-template-columns: 188px minmax(0, 1fr); }
+    .settings-content { padding: 20px 22px 28px; }
+  }
+  @media (max-width: 780px) {
+    .crest-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .includes-grid, .stepper { grid-template-columns: 1fr; }
+    .folder-card { flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body class="app-page">
+
+<div class="proto-bar">
+  <span class="proto-title">Deadeye v2</span>
+  <span class="proto-sep"></span>
+  <div class="seg">
+    <a href="index.html">Hub</a>
+    <a href="00-system.html">0 · System</a>
+    <a href="01-library.html">1 · Library</a>
+    <a href="02-overview.html">2a · Overview</a>
+    <a href="05-settings.html" aria-current="page">2b · Settings</a>
+    <a href="03-replay-2d.html">3a · 2D</a>
+    <a href="04-replay-3d.html">3b · 3D</a>
+  </div>
+  <div class="proto-right">
+    <span class="proto-label">Assets State</span>
+    <div class="seg" id="assetScenToggle">
+      <button type="button" data-as="empty" aria-selected="true">Not Installed</button>
+      <button type="button" data-as="downloading" aria-selected="false">Downloading</button>
+      <button type="button" data-as="ready" aria-selected="false">Ready</button>
+    </div>
+  </div>
+</div>
+
+<div class="proto-stage" id="protoStage">
+  <div class="app-frame" id="appFrame">
+
+    <header class="topbar">
+      <div class="traffic-lights" aria-hidden="true"><span></span><span></span><span></span></div>
+      <a href="01-library.html" class="back-crumb">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 3.5L5.5 8 10 12.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Back
+      </a>
+      <span style="font:600 14px/1 var(--font-display);color:var(--ink-primary);">Settings</span>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-actions">
+        <button class="btn btn-sm" id="keysBtn">Keyboard shortcuts</button>
+      </div>
+    </header>
+
+    <div class="settings-shell">
+      <nav class="settings-nav" aria-label="Settings sections">
+        <div class="settings-nav-label">General</div>
+        <button class="snav-btn" data-sec="assets" aria-selected="true">
+          <span class="snav-left">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2l5.5 3v6L8 14 2.5 11V5L8 2z" stroke-linejoin="round"/><path d="M2.5 5L8 8l5.5-3M8 8v6"/></svg>
+            CS2 Assets
+          </span>
+          <span id="navStatusPill"></span>
+        </button>
+        <button class="snav-btn" data-sec="playback" aria-selected="false">
+          <span class="snav-left">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M6.8 5.6l3.8 2.4-3.8 2.4V5.6z" fill="currentColor" stroke="none"/></svg>
+            Playback &amp; HUD
+          </span>
+        </button>
+        <button class="snav-btn" data-sec="rendering" aria-selected="false">
+          <span class="snav-left">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 11.5L6 8l2.5 2.5L13.5 5.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="2.5" width="12" height="11" rx="2"/></svg>
+            3D &amp; Audio
+          </span>
+        </button>
+        <div class="settings-nav-label">Storage</div>
+        <button class="snav-btn" data-sec="storage" aria-selected="false">
+          <span class="snav-left">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 5.5A1.5 1.5 0 013.5 4H6l1.3 1.5h5.2A1.5 1.5 0 0114 7v4.5a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 11.5v-6z"/></svg>
+            Local folders
+          </span>
+        </button>
+      </nav>
+
+      <div class="settings-content">
+        <div class="settings-inner" id="settingsInner"></div>
+      </div>
+    </div>
+
+    <div id="toastHost" style="position:absolute;bottom:16px;left:50%;transform:translateX(-50%);z-index:50;pointer-events:none;"></div>
+  </div>
+</div>
+
+<script src="logos.js"></script>
+<script src="modals.js"></script>
+<script>
+const ACTIVE_MAPS = [
+  { key: 'dust2',    name: 'Dust II' },
+  { key: 'mirage',   name: 'Mirage' },
+  { key: 'inferno',  name: 'Inferno' },
+  { key: 'nuke',     name: 'Nuke' },
+  { key: 'ancient',  name: 'Ancient' },
+  { key: 'anubis',   name: 'Anubis' },
+  { key: 'cache',    name: 'Cache' }
+];
+
+const state = {
+  sec: 'assets',
+  assetStatus: 'empty', // empty | downloading | ready
+  dlStep: 2,            // 1 = Tool, 2 = Maps & Shared, 3 = Verify
+  dlMapsDone: 3,        // 0..7
+  dlPct: 48,
+  dlDetail: 'Packing Inferno 3D geometry & 2D radar…',
+  dlTimer: null,
+  confirmClearAssets: false,
+  customAssetsPath: '',
+  prefs: {
+    freeze: false,
+    names: true,
+    arcs: true,
+    autoFloor: true,
+    xray: false,
+    audio: true,
+    volume: 75,
+    quality: 'High'
+  }
+};
+
+function setAssetStatus(next) {
+  clearInterval(state.dlTimer);
+  state.assetStatus = next;
+  state.confirmClearAssets = false;
+  if (next === 'downloading') {
+    state.dlStep = 2;
+    state.dlMapsDone = 3;
+    state.dlPct = 48;
+    state.dlDetail = 'Downloading Nuke chunks (4 / 7 maps)…';
+  }
+  document.querySelectorAll('#assetScenToggle button').forEach(b => b.setAttribute('aria-selected', b.dataset.as === next ? 'true' : 'false'));
+  render();
+}
+
+function startGuidedInstall() {
+  clearInterval(state.dlTimer);
+  state.assetStatus = 'downloading';
+  state.dlStep = 1;
+  state.dlMapsDone = 0;
+  state.dlPct = 6;
+  state.dlDetail = 'Installing verified DepotDownloader 3.4.0 (30.8 MB)…';
+  document.querySelectorAll('#assetScenToggle button').forEach(b => b.setAttribute('aria-selected', b.dataset.as === 'downloading' ? 'true' : 'false'));
+  render();
+
+  const timeline = [
+    { step: 2, done: 1, pct: 18, detail: 'Dust II packed · Downloading Mirage…' },
+    { step: 2, done: 2, pct: 32, detail: 'Mirage packed · Downloading Inferno…' },
+    { step: 2, done: 3, pct: 48, detail: 'Inferno packed · Downloading Nuke…' },
+    { step: 2, done: 4, pct: 62, detail: 'Nuke packed · Downloading Ancient…' },
+    { step: 2, done: 5, pct: 76, detail: 'Ancient packed · Downloading Anubis…' },
+    { step: 2, done: 6, pct: 88, detail: 'Anubis packed · Downloading Cache & shared audio…' },
+    { step: 3, done: 7, pct: 97, detail: 'Verifying packs & cleaning temporary staging…' }
+  ];
+  let idx = 0;
+  state.dlTimer = setInterval(() => {
+    const s = timeline[idx++];
+    if (!s) {
+      clearInterval(state.dlTimer);
+      setAssetStatus('ready');
+      showToast('All 7 CS2 maps, 2D radars, models, and audio cues are ready');
+      return;
+    }
+    state.dlStep = s.step;
+    state.dlMapsDone = s.done;
+    state.dlPct = s.pct;
+    state.dlDetail = s.detail;
+    render();
+  }, 650);
+}
+
+function render() {
+  document.querySelectorAll('.snav-btn').forEach(b => b.setAttribute('aria-selected', b.dataset.sec === state.sec ? 'true' : 'false'));
+
+  const pillHost = document.getElementById('navStatusPill');
+  if (state.assetStatus === 'ready') {
+    pillHost.innerHTML = '<span class="pill pill-good" style="height:17px;font-size:10px;">Ready</span>';
+  } else if (state.assetStatus === 'downloading') {
+    pillHost.innerHTML = `<span class="pill pill-accent" style="height:17px;font-size:10px;">${state.dlPct}%</span>`;
+  } else {
+    pillHost.innerHTML = '<span class="pill" style="height:17px;font-size:10px;">Setup</span>';
+  }
+
+  const host = document.getElementById('settingsInner');
+  if (state.sec === 'assets') return renderAssets(host);
+  if (state.sec === 'playback') return renderPlayback(host);
+  if (state.sec === 'rendering') return renderRendering(host);
+  return renderStorage(host);
+}
+
+function renderAssets(host) {
+  if (state.assetStatus === 'empty') {
+    host.innerHTML = `
+      <div class="section-head">
+        <h1>CS2 Assets</h1>
+        <p>One guided download unlocks 2D calibrated radars, realistic Metal 3 3D maps, agents, weapons, and spatial audio.</p>
+      </div>
+
+      <div class="bundle-hero">
+        <div class="bundle-top">
+          <div>
+            <h2>Set up the complete CS2 asset pack</h2>
+            <p>All 7 competitive maps and shared game models are installed together into Deadeye's local library. No CS2 installation or Steam login required.</p>
+          </div>
+          <span class="pill">~5.8 GB on disk</span>
+        </div>
+
+        <div class="crest-strip">
+          ${ACTIVE_MAPS.map(m => `
+            <div class="crest-tile">
+              ${DEADEYE_LOGOS.mapLogo(m.key, 38)}
+              <span class="cname">${m.name}</span>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="includes-grid">
+          <div class="inc-item">
+            <span class="inc-icon">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2l5.5 3v6L8 14 2.5 11V5L8 2z" stroke-linejoin="round"/></svg>
+            </span>
+            <div><strong>2D Radar &amp; 3D Maps</strong><span>Calibrated overviews plus full Metal 3 PBR lighting &amp; colliders.</span></div>
+          </div>
+          <div class="inc-item">
+            <span class="inc-icon">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="5.5" r="2.5"/><path d="M3.5 13.5c.8-2.4 2.4-3.5 4.5-3.5s3.7 1.1 4.5 3.5" stroke-linecap="round"/></svg>
+            </span>
+            <div><strong>Agents &amp; Weapons</strong><span>Skinned CT/T models and animated first-person viewmodels.</span></div>
+          </div>
+          <div class="inc-item">
+            <span class="inc-icon">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 6.2h2.5L9 3.5v9l-3.5-2.7H3V6.2z" stroke-linejoin="round"/><path d="M11.5 5.4a3.8 3.8 0 010 5.2" stroke-linecap="round"/></svg>
+            </span>
+            <div><strong>Effects &amp; Spatial Audio</strong><span>Volumetric smoke, fire flipbooks, and 51 stereo sound cues.</span></div>
+          </div>
+        </div>
+
+        <div class="bundle-actions">
+          <span class="bundle-footnote">Installs verified DepotDownloader 3.4.0 automatically · Resumable if interrupted</span>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-sm btn-ghost" id="useExistingBtn">Use existing folder…</button>
+            <button class="btn btn-primary" id="installAllBtn">Download all CS2 assets</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('installAllBtn').addEventListener('click', startGuidedInstall);
+    document.getElementById('useExistingBtn').addEventListener('click', () => { state.sec = 'storage'; render(); });
+    return;
+  }
+
+  if (state.assetStatus === 'downloading') {
+    const doneGb = (5.82 * state.dlPct / 100).toFixed(2);
+    host.innerHTML = `
+      <div class="section-head">
+        <h1>CS2 Assets</h1>
+        <p>Setting up all 7 competitive maps and shared assets in the background. You can keep browsing while this runs.</p>
+      </div>
+
+      <div class="bundle-hero">
+        <div class="stepper">
+          <div class="step-pill ${state.dlStep > 1 ? 'complete' : 'current'}">
+            <span class="step-num">${state.dlStep > 1 ? '✓' : '1'}</span>
+            <span>Verify download tool</span>
+          </div>
+          <div class="step-pill ${state.dlStep > 2 ? 'complete' : state.dlStep === 2 ? 'current' : ''}">
+            <span class="step-num">${state.dlStep > 2 ? '✓' : '2'}</span>
+            <span>Download &amp; pack maps</span>
+          </div>
+          <div class="step-pill ${state.dlStep === 3 ? 'current' : ''}">
+            <span class="step-num">3</span>
+            <span>Verify &amp; clean up</span>
+          </div>
+        </div>
+
+        <div class="crest-strip">
+          ${ACTIVE_MAPS.map((m, i) => {
+            const cls = i < state.dlMapsDone ? 'done' : i === state.dlMapsDone && state.dlStep === 2 ? 'active' : 'dim';
+            return `
+              <div class="crest-tile ${cls}">
+                ${cls === 'done' ? '<span class="crest-check"><svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M2.2 6.2l2.5 2.5L9.8 3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>' : ''}
+                ${DEADEYE_LOGOS.mapLogo(m.key, 38)}
+                <span class="cname">${m.name}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:13px;">
+            <span style="color:var(--ink-primary);font-weight:500;">${state.dlDetail}</span>
+            <span class="mono" style="color:var(--ink-primary);font-weight:600;">${state.dlPct}% <span style="color:var(--ink-muted);font-weight:400;">· ${doneGb} / 5.82 GB</span></span>
+          </div>
+          <div class="progress-track" style="height:7px;"><div class="progress-fill" style="width:${state.dlPct}%"></div></div>
+        </div>
+
+        <div class="bundle-actions">
+          <span class="bundle-footnote">Canceling preserves completed chunks so you can resume later</span>
+          <button class="btn btn-sm" id="cancelAllBtn">Cancel setup</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('cancelAllBtn').addEventListener('click', () => {
+      setAssetStatus('empty');
+      showToast('Asset setup paused — click Download to resume where you left off');
+    });
+    return;
+  }
+
+  // Ready state
+  host.innerHTML = `
+    <div class="section-head">
+      <h1>CS2 Assets</h1>
+      <p>All active-duty maps, calibrated 2D radars, 3D geometry, agents, weapons, and spatial audio are installed locally.</p>
+    </div>
+
+    <div class="bundle-hero ready-hero">
+      <div class="bundle-top">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+            <span class="pill pill-good"><span class="pill-dot"></span>All assets ready</span>
+            <span class="mono" style="font-size:12px;color:var(--ink-muted);">5.82 GB · Offline</span>
+          </div>
+          <h2>Complete CS2 Pack Installed</h2>
+          <p>Every competitive map opens immediately in 2D Radar and Realistic Metal 3 3D with zero network calls.</p>
+        </div>
+      </div>
+
+      <div class="crest-strip">
+        ${ACTIVE_MAPS.map(m => `
+          <div class="crest-tile done">
+            <span class="crest-check"><svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M2.2 6.2l2.5 2.5L9.8 3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            ${DEADEYE_LOGOS.mapLogo(m.key, 38)}
+            <span class="cname">${m.name}</span>
+          </div>
+        `).join('')}
+      </div>
+
+      <div class="bundle-actions">
+        <span class="bundle-footnote">Manifest 2937179926468589707 · Staging cleaned</span>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-sm" id="verifyAssetsBtn">Verify integrity</button>
+          <button class="btn btn-sm ${state.confirmClearAssets ? 'btn-danger' : 'btn-ghost'}" id="removeAllBtn">
+            ${state.confirmClearAssets ? 'Confirm remove all (5.82 GB)' : 'Remove all assets…'}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.getElementById('verifyAssetsBtn').addEventListener('click', () => showToast('All 7 map packs, 4 shared packs, and 7 radars verified (46 ms)'));
+  document.getElementById('removeAllBtn').addEventListener('click', () => {
+    if (!state.confirmClearAssets) { state.confirmClearAssets = true; render(); return; }
+    setAssetStatus('empty');
+    showToast('Removed all managed CS2 assets (5.82 GB freed)');
+  });
+}
+
+function renderPlayback(host) {
+  host.innerHTML = `
+    <div class="section-head">
+      <h1>Playback &amp; HUD</h1>
+      <p>Control default round start behavior and overlay visibility.</p>
+    </div>
+    <div class="group-card">
+      ${toggleRow('freeze', 'Play freeze time', 'Start each round at the buy phase. You can always scrub back to it.', state.prefs.freeze)}
+      ${toggleRow('names', 'Show player names', 'Keep names beside numbered markers on radar and floating Name+HP pills in 3D.', state.prefs.names)}
+      ${toggleRow('arcs', 'Draw grenade trails', 'Show the recorded trajectory behind airborne utility.', state.prefs.arcs)}
+      ${toggleRow('autoFloor', 'Automatic floor selection', 'Switch between upper and lower radar floors on Nuke and Vertigo automatically.', state.prefs.autoFloor)}
+    </div>
+  `;
+  wireToggles(host);
+}
+
+function renderRendering(host) {
+  host.innerHTML = `
+    <div class="section-head">
+      <h1>3D &amp; Audio</h1>
+      <p>Configure Metal 3 quality presets, X-ray outlines, and spatial CoreAudio replay cues.</p>
+    </div>
+    <div class="group-card">
+      <div class="pref-row">
+        <div class="pref-text">
+          <strong>3D rendering quality</strong>
+          <span>Controls Metal 3 MSAA, ambient occlusion, shadows, and texture resolution.</span>
+        </div>
+        <div class="seg" id="qualSeg">
+          ${['Low','Medium','High','Ultra'].map(q => `<button type="button" data-q="${q}" aria-selected="${state.prefs.quality===q}">${q}</button>`).join('')}
+        </div>
+      </div>
+      ${toggleRow('xray', '3D X-ray outlines', 'Show team-colored player silhouettes through walls and smoke (X).', state.prefs.xray)}
+      ${toggleRow('audio', '3D replay audio', 'Play distance-attenuated, stereo-panned game cues during 1× playback (M to mute).', state.prefs.audio)}
+      <div class="pref-row">
+        <div class="pref-text">
+          <strong>Replay audio volume</strong>
+          <span>Applies to gunshots, footsteps, grenades, and C4 cues.</span>
+        </div>
+        <div class="seg" id="volSeg">
+          ${[25,50,75,100].map(v => `<button type="button" data-v="${v}" aria-selected="${state.prefs.volume===v}">${v}%</button>`).join('')}
+        </div>
+      </div>
+    </div>
+  `;
+  wireToggles(host);
+  host.querySelectorAll('#qualSeg button').forEach(b => b.addEventListener('click', () => { state.prefs.quality = b.dataset.q; render(); }));
+  host.querySelectorAll('#volSeg button').forEach(b => b.addEventListener('click', () => { state.prefs.volume = Number(b.dataset.v); render(); }));
+}
+
+function renderStorage(host) {
+  const hasAssets = state.assetStatus === 'ready';
+  const totalLabel = hasAssets ? '6.01 GB' : '184.2 MB';
+  const assetsW = hasAssets ? 92 : 0;
+  const cacheW = hasAssets ? 5 : 54;
+  const toolsW = hasAssets ? 3 : 46;
+
+  host.innerHTML = `
+    <div class="section-head">
+      <h1>Local folders &amp; storage</h1>
+      <p>Everything Deadeye stores stays private on this Mac. Original .dem files are never moved or edited.</p>
+    </div>
+
+    <!-- macOS-style Storage Breakdown Bar -->
+    <div class="storage-card">
+      <div class="storage-head">
+        <div>
+          <div style="font-size:11.5px;color:var(--ink-muted);text-transform:uppercase;letter-spacing:0.06em;font-weight:600;margin-bottom:4px;">Deadeye Disk Usage</div>
+          <div class="storage-total">${totalLabel}</div>
+        </div>
+        <button class="btn btn-sm" id="revealRoot">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 5.2A1.2 1.2 0 013.2 4h2.6L7 5.4h5.8A1.2 1.2 0 0114 6.6v5.2a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8V5.2z"/></svg>
+          Open in Finder
+        </button>
+      </div>
+
+      <div class="storage-bar">
+        ${assetsW > 0 ? `<div class="sb-seg assets" style="width:${assetsW}%"></div>` : ''}
+        <div class="sb-seg cache" style="width:${cacheW}%"></div>
+        <div class="sb-seg tools" style="width:${toolsW}%"></div>
+      </div>
+
+      <div class="storage-legend">
+        <span class="sl-item"><span class="sl-dot" style="background:var(--accent)"></span>CS2 Assets <strong class="mono">${hasAssets ? '5.82 GB' : '0 MB'}</strong></span>
+        <span class="sl-item"><span class="sl-dot" style="background:var(--ct)"></span>Replay Cache <strong class="mono">98.4 MB</strong></span>
+        <span class="sl-item"><span class="sl-dot" style="background:#6E7583"></span>Tools <strong class="mono">85.8 MB</strong></span>
+      </div>
+    </div>
+
+    <!-- Clean Icon-Backed Folder Cards -->
+    <div class="group-card">
+      <div class="folder-card">
+        <span class="folder-icon-well crimson">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2l5.5 3v6L8 14 2.5 11V5L8 2z" stroke-linejoin="round"/><path d="M2.5 5L8 8l5.5-3M8 8v6"/></svg>
+        </span>
+        <div class="folder-body">
+          <div class="folder-title-row">
+            <strong>CS2 Assets folder</strong>
+            <span class="pill ${state.customAssetsPath ? 'pill-accent' : ''}">${state.customAssetsPath ? 'Custom' : 'Managed'}</span>
+          </div>
+          <div><span class="path-pill truncate">${state.customAssetsPath || '~/Library/Application Support/Deadeye/maps-v1'}</span></div>
+        </div>
+        <div class="folder-actions">
+          ${state.customAssetsPath ? '<button class="btn btn-sm btn-ghost" id="resetAssetsPath">Reset</button>' : ''}
+          <button class="btn btn-sm" id="changeAssetsPath">Choose…</button>
+        </div>
+      </div>
+
+      <div class="folder-card">
+        <span class="folder-icon-well blue">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="3" width="11" height="10" rx="2"/><path d="M2.5 6.5h11"/></svg>
+        </span>
+        <div class="folder-body">
+          <div class="folder-title-row">
+            <strong>Library &amp; replay cache</strong>
+            <span class="pill">7 matches · 98.4 MB</span>
+          </div>
+          <div><span class="path-pill truncate">~/Library/Application Support/Deadeye</span></div>
+        </div>
+        <div class="folder-actions">
+          <button class="btn btn-sm btn-ghost" id="clearCacheBtn">Clear cache</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('revealRoot').addEventListener('click', () => showToast('Opened ~/Library/Application Support/Deadeye in Finder'));
+  document.getElementById('changeAssetsPath').addEventListener('click', () => {
+    state.customAssetsPath = '/Volumes/External/CS2-Packs';
+    render();
+    showToast('Using custom trusted assets folder');
+  });
+  const rst = document.getElementById('resetAssetsPath');
+  if (rst) rst.addEventListener('click', () => { state.customAssetsPath = ''; render(); showToast('Restored managed assets folder'); });
+  document.getElementById('clearCacheBtn').addEventListener('click', () => showToast('Replay caches can be rebuilt anytime from your original .dem files'));
+}
+
+function toggleRow(key, label, desc, checked) {
+  return `
+    <div class="pref-row">
+      <div class="pref-text"><strong>${label}</strong><span>${desc}</span></div>
+      <button type="button" class="switch" role="switch" data-tog="${key}" aria-checked="${checked}" aria-label="${label}"></button>
+    </div>
+  `;
+}
+
+function wireToggles(host) {
+  host.querySelectorAll('[data-tog]').forEach(b => b.addEventListener('click', () => { state.prefs[b.dataset.tog] = !state.prefs[b.dataset.tog]; render(); }));
+}
+
+document.querySelectorAll('.snav-btn').forEach(b => b.addEventListener('click', () => { state.sec = b.dataset.sec; render(); }));
+document.querySelectorAll('#assetScenToggle button').forEach(b => b.addEventListener('click', () => { state.sec = 'assets'; setAssetStatus(b.dataset.as); }));
+document.getElementById('keysBtn').addEventListener('click', () => DEADEYE_MODALS.openShortcuts());
+
+function showToast(msg) {
+  const host = document.getElementById('toastHost');
+  host.innerHTML = `<div class="toast"><span class="pill-dot" style="color:var(--accent)"></span>${msg}</div>`;
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { host.innerHTML = ''; }, 2400);
+}
+
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,98 @@
+namespace deadeye
+
+test "session snapshot round-trips atomically through session.json" {
+    provide { std.sys.MemFs } {
+        let root = "/deadeye-session-test"
+        std.sys.Fs.make_dir_all(root)?
+        let st = SessionState {
+            page: "world",
+            key: "0123456789abcdef0123456789abcdef0123456789abcdef",
+            map: "de_dust2",
+            round: 3,
+            tick: 17065,
+            player: 76_561_198_012_345_678u64,
+            player_name: "nafany",
+            camera: "eyes",
+            free_seeded: true,
+            free_x: 120.5,
+            free_y: -340.25,
+            free_z: 64.0,
+            free_yaw: 90.0,
+            free_pitch: -5.0,
+            running: true,
+            xray: true,
+            world_dock_shown: true,
+            window_w: 1440.0,
+            window_h: 900.0,
+            updated_ns: 42_000,
+        }
+        assert write_session_atomic(root, st)
+        let .Some(back) = read_session(root) else { assert false; return }
+        assert back.page == "world" && back.key == st.key && back.map == "de_dust2"
+        assert back.round == 3 && back.tick == 17065 && back.player == st.player
+        assert back.player_name == "nafany" && back.camera == "eyes"
+        assert back.free_seeded && back.free_x == 120.5 && back.free_yaw == 90.0
+        assert back.running && back.xray && back.world_dock_shown
+        assert back.window_w == 1440.0 && back.window_h == 900.0
+    }
+}
+
+test "dev control command channel consumes cmd.json once and executes live navigation and seek" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/deadeye-dev-ctl"
+        std.sys.Fs.make_dir_all(dev_dir(root))?
+        let cmd = DevCommand { id: 7, action: "seek", round: 2, tick: 1007, slot: 3, camera: "follow" }
+        let raw = std.bytes.of_str(std.json.encode(cmd))
+        std.sys.Fs.write_atomic(dev_cmd_path(root), raw.view_of())?
+
+        let .Some(got) = poll_dev_command(root) else { assert false; return }
+        assert got.id == 7 && got.action == "seek" && got.round == 2 && got.tick == 1007 && got.slot == 3
+        // Consuming cmd.json deletes it so commands never fire twice.
+        assert poll_dev_command(root).is_none()
+
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let s = App { root: root.clone(), resources: "", page: .Radar, review: test_review() }
+        let out = s.execute_dev_command(j, got)
+        assert out.ok && out.changed && !out.quit
+        assert s.review.round == 1 && s.review.tick == 1007
+        assert s.review.selected == s.review.summary.players[2].id
+        assert s.world.mode == .Follow
+
+        let dock_out = s.execute_dev_command(j, DevCommand { id: 8, action: "dock", flag: true })
+        assert dock_out.ok && s.world_dock_shown
+        let ack = DevAck { id: 8, ok: dock_out.ok, message: dock_out.message, elapsed_us: 42, state: s.snapshot_session(1440.0, 900.0, 99) }
+        assert write_dev_ack(root, ack)
+        let ack_raw = std.sys.Fs.read_text(dev_ack_path(root))?
+        let decoded = std.json.decode<DevAck>(ack_raw)?
+        assert decoded.id == 8 && decoded.ok && decoded.state.world_dock_shown && decoded.state.tick == 1007
+        j.finish()
+    }
+}
+
+test "apply_restored_session restores exact player, tick, free camera pose, xray and dock" {
+    let s = App { root: "", resources: "", page: .World, review: test_review() }
+    s.restore_session = .Some(SessionState {
+        page: "world",
+        key: s.review.key.clone(),
+        round: 2,
+        tick: 1007,
+        player: 3,
+        camera: "free",
+        free_seeded: true,
+        free_x: 10.0,
+        free_y: 20.0,
+        free_z: 30.0,
+        free_yaw: 123.0,
+        free_pitch: -12.0,
+        running: false,
+        xray: true,
+        world_dock_shown: true,
+    })
+    s.apply_restored_session()
+    assert s.restore_session.is_none()
+    assert s.review.round == 1 && s.review.tick == 1007 && s.review.selected == 3
+    assert s.world.mode == .Free && s.world.seeded && s.world.position == [10.0, 20.0, 30.0]
+    assert s.world.yaw == 123.0 && s.world.pitch == -12.0
+    assert !s.review.running && s.prefs.xray && s.world_dock_shown
+}

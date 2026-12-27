@@ -1,6 +1,6 @@
 # Reading a match
 
-[Deadeye's match model](../app/match.blood) uses the [pinned Bloodhound statistics](https://github.com/wcygan/bloodhound/blob/decbcf718b75e3dfe0e8890469e4c755e40cb3fa/lib/stats.blood) and [round and economy tables](https://github.com/wcygan/bloodhound/blob/decbcf718b75e3dfe0e8890469e4c755e40cb3fa/lib/datasets.blood). Different analysts use different rules for assists, trades and damage. The figures here follow these definitions.
+[Deadeye's match model](../app/match.blood) uses the [pinned Bloodhound statistics](https://github.com/wcygan/bloodhound/blob/e3a8a9cf4f37d09999045bb850428c8c5d54157f/lib/stats.blood) and [round and economy tables](https://github.com/wcygan/bloodhound/blob/e3a8a9cf4f37d09999045bb850428c8c5d54157f/lib/datasets.blood). Different analysts use different rules for assists, trades and damage. The figures here follow these definitions.
 
 ## Score and rounds
 

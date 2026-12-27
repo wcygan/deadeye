@@ -1,0 +1,1370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadeye v2 · Layer 1: Workspace &amp; Library</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<style>
+  /* ---------- Workspace Content Container ---------- */
+  .workspace-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .page-wrap {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0 32px;
+    max-width: 1440px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  /* Page Heading + Continue Pill */
+  .page-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 20px 0 14px;
+    flex: none;
+  }
+
+  .page-head h1 {
+    margin: 0;
+    font: 600 var(--text-lg)/1.2 var(--font-display);
+    letter-spacing: -0.02em;
+    color: var(--ink-primary);
+  }
+
+  .page-head .count {
+    font-size: var(--text-sm);
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .continue-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    height: 32px;
+    padding: 0 10px 0 6px;
+    border-radius: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--hairline);
+    color: var(--ink-primary);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    transition: background 110ms ease, border-color 110ms ease;
+  }
+
+  .continue-chip:hover {
+    background: var(--bg-elevated);
+    border-color: var(--border-control);
+  }
+
+  .continue-chip .map-emblem {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    font-size: 9px;
+  }
+
+  .continue-chip .chip-sub {
+    color: var(--ink-muted);
+  }
+
+  /* Filter Toolbar */
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 12px;
+    flex: none;
+    flex-wrap: wrap;
+  }
+
+  .filter-bar .search-box {
+    flex: 1 1 220px;
+    min-width: 180px;
+    max-width: 320px;
+  }
+
+  /* ---------- Custom Visual Map Picker & Sort Popovers ---------- */
+  .picker-anchor {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .picker-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: var(--control-h);
+    padding: 0 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-control);
+    background: var(--bg-elevated);
+    color: var(--ink-primary);
+    font: 500 var(--text-base)/1 var(--font-ui);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 110ms ease, border-color 110ms ease;
+  }
+
+  .picker-btn:hover { background: var(--bg-hover); border-color: var(--border-hover); }
+  .picker-btn[aria-expanded="true"],
+  .picker-btn.active { background: var(--bg-selected); border-color: var(--border-hover); }
+
+  .picker-btn .chev {
+    width: 12px;
+    height: 12px;
+    color: var(--ink-muted);
+    margin-left: 2px;
+    transition: transform 120ms ease;
+  }
+  .picker-btn[aria-expanded="true"] .chev { transform: rotate(180deg); }
+
+  .map-popover {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 0;
+    z-index: 45;
+    width: 416px;
+    padding: 10px;
+    border-radius: 14px;
+    background: rgba(16, 18, 22, 0.94);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 20px 52px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .map-popover[hidden] { display: none; }
+
+  .map-popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 4px 2px;
+    font: 600 10.5px/1 var(--font-ui);
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--ink-muted);
+  }
+
+  .map-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .map-card-opt {
+    position: relative;
+    height: 62px;
+    padding: 0 11px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: var(--bg-surface);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    text-align: left;
+    color: var(--ink-primary);
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .map-card-bg {
+    position: absolute;
+    inset: 0;
+    background-size: cover;
+    background-position: center;
+    transition: transform 240ms ease, filter 180ms ease;
+    filter: saturate(1.06) brightness(0.92);
+  }
+
+  .map-card-opt:hover .map-card-bg {
+    transform: scale(1.05);
+    filter: saturate(1.14) brightness(1.02);
+  }
+
+  .map-card-opt::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      95deg,
+      rgba(10, 11, 14, 0.88) 0%,
+      rgba(10, 11, 14, 0.54) 54%,
+      rgba(10, 11, 14, 0.24) 100%
+    );
+    pointer-events: none;
+    transition: opacity 160ms ease;
+  }
+
+  .map-card-opt.all-card {
+    background: linear-gradient(135deg, #191C22 0%, #111317 100%);
+  }
+  .map-card-opt.all-card::after { display: none; }
+
+  .map-card-opt:hover {
+    border-color: rgba(255, 255, 255, 0.26);
+  }
+
+  .map-card-opt[aria-selected="true"] {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent), 0 6px 18px rgba(229, 62, 73, 0.18);
+  }
+
+  .map-card-opt > :not(.map-card-bg) { position: relative; z-index: 2; }
+
+  .all-icon-well {
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-primary);
+    flex: none;
+  }
+
+  .map-card-info {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .map-card-info strong {
+    font: 600 13.5px/1.15 var(--font-display);
+    color: #fff;
+    letter-spacing: -0.01em;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+  }
+
+  .map-card-info span {
+    font: 500 11px/1 var(--font-ui);
+    color: rgba(243, 244, 246, 0.74);
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
+  }
+
+  .map-card-check {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  }
+
+  .sort-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 45;
+    width: 186px;
+    padding: 5px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-control);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .sort-popover[hidden] { display: none; }
+
+  .sort-opt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 30px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-secondary);
+    font: 500 12.5px/1 var(--font-ui);
+    cursor: pointer;
+    width: 100%;
+    text-align: left;
+  }
+  .sort-opt:hover { background: rgba(255, 255, 255, 0.07); color: var(--ink-primary); }
+  .sort-opt[aria-selected="true"] { color: var(--ink-primary); font-weight: 600; background: rgba(255, 255, 255, 0.05); }
+
+  /* Inline Import Strip (replaces separate noisy banner) */
+  .import-strip {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-surface);
+    border: 1px solid var(--hairline);
+    flex: none;
+  }
+
+  .import-strip .strip-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .import-strip .strip-bar {
+    width: 130px;
+    flex: none;
+  }
+
+  /* ---------- Clean Match List Table (Spacious Rows, Larger Logos & Teams) ---------- */
+  .table-head {
+    display: grid;
+    grid-template-columns: minmax(175px, 1.05fr) minmax(300px, 2.5fr) 84px 108px 36px;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 16px;
+    border-bottom: 1px solid var(--hairline);
+    font: 500 var(--text-xs)/1 var(--font-ui);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ink-muted);
+    flex: none;
+  }
+
+  .list-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .match-row {
+    display: grid;
+    grid-template-columns: minmax(175px, 1.05fr) minmax(300px, 2.5fr) 84px 108px 36px;
+    align-items: center;
+    gap: 12px;
+    padding: 15px 16px;
+    border-bottom: 1px solid var(--hairline);
+    border-radius: 0;
+    cursor: pointer;
+    transition: background 90ms ease;
+    position: relative;
+  }
+
+  @media (max-width: 1180px) {
+    .page-wrap { padding: 0 20px; }
+    .table-head, .match-row {
+      grid-template-columns: minmax(154px, 1fr) minmax(240px, 2.4fr) 102px 36px;
+    }
+    .col-size { display: none; }
+  }
+  @media (max-width: 780px) {
+    .table-head, .match-row {
+      grid-template-columns: minmax(132px, 1fr) minmax(200px, 2.2fr) 34px;
+    }
+    .col-date { display: none; }
+  }
+
+  .match-row:hover {
+    background: rgba(255, 255, 255, 0.035);
+  }
+
+  .match-row.active-match {
+    background: rgba(255, 255, 255, 0.05);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .star-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-faint);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .star-btn:hover {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--ink-secondary);
+  }
+
+  .star-btn[aria-pressed="true"] {
+    color: var(--t);
+  }
+
+  .map-cell {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    min-width: 0;
+  }
+
+  .map-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .map-title {
+    font: 600 15.5px/1.2 var(--font-display);
+    color: var(--ink-primary);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .map-sub {
+    font-size: 12px;
+    color: var(--ink-muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .score-cell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 84px minmax(0, 1fr);
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .team-side {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .team-side.left {
+    justify-content: flex-end;
+  }
+
+  .team-side.right {
+    justify-content: flex-start;
+  }
+
+  .team-left {
+    text-align: right;
+    font: 500 15px/1.2 var(--font-display);
+    color: var(--ink-secondary);
+  }
+
+  .team-right {
+    text-align: left;
+    font: 500 15px/1.2 var(--font-display);
+    color: var(--ink-secondary);
+  }
+
+  .team-win {
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+
+  .score-box {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--hairline);
+    font: 600 16px/1 var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .score-box .dim {
+    color: var(--ink-muted);
+    font-weight: 500;
+  }
+
+  .num-cell {
+    text-align: right;
+    font-size: var(--text-sm);
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .date-cell {
+    color: var(--ink-secondary);
+  }
+
+  .notes-cell {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    font-size: var(--text-xs);
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .row-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+
+  .row-actions .btn-replay {
+    opacity: 0.78;
+  }
+
+  .match-row:hover .row-actions .btn-replay {
+    opacity: 1;
+  }
+
+  /* Footer Hint Bar */
+  .page-foot {
+    height: 38px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid var(--hairline);
+    font-size: var(--text-xs);
+    color: var(--ink-muted);
+  }
+
+  /* ---------- First-Launch Empty State ---------- */
+  .empty-wrap {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 32px;
+  }
+
+  .drop-card {
+    width: min(460px, 100%);
+    padding: 36px 32px;
+    border-radius: var(--radius-xl);
+    background: var(--bg-surface);
+    border: 1px dashed rgba(255, 255, 255, 0.14);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 12px;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+
+  .drop-card:hover {
+    border-color: var(--accent-border);
+    background: #171A1F;
+  }
+
+  .drop-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 11px;
+    background: var(--accent-soft);
+    color: var(--accent-hover);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 4px;
+  }
+
+  .drop-card h2 {
+    margin: 0;
+    font: 600 18px/1.25 var(--font-display);
+    letter-spacing: -0.015em;
+  }
+
+  .drop-card p {
+    margin: 0;
+    color: var(--ink-secondary);
+    font-size: var(--text-base);
+    max-width: 340px;
+  }
+
+  .empty-foot {
+    font-size: var(--text-xs);
+    color: var(--ink-muted);
+  }
+
+  /* ---------- Bookmarks View ---------- */
+  .bookmark-row {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1.8fr) 120px 64px 92px 68px;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 12px;
+    border-bottom: 1px solid var(--hairline);
+    cursor: pointer;
+    transition: background 90ms ease;
+  }
+
+  .bookmark-row:hover {
+    background: rgba(255, 255, 255, 0.035);
+  }
+
+  /* ---------- Imports Queue View ---------- */
+  .import-row {
+    display: grid;
+    grid-template-columns: 24px 86px minmax(0, 1fr) 140px 96px;
+    align-items: center;
+    gap: 12px;
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  /* ---------- Anchored Row Action Menu (replaces heavy text modal!) ---------- */
+  .row-menu {
+    position: absolute;
+    z-index: 45;
+    width: 214px;
+    padding: 5px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-control);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .row-menu[hidden] { display: none; }
+
+  .rm-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    height: 30px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-primary);
+    font: 500 12.5px/1 var(--font-ui);
+    text-align: left;
+    cursor: pointer;
+    width: 100%;
+    transition: background 90ms ease;
+  }
+
+  .rm-item:hover { background: rgba(255, 255, 255, 0.08); }
+
+  .rm-item svg {
+    width: 14px;
+    height: 14px;
+    color: var(--ink-secondary);
+    flex: none;
+  }
+
+  .rm-item.danger { color: var(--danger); }
+  .rm-item.danger svg { color: var(--danger); }
+  .rm-item.danger:hover { background: var(--danger-soft); }
+
+  .rm-item.confirming {
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-weight: 600;
+  }
+
+  .rm-sep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--hairline);
+  }
+
+  .app-frame { position: relative; }
+</style>
+</head>
+<body class="app-page">
+
+<!-- Prototype Header Bar (Single Row with Scenario Right-Aligned) -->
+<div class="proto-bar">
+  <span class="proto-title">Deadeye v2</span>
+  <span class="proto-sep"></span>
+  <div class="seg">
+    <a href="index.html">Hub</a>
+    <a href="00-system.html">0 · System</a>
+    <a href="01-library.html" aria-current="page">1 · Library</a>
+    <a href="02-overview.html">2a · Overview</a>
+    <a href="05-settings.html">2b · Settings</a>
+    <a href="03-replay-2d.html">3a · 2D</a>
+    <a href="04-replay-3d.html">3b · 3D</a>
+  </div>
+  <div class="proto-right">
+    <span class="proto-label">Scenario</span>
+    <div class="seg" id="scenarioToggle">
+      <button type="button" data-scen="populated" aria-selected="true">Populated</button>
+      <button type="button" data-scen="importing" aria-selected="false">Importing</button>
+      <button type="button" data-scen="empty" aria-selected="false">First Launch</button>
+    </div>
+  </div>
+</div>
+
+<div class="proto-stage" id="protoStage">
+  <div class="app-frame" id="appFrame">
+
+    <!-- Unified 48px Library Topbar (Zero Workspace Tabs!) -->
+    <header class="topbar">
+      <div class="traffic-lights" aria-hidden="true"><span></span><span></span><span></span></div>
+      <button class="brand" id="brandBtn" title="Deadeye Library">
+        <img src="assets/deadeye.png" alt="Deadeye">
+      </button>
+
+      <div class="topbar-spacer"></div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-primary" id="importBtn">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 3v10M3 8h10" stroke-linecap="round"/></svg>
+          Import demo
+        </button>
+        <button class="btn-icon" title="Keyboard shortcuts (⌘/)" id="keysBtn" aria-label="Keyboard shortcuts">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="3.5" width="13" height="9" rx="2"/><path d="M4 6.5h1M7 6.5h2M11 6.5h1M5 9.5h6" stroke-linecap="round"/></svg>
+        </button>
+        <button class="btn-icon" title="Settings (⌘,)" id="settingsBtn" aria-label="Settings">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M8.6 2.5h2.8l.4 2.1a5.7 5.7 0 011.6.9l2-.8 1.4 2.4-1.6 1.4c.1.5.1 1.1 0 1.6l1.6 1.4-1.4 2.4-2-.8a5.7 5.7 0 01-1.6.9l-.4 2.1H8.6l-.4-2.1a5.7 5.7 0 01-1.6-.9l-2 .8-1.4-2.4 1.6-1.4a6.4 6.4 0 010-1.6L3.2 7.1l1.4-2.4 2 .8a5.7 5.7 0 011.6-.9l.4-2.1z"/><circle cx="10" cy="10" r="2.6"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace Body -->
+    <div class="workspace-body" id="workspaceBody"></div>
+
+    <!-- Lightweight Anchored Row Menu -->
+    <div class="row-menu" id="rowMenu" role="menu" hidden></div>
+
+    <!-- Toast Notification -->
+    <div id="toastHost" style="position:absolute;bottom:18px;left:50%;transform:translateX(-50%);z-index:50;pointer-events:none;"></div>
+  </div>
+</div>
+
+<script src="logos.js"></script>
+<script src="modals.js"></script>
+<script>
+const MATCHES = [
+  {
+    key: 'm1', map: 'dust2', mapName: 'Dust II', rounds: 24, partial: false,
+    left: 'The One', right: 'MOUZ', sl: 13, sr: 11, size: '312.4 MB', date: 'Dec 11, 2026',
+    notes: 2, fav: true, reviewed: true, has3d: true, active: true,
+    file: '2026-12-11_de_dust2_003859012786717720741.dem', build: 10955,
+    players: ['Ax1Le', 'nafany', 'ArtFr0st', 'fame', 'BELCHONOKK', 'Spinx', 'PR', 'torzsi', 'xertioN', 'xelex']
+  },
+  {
+    key: 'm2', map: 'mirage', mapName: 'Mirage', rounds: 22, partial: false,
+    left: 'Team Vitality', right: 'Natus Vincere', sl: 13, sr: 9, size: '298.1 MB', date: 'Dec 09, 2026',
+    notes: 1, fav: true, reviewed: true, has3d: true, active: false,
+    file: '2026-12-09_de_mirage_iem_katowice_map2.dem', build: 10955,
+    players: ['ZywOo', 'apEX', 'ropz', 'flameZ', 'mezii', 'b1t', 'Aleksib', 'jL', 'iM', 'w0nderful']
+  },
+  {
+    key: 'm3', map: 'nuke', mapName: 'Nuke', rounds: 30, partial: false,
+    left: 'Team Spirit', right: 'FaZe Clan', sl: 16, sr: 14, size: '428.6 MB', date: 'Dec 08, 2026',
+    notes: 0, fav: false, reviewed: false, has3d: false, active: false,
+    file: '2026-12-08_de_nuke_overtime_stress_long_filename_v2.dem', build: 10955,
+    players: ['donk', 'sh1ro', 'chopper', 'magixx', 'zont1x', 'karrigan', 'rain', 'broky', 'frozen', 'EliGE']
+  },
+  {
+    key: 'm4', map: 'inferno', mapName: 'Inferno', rounds: 19, partial: false,
+    left: 'The MongolZ', right: 'Team Falcons', sl: 13, sr: 6, size: '254.0 MB', date: 'Dec 06, 2026',
+    notes: 0, fav: false, reviewed: false, has3d: true, active: false,
+    file: '2026-12-06_de_inferno_esl_pro_league.dem', build: 10955,
+    players: ['bLitz', 'Techno', 'Senzu', 'mzinho', '910', 'NiKo', 'TeSeS', 'kyxsan', 'degster', 'Magisk']
+  },
+  {
+    key: 'm5', map: 'ancient', mapName: 'Ancient', rounds: 14, partial: true,
+    left: 'G2 Esports', right: 'Eternal Fire', sl: 8, sr: 6, size: '184.2 MB', date: 'Dec 04, 2026',
+    notes: 0, fav: false, reviewed: false, has3d: false, active: false,
+    file: '2026-12-04_de_ancient_scrim_partial.dem', build: 10955,
+    players: ['m0NESY', 'NiKo', 'huNter-', 'malbsMd', 'Snax', 'XANTARES', 'woxic', 'MAJ3R', 'Wicadia', 'jottAAA']
+  },
+  {
+    key: 'm6', map: 'anubis', mapName: 'Anubis', rounds: 24, partial: false,
+    left: 'HEROIC', right: 'Astralis', sl: 11, sr: 13, size: '339.7 MB', date: 'Dec 01, 2026',
+    notes: 0, fav: false, reviewed: false, has3d: false, active: false,
+    file: '2026-12-01_de_anubis_rmr.dem', build: 10955,
+    players: ['NertZ', 'TeSeS', 'sjuush', 'kyxsan', 'degster', 'device', 'cadiaN', 'stavn', 'jabbi', 'Staehr']
+  },
+  {
+    key: 'm7', map: 'cache', mapName: 'Cache', rounds: 21, partial: false,
+    left: 'FURIA Esports', right: 'Team Liquid', sl: 13, sr: 8, size: '281.5 MB', date: 'Nov 27, 2026',
+    notes: 0, fav: false, reviewed: false, has3d: false, active: false,
+    file: '2026-11-27_de_cache_blast.dem', build: 10955,
+    players: ['KSCERATO', 'yuurih', 'FalleN', 'chelo', 'skullz', 'Twistzz', 'NAF', 'ultimate', 'YEKINDAR', 'jks']
+  }
+];
+
+const BOOKMARKS = [
+  { id: 1, match: MATCHES[0], round: 3, tick: 16862, player: 'Ax1Le', text: 'B Doors smoke gap — check flash timing before swinging' },
+  { id: 2, match: MATCHES[0], round: 11, tick: 58410, player: 'nafany', text: 'Late catwalk lurk catches rotation from mid' },
+  { id: 3, match: MATCHES[1], round: 8, tick: 41200, player: 'ZywOo', text: 'Connector double-peek trade spacing' }
+];
+
+const IMPORTS = [
+  { id: 1, file: '2026-12-12_de_train_scrim.dem', status: 'importing', progress: 64, detail: 'Indexing player snapshots…' },
+  { id: 2, file: '2026-12-12_de_vertigo_faceit.dem', status: 'waiting', progress: 0, detail: 'Queued' },
+  { id: 3, file: '2026-12-11_de_dust2_003859012786717720741.dem', status: 'ready', progress: 100, detail: 'Dust II · 13 – 11' },
+  { id: 4, file: 'corrupt_truncated_demo.dem', status: 'failed', progress: 0, detail: 'File ended before the first round completed.' }
+];
+
+const MAP_OPTIONS = [
+  { key: 'dust2',   name: 'Dust II' },
+  { key: 'mirage',  name: 'Mirage' },
+  { key: 'inferno', name: 'Inferno' },
+  { key: 'nuke',    name: 'Nuke' },
+  { key: 'ancient', name: 'Ancient' },
+  { key: 'anubis',  name: 'Anubis' },
+  { key: 'cache',   name: 'Cache' }
+];
+
+const SORT_OPTIONS = [
+  { key: 'newest', label: 'Newest' },
+  { key: 'recent', label: 'Recently reviewed' },
+  { key: 'map',    label: 'Map name' },
+  { key: 'rounds', label: 'Most rounds' }
+];
+
+const state = {
+  tab: 'library',
+  scenario: 'populated',
+  query: '',
+  map: '',
+  favOnly: false,
+  sort: 'newest',
+  mapOpen: false,
+  sortOpen: false,
+  manageKey: null
+};
+
+const bodyEl = document.getElementById('workspaceBody');
+
+// Scenario toggle
+document.querySelectorAll('#scenarioToggle button').forEach(b => {
+  b.addEventListener('click', () => {
+    state.scenario = b.dataset.scen;
+    document.querySelectorAll('#scenarioToggle button').forEach(x => x.setAttribute('aria-selected', x === b ? 'true' : 'false'));
+    render();
+  });
+});
+
+document.getElementById('brandBtn').addEventListener('click', () => { render(); });
+document.getElementById('importBtn').addEventListener('click', () => showToast('Opens native macOS file picker (.dem or folder)'));
+document.getElementById('keysBtn').addEventListener('click', () => DEADEYE_MODALS.openShortcuts());
+document.getElementById('settingsBtn').addEventListener('click', () => { window.location.href = '05-settings.html'; });
+
+// Keyboard shortcuts
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    state.tab = 'library';
+    render();
+    const inp = document.getElementById('searchInput');
+    if (inp) inp.focus();
+  }
+  if (e.key === 'Escape' && state.manageKey) {
+    closeManage();
+  }
+});
+
+function clampMapPopover() {
+  const pop = document.getElementById('mapPopover');
+  const wrap = document.getElementById('mapPickerWrap');
+  const frame = document.getElementById('appFrame');
+  if (!pop || !wrap || !frame || pop.hidden) return;
+  const fRect = frame.getBoundingClientRect();
+  const wRect = wrap.getBoundingClientRect();
+  const maxW = Math.min(416, fRect.width - 28);
+  pop.style.width = maxW + 'px';
+  const overflow = (wRect.left + maxW) - (fRect.right - 14);
+  pop.style.left = overflow > 0 ? `${-Math.min(overflow, wRect.left - fRect.left - 14)}px` : '0px';
+}
+
+function showToast(msg) {
+  const host = document.getElementById('toastHost');
+  host.innerHTML = `<div class="toast"><span class="pill-dot" style="color:var(--accent)"></span>${msg}</div>`;
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { host.innerHTML = ''; }, 2400);
+}
+
+function filteredMatches() {
+  if (state.scenario === 'empty') return [];
+  const q = state.query.trim().toLowerCase();
+  let rows = MATCHES.filter(m => {
+    if (state.map && m.map !== state.map) return false;
+    if (state.favOnly && !m.fav) return false;
+    if (!q) return true;
+    const hay = `${m.mapName} ${m.left} ${m.right} ${m.file} ${m.date} ${m.players.join(' ')}`.toLowerCase();
+    return q.split(/\s+/).every(tok => hay.includes(tok));
+  });
+  rows = [...rows];
+  if (state.sort === 'map') rows.sort((a, b) => a.mapName.localeCompare(b.mapName));
+  if (state.sort === 'rounds') rows.sort((a, b) => b.rounds - a.rounds);
+  if (state.sort === 'recent') rows.sort((a, b) => Number(b.reviewed) - Number(a.reviewed));
+  return rows;
+}
+
+function openManage(key, anchorEl) {
+  const m = MATCHES.find(x => x.key === key);
+  if (!m) return;
+  const menu = document.getElementById('rowMenu');
+  if (state.manageKey === key && !menu.hidden) { closeManage(); return; }
+  state.manageKey = key;
+  let confirmRemove = false;
+
+  function renderMenu() {
+    menu.innerHTML = `
+      <button class="rm-item" data-act="replay">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.5l7.5 4.5-7.5 4.5V3.5z"/></svg>
+        ${m.reviewed ? 'Resume replay' : 'Open replay'}
+      </button>
+      <button class="rm-item" data-act="overview">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M2 6h12M8 6v7.5"/></svg>
+        Match overview
+      </button>
+      <div class="rm-sep"></div>
+      <button class="rm-item" data-act="finder">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 5.2A1.2 1.2 0 013.2 4h2.6L7 5.4h5.8A1.2 1.2 0 0114 6.6v5.2a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8V5.2z"/></svg>
+        Show in Finder
+      </button>
+      <button class="rm-item" data-act="rebuild">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13 8a5 5 0 11-1.4-3.5M13 3v2.5h-2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Rebuild cache
+      </button>
+      <div class="rm-sep"></div>
+      <button class="rm-item danger ${confirmRemove ? 'confirming' : ''}" data-act="remove">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        ${confirmRemove ? 'Confirm remove' : 'Remove from library'}
+      </button>
+    `;
+
+    menu.querySelector('[data-act="replay"]').addEventListener('click', () => { closeManage(); window.location.href = '03-replay-2d.html'; });
+    menu.querySelector('[data-act="overview"]').addEventListener('click', () => { closeManage(); window.location.href = '02-overview.html'; });
+    menu.querySelector('[data-act="finder"]').addEventListener('click', () => { closeManage(); showToast('Revealed .dem in Finder'); });
+    menu.querySelector('[data-act="rebuild"]').addEventListener('click', () => { closeManage(); showToast(`Rebuilding cache for ${m.mapName}…`); });
+    menu.querySelector('[data-act="remove"]').addEventListener('click', e => {
+      e.stopPropagation();
+      if (!confirmRemove) { confirmRemove = true; renderMenu(); return; }
+      const idx = MATCHES.findIndex(x => x.key === key);
+      if (idx >= 0) MATCHES.splice(idx, 1);
+      closeManage();
+      renderLibrary();
+      showToast('Removed from library · original .dem untouched');
+    });
+  }
+
+  renderMenu();
+  menu.hidden = false;
+
+  const frameRect = document.getElementById('appFrame').getBoundingClientRect();
+  const btnRect = anchorEl.getBoundingClientRect();
+  const menuH = menu.offsetHeight || 190;
+  const left = Math.max(12, Math.min(frameRect.width - 226, btnRect.right - frameRect.left - 214));
+  let top = btnRect.bottom - frameRect.top + 6;
+  if (top + menuH > frameRect.height - 12) top = btnRect.top - frameRect.top - menuH - 6;
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+}
+
+function closeManage() {
+  state.manageKey = null;
+  document.getElementById('rowMenu').hidden = true;
+}
+
+document.addEventListener('click', e => {
+  const menu = document.getElementById('rowMenu');
+  if (!menu.hidden && !menu.contains(e.target) && !e.target.closest('[data-manage]')) {
+    closeManage();
+  }
+  if (state.mapOpen && !e.target.closest('#mapPickerWrap')) {
+    state.mapOpen = false;
+    const mp = document.getElementById('mapPopover');
+    const mb = document.getElementById('mapPickerBtn');
+    if (mp) mp.hidden = true;
+    if (mb) mb.setAttribute('aria-expanded', 'false');
+  }
+  if (state.sortOpen && !e.target.closest('#sortPickerWrap')) {
+    state.sortOpen = false;
+    const sp = document.getElementById('sortPopover');
+    const sb = document.getElementById('sortPickerBtn');
+    if (sp) sp.hidden = true;
+    if (sb) sb.setAttribute('aria-expanded', 'false');
+  }
+});
+
+function render() {
+  document.getElementById('importBtn').hidden = state.scenario === 'empty';
+  return renderLibrary();
+}
+
+function renderLibrary() {
+  if (state.scenario === 'empty') {
+    bodyEl.innerHTML = `
+      <div class="empty-wrap">
+        <div class="drop-card">
+          <div class="drop-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <h2>Review your first match</h2>
+          <p>Drop a CS2 demo or folder anywhere in this window to index rounds, deaths, and utility offline.</p>
+          <button class="btn btn-primary" style="margin-top:6px;" id="emptyImport">Choose demos or folders</button>
+          <div style="display:flex;align-items:center;gap:6px;margin-top:2px;font-size:12px;color:var(--ink-muted)">
+            <span class="kbd">⌘O</span> <span>Uncompressed .dem files</span>
+          </div>
+        </div>
+        <span class="empty-foot">Works offline. Originals stay on this Mac and are never modified.</span>
+      </div>
+    `;
+    document.getElementById('emptyImport').addEventListener('click', () => {
+      state.scenario = 'populated';
+      document.querySelectorAll('#scenarioToggle button').forEach(x => x.setAttribute('aria-selected', x.dataset.scen === 'populated' ? 'true' : 'false'));
+      render();
+      showToast('Imported sample matches');
+    });
+    return;
+  }
+
+  const rows = filteredMatches();
+  const isImporting = state.scenario === 'importing';
+  const totalCount = MATCHES.length;
+
+  bodyEl.innerHTML = `
+    <div class="page-wrap">
+      <div class="page-head">
+        <h1>Match library</h1>
+        <span class="count">${totalCount} matches</span>
+      </div>
+
+      <div class="filter-bar">
+        <div class="input-wrap search-box">
+          <svg class="input-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg>
+          <input class="input" id="searchInput" type="text" value="${state.query.replace(/"/g, '&quot;')}" placeholder="Search map, team, player or file">
+          <span class="input-kbd">⌘F</span>
+        </div>
+
+        <div class="picker-anchor" id="mapPickerWrap">
+          <button type="button" class="picker-btn ${state.map ? 'active' : ''}" id="mapPickerBtn" aria-expanded="${state.mapOpen}">
+            ${state.map ? DEADEYE_LOGOS.mapLogo(state.map, 18) : '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" style="color:var(--ink-muted)"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="2" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/></svg>'}
+            <span>${state.map ? (MAP_OPTIONS.find(x => x.key === state.map)?.name || state.map) : 'All maps'}</span>
+            <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 4.5L6 7.5L9 4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+
+          <div class="map-popover" id="mapPopover" ${state.mapOpen ? '' : 'hidden'}>
+            <div class="map-popover-head">
+              <span>Filter by map</span>
+              <span>Active Duty</span>
+            </div>
+            <div class="map-grid">
+              <button type="button" class="map-card-opt all-card" data-pick-map="" aria-selected="${state.map === ''}">
+                <span class="all-icon-well">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="2" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/></svg>
+                </span>
+                <div class="map-card-info">
+                  <strong>All maps</strong>
+                  <span>${totalCount} matches</span>
+                </div>
+                ${state.map === '' ? '<span class="map-card-check"><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M2.2 6.2l2.5 2.5L9.8 3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>' : ''}
+              </button>
+              ${MAP_OPTIONS.map(opt => {
+                const cnt = MATCHES.filter(x => x.map === opt.key).length;
+                const sel = state.map === opt.key;
+                return `
+                  <button type="button" class="map-card-opt" data-pick-map="${opt.key}" aria-selected="${sel}">
+                    <span class="map-card-bg" style="background-image:url('assets/maps/${opt.key}-banner.webp')"></span>
+                    ${DEADEYE_LOGOS.mapLogo(opt.key, 30)}
+                    <div class="map-card-info">
+                      <strong>${opt.name}</strong>
+                      <span>${cnt} ${cnt === 1 ? 'match' : 'matches'}</span>
+                    </div>
+                    ${sel ? '<span class="map-card-check"><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M2.2 6.2l2.5 2.5L9.8 3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>' : ''}
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </div>
+
+        ${(state.query || state.map) ? `<button class="btn btn-ghost btn-sm" id="resetFilters">Reset</button>` : ''}
+
+        <div style="flex:1"></div>
+
+        <div class="picker-anchor" id="sortPickerWrap">
+          <button type="button" class="picker-btn" id="sortPickerBtn" aria-expanded="${state.sortOpen}">
+            <span style="color:var(--ink-muted);font-weight:400;">Sort:</span>
+            <span>${SORT_OPTIONS.find(x => x.key === state.sort)?.label || 'Newest'}</span>
+            <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 4.5L6 7.5L9 4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="sort-popover" id="sortPopover" ${state.sortOpen ? '' : 'hidden'}>
+            ${SORT_OPTIONS.map(opt => `
+              <button type="button" class="sort-opt" data-pick-sort="${opt.key}" aria-selected="${state.sort === opt.key}">
+                <span>${opt.label}</span>
+                ${state.sort === opt.key ? '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M2.2 6.2l2.5 2.5L9.8 3.5" stroke-linecap="round" stroke-linejoin="round"/></svg>' : ''}
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      </div>
+
+      ${isImporting ? `
+      <div class="import-strip">
+        <span class="pill pill-accent"><span class="pill-dot"></span>Importing 1 of 2</span>
+        <div class="strip-info">
+          <span class="truncate" style="font-weight:500;">2026-12-12_de_train_scrim.dem</span>
+          <span class="truncate" style="color:var(--ink-muted);font-size:12px;">Indexing player snapshots…</span>
+        </div>
+        <div class="strip-bar"><div class="progress-track"><div class="progress-fill" style="width:64%"></div></div></div>
+        <span class="mono" style="font-size:12px;color:var(--ink-secondary);width:34px;text-align:right;">64%</span>
+        <button class="btn btn-sm" id="cancelImportBtn">Cancel</button>
+      </div>
+      ` : ''}
+
+      ${rows.length === 0 ? `
+        <div class="empty-wrap">
+          <div style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;">
+            <strong style="font-size:15px;">No matching demos</strong>
+            <span style="color:var(--ink-secondary);font-size:13px;">Try another player, team, or map filter.</span>
+            <button class="btn btn-sm" id="emptyReset">Reset filters</button>
+          </div>
+        </div>
+      ` : `
+        <div class="table-head">
+          <span>Map</span>
+          <span style="text-align:center">Final score</span>
+          <span class="col-size" style="text-align:right">Size</span>
+          <span class="col-date" style="text-align:right">Date</span>
+          <span></span>
+        </div>
+        <div class="list-scroll" id="matchList">
+          ${rows.map(m => `
+            <div class="match-row ${m.active ? 'active-match' : ''}" data-key="${m.key}">
+              <div class="map-cell">
+                ${DEADEYE_LOGOS.mapLogo(m.map, 44)}
+                <div class="map-meta">
+                  <div class="map-title">
+                    <span class="truncate">${m.mapName}</span>
+                  </div>
+                  <div class="map-sub tabular">
+                    ${m.partial ? '<span style="color:var(--warn)">Partial · ' + m.rounds + ' rounds</span>' : m.rounds + ' rounds'}
+                  </div>
+                </div>
+              </div>
+
+              <div class="score-cell">
+                <div class="team-side left">
+                  <span class="team-left truncate ${m.sl >= m.sr ? 'team-win' : ''}">${m.left}</span>
+                  ${DEADEYE_LOGOS.teamLogo(m.left, 28)}
+                </div>
+                <span class="score-box">
+                  <span class="${m.sl < m.sr ? 'dim' : ''}">${m.sl}</span>
+                  <span class="dim">–</span>
+                  <span class="${m.sr < m.sl ? 'dim' : ''}">${m.sr}</span>
+                </span>
+                <div class="team-side right">
+                  ${DEADEYE_LOGOS.teamLogo(m.right, 28)}
+                  <span class="team-right truncate ${m.sr >= m.sl ? 'team-win' : ''}">${m.right}</span>
+                </div>
+              </div>
+
+              <span class="num-cell col-size">${m.size}</span>
+              <span class="num-cell date-cell col-date">${m.date}</span>
+
+              <div class="row-actions">
+                <button class="btn-icon" style="width:28px;height:28px;" data-manage="${m.key}" title="Match actions" aria-label="Match actions">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></svg>
+                </button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `}
+
+      <footer class="page-foot">
+        <span>Drop demos or folders anywhere · ⌘O to import · ⌘F to search</span>
+        <span class="tabular">${rows.length} of ${totalCount} matches · Offline</span>
+      </footer>
+    </div>
+  `;
+
+  // Wire Library interactions
+  const search = document.getElementById('searchInput');
+  if (search) {
+    search.addEventListener('input', e => {
+      state.query = e.target.value;
+      const pos = e.target.selectionStart;
+      renderLibrary();
+      const s2 = document.getElementById('searchInput');
+      if (s2) { s2.focus(); s2.setSelectionRange(pos, pos); }
+    });
+  }
+  const mpb = document.getElementById('mapPickerBtn');
+  if (mpb) mpb.addEventListener('click', e => {
+    e.stopPropagation();
+    state.mapOpen = !state.mapOpen;
+    state.sortOpen = false;
+    renderLibrary();
+    if (state.mapOpen) clampMapPopover();
+  });
+  if (state.mapOpen) clampMapPopover();
+  document.querySelectorAll('[data-pick-map]').forEach(btn => {
+    btn.addEventListener('click', () => { state.map = btn.dataset.pickMap; state.mapOpen = false; renderLibrary(); });
+  });
+  const spb = document.getElementById('sortPickerBtn');
+  if (spb) spb.addEventListener('click', e => { e.stopPropagation(); state.sortOpen = !state.sortOpen; state.mapOpen = false; renderLibrary(); });
+  document.querySelectorAll('[data-pick-sort]').forEach(btn => {
+    btn.addEventListener('click', () => { state.sort = btn.dataset.pickSort; state.sortOpen = false; renderLibrary(); });
+  });
+  const rf = document.getElementById('resetFilters') || document.getElementById('emptyReset');
+  if (rf) rf.addEventListener('click', () => { state.query = ''; state.map = ''; state.mapOpen = false; renderLibrary(); });
+  const ci = document.getElementById('cancelImportBtn');
+  if (ci) ci.addEventListener('click', () => {
+    state.scenario = 'populated';
+    document.querySelectorAll('#scenarioToggle button').forEach(x => x.setAttribute('aria-selected', x.dataset.scen === 'populated' ? 'true' : 'false'));
+    render();
+    showToast('Canceled remaining imports');
+  });
+
+  document.querySelectorAll('[data-star]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const m = MATCHES.find(x => x.key === btn.dataset.star);
+      if (m) { m.fav = !m.fav; renderLibrary(); }
+    });
+  });
+  document.querySelectorAll('[data-replay]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      window.location.href = '03-replay-2d.html';
+    });
+  });
+  document.querySelectorAll('[data-manage]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      openManage(btn.dataset.manage, btn);
+    });
+  });
+  document.querySelectorAll('.match-row').forEach(row => {
+    row.addEventListener('click', () => {
+      window.location.href = '02-overview.html';
+    });
+  });
+}
+
+function renderBookmarks() {
+  const bms = DEADEYE_MODALS.loadBookmarks();
+  document.getElementById('bmBadge').textContent = bms.length;
+  bodyEl.innerHTML = `
+    <div class="page-wrap">
+      <div class="page-head">
+        <h1>Bookmarks</h1>
+        <span class="count">${bms.length} moments</span>
+        <div style="flex:1"></div>
+        <span style="font-size:12px;color:var(--ink-muted)">Press <span class="kbd" style="margin:0 3px;">B</span> during replay to save any tick</span>
+      </div>
+      <div class="list-scroll" style="border-top:1px solid var(--hairline);">
+        ${bms.map(b => `
+          <div class="bookmark-row" data-bm="${b.id}">
+            ${DEADEYE_LOGOS.mapLogo(b.map, 34)}
+            <div style="min-width:0;display:flex;flex-direction:column;gap:3px;">
+              <span class="truncate" style="font-weight:500;font-size:14px;color:var(--ink-primary)">${b.text}</span>
+              <span class="truncate" style="font-size:12px;color:var(--ink-muted)">${b.mapName} · ${b.left} ${b.sl}–${b.sr} ${b.right} · ${b.date}</span>
+            </div>
+            <span class="truncate" style="text-align:right;font-size:13px;color:var(--ink-secondary)">${b.player}</span>
+            <span class="mono" style="text-align:right;font-size:13px;font-weight:600;color:var(--ink-primary)">R${b.round}</span>
+            <span class="mono" style="text-align:right;font-size:12px;color:var(--ink-muted)">Tick ${b.tick}</span>
+            <div style="display:flex;justify-content:flex-end;gap:4px;">
+              <button class="btn-icon" style="width:26px;height:26px;" data-del-bm="${b.id}" title="Delete bookmark"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+      <footer class="page-foot">
+        <span>Bookmarks are stored locally and survive cache rebuilds.</span>
+        <span>${bms.length} saved moments</span>
+      </footer>
+    </div>
+  `;
+  document.querySelectorAll('[data-del-bm]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const next = DEADEYE_MODALS.loadBookmarks().filter(x => x.id !== Number(btn.dataset.delBm));
+      DEADEYE_MODALS.saveBookmarks(next);
+      renderBookmarks();
+      showToast('Bookmark deleted');
+    });
+  });
+  document.querySelectorAll('[data-bm]').forEach(r => {
+    r.addEventListener('click', () => { window.location.href = '04-replay-3d.html'; });
+  });
+}
+
+function renderImports() {
+  bodyEl.innerHTML = `
+    <div class="page-wrap">
+      <div class="page-head">
+        <h1>Imports</h1>
+        <span class="count">1 active · 1 queued · 1 ready · 1 failed</span>
+        <div style="flex:1"></div>
+        <button class="btn btn-sm" id="impCancelAll">Cancel remaining</button>
+      </div>
+      <div class="list-scroll" style="border-top:1px solid var(--hairline);">
+        ${IMPORTS.map(job => {
+          const pill = job.status === 'ready' ? '<span class="pill pill-good">Ready</span>'
+            : job.status === 'importing' ? `<span class="pill pill-accent">${job.progress}%</span>`
+            : job.status === 'failed' ? '<span class="pill pill-danger">Failed</span>'
+            : '<span class="pill">Queued</span>';
+          const right = job.status === 'importing'
+            ? `<div class="progress-track"><div class="progress-fill" style="width:${job.progress}%"></div></div>`
+            : '';
+          const act = job.status === 'ready' ? '<button class="btn btn-sm">Open</button>'
+            : job.status === 'failed' ? '<button class="btn btn-sm">Retry</button>'
+            : job.status === 'importing' ? '<button class="btn btn-sm btn-ghost">Cancel</button>'
+            : '<button class="btn btn-sm btn-ghost">Skip</button>';
+          return `
+            <div class="import-row">
+              <span class="pill-dot" style="color:${job.status==='ready'?'var(--good)':job.status==='failed'?'var(--danger)':job.status==='importing'?'var(--accent)':'var(--ink-muted)'};margin:auto;"></span>
+              <div>${pill}</div>
+              <div style="min-width:0;display:flex;flex-direction:column;gap:2px;">
+                <span class="truncate" style="font-weight:500;color:var(--ink-primary)">${job.file}</span>
+                <span class="truncate" style="font-size:12px;color:${job.status==='failed'?'var(--danger)':'var(--ink-muted)'}">${job.detail}</span>
+              </div>
+              <div>${right}</div>
+              <div style="display:flex;justify-content:flex-end;">${act}</div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+      <footer class="page-foot">
+        <span>Identical recordings share one library entry. Originals stay untouched.</span>
+        <span>4-worker parallel parser</span>
+      </footer>
+    </div>
+  `;
+  document.getElementById('impCancelAll').addEventListener('click', () => showToast('Canceled active and queued imports'));
+}
+
+render();
+</script>
+</body>
+</html>

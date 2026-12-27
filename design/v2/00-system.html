@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadeye v2 · Layer 0: Design System</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<style>
+  .sys-page {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 32px 28px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 32px;
+  }
+
+  .sys-hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding-bottom: 20px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .sys-hero h1 {
+    margin: 0 0 6px;
+    font: 600 22px/1.2 var(--font-display);
+    letter-spacing: -0.02em;
+  }
+
+  .sys-hero p {
+    margin: 0;
+    color: var(--ink-secondary);
+    max-width: 620px;
+  }
+
+  .sys-section {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .sys-section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .sys-section h2 {
+    margin: 0;
+    font: 600 14px/1.2 var(--font-ui);
+    color: var(--ink-primary);
+    letter-spacing: -0.01em;
+  }
+
+  .sys-section .sys-note {
+    font-size: var(--text-sm);
+    color: var(--ink-muted);
+  }
+
+  .swatch-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px;
+  }
+
+  .swatch {
+    background: var(--bg-surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+
+  .swatch-chip {
+    height: 46px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .swatch-meta {
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .swatch-name {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .swatch-val {
+    font-size: var(--text-xs);
+    color: var(--ink-muted);
+  }
+
+  .demo-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  @media (max-width: 820px) {
+    .demo-grid { grid-template-columns: 1fr; }
+  }
+
+  .demo-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-lg);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .demo-card h3 {
+    margin: 0;
+    font: 600 12px/1 var(--font-ui);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-muted);
+  }
+
+  .demo-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .type-specimen {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .type-line {
+    display: grid;
+    grid-template-columns: 110px 1fr auto;
+    align-items: baseline;
+    gap: 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .type-line:last-child { border-bottom: 0; }
+
+  .rule-list {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  @media (max-width: 820px) {
+    .rule-list { grid-template-columns: 1fr; }
+  }
+
+  .rule-box {
+    background: var(--bg-surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-lg);
+    padding: 14px 16px;
+  }
+
+  .rule-box strong {
+    display: block;
+    margin-bottom: 5px;
+    font-size: var(--text-base);
+    color: var(--ink-primary);
+  }
+
+  .rule-box span {
+    font-size: var(--text-sm);
+    color: var(--ink-secondary);
+    line-height: 1.5;
+  }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+  <span class="proto-title">Deadeye v2</span>
+  <span class="proto-sep"></span>
+  <div class="seg">
+    <a href="index.html">Hub</a>
+    <a href="00-system.html" aria-current="page">0 · System</a>
+    <a href="01-library.html">1 · Library</a>
+    <a href="02-overview.html">2a · Overview</a>
+    <a href="05-settings.html">2b · Settings</a>
+    <a href="03-replay-2d.html">3a · 2D</a>
+    <a href="04-replay-3d.html">3b · 3D</a>
+  </div>
+</div>
+
+<main class="sys-page">
+  <header class="sys-hero">
+    <div>
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">
+        <img src="assets/deadeye.png" alt="Deadeye" style="height:26px;">
+        <span class="pill">Layer 0 · Foundation</span>
+      </div>
+      <h1>Quiet chrome, clear hierarchy, one accent job</h1>
+      <p>Neutral charcoal surfaces replace heavy bordered boxes. Selected states use calm white-on-charcoal pills; the single brand accent is reserved strictly for the primary action, playhead, and focus ring.</p>
+    </div>
+    <a href="01-library.html" class="btn btn-primary">Open Layer 1: Library →</a>
+  </header>
+
+  <section class="sys-section">
+    <div class="sys-section-head">
+      <h2>Design Principles</h2>
+      <span class="sys-note">Every rule maps directly to app/theme.blood &amp; app/controls.blood</span>
+    </div>
+    <div class="rule-list">
+      <div class="rule-box">
+        <strong>1. Separate selected from actionable</strong>
+        <span>Active tabs, camera modes, and toggles use neutral elevated pills (<code>--bg-selected</code>). Only one primary CTA per view uses <code>--accent</code>.</span>
+      </div>
+      <div class="rule-box">
+        <strong>2. Hairlines over heavy outlines</strong>
+        <span>Translucent 6.5% white hairlines divide rows and containers cleanly without turning the viewport into a wire-frame grid.</span>
+      </div>
+      <div class="rule-box">
+        <strong>3. Data colors stay in data</strong>
+        <span>CT blue circles, T gold squares, and ready green appear only on match data and asset status — never on generic navigation chrome.</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="sys-section">
+    <div class="sys-section-head">
+      <h2>Surface &amp; Semantic Tokens</h2>
+      <span class="sys-note">Neutral charcoal surfaces paired with Deadeye Crimson (#E53E49)</span>
+    </div>
+    <div class="swatch-grid">
+      <div class="swatch"><div class="swatch-chip" style="background:var(--bg-canvas)"></div><div class="swatch-meta"><span class="swatch-name">Canvas</span><span class="swatch-val mono">#0B0C0E</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--bg-chrome)"></div><div class="swatch-meta"><span class="swatch-name">Chrome</span><span class="swatch-val mono">#101114</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--bg-surface)"></div><div class="swatch-meta"><span class="swatch-name">Surface</span><span class="swatch-val mono">#15171B</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--bg-elevated)"></div><div class="swatch-meta"><span class="swatch-name">Elevated</span><span class="swatch-val mono">#1C1F25</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--bg-selected)"></div><div class="swatch-meta"><span class="swatch-name">Selected</span><span class="swatch-val mono">#292D36</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--accent)"></div><div class="swatch-meta"><span class="swatch-name">Accent</span><span class="swatch-val mono" id="accentHex">#E53E49</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--ct)"></div><div class="swatch-meta"><span class="swatch-name">CT Blue</span><span class="swatch-val mono">#6CB6FF</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--t)"></div><div class="swatch-meta"><span class="swatch-name">T Gold</span><span class="swatch-val mono">#F2C46D</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--good)"></div><div class="swatch-meta"><span class="swatch-name">Ready</span><span class="swatch-val mono">#4CC38A</span></div></div>
+      <div class="swatch"><div class="swatch-chip" style="background:var(--danger)"></div><div class="swatch-meta"><span class="swatch-name">Danger</span><span class="swatch-val mono">#F16670</span></div></div>
+    </div>
+  </section>
+
+  <section class="sys-section">
+    <div class="sys-section-head">
+      <h2>Core Primitives</h2>
+      <span class="sys-note">One consistent height (30px / 26px), radius (7px), and focus ring</span>
+    </div>
+    <div class="demo-grid">
+      <div class="demo-card">
+        <h3>Buttons</h3>
+        <div class="demo-row">
+          <button class="btn btn-primary">Import demo</button>
+          <button class="btn">Resume</button>
+          <button class="btn btn-selected">Favorites</button>
+          <button class="btn btn-ghost">Return to radar</button>
+          <button class="btn btn-danger">Remove</button>
+        </div>
+        <div class="demo-row">
+          <button class="btn btn-sm btn-primary">Download</button>
+          <button class="btn btn-sm">Cancel</button>
+          <button class="btn btn-sm btn-ghost">Reset</button>
+          <button class="btn btn-sm" disabled>Disabled</button>
+        </div>
+      </div>
+
+      <div class="demo-card">
+        <h3>Segmented Controls (Selected = Neutral White)</h3>
+        <div class="demo-row">
+          <div class="seg">
+            <button type="button" aria-selected="false">Overview</button>
+            <button type="button" aria-selected="false">2D</button>
+            <button type="button" aria-selected="true">3D</button>
+          </div>
+          <div class="seg">
+            <button type="button" aria-selected="false">Follow</button>
+            <button type="button" aria-selected="true">Eyes</button>
+            <button type="button" aria-selected="false">Free</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="demo-card">
+        <h3>Search, Inputs &amp; Shortcuts</h3>
+        <div class="demo-row" style="width:100%">
+          <div class="input-wrap" style="flex:1;min-width:220px;">
+            <svg class="input-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg>
+            <input class="input" type="text" placeholder="Search map, team, player or file">
+            <span class="input-kbd">⌘F</span>
+          </div>
+          <span class="kbd">Space</span>
+          <span class="kbd">V</span>
+          <span class="kbd">B</span>
+        </div>
+      </div>
+
+      <div class="demo-card">
+        <h3>Pills, Team Encodings &amp; Progress</h3>
+        <div class="demo-row">
+          <span class="slot-mark ct">1</span>
+          <span class="slot-mark ct dead">2</span>
+          <span class="slot-mark t">6</span>
+          <span class="slot-mark t dead">7</span>
+          <span class="pill pill-good"><span class="pill-dot"></span>3D Ready</span>
+          <span class="pill pill-warn">Partial</span>
+          <span class="pill pill-accent">Downloading 48%</span>
+          <span class="pill pill-danger">Failed</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <div style="display:flex;justify-content:space-between;font-size:12px;">
+            <span style="color:var(--ink-secondary)">Step 2 of 5 · Downloading CS2 map chunks</span>
+            <span class="mono" style="color:var(--ink-primary)">48% · 120.0 MB / 250.0 MB</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:48%"></div></div>
+        </div>
+      </div>
+
+      <div class="demo-card" style="grid-column:1 / -1;">
+        <h3>Map Crests, Pro Team Logos &amp; Steam Avatars</h3>
+        <div class="demo-row" id="mapLogoShowcase" style="gap:10px;"></div>
+        <div class="demo-row" id="teamLogoShowcase" style="gap:10px;"></div>
+        <div class="demo-row" id="avatarShowcase" style="gap:10px;"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sys-section">
+    <div class="sys-section-head">
+      <h2>Type Scale (Tabular Numerals)</h2>
+      <span class="sys-note">Stress-tested with long names and numeric alignment</span>
+    </div>
+    <div class="demo-card type-specimen">
+      <div class="type-line">
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">Score / 26px</span>
+        <span class="tabular" style="font-size:26px;font-weight:700;letter-spacing:-0.02em;">13 – 11 &nbsp;&nbsp; 0:58</span>
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">SF Pro Display Bold</span>
+      </div>
+      <div class="type-line">
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">Title / 19px</span>
+        <span style="font-size:19px;font-weight:600;letter-spacing:-0.015em;">Match library</span>
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">600 · -0.015em</span>
+      </div>
+      <div class="type-line">
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">Row / 14px</span>
+        <span class="truncate" style="font-size:14px;font-weight:500;">Dust II · MissMonicaaa °ʚ♡ɞ° vs. Team Spirit Academy (60-char stress test)</span>
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">500</span>
+      </div>
+      <div class="type-line">
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">Control / 13px</span>
+        <span style="font-size:13px;font-weight:500;color:var(--ink-secondary)">Search map, team, player or file</span>
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">400 / 500</span>
+      </div>
+      <div class="type-line">
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">Caption / 12px</span>
+        <span class="tabular" style="font-size:12px;color:var(--ink-muted)">24 rounds · 312.4 MB · Dec 11, 2026 · Tick 17065</span>
+        <span class="mono" style="font-size:11px;color:var(--ink-muted)">tabular-nums</span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="logos.js"></script>
+<script>
+  // Render Map & Team logo showcases
+  const mapHost = document.getElementById('mapLogoShowcase');
+  if (mapHost && window.DEADEYE_LOGOS) {
+    mapHost.innerHTML = Object.entries(DEADEYE_LOGOS.MAPS).map(([k, v]) =>
+      `<div style="display:inline-flex;align-items:center;gap:7px;padding:4px 9px 4px 5px;border-radius:8px;background:var(--bg-recessed);border:1px solid var(--hairline);">${DEADEYE_LOGOS.mapLogo(k, 26)}<span style="font-size:12px;color:var(--ink-secondary)">${v.name}</span></div>`
+    ).join('');
+  }
+  const teamHost = document.getElementById('teamLogoShowcase');
+  if (teamHost && window.DEADEYE_LOGOS) {
+    teamHost.innerHTML = Object.keys(DEADEYE_LOGOS.TEAMS).map(name =>
+      `<div style="display:inline-flex;align-items:center;gap:7px;padding:4px 9px 4px 5px;border-radius:7px;background:var(--bg-recessed);border:1px solid var(--hairline);">${DEADEYE_LOGOS.teamLogo(name, 20)}<span style="font-size:12px;color:var(--ink-secondary)">${name}</span></div>`
+    ).join('');
+  }
+
+  const avHost = document.getElementById('avatarShowcase');
+  if (avHost && window.DEADEYE_LOGOS) {
+    avHost.innerHTML = Object.keys(DEADEYE_LOGOS.PLAYERS).map((name, i) =>
+      `<div style="display:inline-flex;align-items:center;gap:7px;padding:4px 9px 4px 5px;border-radius:7px;background:var(--bg-recessed);border:1px solid var(--hairline);">${DEADEYE_LOGOS.playerAvatar(name, i < 5 ? 'ct' : 't', 24)}<span style="font-size:12px;color:var(--ink-secondary)">${name}</span></div>`
+    ).join('');
+  }
+
+  // Make demo segmented controls interactive
+  document.querySelectorAll('.demo-card .seg').forEach(seg => {
+    seg.querySelectorAll('button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        seg.querySelectorAll('button').forEach(b => b.setAttribute('aria-selected', 'false'));
+        btn.setAttribute('aria-selected', 'true');
+      });
+    });
+  });
+</script>
+</body>
+</html>

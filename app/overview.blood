@@ -24,12 +24,11 @@ priv fn columns(mut v: ui.View<Msg>, wide: bool, stat: Option<bloodhound.stats.P
             _ => "Util"
         }
         let width: f32 = match field {
-            0 | 1 | 2 => if wide { 47.0 } else { 36.0 }
+            0 | 1 | 2 => 42.0
             3 => 50.0
-            4 | 5 | 7 => 65.0
-            6 => 51.0
-            8 => 61.0
-            _ => 52.0
+            4 | 8 => 64.0
+            5 | 7 => 62.0
+            _ => 54.0
         }
         if header {
             table_header(mut v, label, label, px(width), .Right)
@@ -59,25 +58,49 @@ fn App.team_table(s: App, mut v: ui.View<Msg>, team: u64, row_h: f32, wide: bool
     let rnd = m.rounds[r.round]
     let side: u8 = if rnd.ct == team { 3 } else { 2 }
     let color = slot_color(side)
-    v.col_at("team", team, ui.Box {}) { mut v =>
-        v.row("head", ui.Box { h: px(35.0), align: .Center, pad: ui.Insets.xy(15.0, 0.0),
+    let card = v.style(ui.Style {
+        bg: .Some(rgb(SURFACE))
+        border: .Some(rgb(LINE))
+        border_w: 1.0
+        radius: 10.0
+        clip_children: true
+    })
+    let mark = v.style(ui.Style {
+        bg: .Some(rgb(color))
+        radius: if side == 3 { 4.0 } else { 2.0 }
+    })
+    v.col_at("team", team, ui.Box { style: card }) { mut v =>
+        v.row("head", ui.Box { h: px(36.0), align: .Center, pad: ui.Insets.xy(15.0, 0.0),
             style: color_box(mut v, RAISED) }) { mut v =>
+            v.rect("side", ui.Box { w: px(8.0), h: px(8.0), style: mark })
+            v.spacer("gap", px(8.0), px(1.0))
             cell(mut v, "team", m.teams[team], .Fill, 14.0, color, ui.FACE_BOLD, .Left)
             columns(mut v, wide, .None, true)
+            v.spacer("act", px(36.0), px(1.0))
         }
+        line(mut v, "sep")
         for i in 0..m.players.len() {
             let p = m.players[i]
             if p.team != team { continue }
             let active = p.id == r.selected
             v.row_at("player", i, ui.Box { h: px(row_h), align: .Center, style: band(mut v, active, i) }) { mut v =>
-                v.on_click(.Player(p.id))
-                v.describe(0, "Select ${p.name} and review deaths")
-                v.rect("active", ui.Box { w: px(3.0), h: .Fill, style: if active { color_box(mut v, ACTION) } else { ui.StyleId.none() } })
-                v.spacer("before", px(12.0), px(1.0))
-                slot(mut v, side, i + 1, true)
-                v.spacer("gap", px(10.0), px(1.0))
-                cell(mut v, "name", p.name, .Fill, 14.0, if active { ACTION } else { INK }, ui.FACE_SEMIBOLD, .Left)
-                columns(mut v, wide, p.stats, false)
+                v.row("select", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                    v.on_click(.Player(p.id))
+                    v.describe(0, "Select ${p.name}")
+                    v.rect("active", ui.Box { w: px(3.0), h: .Fill, style: if active { color_box(mut v, ACTION) } else { ui.StyleId.none() } })
+                    v.spacer("before", px(12.0), px(1.0))
+                    player_avatar(mut v, s, p.id, p.name, side, 24.0, true)
+                    v.spacer("gap", px(10.0), px(1.0))
+                    cell(mut v, "name", p.name, .Fill, 14.0, INK, ui.FACE_SEMIBOLD, .Left)
+                    columns(mut v, wide, p.stats, false)
+                }
+                v.spacer("act_gap", px(8.0), px(1.0))
+                v.row("watch", ui.Box { w: px(28.0), h: px(28.0), align: .Center, justify: .Center,
+                    style: control_style(mut v, if active { .Bare } else { .Quiet }, 12.0, 0.0) }) { mut v =>
+                    v.on_click(.Go(.Radar))
+                    v.describe(0, "Open replay for ${p.name}")
+                    symbol(mut v, "icon", "play.fill", 11.0, if active { INK } else { DIM })
+                }
                 v.spacer("end", px(15.0), px(1.0))
             }
         }
@@ -98,97 +121,26 @@ fn feed_label(f: Feed) -> str {
     match f { .Deaths => "Deaths", .Kills => "Kills", .Bomb => "Bomb", .Utility | .RoundUtility => "Utility", .Round => "Round" }
 }
 
-fn App.event_list(s: App, mut v: ui.View<Msg>) {
-    let r = s.review
-    let n = r.events.len()
-    let first = r.event_page
-    let size = std.num.min(60u64, n)
-    let long = v.height() > 810.0
-    let heading = r.name(r.selected)
-    let feed = feed_label(r.feed)
-    v.col("events", ui.Box { h: .Fill, style: color_box(mut v, SURFACE) }) { mut v =>
-        v.row("actor", ui.Box { h: px(if long { 60.0 } else { 46.0 }), gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-            cell(mut v, "name", if r.feed == .Bomb { "Bomb events" } else { heading }, .Fill, 17.0, INK, ui.FACE_BOLD, .Left)
-            caption(mut v, "n", quantity(n, "event"))
-        }
-        v.row("tabs", ui.Box { h: px(37.0), gap: 1.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-            for f in [Feed.Deaths, Feed.Kills, Feed.Utility, Feed.Bomb] {
-                let label = feed_label(f)
-                tab(mut v, label, label, r.feed == f, 37.0, .Feed(f))
-            }
-        }
-        line(mut v, "top")
-        v.row("info", ui.Box { h: px(35.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-            caption(mut v, "text", "Select an event for a 5-second lead-in")
-        }
-        let selected = r.selected
-        v.scroll("$feed-$selected-$first", ui.Box.fill()) { mut v =>
-            if n == 0 {
-                v.row("empty", ui.Box { h: px(90.0), align: .Center, justify: .Center }) { mut v =>
-                    text(mut v, "none", "No ${std.text.lower(feed)} recorded.", 14.0, SUB, ui.FACE_MEDIUM)
-                }
-            }
-            for i in first..std.num.min(first + size, n) {
-                let e = r.events[i]
-                let active = r.highlights(e)
-                let rnd = r.summary.rounds[e.round]
-                let label = moment_label(e)
-                v.row_at("event", i, ui.Box { h: px(if long { 55.0 } else { 49.0 }), gap: 10.0, align: .Center,
-                    pad: ui.Insets.xy(12.0, 0.0), style: band(mut v, active, i + 1) }) { mut v =>
-                    v.on_click(e.action(false))
-                    v.describe(0, "Review $label in round ${rnd.number}")
-                    cell(mut v, "round", "R${rnd.number}", px(32.0), 13.0, ACTION, ui.FACE_SEMIBOLD, .Left)
-                    v.col("details", ui.Box { gap: 1.0 }) { mut v =>
-                        cell(mut v, "event", label, .Fill, 13.0, INK, ui.FACE_SEMIBOLD, .Left)
-                        let time = elapsed(r, e.round, e.tick)
-                        let sub = if e.kind == .Kill || e.kind == .Death { "+$time    ·    ${e.detail}" }
-                            else { "+$time    ·    Tick ${e.tick}" }
-                        cell(mut v, "detail", sub, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
-                    }
-                    symbol(mut v, "arrow", "play.fill", 11.0, if active { ACTION } else { SUB })
-                }
-            }
-        }
-        if n > size {
-            v.row("page", ui.Box { h: px(36.0), align: .Center, gap: 10.0, justify: .Center }) { mut v =>
-                if first != 0 { small(mut v, "prev", "Previous", .Bare, .EventPage(-size.to_i32())) }
-                caption(mut v, "n", "${first + 1}–${std.num.min(n, first + size)}")
-                if first + size < n { small(mut v, "next", "Next", .Bare, .EventPage(size.to_i32())) }
-            }
-        }
-    }
-}
-
 fn App.overview(s: App, mut v: ui.View<Msg>) {
     if !s.review.ready() { return }
     let w = v.width()
     let h = v.height()
     let compact = h < 800.0
-    let pad: f32 = if w < 1240.0 { 18.0 } else { 26.0 }
-    let gap: f32 = if compact { 12.0 } else { 18.0 }
-    let banner = std.num.clamp(h * 0.14, 88.0, 160.0)
-    let event_w = std.num.clamp(w * 0.31, 344.0, 496.0)
-    let wide = w - event_w - 2.0 * pad - gap >= 850.0
-    let row_h = std.num.clamp((h - HEADER_H - banner - 44.0 - 2.0 * gap - 70.0 - 10.0 - 43.0) / 10.0, 34.0, 53.0)
-    let rnd = s.review.summary.rounds[s.review.round]
+    let pad: f32 = if w < 1240.0 { 20.0 } else { 28.0 }
+    let gap: f32 = if compact { 12.0 } else { 16.0 }
+    let banner = std.num.clamp(h * 0.14, 88.0, 148.0)
+    let wide = w >= 960.0
+    let avail = h - HEADER_H - banner - 44.0 - 2.0 * gap - 74.0 - 14.0 - 4.0
+    let row_h = std.num.clamp(avail / 10.0, 38.0, 48.0)
     s.banner_view(mut v, banner)
     s.round_strip(mut v, 44.0)
-    v.row("overview", ui.Box { h: .Fill, gap, pad: ui.Insets.xy(pad, gap) }) { mut v =>
+    v.row("overview", ui.Box { h: .Fill, pad: ui.Insets.xy(pad, gap) }) { mut v =>
         v.col("stats", ui.Box { h: .Fill }) { mut v =>
             v.scroll("boards", ui.Box.fill()) { mut v =>
                 s.team_table(mut v, 0, row_h, wide)
-                v.spacer("gap", px(1.0), px(10.0))
+                v.spacer("gap", px(1.0), px(14.0))
                 s.team_table(mut v, 1, row_h, wide)
             }
-            v.row("economy", ui.Box { h: px(42.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
-                caption(mut v, "round", "R${rnd.number} equipment")
-                text(mut v, "ct", "CT   ${cash(rnd.ct_value)}   ${buy_label(rnd.ct_buy)}", 12.0, CT, ui.FACE_SEMIBOLD)
-                text(mut v, "t", "T   ${cash(rnd.t_value)}   ${buy_label(rnd.t_buy)}", 12.0, T, ui.FACE_SEMIBOLD)
-                v.space()
-                small(mut v, "economy", "Economy", .Button, .Dialog(.Economy))
-                small(mut v, "metrics", "Metrics", .Bare, .Dialog(.Metrics))
-            }
         }
-        v.col("history", ui.Box { w: px(event_w), h: .Fill }) { mut v => s.event_list(mut v) }
     }
 }

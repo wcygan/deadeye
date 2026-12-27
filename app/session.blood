@@ -1,0 +1,379 @@
+namespace deadeye
+
+// Live session persistence ($DEADEYE_HOME/session.json) and offline-safe
+// dev control bridge ($DEADEYE_HOME/dev/cmd.json -> ack.json).
+
+@derive(std.Json)
+struct SessionState {
+    page: str = "library"
+    key: str = ""
+    map: str = ""
+    round: u64 = 0
+    tick: i32 = -1
+    player: u64 = 0
+    player_name: str = ""
+    camera: str = "eyes"
+    free_seeded: bool = false
+    free_x: f32 = 0.0
+    free_y: f32 = 0.0
+    free_z: f32 = 0.0
+    free_yaw: f32 = 0.0
+    free_pitch: f32 = 0.0
+    running: bool = false
+    xray: bool = false
+    world_dock_shown: bool = false
+    window_w: f32 = 1440.0
+    window_h: f32 = 900.0
+    updated_ns: u64 = 0
+}
+
+@derive(std.Json)
+struct DevCommand {
+    id: u64 = 0
+    action: str = "state"
+    page: str = ""
+    key: str = ""
+    round: u64 = 0
+    tick: i32 = -1
+    player: u64 = 0
+    slot: u64 = 0
+    camera: str = ""
+    flag: bool = false
+    path: str = ""
+}
+
+@derive(std.Json)
+struct DevAck {
+    id: u64 = 0
+    ok: bool = true
+    message: str = ""
+    elapsed_us: u64 = 0
+    state: SessionState = SessionState {}
+}
+
+fn page_slug(p: Page) -> str {
+    match p {
+        .Library | .Saved | .Imports => "library"
+        .Settings => "settings"
+        .Overview => "overview"
+        .Radar => "radar"
+        .World => "world"
+    }
+}
+
+fn parse_page_slug(raw: str) -> Option<Page> {
+    match raw {
+        "library" => .Some(.Library)
+        "settings" => .Some(.Settings)
+        "overview" => .Some(.Overview)
+        "radar" | "replay" | "2d" => .Some(.Radar)
+        "world" | "3d" => .Some(.World)
+        _ => .None
+    }
+}
+
+fn camera_slug(m: deadeye.perspective.Mode) -> str {
+    match m {
+        .Eyes => "eyes"
+        .Follow => "follow"
+        .Free => "free"
+    }
+}
+
+fn parse_camera_slug(raw: str) -> Option<deadeye.perspective.Mode> {
+    match raw {
+        "eyes" => .Some(.Eyes)
+        "follow" => .Some(.Follow)
+        "free" => .Some(.Free)
+        _ => .None
+    }
+}
+
+fn session_path(root: str) -> str {
+    if root.is_empty() { return "" }
+    std.path.join(root, "session.json")
+}
+
+fn dev_dir(root: str) -> str {
+    if root.is_empty() { return "" }
+    std.path.join(root, "dev")
+}
+
+fn dev_cmd_path(root: str) -> str {
+    let dir = dev_dir(root)
+    if dir.is_empty() { return "" }
+    std.path.join(dir, "cmd.json")
+}
+
+fn dev_ack_path(root: str) -> str {
+    let dir = dev_dir(root)
+    if dir.is_empty() { return "" }
+    std.path.join(dir, "ack.json")
+}
+
+fn App.snapshot_session(s: App, win_w: f32, win_h: f32, now_ns: u64) -> SessionState {
+    let st = SessionState {
+        page: page_slug(s.page),
+        camera: camera_slug(s.world.mode),
+        free_seeded: s.world.seeded,
+        free_x: s.world.position[0],
+        free_y: s.world.position[1],
+        free_z: s.world.position[2],
+        free_yaw: s.world.yaw,
+        free_pitch: s.world.pitch,
+        running: s.review.running,
+        xray: s.prefs.xray,
+        world_dock_shown: s.world_dock_shown,
+        window_w: std.num.clamp(win_w, 1080.0, 4096.0),
+        window_h: std.num.clamp(win_h, 700.0, 2304.0),
+        updated_ns: now_ns,
+    }
+    if s.review.ready() {
+        st.key = s.review.key.clone()
+        st.map = s.review.summary.map.clone()
+        st.round = s.review.round + 1
+        st.tick = s.review.tick
+        st.player = s.review.selected
+        st.player_name = if s.review.selected != 0 { s.review.name(s.review.selected) } else { "" }
+    }
+    st
+}
+
+fn session_signature(st: SessionState) -> str {
+    "${st.page}|${st.key}|${st.round}|${st.tick}|${st.player}|${st.camera}|${st.running}|${st.xray}|${st.world_dock_shown}|${st.window_w.to_i32()}x${st.window_h.to_i32()}"
+}
+
+priv fn write_json_atomic(path: str, json: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(_) { return false }
+    }
+    let raw = std.bytes.of_str(json)
+    match (try std.sys.Fs.write_atomic(path, raw.view_of())) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+fn write_session_atomic(root: str, st: SessionState) -> bool needs { std.sys.Fs } {
+    let path = session_path(root)
+    if path.is_empty() { return false }
+    let json = std.json.encode(st)
+    write_json_atomic(path, json)
+}
+
+fn read_session(root: str) -> Option<SessionState> needs { std.sys.Fs } {
+    let path = session_path(root)
+    if path.is_empty() { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = move raw_opt else { return .None }
+    match (try std.json.decode<SessionState>(raw)) {
+        .Ok(st) => .Some(move st)
+        .Err(_) => .None
+    }
+}
+
+fn poll_dev_command(root: str) -> Option<DevCommand> needs { std.sys.Fs } {
+    let path = dev_cmd_path(root)
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = move raw_opt else { return .None }
+    let .Ok(_) = try std.sys.Fs.remove(path) else { return .None }
+    match (try std.json.decode<DevCommand>(raw)) {
+        .Ok(cmd) => .Some(move cmd)
+        .Err(_) => .None
+    }
+}
+
+fn write_dev_ack(root: str, ack: DevAck) -> bool needs { std.sys.Fs } {
+    let path = dev_ack_path(root)
+    if path.is_empty() { return false }
+    let json = std.json.encode(ack)
+    write_json_atomic(path, json)
+}
+
+fn App.apply_restored_session(mut s: App) {
+    let .Some(st) = std.mem.replace(mut s.restore_session, .None) else { return }
+    if s.review.ready() {
+        if st.player != 0 && s.review.summary.player_index(st.player).is_some() {
+            s.choose(st.player)
+        }
+        if st.round > 0 && st.round <= s.review.summary.rounds.len() {
+            let ri = st.round - 1
+            if st.tick >= 0 { s.review.seek(ri, st.tick) }
+            else { s.review.goto_round(ri, s.prefs.freeze) }
+        }
+        if parse_camera_slug(st.camera) is .Some(mode) {
+            s.world.select(mode, s.review.frame, s.review.selected)
+            if mode == .Free && st.free_seeded {
+                s.world.position = [st.free_x, st.free_y, st.free_z]
+                s.world.yaw = st.free_yaw
+                s.world.pitch = st.free_pitch
+                s.world.seeded = true
+            }
+        }
+        if s.page.playback() {
+            s.review.running = st.running
+            s.review.last_ns = 0
+        }
+    }
+    s.prefs.xray = st.xray
+    s.world_dock_shown = st.world_dock_shown
+    s.world_dock_until_ns = 0
+    s.review.changed = true
+}
+
+// Execute one live dev control command against the running App.
+// Returns (changed, want_screenshot_path, should_quit, ok, message).
+struct DevOutcome {
+    changed: bool = false
+    screenshot: str = ""
+    quit: bool = false
+    ok: bool = true
+    message: str = "ok"
+}
+
+fn App.execute_dev_command(mut s: App, j: Lanes, cmd: DevCommand) -> DevOutcome {
+    let out = DevOutcome {}
+    match cmd.action {
+        "state" => {
+            out.message = "state"
+        }
+        "go" => {
+            if !cmd.key.is_empty() && (!s.review.ready() || s.review.key != cmd.key) {
+                if s.catalog.find(cmd.key).is_none() {
+                    out.ok = false
+                    out.message = "Unknown match key: ${cmd.key}"
+                    return out
+                }
+                let dest = parse_page_slug(cmd.page) ?? .Overview
+                s.start_open(j, cmd.key.clone(), dest, 0, false)
+                out.changed = true
+                out.message = "opening ${cmd.key}"
+                return out
+            }
+            let .Some(pg) = parse_page_slug(cmd.page) else {
+                out.ok = false
+                out.message = "Unknown page: ${cmd.page}"
+                return out
+            }
+            if pg.match_view() && !s.review.ready() {
+                if !s.catalog.entries.is_empty() {
+                    let i = s.catalog.recent() ?? 0
+                    let key = s.catalog.entries[i].key.clone()
+                    s.start_open(j, key, pg, 0, false)
+                    out.changed = true
+                    out.message = "opening ${s.catalog.entries[i].key}"
+                    return out
+                }
+                out.ok = false
+                out.message = "No matches in library"
+                return out
+            }
+            s.navigate(pg)
+            out.changed = true
+            out.message = "navigated to ${page_slug(s.page)}"
+        }
+        "seek" => {
+            if !s.review.ready() {
+                out.ok = false
+                out.message = "No match loaded"
+                return out
+            }
+            if cmd.round > 0 {
+                if cmd.round > s.review.summary.rounds.len() {
+                    out.ok = false
+                    out.message = "Round ${cmd.round} out of range"
+                    return out
+                }
+                s.review.goto_round(cmd.round - 1, s.prefs.freeze)
+            }
+            if cmd.tick >= 0 {
+                if s.review.summary.round_at(cmd.tick) is .Some(ri) {
+                    s.review.seek(ri, cmd.tick)
+                } else {
+                    s.review.seek(s.review.round, cmd.tick)
+                }
+            }
+            if cmd.slot > 0 && cmd.slot <= s.review.summary.players.len() {
+                s.choose(s.review.summary.players[cmd.slot - 1].id)
+            } else if cmd.player != 0 && s.review.summary.player_index(cmd.player).is_some() {
+                s.choose(cmd.player)
+            }
+            if !cmd.camera.is_empty() {
+                if parse_camera_slug(cmd.camera) is .Some(mode) {
+                    s.world.select(mode, s.review.frame, s.review.selected)
+                } else {
+                    out.ok = false
+                    out.message = "Unknown camera: ${cmd.camera}"
+                    return out
+                }
+            }
+            if s.page == .World { let _ = s.review.ensure_pose(s.world.mode == .Eyes) }
+            s.selection_dirty = true
+            s.review.changed = true
+            out.changed = true
+            out.message = "seeked to R${s.review.round + 1} tick ${s.review.tick}"
+        }
+        "play" => {
+            if s.review.ready() {
+                s.review.running = true
+                s.review.last_ns = 0
+                out.changed = true
+                out.message = "playing"
+            } else {
+                out.ok = false
+                out.message = "No match loaded"
+            }
+        }
+        "pause" => {
+            s.review.pause()
+            out.changed = true
+            out.message = "paused"
+        }
+        "camera" => {
+            let .Some(mode) = parse_camera_slug(cmd.camera) else {
+                out.ok = false
+                out.message = "Unknown camera: ${cmd.camera}"
+                return out
+            }
+            s.keys = CameraKeys {}
+            s.drag_world = .None
+            s.world.select(mode, s.review.frame, s.review.selected)
+            s.review.changed = true
+            out.changed = true
+            out.message = "camera ${camera_slug(mode)}"
+        }
+        "dock" => {
+            s.world_dock_shown = cmd.flag
+            s.world_dock_until_ns = 0
+            out.changed = true
+            out.message = if cmd.flag { "dock shown" } else { "dock hidden" }
+        }
+        "xray" => {
+            s.prefs.xray = cmd.flag
+            s.review.changed = true
+            out.changed = true
+            out.message = if cmd.flag { "xray on" } else { "xray off" }
+        }
+        "screenshot" => {
+            if cmd.path.is_empty() {
+                out.ok = false
+                out.message = "Missing screenshot path"
+                return out
+            }
+            out.screenshot = cmd.path.clone()
+            out.changed = true
+            out.message = "captured ${cmd.path}"
+        }
+        "quit" => {
+            out.quit = true
+            out.message = "quitting"
+        }
+        _ => {
+            out.ok = false
+            out.message = "Unknown dev action: ${cmd.action}"
+        }
+    }
+    out
+}

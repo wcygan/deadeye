@@ -1,136 +1,134 @@
 namespace deadeye
 
-fn App.log_view(s: App, mut v: ui.View<Msg>) {
-    let r = s.review
-    if !r.ready() { dialog_header(mut v, "No recording loaded"); return }
-    let rnd = r.summary.rounds[r.round]
-    let effects = s.log_effects
-    let events = r.collect(if effects { .RoundUtility } else { .Round })
-    dialog_header(mut v, "Round ${rnd.number} events")
-    v.row("category", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        small(mut v, "combat", "Kills & bomb", if effects { .Bare } else { .Selected }, .LogEffects(false))
-        small(mut v, "utility", "Utility", if effects { .Selected } else { .Bare }, .LogEffects(true))
-        v.space()
-        if effects { caption(mut v, "scope", "Blooms, fires and individual flash victims") }
-        else { caption(mut v, "scope", "Eliminations, plants and defuses") }
+priv fn active_duty_maps(extra: [str]) -> Vec<str> {
+    let maps: Vec<str> = [
+        "de_dust2",
+        "de_mirage",
+        "de_inferno",
+        "de_nuke",
+        "de_ancient",
+        "de_anubis",
+        "de_cache",
+    ]
+    for m in extra {
+        if !maps.contains(m) { maps.push(m.clone()) }
     }
-    caption(mut v, "clock", "Time from freeze end. Select a row for the five-second lead-in or a tick for the event.")
-    let height = std.num.clamp(events.len().to_f32() * 45.0, 92.0, v.height() - 238.0)
-    v.scroll(if effects { "effects" } else { "log" }, ui.Box { h: px(height) }) { mut v =>
-        if events.is_empty() {
-            caption(mut v, "empty", if effects { "No recorded utility effects." } else { "No kills or bomb events recorded." })
+    maps
+}
+
+priv fn count_matches_for_map(s: App, map: str) -> u64 {
+    if map.is_empty() { return s.catalog.entries.len() }
+    let n: u64 = 0
+    for e in s.catalog.entries {
+        if e.map == map { n += 1 }
+    }
+    n
+}
+
+priv fn App.map_picker_card(s: App, mut v: ui.View<Msg>, map: str, w: f32) {
+    let selected = s.library.map == map
+    let count = count_matches_for_map(s, map)
+    let label = if map.is_empty() { "All maps" } else { map_name(map) }
+    let count_str = if count == 1 { "1 match" } else { "$count matches" }
+    let border_col = if selected { ACTION } else { STROKE }
+    let bg_col = if selected { 0x261B1D } else { RAISED }
+    let card_style = v.style(ui.Style {
+        bg: .Some(rgb(bg_col)), hover_bg: .Some(rgb(if selected { 0x2F1E21 } else { 0x272B34 }))
+        border: .Some(rgb(border_col)), border_w: if selected { 1.5 } else { 1.0 }
+        radius: 9.0, clip_children: true
+    })
+    v.stack(if map.is_empty() { "all" } else { map }, ui.Box { w: px(w), h: px(58.0), style: card_style }) { mut v =>
+        v.on_click(.FilterMap(map.clone()))
+        v.describe(0, "$label   $count_str")
+        if !map.is_empty() && s.library.map_banners.lookup(map) is .Some(banner_id) && !banner_id.is_none() {
+            v.image("bg", ui.Size { w, h: 58.0 }, banner_id)
+            let scrim = v.style(ui.Style {
+                gradient: .Some(ui.Gradient {
+                    from: rgba(0x0B0C0E, 0.86),
+                    to: rgba(0x0B0C0E, 0.42),
+                    vertical: false,
+                })
+            })
+            v.rect("scrim", ui.Box { h: .Fill, style: scrim })
         }
-        for i in 0..events.len() {
-            let e = events[i]
-            let label = match e.kind {
-                .Bomb => moment_label(e)
-                .Kill | .Death => "${e.actor}    →    ${e.target}    ·    ${e.detail}"
-                .Smoke | .Fire => "${e.actor}    ·    ${e.detail}"
-                .Blind => "${e.actor}    →    ${e.target}    ·    Flash    ${decimal(r.data.blinds[e.source].duration)} s"
-            }
-            v.row_at("event", i, ui.Box { h: px(45.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0),
-                style: band(mut v, r.highlights(e), i) }) { mut v =>
-                v.row("lead", ui.Box { h: .Fill, gap: 10.0, align: .Center }) { mut v =>
-                    v.on_click(e.action(false))
-                    v.describe(0, label)
-                    cell(mut v, "time", elapsed(r, e.round, e.tick), px(49.0), 13.0, ACTION, ui.FACE_TABULAR_MONO, .Left)
-                    cell(mut v, "label", label, .Fill, 13.0, if e.kind == .Bomb { T } else { INK }, ui.FACE_MEDIUM, .Left)
+        v.row("fg", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+            if map.is_empty() {
+                v.row("all-ic", ui.Box { w: px(28.0), h: px(28.0), align: .Center, justify: .Center,
+                    style: panel(mut v, WASH, STROKE, 6.0) }) { mut v =>
+                    symbol(mut v, "grid", "square.grid.2x2", 14.0, INK)
                 }
-                small(mut v, "exact", "Tick ${e.tick}", .Button, e.action(true))
+            } else {
+                badge(mut v, s, map, 28.0)
+            }
+            v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                cell(mut v, "name", label, .Fill, 13.5, INK, ui.FACE_BOLD, .Left)
+                cell(mut v, "cnt", count_str, .Fill, 11.0, SUB, ui.FACE_TABULAR_MONO, .Left)
+            }
+            if selected {
+                v.row("chk", ui.Box { w: px(18.0), h: px(18.0), align: .Center, justify: .Center,
+                    style: v.style(ui.Style { bg: .Some(rgb(ACTION)), radius: 9.0 }) }) { mut v =>
+                    symbol(mut v, "tick", "checkmark", 10.0, INK)
+                }
             }
         }
     }
 }
 
-// Keep score, date and build readable even for long names and repeat fixtures.
-priv fn comparison_choice(mut v: ui.View<Msg>, e: deadeye.library.Entry, on: bool) {
-    let date = deadeye.library.file_date(e.mtime)
-    let score = "${e.score_left} – ${e.score_right}"
-    let build = build_label(e.build)
-    let file = std.path.file_name(e.path) ?? "Recording"
-    let ink = if on { ACTION } else { INK }
-    v.col(e.key, ui.Box { h: px(60.0), gap: 3.0, justify: .Center, pad: ui.Insets.xy(10.0, 0.0),
-        style: band(mut v, on, 0) }) { mut v =>
-        v.on_click(.Request(.Compare { key: e.key.clone() }))
-        v.describe(0, "${e.left} $score ${e.right}   ·   $date   ·   $file   ·   $build")
-        v.row("result", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            cell(mut v, "left", e.left, .Fill, 14.0, ink, ui.FACE_MEDIUM, .Right)
-            cell(mut v, "score", score, px(68.0), 14.0, ink, ui.FACE_TABULAR_MONO, .Center)
-            cell(mut v, "right", e.right, .Fill, 14.0, ink, ui.FACE_MEDIUM, .Left)
-            cell(mut v, "date", date, px(130.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
-        }
-        v.row("info", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            if on { symbol(mut v, "check", "checkmark", 12.0, ACTION) }
-            cell(mut v, "file", file, .Fill, 12.0, DIM, ui.FACE_MEDIUM, .Left)
-            cell(mut v, "build", build, px(160.0), 12.0, DIM, ui.FACE_MEDIUM, .Right)
+priv fn App.map_picker_dialog(s: App, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { h: px(28.0), align: .Center }) { mut v =>
+        text(mut v, "title", "Filter by map", 15.0, INK, ui.FACE_BOLD)
+        v.space()
+        caption(mut v, "pool", "Active Duty")
+        v.spacer("gap", px(8.0), px(1.0))
+        icon_button(mut v, "close", "xmark", "Close", .Bare, .Dismiss)
+    }
+    let items: Vec<str> = [""]
+    for m in active_duty_maps(s.library.maps.view_of()) { items.push(m.clone()) }
+    let card_w: f32 = 192.0
+    v.col("grid", ui.Box { gap: 8.0 }) { mut v =>
+        let i: u64 = 0
+        while i < items.len() {
+            let left_map = items[i]
+            let has_right = i + 1 < items.len()
+            v.row_at("pair", i / 2, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                s.map_picker_card(mut v, left_map, card_w)
+                if has_right {
+                    s.map_picker_card(mut v, items[i + 1], card_w)
+                } else {
+                    v.spacer("empty", px(card_w), px(58.0))
+                }
+            }
+            i += 2
         }
     }
-}
-
-fn App.compare_dialog(s: App, mut v: ui.View<Msg>) {
-    dialog_header(mut v, "Compare opening routes")
-    caption(mut v, "help", "Select a recording on ${map_name(s.review.summary.map)}, then choose the other round.")
-    let build = if s.catalog.find(s.review.key) is .Some(i) { s.catalog.entries[i].build } else { 0 }
-    choice(mut v, "self", "Another round in this match    ·    ${build_label(build)}", !s.comparison.ready(), .Request(.Compare { key: s.review.key.clone() }))
-    let height = std.num.min(356.0, v.height() - 245.0)
-    v.scroll("matches", ui.Box { h: px(height) }) { mut v =>
-        let found = false
-        for e in s.catalog.entries {
-            if e.key == s.review.key || e.map != s.review.summary.map { continue }
-            comparison_choice(mut v, e, e.key == s.comparison.key)
-            found = true
-        }
-        if !found { caption(mut v, "none", "Import another recording of this map to compare matches.") }
-    }
-    caption(mut v, "revision", "Compare the game builds. The same map name can cover different layouts.")
 }
 
 fn App.dialog_view(s: App, mut v: ui.View<Msg>) {
     let width: f32 = match s.dialog {
-        .Economy => 804.0
-        .Sort | .Maps => 340.0
-        .Metrics | .Shortcuts | .Log | .Assets | .Compare => 660.0
-        _ => 550.0
+        .Sort => 260.0
+        .Storage => 400.0
+        .Maps => 436.0
+        .Shortcuts => 580.0
+        _ => 460.0
     }
     let style = v.style(ui.Style { bg: .Some(rgb(SURFACE)), radius: 12.0, border_w: 1.0,
-        border: .Some(rgb(STROKE)), shadow_blur: 26.0, shadow_alpha: 0.46, shadow_dy: 9.0 })
-    v.col("dialog", ui.Box { w: px(width), pad: ui.Insets.xy(22.0, 18.0), style, gap: 13.0 }) { mut v =>
+        border: .Some(rgb(STROKE)), shadow_blur: 28.0, shadow_alpha: 0.52, shadow_dy: 10.0 })
+    v.col("dialog", ui.Box { w: px(width), pad: ui.Insets.xy(18.0, 16.0), style, gap: 10.0 }) { mut v =>
         v.describe_dialog()
         match s.dialog {
-            .Note => s.note_dialog(mut v)
             .Storage | .Remove | .Clear => s.storage_dialog(mut v)
-            .DeleteNote => {
-                dialog_header(mut v, "Delete this bookmark?")
-                text(mut v, "what", "This deletes the note and saved position for round ${s.note_round}.", 14.0, SUB, ui.FACE_MEDIUM)
-                if !s.note.is_empty() { cell(mut v, "note", s.note, .Fill, 13.0, DIM, ui.FACE_REGULAR, .Left) }
-                dialog_action(mut v, "Delete bookmark", .Danger, .Confirm)
-            }
-            .Maps => {
-                dialog_header(mut v, "Filter by map")
-                let height = std.num.min(422.0, (s.library.maps.len() + 1).to_f32() * 39.0)
-                v.scroll("maps", ui.Box { h: px(height) }) { mut v =>
-                    choice(mut v, "all", "All maps", s.library.map.is_empty(), .FilterMap(""))
-                    for map in s.library.maps {
-                        choice(mut v, map, map_name(map), s.library.map == map, .FilterMap(map.clone()))
-                    }
-                }
-            }
+            .Maps => s.map_picker_dialog(mut v)
             .Sort => {
                 dialog_header(mut v, "Sort matches")
                 v.col("options", ui.Box {}) { mut v =>
-                    for order in [deadeye.library.Sort.Newest, .Oldest, .Recent, .Map, .Rounds] {
+                    for order in [deadeye.library.Sort.Newest, .Recent, .Map, .Rounds, .Oldest] {
                         let label = sort_label(order)
                         choice(mut v, label, label, order == s.library.sort, .Sort(order))
                     }
                 }
             }
             .Shortcuts => help_dialog(mut v)
-            .Assets => s.asset_dialog(mut v)
-            .Compare => s.compare_dialog(mut v)
-            .Metrics => metrics_dialog(mut v)
-            .Economy => s.economy_view(mut v)
-            .Log => s.log_view(mut v)
-            .None => {}
+            _ => { dialog_header(mut v, "Notice") }
         }
     }
 }

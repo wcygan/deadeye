@@ -1,0 +1,490 @@
+namespace deadeye.telemetry
+
+priv fn close(a: f64, b: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    let mag = if b >= 0.0 { b } else { -b }
+    diff <= 1e-9 * std.num.max(mag, 1.0)
+}
+
+// ── ImportProfile speed-limit helpers ───────────────────────────────────
+
+test "ImportProfile speed-limit helpers compute ratios and guard zero division" {
+    let p = ImportProfile {
+        bh_prep_ns: 1_000_000,
+        bh_parse_ns: 4_000_000,
+        bh_merge_ns: 2_000_000,
+        bh_stats_ns: 1_000_000,
+        bh_l2_ns: 2_000_000,
+        total_import_ns: 20_000_000,
+        input_bytes: 100_000_000,
+        bhc_bytes: 25_000_000,
+        worker_p50_ns: 4_000_000,
+        worker_max_ns: 10_000_000,
+    }
+    assert p.bh_total_ns() == 10_000_000
+    assert close(p.parse_gb_s(), 100_000_000.0 / 10_000_000.0)
+    assert close(p.parse_gb_s(), 10.0)
+    assert close(p.import_gb_s(), 100_000_000.0 / 20_000_000.0)
+    assert close(p.import_gb_s(), 5.0)
+    assert close(p.import_wrapper_tax(), 20_000_000.0 / 4_000_000.0)
+    assert close(p.import_wrapper_tax(), 5.0)
+    assert close(p.straggler_ratio(), 10_000_000.0 / 4_000_000.0)
+    assert close(p.straggler_ratio(), 2.5)
+    assert close(p.bhc_amplification(), 25_000_000.0 / 100_000_000.0)
+    assert close(p.bhc_amplification(), 0.25)
+
+    let zero = ImportProfile {}
+    assert zero.bh_total_ns() == 0
+    assert zero.parse_gb_s() == 0.0
+    assert zero.import_gb_s() == 0.0
+    assert zero.import_wrapper_tax() == 0.0
+    assert zero.straggler_ratio() == 0.0
+    assert zero.bhc_amplification() == 0.0
+
+    // Each individual zero denominator is safe even when the numerator is set.
+    let only_parse = ImportProfile { bh_parse_ns: 5_000_000, total_import_ns: 10_000_000, input_bytes: 7 }
+    assert only_parse.parse_gb_s() == 7.0 / 5_000_000.0
+    assert close(only_parse.import_wrapper_tax(), 2.0)
+    let only_input = ImportProfile { input_bytes: 50, total_import_ns: 10 }
+    assert only_input.import_gb_s() == 5.0
+    assert only_input.bhc_amplification() == 0.0
+    assert only_input.parse_gb_s() == 0.0
+    let only_workers = ImportProfile { worker_max_ns: 99 }
+    assert only_workers.straggler_ratio() == 0.0
+}
+
+// ── Zero-alloc hot paths ────────────────────────────────────────────────
+
+@budget(max_heap_allocs: 0)
+priv fn drive_frames(mut ring: FrameRing) {
+    for i in 0..600u64 {
+        if i % 10 == 0 {
+            ring.record_frame(
+                FrameSample {
+                    tick_resolve_ns: 1_000_000,
+                    fog_of_war_ns: 2_000_000,
+                    smoke_sim_ns: 3_000_000,
+                    ui_layout_ns: 4_000_000,
+                    gpu_encode_ns: 5_000_000,
+                    gpu_complete_ns: 6_000_000,
+                    frame_interval_ns: 25_000_000,
+                    rss_mib: 1234,
+                },
+                "de_dust2",
+                i.to_i32(),
+                3u32,
+                if i % 20 == 0 { VIEW_WORLD_3D } else { VIEW_RADAR_2D },
+            )
+        } else {
+            ring.record_frame(
+                FrameSample {
+                    tick_resolve_ns: 500_000,
+                    fog_of_war_ns: 600_000,
+                    smoke_sim_ns: 700_000,
+                    ui_layout_ns: 800_000,
+                    gpu_encode_ns: 900_000,
+                    gpu_complete_ns: 1_000_000,
+                    frame_interval_ns: 16_000_000,
+                    rss_mib: 1000,
+                },
+                "de_dust2",
+                i.to_i32(),
+                1u32,
+                VIEW_RADAR_2D,
+            )
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drive_seeks(mut ring: FrameRing) {
+    let sample = FrameSample {
+        tick_resolve_ns: 500_000,
+        ui_layout_ns: 250_000,
+        gpu_encode_ns: 1_000_000,
+        gpu_complete_ns: 750_000,
+        rss_mib: 2048,
+    }
+    for i in 0..40u64 {
+        if i % 2 == 0 {
+            ring.record_seek(5_000_000, sample, "de_nuke", 0, 1u32, VIEW_RADAR_2D)
+        } else {
+            ring.record_seek(20_000_000, sample, "de_nuke", -5, 2u32, VIEW_WORLD_3D)
+        }
+    }
+}
+
+test "FrameRing record_frame does zero heap allocations across ring wrap and 60 hitches" {
+    let ring = FrameRing.new()
+    drive_frames(mut ring)
+    assert ring.total_recorded == 600
+    assert ring.count == 512
+    assert ring.head == 88
+    assert ring.hitch_count == 32
+    assert ring.total_hitches == 60
+    assert ring.total_hitches > 32
+    assert ring.total_dropped == 0
+    // Slots past 512 wrapped: slot 90 still holds frame 90 (a hitch),
+    // slot 8 now holds frame 520 (a hitch), slot 0 holds frame 512 (normal),
+    // and slot 87 holds frame 599 (normal).
+    assert ring.samples[0].frame_interval_ns == 16_000_000
+    assert ring.samples[8].frame_interval_ns == 25_000_000
+    assert ring.samples[90].frame_interval_ns == 25_000_000
+    assert ring.samples[87].frame_interval_ns == 16_000_000
+    assert ring.samples[87].rss_mib == 1000
+
+    // Retained hitch ring contains the last 32 hitches, oldest at hitch_head.
+    assert ring.hitch_head == 28
+    let oldest = ring.hitches[ring.hitch_head]
+    assert oldest.map_str() == "de_dust2"
+    assert !oldest.is_seek
+    assert oldest.frame_ns == 25_000_000
+    assert oldest.tick_delta == 280
+    assert oldest.active_layers == 3
+    assert oldest.rss_mib == 1234
+    assert oldest.gpu_encode_ns == 5_000_000
+    let newest_idx = (ring.hitch_head + 31) & (HITCH_RING_CAP - 1)
+    let newest = ring.hitches[newest_idx]
+    assert newest.map_str() == "de_dust2"
+    assert newest.frame_ns == 25_000_000
+    assert newest.tick_delta == 590
+
+    let hitches = ring.hitches_json()
+    assert hitches.len() == 32
+    for h in hitches {
+        assert h.map_name == "de_dust2"
+        assert !h.is_seek
+        assert h.frame_ns == 25_000_000
+        assert h.view_mode == "radar_2d" || h.view_mode == "world_3d"
+    }
+}
+
+test "FrameRing record_seek does zero heap allocations for fast and slow seeks" {
+    let ring = FrameRing.new()
+    drive_seeks(mut ring)
+    assert ring.total_hitches == 20
+    assert ring.hitch_count == 20
+    assert ring.total_recorded == 0
+    assert ring.count == 0
+    let hitches = ring.hitches_json()
+    assert hitches.len() == 20
+    for h in hitches {
+        assert h.map_name == "de_nuke"
+        assert h.is_seek
+        assert h.frame_ns == 20_000_000
+        assert h.tick_delta == -5
+        assert h.active_layers == 2
+        assert h.view_mode == "world_3d"
+        assert h.rss_mib == 2048
+    }
+    assert ring.hitches[0].map_str() == "de_nuke"
+}
+
+// ── Import and frame summaries ──────────────────────────────────────────
+
+test "summarize_imports computes percentiles throughput and aggregate counts" {
+    let profiles: Vec<ImportProfile> = Vec.with_capacity(100)
+    for i in 0..100u64 {
+        let p = ImportProfile {
+            bh_prep_ns: 10,
+            bh_parse_ns: (i + 1) * 100,
+            bh_merge_ns: 20,
+            bh_stats_ns: 30,
+            bh_l2_ns: 40,
+            total_import_ns: (i + 1) * 1000,
+            input_bytes: 1_000_000,
+            decompressed_bytes: 2_000_000,
+            bhc_bytes: 250_000,
+            stage_bytes: 100_000,
+            child_peak_rss_bytes: 10_000 + i * 100,
+            worker_p50_ns: 1000,
+            worker_max_ns: 1000 + i * 10,
+            schema_cache_hits: 2,
+            schema_cache_misses: 1,
+            cached: i < 3,
+            fallback_sequential: i == 0 || i == 5,
+        }
+        profiles.push(p)
+    }
+    let sum = summarize_imports(profiles.view_of(), 50_000_000)
+    assert sum.demo_count == 100
+    assert sum.cached_count == 3
+    assert sum.fallback_sequential_count == 2
+    assert sum.wall_ns == 50_000_000
+    assert sum.total_input_bytes == 100_000_000
+    assert sum.total_decompressed_bytes == 200_000_000
+    assert sum.total_bhc_bytes == 25_000_000
+    assert sum.total_stage_bytes == 10_000_000
+    assert sum.max_child_peak_rss_bytes == 19_900
+    assert sum.schema_cache_hits == 200
+    assert sum.schema_cache_misses == 100
+    assert close(sum.wall_throughput_gb_s, 2.0)
+    assert close(sum.bh_parse_gb_s, 100_000_000.0 / 515_000.0)
+    assert close(sum.import_wrapper_tax, 10.0)
+    assert close(sum.bhc_amplification, 0.25)
+    assert close(sum.straggler_ratio_max, 1_990.0 / 1000.0)
+
+    let total = sum.total_import_ns
+    assert total.count == 100
+    assert total.p50_ns == 50_000
+    assert total.p95_ns == 95_000
+    assert total.p99_ns == 99_000
+    assert total.max_ns == 100_000
+    let parse = sum.bh_parse_ns
+    assert parse.count == 100
+    assert parse.p50_ns == 5_000
+    assert parse.p95_ns == 9_500
+    assert parse.p99_ns == 9_900
+    assert parse.max_ns == 10_000
+    let prep = sum.bh_prep_ns
+    assert prep.count == 100 && prep.p50_ns == 10 && prep.p95_ns == 10 && prep.p99_ns == 10 && prep.max_ns == 10
+    let sql = sum.sqlite_commit_ns
+    assert sql.count == 100 && sql.p50_ns == 0 && sql.p95_ns == 0 && sql.p99_ns == 0 && sql.max_ns == 0
+
+    let empty = summarize_imports([], 777)
+    assert empty.demo_count == 0
+    assert empty.cached_count == 0
+    assert empty.fallback_sequential_count == 0
+    assert empty.wall_ns == 777
+    assert empty.wall_throughput_gb_s == 0.0
+    assert empty.bh_parse_gb_s == 0.0
+    assert empty.import_wrapper_tax == 0.0
+    assert empty.total_import_ns.count == 0
+}
+
+test "summarize_frames computes percentiles hitches and dropped frame totals" {
+    let ring = FrameRing.new()
+    for i in 1..=20u64 {
+        let sample = FrameSample {
+            tick_resolve_ns: i * 1_000,
+            ui_layout_ns: i * 2_000,
+            gpu_encode_ns: i * 3_000,
+            gpu_complete_ns: i * 4_000,
+            frame_interval_ns: i * 1_000_000,
+            dropped_frames: if i % 2 == 0 { 1u32 } else { 0u32 },
+        }
+        ring.record_frame(
+            sample,
+            "de_mirage",
+            i.to_i32(),
+            2u32,
+            if i % 2 == 0 { VIEW_RADAR_2D } else { VIEW_WORLD_3D },
+        )
+    }
+    let seek_submit: [u64; 4] = [1000, 2000, 3000, 4000]
+    let seek_complete: [u64; 4] = [4000, 3000, 2000, 1000]
+    let playback_submit: [u64; 2] = [500, 600]
+    let summary = summarize_frames(ring, 123_456, seek_submit, seek_complete, playback_submit, [])
+    assert summary.frames_recorded == 20
+    assert summary.dropped_frames == 10
+    assert summary.hitch_count == 4
+    assert summary.first_frame_ns == 123_456
+
+    let interval = summary.frame_interval_ns
+    assert interval.count == 20
+    assert interval.p50_ns == 10_000_000
+    assert interval.p95_ns == 19_000_000
+    assert interval.p99_ns == 20_000_000
+    assert interval.max_ns == 20_000_000
+
+    let tick = summary.tick_resolve_ns
+    assert tick.count == 20 && tick.p50_ns == 10_000 && tick.p95_ns == 19_000 && tick.p99_ns == 20_000 && tick.max_ns == 20_000
+    let layout = summary.ui_layout_ns
+    assert layout.count == 20 && layout.p50_ns == 20_000 && layout.p95_ns == 38_000 && layout.p99_ns == 40_000 && layout.max_ns == 40_000
+    let enc = summary.gpu_encode_ns
+    assert enc.count == 20 && enc.p50_ns == 30_000 && enc.p95_ns == 57_000 && enc.p99_ns == 60_000 && enc.max_ns == 60_000
+    let comp = summary.gpu_complete_ns
+    assert comp.count == 20 && comp.p50_ns == 40_000 && comp.p95_ns == 76_000 && comp.p99_ns == 80_000 && comp.max_ns == 80_000
+
+    let submit = summary.seek_submit_ns
+    assert submit.count == 4 && submit.p50_ns == 2000 && submit.p95_ns == 4000 && submit.p99_ns == 4000 && submit.max_ns == 4000
+    let complete = summary.seek_complete_ns
+    assert complete.count == 4 && complete.p50_ns == 2000 && complete.p95_ns == 4000 && complete.p99_ns == 4000 && complete.max_ns == 4000
+    let play = summary.playback_submit_ns
+    assert play.count == 2 && play.p50_ns == 500 && play.p95_ns == 600 && play.p99_ns == 600 && play.max_ns == 600
+    let play_done = summary.playback_complete_ns
+    assert play_done.count == 0 && play_done.p50_ns == 0 && play_done.max_ns == 0
+
+    assert summary.hitches.len() == 4
+    assert summary.hitches[0].map_name == "de_mirage"
+    assert summary.hitches[0].frame_ns == 17_000_000
+    assert summary.hitches[0].tick_delta == 17
+    assert summary.hitches[0].active_layers == 2
+    assert summary.hitches[0].view_mode == "world_3d"
+    assert !summary.hitches[0].is_seek
+    assert summary.hitches[1].frame_ns == 18_000_000
+    assert summary.hitches[1].view_mode == "radar_2d"
+    assert summary.hitches[2].frame_ns == 19_000_000
+    assert summary.hitches[3].frame_ns == 20_000_000
+    assert summary.hitches[3].view_mode == "radar_2d"
+}
+
+// ── SQLite tracker ──────────────────────────────────────────────────────
+
+test "SqliteTracker snapshot computes commit percentiles and busy retries" {
+    let t = SqliteTracker { wal_bytes: 4096, catalog_load_ns: 777 }
+    t.record_commit(100, 0)
+    t.record_commit(200, 1)
+    t.record_commit(300, 0)
+    t.record_commit(400, 2)
+    t.record_commit(500, 0)
+    let snap = t.snapshot()
+    assert snap.commit_count == 5
+    assert snap.commit_p50_ns == 300
+    assert snap.commit_p95_ns == 500
+    assert snap.commit_max_ns == 500
+    assert snap.busy_retries == 3
+    assert snap.wal_bytes == 4096
+    assert snap.catalog_load_ns == 777
+
+    let empty = SqliteTracker { wal_bytes: 11 }
+    let empty_snap = empty.snapshot()
+    assert empty_snap.commit_count == 0
+    assert empty_snap.commit_p50_ns == 0
+    assert empty_snap.commit_p95_ns == 0
+    assert empty_snap.commit_max_ns == 0
+    assert empty_snap.busy_retries == 0
+    assert empty_snap.wal_bytes == 11
+}
+
+// ── Chrome trace export ─────────────────────────────────────────────────
+
+test "encode_chrome_trace emits valid PII-free JSON with all phase lanes" {
+    let profile = ImportProfile {
+        start_ns: 1_000_000,
+        child_spawn_ns: 10_000,
+        mmap_ns: 20_000,
+        fingerprint_ns: 30_000,
+        bh_prep_ns: 40_000,
+        bh_parse_ns: 50_000,
+        bh_merge_ns: 60_000,
+        bh_stats_ns: 70_000,
+        bhc_encode_ns: 80_000,
+        bhc_write_ns: 90_000,
+        duckdb_append_ns: 100_000,
+        sqlite_commit_ns: 110_000,
+    }
+    let spans: Vec<WorkerSpanRecord> = Vec.with_capacity(2)
+    spans.push(WorkerSpanRecord {
+        worker_id: 0,
+        seg_idx: 0,
+        start_ns: 2_000_000,
+        dur_ns: 50_000,
+        decompressed_bytes: 4096,
+        entity_updates: 10,
+        fast_skips_limit0: 3,
+    })
+    spans.push(WorkerSpanRecord {
+        worker_id: 1,
+        seg_idx: 2,
+        start_ns: 2_100_000,
+        dur_ns: 60_000,
+        decompressed_bytes: 8192,
+        entity_updates: 20,
+        fast_skips_limit0: 6,
+    })
+    let imports: Vec<ImportTraceItem> = Vec.with_capacity(1)
+    imports.push(ImportTraceItem { profile, spans })
+    let ring = FrameRing.new()
+    ring.record_frame(
+        FrameSample {
+            tick_resolve_ns: 1_000,
+            ui_layout_ns: 2_000,
+            gpu_encode_ns: 3_000,
+            gpu_complete_ns: 4_000,
+            frame_interval_ns: 5_000_000,
+        },
+        "de_mirage",
+        0,
+        1u32,
+        VIEW_RADAR_2D,
+    )
+    let trace = encode_chrome_trace(imports.view_of(), ring, 1_000_000)
+    let cur = std.json.Cursor.new(trace)
+    let _ = cur.field("traceEvents")?
+    assert trace.contains("\"displayTimeUnit\"")
+    assert trace.contains("\"child_spawn\"")
+    assert trace.contains("\"mmap\"")
+    assert trace.contains("\"fingerprint\"")
+    assert trace.contains("\"bh_prep\"")
+    assert trace.contains("\"bh_parse\"")
+    assert trace.contains("\"bh_merge\"")
+    assert trace.contains("\"bh_stats\"")
+    assert trace.contains("\"bhc_encode\"")
+    assert trace.contains("\"bhc_write\"")
+    assert trace.contains("\"duckdb_append\"")
+    assert trace.contains("\"sqlite_commit\"")
+    assert trace.contains("\"bh_worker_seg\"")
+    assert trace.contains("\"tick_resolve\"")
+    assert trace.contains("\"ui_layout\"")
+    assert trace.contains("\"gpu_encode\"")
+    assert trace.contains("\"gpu_complete\"")
+    assert trace.contains("\"deadeye.import.host\"")
+    assert trace.contains("\"deadeye.storage\"")
+    assert trace.contains("\"bloodhound.worker.0\"")
+    assert trace.contains("\"bloodhound.worker.1\"")
+    assert trace.contains("\"deadeye.frame\"")
+
+    // Strictly PII-free: no filesystem paths, demo filenames, or names.
+    assert !trace.contains("/")
+    assert !trace.contains("\\")
+    assert !trace.contains(".dem")
+    assert !trace.contains("Users")
+    assert !trace.contains("Secret")
+    assert !trace.contains("alice")
+    assert !trace.contains("Player")
+}
+
+// ── Baseline regression latch ───────────────────────────────────────────
+
+priv fn demo_report(total_p95_ns: u64, peak_rss_bytes: u64) -> ProfileReport {
+    ProfileReport {
+        peak_rss_bytes,
+        import_summary: ImportSummary {
+            total_import_ns: LatencyStats { p95_ns: total_p95_ns },
+            bh_parse_ns: LatencyStats { p95_ns: 50_000 },
+            max_child_peak_rss_bytes: 500_000,
+        },
+        frame_summary: FrameSummary {
+            frame_interval_ns: LatencyStats { p95_ns: 16_000_000 },
+            seek_submit_ns: LatencyStats { p95_ns: 8_000_000 },
+            playback_submit_ns: LatencyStats { p95_ns: 4_000_000 },
+        },
+    }
+}
+
+test "compare_baseline passes within 10 percent latency and 5 percent RSS" {
+    let base = demo_report(100_000, 1_000_000)
+    let cur = demo_report(110_000, 1_050_000)
+    let res = compare_baseline(cur, base)
+    assert res.passed
+    assert res.failures.is_empty()
+}
+
+test "compare_baseline fails when import p95 latency regresses past 10 percent" {
+    let base = demo_report(100_000, 1_000_000)
+    let cur = demo_report(110_001, 1_000_000)
+    let res = compare_baseline(cur, base)
+    assert !res.passed
+    assert res.failures.len() == 1
+    assert res.failures[0].contains("import.total_import_ns")
+}
+
+test "compare_baseline fails when peak RSS grows past 5 percent" {
+    let base = demo_report(100_000, 1_000_000)
+    let cur = demo_report(100_000, 1_050_001)
+    let res = compare_baseline(cur, base)
+    assert !res.passed
+    assert res.failures.len() == 1
+    assert res.failures[0].contains("peak_rss_bytes")
+}
+
+test "compare_baseline fails when fallback_sequential_count is nonzero" {
+    let base = demo_report(100_000, 1_000_000)
+    let cur = demo_report(100_000, 1_000_000)
+    cur.import_summary.fallback_sequential_count = 1
+    let res = compare_baseline(cur, base)
+    assert !res.passed
+    assert res.failures.len() == 1
+    assert res.failures[0].contains("fallback_sequential")
+}

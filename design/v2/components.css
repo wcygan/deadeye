@@ -1,0 +1,596 @@
+/* ==========================================================================
+   Deadeye v2 Design System — Layer 0: Shared Primitives & App Shell
+   Maps 1:1 to app/controls.blood and app/shell.blood once finalized.
+   ========================================================================== */
+
+/* ---------- Prototype Header Bar (Single Compact 40px Row) ---------- */
+.proto-bar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 5px 14px;
+  background: #07080A;
+  border-bottom: 1px solid var(--hairline);
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+.proto-bar .proto-title {
+  font-weight: 600;
+  color: var(--ink-primary);
+  letter-spacing: -0.01em;
+}
+
+.proto-bar .proto-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--hairline);
+}
+
+.proto-bar .proto-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.proto-bar .proto-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.proto-bar .proto-label {
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+
+.proto-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  padding: 0;
+}
+
+body.app-page {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.app-frame {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-canvas);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+/* ---------- Unified Single Topbar (48px) ---------- */
+.topbar {
+  height: var(--topbar-h);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 14px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--hairline);
+  user-select: none;
+}
+
+.traffic-lights {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 6px;
+}
+
+.traffic-lights span {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #2C2F36;
+}
+.traffic-lights span:nth-child(1) { background: #FF5F57; opacity: 0.85; }
+.traffic-lights span:nth-child(2) { background: #FEBC2E; opacity: 0.85; }
+.traffic-lights span:nth-child(3) { background: #28C840; opacity: 0.85; }
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--radius-md);
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.brand:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.brand img {
+  height: 22px;
+  width: auto;
+  display: block;
+}
+
+.topbar-spacer {
+  flex: 1;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---------- Segmented Control (Primary Navigation & Mode Switcher) ---------- */
+.seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  gap: 2px;
+  background: var(--bg-recessed);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+}
+
+.seg button, .seg a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font: 500 var(--text-sm)/1 var(--font-ui);
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+  white-space: nowrap;
+}
+
+.seg button:hover, .seg a:hover {
+  color: var(--ink-primary);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.seg button[aria-selected="true"],
+.seg button[aria-pressed="true"],
+.seg a[aria-current="page"] {
+  background: var(--bg-selected);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.seg button:focus-visible, .seg a:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.seg .seg-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.seg .seg-count.live {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+/* ---------- Buttons ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--control-h);
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-control);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font: 500 var(--text-base)/1 var(--font-ui);
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-hover);
+}
+
+.btn:active {
+  background: var(--bg-selected);
+}
+
+.btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.btn:disabled {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.btn-sm {
+  height: var(--control-h-sm);
+  padding: 0 9px;
+  font-size: var(--text-sm);
+  border-radius: 6px;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: transparent;
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-secondary);
+}
+
+.btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: transparent;
+  color: var(--ink-primary);
+}
+
+.btn-selected {
+  background: var(--bg-selected);
+  border-color: var(--border-hover);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.btn-danger {
+  background: var(--danger-soft);
+  border-color: rgba(241, 102, 112, 0.32);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.btn-danger:hover {
+  background: rgba(241, 102, 112, 0.22);
+  border-color: rgba(241, 102, 112, 0.50);
+}
+
+.btn-icon {
+  width: var(--control-h);
+  height: var(--control-h);
+  padding: 0;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.btn-icon:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink-primary);
+}
+
+.btn-icon[aria-pressed="true"] {
+  background: var(--bg-selected);
+  color: var(--ink-primary);
+  border-color: var(--border-control);
+}
+
+.btn-icon:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.btn-icon svg, .btn svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+/* ---------- Inputs & Search ---------- */
+.input-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.input-wrap .input-icon {
+  position: absolute;
+  left: 10px;
+  width: 14px;
+  height: 14px;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+.input {
+  height: var(--control-h);
+  width: 100%;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-control);
+  background: var(--bg-recessed);
+  color: var(--ink-primary);
+  font: 400 var(--text-base)/1 var(--font-ui);
+  transition: border-color 110ms ease, background 110ms ease;
+}
+
+.input-wrap .input {
+  padding-left: 30px;
+  padding-right: 42px;
+}
+
+.input::placeholder {
+  color: var(--ink-muted);
+}
+
+.input:hover {
+  border-color: var(--border-hover);
+}
+
+.input:focus {
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.input-kbd {
+  position: absolute;
+  right: 7px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--hairline);
+  color: var(--ink-muted);
+  font: 500 10px/1.2 var(--font-ui);
+  pointer-events: none;
+}
+
+/* ---------- Pills, Badges & Team Markers ---------- */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink-secondary);
+  font: 500 var(--text-xs)/1 var(--font-ui);
+  white-space: nowrap;
+}
+
+.pill-good {
+  background: var(--good-soft);
+  color: var(--good);
+}
+
+.pill-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.pill-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.pill-accent {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* CT Circle vs T Square (preserved Deadeye convention) */
+.slot-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  font: 700 11px/1 var(--font-ui);
+  color: #0B0C0E;
+  flex: none;
+}
+
+.slot-mark.ct {
+  background: var(--ct);
+  border-radius: 50%;
+}
+
+.slot-mark.t {
+  background: var(--t);
+  border-radius: 4px;
+}
+
+.slot-mark.dead {
+  background: #2C3039;
+  color: var(--ink-muted);
+}
+
+/* ---------- Progress Bar ---------- */
+.progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+
+/* ---------- Surfaces & Cards ---------- */
+.surface-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+}
+
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-control);
+  color: var(--ink-secondary);
+  font: 600 11px/1 var(--font-ui);
+}
+
+/* ---------- Toast / Notice ---------- */
+.toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-control);
+  box-shadow: var(--shadow-popover);
+  color: var(--ink-primary);
+  font-size: var(--text-sm);
+}
+
+/* ---------- Map Crest & Pro Team Logos ---------- */
+.map-crest {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.map-crest img,
+.map-crest svg {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.team-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border-radius: 4px;
+}
+
+.team-logo img,
+.team-logo svg {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.team-logo-fallback {
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
+  color: var(--ink-secondary);
+  font: 700 9px/1 var(--font-mono);
+}
+
+/* ---------- Steam Profile Avatar ---------- */
+.steam-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border-radius: 5px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--bg-recessed);
+}
+
+.steam-avatar.ct { border-color: rgba(108, 182, 255, 0.36); }
+.steam-avatar.t  { border-color: rgba(242, 196, 109, 0.36); }
+
+.steam-avatar.dead {
+  filter: grayscale(1) brightness(0.65);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.steam-avatar svg,
+.steam-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* ---------- Map Emblem Badge (fallback when map art not downloaded) ---------- */
+.map-emblem {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: 700 11px/1 var(--font-mono);
+  letter-spacing: -0.02em;
+  color: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.map-emblem.dust2    { background: linear-gradient(135deg, #3D3122, #241D15); color: #E8C58E; }
+.map-emblem.mirage   { background: linear-gradient(135deg, #3A2A22, #211814); color: #E6A987; }
+.map-emblem.inferno  { background: linear-gradient(135deg, #3C2422, #221414); color: #E69A94; }
+.map-emblem.nuke     { background: linear-gradient(135deg, #1E2E3D, #131D26); color: #8AC4F2; }
+.map-emblem.ancient  { background: linear-gradient(135deg, #1F342A, #14211B); color: #83D4A8; }
+.map-emblem.anubis   { background: linear-gradient(135deg, #27323A, #171E24); color: #88C5D8; }
+.map-emblem.overpass { background: linear-gradient(135deg, #2B2A38, #191822); color: #B4B0E6; }

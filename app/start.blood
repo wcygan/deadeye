@@ -23,15 +23,28 @@ struct Start {
     tick: i32 = -1
     layer: Layer = .Plain
     dialog: Dialog = .None
-    camera: deadeye.perspective.Mode = .Follow
+    camera: deadeye.perspective.Mode = .Eyes
+    camera_set: bool = false
     packs: str = ""
     no_external_packs: bool = false
     quality: u32 = deadeye.render3d.QUALITY_HIGH
     quality_set: bool = false
     xray: bool = false
+    dev: bool = false
+    no_restore: bool = false
+    page_set: bool = false
+    profile_json: bool = false
+    trace_path: str = ""
+    compare_baseline: str = ""
 }
 
 fn Start.offscreen(opt: Start) -> bool { !opt.capture.is_empty() || opt.batch || opt.benchmark > 0 }
+
+fn Start.has_explicit_target(opt: Start) -> bool {
+    !opt.paths.is_empty() || !opt.key.is_empty() || opt.page_set || opt.round != 0 || opt.death != 0
+        || opt.player != 0 || opt.tick >= 0 || opt.camera_set || opt.dialog != .None
+        || !opt.compare.is_empty() || opt.other != 0
+}
 
 fn Start.failed(opt: Start, message: str) -> u8 needs { Desktop, std.sys.Stdio } {
     std.sys.Stdio.eprintln(message)
@@ -55,6 +68,9 @@ fn start_options(args: [str]) -> Start needs { Desktop } {
         if arg == "--import" { opt.batch = true; continue }
         if arg == "--xray" { opt.xray = true; continue }
         if arg == "--no-external-packs" { opt.no_external_packs = true; continue }
+        if arg == "--dev" { opt.dev = true; continue }
+        if arg == "--no-restore" { opt.no_restore = true; continue }
+        if arg == "--profile-json" { opt.profile_json = true; continue }
         if arg.starts_with("-psn_") { continue }
         if !arg.starts_with("--") {
             opt.paths.push(path_from(current_dir(), arg))
@@ -88,15 +104,18 @@ fn start_options(args: [str]) -> Start needs { Desktop } {
             "--death" => opt.death = n
             "--player" => opt.player = n
             "--tick" => if n <= 2_147_483_647 { opt.tick = n.to_i32() }
-            "--page" => opt.page = match value {
-                "overview" => .Overview
-                "replay" | "radar" => .Radar
-                "world" | "3d" => .World
-                "settings" => .Settings
-                "imports" => .Imports
-                "saved" => .Saved
-                "library" => .Library
-                _ => { opt.problem = "Unknown page $value."; return opt }
+            "--page" => {
+                opt.page = match value {
+                    "overview" => .Overview
+                    "replay" | "radar" => .Radar
+                    "world" | "3d" => .World
+                    "settings" => .Settings
+                    "imports" => .Imports
+                    "saved" => .Saved
+                    "library" => .Library
+                    _ => { opt.problem = "Unknown page $value."; return opt }
+                }
+                opt.page_set = true
             }
             "--layer" => opt.layer = match value {
                 "sight" => .Sight
@@ -122,11 +141,16 @@ fn start_options(args: [str]) -> Start needs { Desktop } {
                 "none" => .None
                 _ => { opt.problem = "Unknown dialog $value."; return opt }
             }
-            "--camera" => opt.camera = match value {
-                "eyes" => .Eyes, "free" => .Free, "follow" => .Follow,
-                _ => { opt.problem = "Unknown camera $value."; return opt }
+            "--camera" => {
+                opt.camera = match value {
+                    "eyes" => .Eyes, "free" => .Free, "follow" => .Follow,
+                    _ => { opt.problem = "Unknown camera $value."; return opt }
+                }
+                opt.camera_set = true
             }
             "--packs" => opt.packs = path_from(current_dir(), value)
+            "--trace" => opt.trace_path = path_from(current_dir(), value)
+            "--compare-baseline" => opt.compare_baseline = path_from(current_dir(), value)
             "--quality" => {
                 if deadeye.render3d.parse_quality(value) is .Some(q) {
                     opt.quality = q
@@ -140,8 +164,8 @@ fn start_options(args: [str]) -> Start needs { Desktop } {
         }
     }
     if !opt.key.is_empty() && !opt.page.match_view() { opt.page = .Overview }
-    if opt.round != 0 || opt.death != 0 || opt.tick >= 0 || opt.player != 0 || opt.layer != .Plain || opt.follow || opt.camera != .Follow {
-        if !opt.page.match_view() { opt.page = if opt.camera != .Follow { .World } else { .Radar } }
+    if opt.round != 0 || opt.death != 0 || opt.tick >= 0 || opt.player != 0 || opt.layer != .Plain || opt.follow || opt.camera_set {
+        if !opt.page.match_view() { opt.page = if opt.camera_set { .World } else { .Radar } }
     }
     if opt.batch && opt.paths.is_empty() { opt.problem = "Supply a demo or folder with --import." }
     if (opt.pace > 0 || opt.benchmark > 0) && opt.dialog != .None { opt.problem = "Close dialogs before measuring playback." }
@@ -197,6 +221,7 @@ fn App.apply_start(mut s: App, opt: Start) -> str {
         s.review.changed = true
     }
     s.navigate(opt.page)
+    if opt.offscreen() { s.review.pause() }
     if opt.dialog == .Note { s.mark() } else { s.dialog = opt.dialog }
     ""
 }
@@ -218,6 +243,8 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --layer sight|trades|vision|reach|trails|opening|deaths|duels|smokes")
     std.sys.Stdio.eprintln("  --compare KEY   --other-round N   --camera follow|eyes|free   --xray")
     std.sys.Stdio.eprintln("  --packs DIR   --no-external-packs   --quality low|medium|high|ultra")
+    std.sys.Stdio.eprintln("  --profile-json   --trace FILE.json   --compare-baseline BASELINE.json")
+    std.sys.Stdio.eprintln("  --dev (enable live dev control bridge)   --no-restore (skip session.json restore)")
     std.sys.Stdio.eprintln("  --dialog note|help|assets|metrics|economy|log|compare")
     std.sys.Stdio.eprintln("  --width POINTS   --height POINTS   --retina (offscreen)")
 }

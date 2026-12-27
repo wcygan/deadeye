@@ -31,7 +31,7 @@ test "a complete native shortcut batch reaches the presented frame while idle" {
         let display = DisplayLoop {}
         display.submit(mut sh, mut w, initial, false)
         assert !sh.has_pending_submit()
-        for (ch, page) in [(50i32, Page.Saved), (51i32, Page.Imports), (49i32, Page.Library)] {
+        for (ch, page) in [(44i32, Page.Settings), (49i32, Page.Library)] {
             assert sh.post_event(ui.engine.EV_KEY, 1, ch, 0)
             assert sh.post_event(ui.engine.EV_KEY_UP, 1, ch, 0)
             assert sh.post_event(ui.engine.EV_MODS, 0, 0, 0)

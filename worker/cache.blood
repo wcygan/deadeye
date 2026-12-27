@@ -54,7 +54,7 @@ priv fn publish(path: str, bytes: [u8], durable: bool) needs { std.sys.Fs } fail
     }
 }
 
-priv const REVISION: str = "decbcf718b75e3dfe0e8890469e4c755e40cb3fa"
+priv const REVISION: str = "e3a8a9cf4f37d09999045bb850428c8c5d54157f"
 priv const SCHEMA: u32 = 2
 priv const SAMPLE_TICKS: i32 = 4
 
@@ -78,6 +78,19 @@ priv fn encode(m: bloodhound.datasets.MatchData, key: str, timers: Clocks) -> Ve
     let checksum = std.hash.xxh64(bytes, 0)
     bytes.push_u64_le(checksum)
     bytes
+}
+
+priv fn encode_profiled(m: bloodhound.datasets.MatchData, key: str, timers: Clocks)
+    -> (Vec<u8>, bloodhound.profile.CacheProfile)
+{
+    let (bytes, cp) = bloodhound.cache.encode_match_profiled(m)
+    bytes.push_str(stamp(key))
+    bytes.push_u32_le(timers.round_seconds.to_u32())
+    bytes.push_u32_le(timers.bomb_seconds.to_u32())
+    let checksum = std.hash.xxh64(bytes, 0)
+    bytes.push_u64_le(checksum)
+    cp.total_bytes = bytes.len()
+    (bytes, cp)
 }
 
 priv fn checked(data: [u8], key: str) -> (u64, Clocks) fails { bloodhound.error.Error } {

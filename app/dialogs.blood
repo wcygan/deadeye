@@ -1,74 +1,63 @@
 namespace deadeye
 
 fn dialog_header(mut v: ui.View<Msg>, label: str) {
-    v.row("heading", ui.Box { h: px(35.0), align: .Center }) { mut v =>
-        text(mut v, "title", label, 18.0, INK, ui.FACE_BOLD)
+    v.row("heading", ui.Box { h: px(32.0), align: .Center }) { mut v =>
+        text(mut v, "title", label, 16.0, INK, ui.FACE_BOLD)
         v.space()
         icon_button(mut v, "close", "xmark", "Close", .Bare, .Dismiss)
     }
 }
 
 fn choice(mut v: ui.View<Msg>, key: str, label: str, on: bool, msg: Msg) {
-    v.row(key, ui.Box { h: px(39.0), align: .Center, gap: 9.0,
+    v.row(key, ui.Box { h: px(36.0), align: .Center, gap: 9.0,
         pad: ui.Insets.xy(10.0, 0.0), style: band(mut v, on, 0) }) { mut v =>
         v.on_click(msg.clone())
         v.describe(0, label)
-        cell(mut v, "label", label, .Fill, 14.0, if on { ACTION } else { INK }, ui.FACE_MEDIUM, .Left)
+        cell(mut v, "label", label, .Fill, 13.5, INK, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Left)
         if on { symbol(mut v, "check", "checkmark", 13.0, ACTION) }
     }
 }
 
+fn menu_item(mut v: ui.View<Msg>, key: str, icon: str, label: str, danger: bool, move msg: Msg) {
+    let ink = if danger { DANGER } else { INK }
+    let style = v.style(ui.Style {
+        hover_bg: .Some(rgb(if danger { 0x311B1E } else { WASH }))
+        pressed_bg: .Some(rgb(STROKE))
+        radius: 6.0
+    })
+    v.row(key, ui.Box { h: px(34.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        symbol(mut v, "ic", icon, 14.0, if danger { DANGER } else { SUB })
+        cell(mut v, "label", label, .Fill, 13.0, ink, ui.FACE_MEDIUM, .Left)
+    }
+}
+
 fn key_row(mut v: ui.View<Msg>, key: str, label: str) {
-    v.row(key, ui.Box { h: px(27.0), gap: 22.0, align: .Center }) { mut v =>
-        cell(mut v, "keys", key, px(132.0), 13.0, ACTION, ui.FACE_SEMIBOLD, .Right)
-        cell(mut v, "action", label, .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left)
+    v.row(key, ui.Box { h: px(26.0), gap: 20.0, align: .Center }) { mut v =>
+        cell(mut v, "keys", key, px(124.0), 12.5, INK, ui.FACE_TABULAR_MONO, .Right)
+        cell(mut v, "action", label, .Fill, 13.0, SUB, ui.FACE_REGULAR, .Left)
     }
 }
 
 fn help_dialog(mut v: ui.View<Msg>) {
     dialog_header(mut v, "Keyboard shortcuts")
     v.col("keys", ui.Box {}) { mut v =>
-        key_row(mut v, "⌘O   /   ⌘F", "Choose demos or folders   /   Search the library")
-        key_row(mut v, "⌘1   ⌘2   ⌘3", "Library, bookmarks and imports")
-        key_row(mut v, "⌘4   ⌘5   ⌘6", "Overview, 2D replay and 3D view")
-        key_row(mut v, "⌘,   /   ⌘/", "Settings   /   Keyboard shortcuts")
+        key_row(mut v, "⌘O  /  ⌘F", "Import demos or folders  /  Search library")
+        key_row(mut v, "⌘1  ⌘2  ⌘3  ⌘4", "Library, Overview, 2D Replay, 3D View")
+        key_row(mut v, "⌘,  /  ⌘/", "Settings  /  Keyboard shortcuts")
         key_row(mut v, "Space", "Play or pause")
-        key_row(mut v, "←   /   →", "Seek five seconds back or forward")
-        key_row(mut v, ",   /   .", "Step to the previous or next recorded sample")
-        key_row(mut v, "[   /   ]", "Previous or next timeline marker this round")
-        key_row(mut v, "↑   /   ↓", "Previous or next round")
-        key_row(mut v, "R   /   G", "Jump to the lead-in or the selected event")
-        key_row(mut v, "1–9   /   0", "Focus player 1–9 or player 10")
-        key_row(mut v, "B   /   Return", "Bookmark a moment   /   Save the note")
-        key_row(mut v, "F   N   L   A", "Follow, player names, floor and analysis")
-        key_row(mut v, "X   /   M", "Toggle 3D X-ray outlines   /   Mute replay audio")
-        key_row(mut v, "−   =   C", "Zoom out, zoom in and center the view")
+        key_row(mut v, "←  /  →", "Seek 5 seconds back or forward")
+        key_row(mut v, ",  /  .", "Previous or next recorded tick sample")
+        key_row(mut v, "↑  /  ↓", "Previous or next round")
+        key_row(mut v, "1–9  /  0", "Focus player 1–9 or player 10")
+        key_row(mut v, "N  /  M", "Toggle player names  /  Mute replay audio")
+        key_row(mut v, "X  /  H", "Toggle 3D X-ray  /  Toggle 3D playback dock")
+        key_row(mut v, "−  =  C", "Zoom out, zoom in, center view")
         key_row(mut v, "V", "Switch between 2D and 3D at this tick")
-        key_row(mut v, "WASD   /   Q E", "Move the free camera   /   Lower or raise it")
-        key_row(mut v, "Esc", "Close the current panel or go back")
+        key_row(mut v, "WASD  /  Q E", "Move free camera  /  Lower or raise height")
+        key_row(mut v, "Esc", "Close dialog or go back")
     }
-    line(mut v, "rule")
-    caption(mut v, "markers", "Timeline bars above the track show kills by side. Green flags mark bookmarks.")
-    caption(mut v, "markers2", "Gray smoke, orange fire, white flash, red bomb. Hover for details or click for the exact tick.")
-}
-
-fn metrics_dialog(mut v: ui.View<Msg>) {
-    dialog_header(mut v, "Reading the scoreboard")
-    v.col("metrics", ui.Box { gap: 3.0 }) { mut v =>
-        key_row(mut v, "K / D / A", "Credited kills, all deaths and assists including flash assists")
-        key_row(mut v, "+/−", "Kills minus deaths")
-        key_row(mut v, "ADR", "Enemy health damage per round, capped at remaining HP")
-        key_row(mut v, "KAST", "Rounds with a kill, assist, survival or traded death")
-        key_row(mut v, "HS%", "Headshot kills as a percentage of kills")
-        key_row(mut v, "FK/D", "Opening kills and opening deaths")
-        key_row(mut v, "Traded", "Deaths avenged by a teammate within 5.25 seconds")
-        key_row(mut v, "Util", "Enemy health damage from explosives and fire")
-        key_row(mut v, "Equipment", "Carried equipment value at the end of freeze time")
-    }
-    line(mut v, "rule")
-    caption(mut v, "source", "The round strip shows the winning side. Blue means CT and gold means T.")
-    caption(mut v, "players", "Team membership stays fixed. Colors reflect the selected round’s sides.")
-    caption(mut v, "counted", "ADR and KAST use the match’s counted rounds, including rounds missed by a substitute.")
 }
 
 fn dialog_action(mut v: ui.View<Msg>, label: str, tone: Tone, msg: Msg) {
@@ -78,164 +67,58 @@ fn dialog_action(mut v: ui.View<Msg>, label: str, tone: Tone, msg: Msg) {
     }
 }
 
-fn App.note_dialog(s: App, mut v: ui.View<Msg>) {
-    dialog_header(mut v, if s.note_id == 0 { "Bookmark moment" } else { "Edit bookmark" })
-    if s.catalog.find(s.note_key) is .Some(i) {
-        let e = s.catalog.entries[i]
-        let focus = if !s.note_player_name.is_empty() { "    ·    ${s.note_player_name}" } else { "" }
-        cell(mut v, "location", "${map_name(e.map)}    ·    Round ${s.note_round}    ·    Tick ${s.note_tick}$focus", .Fill, 14.0, SUB, ui.FACE_MEDIUM, .Left)
-    }
-    v.field("note", "Add an optional note", s.note, ui.FieldSpec { h: px(36.0), style: input_style(mut v) }) {
-        move body => .NoteText(move body)
-    }
-    caption(mut v, "hint", "Return to save    ·    Esc to cancel")
-    dialog_action(mut v, if s.note_id == 0 { "Save bookmark" } else { "Save changes" }, .Primary, .Confirm)
-}
-
+// Lightweight anchored-style match actions menu (replaces text-heavy Manage Match modal)
 fn App.storage_dialog(s: App, mut v: ui.View<Msg>) {
     let .Some(i) = s.catalog.find(s.library.selected) else { dialog_header(mut v, "Match unavailable"); return }
     let e = s.catalog.entries[i]
     let name = map_name(e.map)
     if s.dialog == .Remove {
         dialog_header(mut v, "Remove this match?")
-        text(mut v, "what", "This removes the $name library entry and its replay cache.", 14.0, SUB, ui.FACE_REGULAR)
-        if e.notes > 0 {
-            text(mut v, "loss", "All bookmarks and notes for this match (${e.notes}) will be deleted.", 14.0, DANGER, ui.FACE_MEDIUM)
-        }
-        caption(mut v, "original", "The original demo stays on disk.")
+        text(mut v, "what", "Removes $name (${e.left} ${e.score_left}–${e.score_right} ${e.right}) and its local cache.", 13.5, SUB, ui.FACE_REGULAR)
+        caption(mut v, "original", "Your original .dem file stays untouched on disk.")
         dialog_action(mut v, "Remove match", .Danger, .Confirm)
     } else if s.dialog == .Clear {
-        dialog_header(mut v, "Clear this replay cache?")
-        if s.cache is .Present(bytes) { text(mut v, "size", "Replay cache    ·    ${file_size(bytes)}", 14.0, INK, ui.FACE_SEMIBOLD) }
-        text(mut v, "what", "You’ll need the original recording to rebuild the replay.", 14.0, SUB, ui.FACE_REGULAR)
-        caption(mut v, "saved", "The match, bookmarks and notes stay in your library.")
+        dialog_header(mut v, "Clear replay cache?")
+        if s.cache is .Present(bytes) { text(mut v, "size", "Cached replay  ·  ${file_size(bytes)}", 13.5, INK, ui.FACE_SEMIBOLD) }
+        text(mut v, "what", "The match entry stays in your library and can be rebuilt from the demo.", 13.5, SUB, ui.FACE_REGULAR)
         dialog_action(mut v, "Clear cache", .Danger, .Confirm)
     } else {
-        dialog_header(mut v, "Manage match")
-        cell(mut v, "name", "$name    ·    ${e.left}   ${e.score_left} – ${e.score_right}   ${e.right}", .Fill, 15.0, INK, ui.FACE_SEMIBOLD, .Left)
-        let file = std.path.file_name(e.path) ?? "Recording"
-        cell(mut v, "file", file, .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left)
-        let saved = quantity(e.notes, "bookmark")
-        caption(mut v, "source", "Demo  ${file_size(e.size)}    ·    $saved    ·    ${build_label(e.build)}")
-        let status = match s.cache {
-            .Present(bytes) => "Replay cache    ·    ${file_size(bytes)}"
-            .Missing => "No replay cache. Rebuild it from the original demo."
-            .Unavailable => "Replay cache unavailable. Check folder access."
-        }
-        cell(mut v, "cache-status", status, .Fill, 13.0, if s.cache is .Present(_) { SUB } else { T }, ui.FACE_MEDIUM, .Left)
-        v.row("files", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-            action(mut v, "reveal", "Show in Finder", .Button, .Request(.Reveal { path: e.path.clone() }))
-            action(mut v, "locate", "Locate demo", .Button, .Request(.Rebuild { key: e.key.clone(), locate: true }))
-            v.space()
-            action(mut v, "rebuild", "Rebuild cache", .Primary, .Request(.Rebuild { key: e.key.clone(), locate: false }))
-        }
-        caption(mut v, "location", "Choosing the same demo updates its location and keeps all saved moments.")
-        line(mut v, "rule")
-        v.row("remove", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            if s.cache is .Present(_) { action(mut v, "cache", "Clear cache…", .Button, .Dialog(.Clear)) }
-            v.space()
-            action(mut v, "match", "Remove from library…", .Button, .Dialog(.Remove))
-        }
-    }
-}
-
-fn App.asset_dialog(s: App, mut v: ui.View<Msg>) {
-    dialog_header(mut v, "Recording and map evidence")
-    let r = s.review
-    if !r.ready() { return }
-    if s.catalog.find(r.key) is .Some(i) {
-        let e = s.catalog.entries[i]
-        let file = std.path.file_name(e.path) ?? "Recording"
-        cell(mut v, "file", file, .Fill, 14.0, INK, ui.FACE_SEMIBOLD, .Left)
-        caption(mut v, "source", "${build_label(e.build)}    ·    ${rounded(r.summary.rate.to_f32())} Hz    ·    Player samples every four ticks")
-    }
-    let key = r.summary.map
-    let radar = if s.radar.images.source.is_empty() { "Unavailable" } else { s.radar.images.source }
-    let radar_ok = s.radar.images.upper.w > 0 && !s.radar.images.rejected
-    let nav = s.spatial.nav.area_count()
-    let mesh = s.spatial.visibility.tri_count
-    caption(mut v, "assets", "$key    ·    $nav navigation areas    ·    $mesh collision triangles")
-    let pack_ready = !s.pack_path.is_empty()
-    let pack_downloading = s.pack_state.active && (s.pack_state.map == key || s.pack_job == key)
-    let pack_detail = if pack_ready {
-        let fname = std.path.file_name(s.pack_path) ?? "$key.pack"
-        let q = deadeye.render3d.quality_label(s.prefs.quality)
-        "$fname   ·   $q quality"
-    } else if pack_downloading {
-        "Preparing in background…"
-    } else {
-        "Static collision fallback"
-    }
-    v.col("asset-status", ui.Box { pad: ui.Insets.xy(12.0, 9.0), gap: 7.0,
-        style: panel(mut v, CANVAS, LINE, 8.0) }) { mut v =>
-        v.row("map-pack", ui.Box { h: px(24.0), gap: 10.0, align: .Center }) { mut v =>
-            cell(mut v, "name", "Map 3D pack", px(110.0), 13.0, INK, ui.FACE_SEMIBOLD, .Left)
-            cell(mut v, "detail", pack_detail, .Fill, 12.0, SUB, ui.FACE_REGULAR, .Left)
-            status_pill(mut v, "badge",
-                if pack_ready { "Ready" } else if pack_downloading { "Downloading" } else { "Missing" },
-                if pack_ready { GOOD } else if pack_downloading { ACTION } else { DIM })
-        }
-        v.row("radar-status", ui.Box { h: px(24.0), gap: 10.0, align: .Center }) { mut v =>
-            cell(mut v, "name", "2D Radar", px(110.0), 13.0, INK, ui.FACE_SEMIBOLD, .Left)
-            cell(mut v, "detail", radar, .Fill, 12.0, SUB, ui.FACE_REGULAR, .Left)
-            status_pill(mut v, "badge", if radar_ok { "Ready" } else { "Missing" }, if radar_ok { GOOD } else { DIM })
-        }
-        v.row("shared-status", ui.Box { h: px(24.0), gap: 6.0, align: .Center }) { mut v =>
-            cell(mut v, "name", "Shared assets", px(110.0), 13.0, INK, ui.FACE_SEMIBOLD, .Left)
-            v.space()
-            status_pill(mut v, "agents", "Agents", if s.assets.has_players { GOOD } else { DIM })
-            status_pill(mut v, "weapons", "Weapons", if s.assets.has_viewmodel { GOOD } else { DIM })
-            status_pill(mut v, "effects", "Effects", if s.assets.has_effects { GOOD } else { DIM })
-            status_pill(mut v, "audio", "Audio", if s.assets.has_cues { GOOD } else { DIM })
-        }
-    }
-    if s.pack_state.active {
-        let step = if s.pack_state.step == 0 { 1u32 } else { s.pack_state.step }
-        let total = if s.pack_state.total_steps == 0 { 5u32 } else { s.pack_state.total_steps }
-        let pct = std.num.min(s.pack_state.percent, 100u32)
-        let bytes_str = pack_bytes_label(s.pack_state)
-        let detail_str = if s.pack_state.detail.is_empty() { "Working…" } else { s.pack_state.detail }
-        v.col("pack-live", ui.Box { pad: ui.Insets.xy(12.0, 9.0), gap: 7.0,
-            style: panel(mut v, CANVAS, STROKE, 8.0) }) { mut v =>
-            v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                cell(mut v, "phase", "Step $step of $total   ·   ${phase_label(s.pack_state.phase)}", .Fill, 12.0, INK, ui.FACE_SEMIBOLD, .Left)
-                cell(mut v, "pct", "$pct%", px(40.0), 12.0, ACTION, ui.FACE_TABULAR_MONO, .Right)
-                small(mut v, "cancel", "Cancel", .Button, .Request(.CancelPack))
-            }
-            pack_progress_bar(mut v, "bar", s.pack_state, 590.0)
-            v.row("sub", ui.Box { h: px(18.0), gap: 10.0, align: .Center }) { mut v =>
-                cell(mut v, "detail", detail_str, .Fill, 11.0, DIM, ui.FACE_REGULAR, .Left)
-                if !bytes_str.is_empty() {
-                    cell(mut v, "bytes", bytes_str, px(130.0), 11.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+        v.row("head", ui.Box { h: px(32.0), gap: 10.0, align: .Center }) { mut v =>
+            badge(mut v, s, e.map, 22.0)
+            v.col("meta", ui.Box { gap: 1.0 }) { mut v =>
+                cell(mut v, "title", "$name  ·  ${e.left} ${e.score_left}–${e.score_right} ${e.right}", .Fill, 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+                let cache_tag = match s.cache {
+                    .Present(bytes) => "Cache ${file_size(bytes)}"
+                    .Missing => "Cache missing"
+                    .Unavailable => "Cache unavailable"
                 }
+                let sub_line = if e.build > 0 {
+                    "${file_size(e.size)}  ·  $cache_tag  ·  b${e.build}"
+                } else {
+                    "${file_size(e.size)}  ·  $cache_tag"
+                }
+                cell(mut v, "sub", sub_line, .Fill, 11.5, DIM, ui.FACE_MEDIUM, .Left)
             }
+            icon_button(mut v, "close", "xmark", "Close", .Bare, .Dismiss)
         }
-    }
-    if s.radar.images.rejected { caption(mut v, "rejected", "Radar hidden. Too few player positions aligned with the artwork.") }
-    if !s.spatial.source.is_empty() { cell(mut v, "name", s.spatial.source, .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left) }
-    if !s.spatial.message.is_empty() { cell(mut v, "message", s.spatial.message, .Fill, 12.0, T, ui.FACE_MEDIUM, .Left) }
-    line(mut v, "rule")
-    caption(mut v, "layout", "The layout check can catch mismatched maps. Similar versions can still differ.")
-    caption(mut v, "geo", "Sightlines use static geometry. They cannot establish what a player saw.")
-    caption(mut v, "smoke", "Smoke and fire radii are estimates. Dropped and planted C4 use the event player’s position.")
-    if r.round_seconds == 0 || r.bomb_seconds == 0 {
-        caption(mut v, "clock", "Missing timers use 115 seconds for rounds or 40 seconds for C4. Results use recorded ticks.")
-    }
-    let needs_download = !pack_ready || !radar_ok || !s.assets.shared_ready()
-    let show_fetch = !s.pack_state.active && s.pack_job.is_empty() && deadeye.spatial.valid_map(key) && needs_download
-    v.row("settings", ui.Box { justify: .End, gap: 10.0 }) { mut v =>
-        if show_fetch {
-            let needs_tool = s.assets.needs_tool()
-            let cta = if needs_tool {
-                "Install DepotDownloader & Download"
-            } else if !pack_ready {
-                "Download 3D assets"
-            } else {
-                "Download missing assets"
+        line(mut v, "rule-top")
+        v.col("open-actions", ui.Box { gap: 2.0 }) { mut v =>
+            menu_item(mut v, "open-ov", "chart.bar", "Open Match Overview", false, .Request(.Open { key: e.key.clone(), page: .Overview }))
+            menu_item(mut v, "open-2d", "map", "Open 2D Replay", false, .Request(.Open { key: e.key.clone(), page: .Radar }))
+            menu_item(mut v, "open-3d", "cube", "Open 3D View", false, .Request(.Open { key: e.key.clone(), page: .World }))
+        }
+        line(mut v, "rule-mid")
+        v.col("file-actions", ui.Box { gap: 2.0 }) { mut v =>
+            menu_item(mut v, "reveal", "folder", "Show demo in Finder", false, .Request(.Reveal { path: e.path.clone() }))
+            menu_item(mut v, "locate", "doc.text.magnifyingglass", "Locate moved demo…", false, .Request(.Rebuild { key: e.key.clone(), locate: true }))
+            menu_item(mut v, "rebuild", "arrow.clockwise", "Rebuild replay cache", false, .Request(.Rebuild { key: e.key.clone(), locate: false }))
+        }
+        line(mut v, "rule-bot")
+        v.col("danger-actions", ui.Box { gap: 2.0 }) { mut v =>
+            if s.cache is .Present(_) {
+                menu_item(mut v, "clear", "trash.slash", "Clear replay cache…", false, .Dialog(.Clear))
             }
-            action(mut v, "fetch-pack", cta, .Primary, .Request(.FetchPack { map: key.clone(), install_tool: needs_tool }))
+            menu_item(mut v, "remove", "trash", "Remove from library…", true, .Dialog(.Remove))
         }
-        action(mut v, "configure", "Asset settings", .Button, .Go(.Settings))
-        action(mut v, "close", "Done", if show_fetch { .Button } else { .Primary }, .Dismiss)
     }
 }

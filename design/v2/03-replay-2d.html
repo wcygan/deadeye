@@ -1,0 +1,986 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadeye v2 · 2D Replay</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<style>
+  /* =========================================================================
+     Deadeye v2 · 2D Replay (CS2LENS-inspired architectural minimalism)
+     - Single seamless matte charcoal canvas (#1B1D1F) — zero boxed sidebars
+     - Frameless monochrome Dust II SimpleRadar + bright directional teardrops
+     - Floating vertically-centered CT & T rosters with real Valve CS2 SVGs
+     - Direct 01–24 horizontal round strip + ultra-clean single-line scrubber
+     ========================================================================= */
+
+  :root {
+    --lens-bg: #1B1D1F;
+    --lens-bar: #16181A;
+    --lens-dash: rgba(255, 255, 255, 0.11);
+    --lens-ct-bar: #31647E;
+    --lens-ct-bar-dim: rgba(49, 100, 126, 0.30);
+    --lens-ct-pin: #49A8E0;
+    --lens-ct-tag: #4790BA;
+    --lens-t-bar: #826430;
+    --lens-t-bar-dim: rgba(130, 100, 48, 0.30);
+    --lens-t-pin: #E59A2E;
+    --lens-t-tag: #BE8430;
+    --lens-dead-bar: rgba(255, 255, 255, 0.055);
+  }
+
+  .lens-shell {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--lens-bg);
+    position: relative;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  /* ---------- Quiet Topbar (46px) ---------- */
+  .lens-topbar {
+    height: 46px;
+    flex: none;
+    background: var(--lens-bar);
+    border-bottom: 1px dashed var(--lens-dash);
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    position: relative;
+    z-index: 20;
+  }
+
+  .lens-top-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .back-crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 7px 0 4px;
+    border-radius: 6px;
+    color: var(--ink-secondary);
+    text-decoration: none;
+    font: 500 13px/1 var(--font-ui);
+    transition: background 100ms ease, color 100ms ease;
+  }
+  .back-crumb:hover { background: rgba(255, 255, 255, 0.06); color: var(--ink-primary); }
+
+  .lens-map-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font: 600 13px/1 var(--font-display);
+    color: var(--ink-primary);
+    padding: 0 4px;
+  }
+
+  /* Hanging Centered Clock Pill (CS2LENS signature!) */
+  .lens-clock-pill {
+    position: absolute;
+    left: 50%;
+    top: 46px;
+    transform: translate(-50%, -50%);
+    z-index: 25;
+    padding: 5px 14px;
+    border-radius: 4px;
+    background: #1A1C1E;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font: 500 14px/1 var(--font-mono);
+    letter-spacing: 0.04em;
+    color: var(--ink-primary);
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  }
+
+  /* ---------- Seamless Main Arena (Floating Rosters + Frameless Radar) ---------- */
+  .lens-arena {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr) 248px;
+    align-items: center;
+    padding: 18px 22px 14px;
+    gap: 16px;
+    overflow: hidden;
+  }
+
+  /* Floating Team Rosters (NO background box, NO borders!) */
+  .lens-team {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    z-index: 6;
+    min-width: 0;
+  }
+
+  .lens-team-head {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 0 2px 6px;
+  }
+
+  .lens-team-name {
+    flex: 1;
+    min-width: 0;
+    font: 700 13px/1.25 var(--font-display);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--ink-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lens-team-score {
+    font: 700 15px/1 var(--font-mono);
+    color: var(--ink-primary);
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .lens-roster {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Individual Player Block: Colored HP pill + floating gear row below */
+  .lens-player {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    width: 100%;
+    transition: opacity 120ms ease;
+  }
+
+  .lens-player.dead {
+    opacity: 0.42;
+  }
+
+  .lens-hp-pill {
+    position: relative;
+    height: 27px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.06);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 9px;
+    gap: 8px;
+    transition: box-shadow 110ms ease, filter 110ms ease;
+  }
+
+  .lens-player:hover .lens-hp-pill {
+    filter: brightness(1.12);
+  }
+
+  .lens-player[aria-selected="true"] .lens-hp-pill {
+    box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.72);
+  }
+
+  .lens-hp-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    pointer-events: none;
+    transition: width 160ms ease;
+  }
+
+  .lens-hp-fill.ct { background: var(--lens-ct-bar); }
+  .lens-hp-fill.t  { background: var(--lens-t-bar); }
+  .lens-player.dead .lens-hp-fill { background: var(--lens-dead-bar); }
+
+  .lens-p-name {
+    position: relative;
+    z-index: 2;
+    font: 500 12.5px/1 var(--font-ui);
+    color: #F3F5F8;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lens-p-money {
+    position: relative;
+    z-index: 2;
+    font: 500 12px/1 var(--font-mono);
+    color: rgba(243, 245, 248, 0.88);
+    font-variant-numeric: tabular-nums;
+    flex: none;
+  }
+
+  /* Equipment sub-row directly under HP pill */
+  .lens-gear-row {
+    height: 17px;
+    padding: 0 3px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .lens-gear-left,
+  .lens-gear-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .cs-ic {
+    display: block;
+    object-fit: contain;
+    filter: brightness(0) invert(1);
+    opacity: 0.76;
+    user-select: none;
+    pointer-events: none;
+  }
+
+  .cs-ic.armor { height: 13px; width: auto; opacity: 0.58; }
+  .cs-ic.armor.none { opacity: 0.16; }
+  .cs-ic.wpn   { height: 14px; max-width: 44px; width: auto; opacity: 0.82; }
+  .cs-ic.util  { height: 13px; width: auto; opacity: 0.78; }
+  .cs-ic.c4    { height: 13px; width: auto; filter: brightness(0) saturate(100%) invert(68%) sepia(67%) saturate(615%) hue-rotate(356deg) brightness(98%) contrast(94%); opacity: 0.95; }
+  .cs-ic.kit   { height: 13px; width: auto; filter: brightness(0) saturate(100%) invert(68%) sepia(55%) saturate(600%) hue-rotate(175deg) brightness(102%) contrast(95%); opacity: 0.95; }
+
+  /* ---------- Center Frameless Monochrome Architectural Radar ---------- */
+  .lens-map-stage {
+    position: relative;
+    height: 100%;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .lens-radar-box {
+    position: relative;
+    height: min(100%, 660px);
+    max-width: 100%;
+    aspect-ratio: 1;
+    transition: transform 160ms ease;
+    transform-origin: center center;
+  }
+
+  /* Desaturated clean matte architectural floorplan (CS2LENS signature!) */
+  .lens-radar-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    filter: grayscale(1) brightness(0.96) contrast(0.94);
+    opacity: 0.76;
+    pointer-events: none;
+  }
+
+  .lens-radar-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 2;
+    pointer-events: none;
+  }
+
+  /* CS2LENS Directional Teardrop Pins + Colored Name Pills */
+  .lens-pin {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    z-index: 5;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    pointer-events: auto;
+  }
+
+  .lens-pin.focused {
+    z-index: 12;
+  }
+
+  .lens-pin-tag {
+    position: absolute;
+    bottom: calc(100% + 4px);
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 2px 6px;
+    border-radius: 3px;
+    font: 600 10.5px/1.15 var(--font-ui);
+    color: #0E1114;
+    white-space: nowrap;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+    transition: transform 100ms ease, opacity 120ms ease;
+  }
+
+  .lens-pin.ct .lens-pin-tag { background: var(--lens-ct-tag); color: #0B141A; }
+  .lens-pin.t  .lens-pin-tag { background: var(--lens-t-tag);  color: #1A1205; }
+  .lens-pin.focused .lens-pin-tag {
+    outline: 1.5px solid #fff;
+    color: #fff;
+  }
+  .lens-pin.ct.focused .lens-pin-tag { background: #2D7EB0; }
+  .lens-pin.t.focused  .lens-pin-tag { background: #C27B1A; }
+
+  .lens-pin-wpn-above {
+    position: absolute;
+    bottom: calc(100% + 22px);
+    left: 50%;
+    transform: translateX(-50%);
+    height: 12px;
+    filter: brightness(0) invert(1);
+    opacity: 0.72;
+    pointer-events: none;
+  }
+
+  /* Teardrop marker rotated by player aim yaw */
+  .lens-teardrop {
+    width: 18px;
+    height: 18px;
+    border-radius: 50% 50% 50% 0;
+    border: 2px solid #FFFFFF;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+    transform: rotate(var(--yaw, 45deg));
+    transition: transform 120ms ease, box-shadow 120ms ease;
+  }
+
+  .lens-pin.ct .lens-teardrop { background: var(--lens-ct-pin); }
+  .lens-pin.t  .lens-teardrop { background: var(--lens-t-pin); }
+  .lens-pin.focused .lens-teardrop {
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.35), 0 3px 10px rgba(0, 0, 0, 0.7);
+  }
+
+  .lens-dead-x {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    z-index: 3;
+    font: 700 13px/1 var(--font-mono);
+    opacity: 0.55;
+    pointer-events: none;
+  }
+  .lens-dead-x.ct { color: var(--lens-ct-pin); }
+  .lens-dead-x.t  { color: var(--lens-t-pin); }
+
+  /* Subtle floating kill feed tucked quietly top-right of the map arena */
+  .lens-killfeed {
+    position: absolute;
+    top: 12px;
+    right: 22px;
+    z-index: 8;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    pointer-events: none;
+  }
+
+  .lens-kf-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 3px;
+    background: rgba(18, 20, 22, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    font: 500 11px/1 var(--font-ui);
+  }
+
+  /* ---------- Bottom Two-Row CS2LENS Timeline Dock ---------- */
+  .lens-dock {
+    flex: none;
+    background: var(--lens-bar);
+    border-top: 1px dashed var(--lens-dash);
+    display: flex;
+    flex-direction: column;
+    z-index: 20;
+  }
+
+  /* Row 1: Direct Horizontal Round Strip (01..12   13..24) */
+  .lens-rounds-row {
+    height: 44px;
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    position: relative;
+    border-bottom: 1px dashed rgba(255, 255, 255, 0.08);
+  }
+
+  .lens-rounds-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+
+  .lens-rounds-strip {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: safe center;
+    gap: 3px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 0 8px;
+  }
+  .lens-rounds-strip::-webkit-scrollbar { display: none; }
+
+  .lens-half-gap {
+    width: 18px;
+    flex: none;
+  }
+
+  .rd-btn {
+    position: relative;
+    min-width: 28px;
+    height: 30px;
+    padding: 0 5px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.42);
+    font: 500 12px/1 var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    flex: none;
+    transition: background 100ms ease, color 100ms ease;
+  }
+
+  .rd-btn:hover {
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--ink-primary);
+  }
+
+  .rd-btn .rd-win-dot {
+    width: 10px;
+    height: 2px;
+    border-radius: 1px;
+    opacity: 0.45;
+  }
+  .rd-btn.ct .rd-win-dot { background: var(--lens-ct-pin); }
+  .rd-btn.t  .rd-win-dot { background: var(--lens-t-pin); }
+
+  .rd-btn[aria-current="true"] {
+    color: #fff;
+    font-weight: 700;
+  }
+  .rd-btn.ct[aria-current="true"] { background: var(--lens-ct-bar); }
+  .rd-btn.t[aria-current="true"]  { background: var(--lens-t-bar); }
+  .rd-btn[aria-current="true"] .rd-win-dot { opacity: 0; }
+
+  /* Row 2: Ultra-Clean Single-Line Scrubber & Media Controls */
+  .lens-controls-row {
+    height: 44px;
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .lens-speed-btn {
+    background: transparent;
+    border: 0;
+    color: var(--ink-secondary);
+    font: 600 12.5px/1 var(--font-mono);
+    cursor: pointer;
+    padding: 5px 6px;
+    border-radius: 4px;
+    min-width: 34px;
+    text-align: center;
+  }
+  .lens-speed-btn:hover { background: rgba(255, 255, 255, 0.07); color: #fff; }
+
+  .lens-play-btn {
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #7ED09E;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 90ms ease, background 100ms ease;
+    flex: none;
+  }
+  .lens-play-btn:hover { background: rgba(126, 208, 158, 0.12); transform: scale(1.06); }
+
+  .lens-scrub-wrap {
+    flex: 1;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    position: relative;
+  }
+
+  .lens-scrub-track {
+    width: 100%;
+    height: 2px;
+    background: rgba(255, 255, 255, 0.24);
+    border-radius: 2px;
+    position: relative;
+  }
+
+  .lens-scrub-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: rgba(255, 255, 255, 0.85);
+    border-radius: 2px;
+  }
+
+  .lens-scrub-tick {
+    position: absolute;
+    top: -4px;
+    width: 2px;
+    height: 10px;
+    border-radius: 1px;
+    transform: translateX(-50%);
+  }
+  .lens-scrub-tick.t  { background: var(--lens-t-pin); }
+  .lens-scrub-tick.ct { background: var(--lens-ct-pin); }
+
+  .lens-scrub-thumb {
+    position: absolute;
+    top: 50%;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #67B7DC;
+    transform: translate(-50%, -50%);
+    box-shadow: 0 0 0 3px rgba(103, 183, 220, 0.22);
+    transition: transform 90ms ease;
+  }
+  .lens-scrub-wrap:hover .lens-scrub-thumb {
+    transform: translate(-50%, -50%) scale(1.16);
+  }
+
+  .lens-time {
+    font: 500 13px/1 var(--font-mono);
+    color: var(--ink-primary);
+    font-variant-numeric: tabular-nums;
+    min-width: 46px;
+    text-align: right;
+  }
+
+  .lens-tools {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 4px;
+  }
+
+  .lens-tool-btn {
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ink-muted);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 100ms ease, color 100ms ease;
+  }
+  .lens-tool-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--ink-primary); }
+  .lens-tool-btn[aria-pressed="true"] { color: #67B7DC; background: rgba(103, 183, 220, 0.12); }
+
+  /* Responsive tightening for narrow windows */
+  @media (max-width: 1020px) {
+    .lens-arena {
+      grid-template-columns: 186px minmax(0, 1fr) 186px;
+      padding: 16px 12px 10px;
+      gap: 10px;
+    }
+    .lens-p-name { font-size: 11.5px; }
+    .lens-p-money { font-size: 11px; }
+    .lens-killfeed { display: none; }
+  }
+  @media (max-width: 760px) {
+    .lens-arena {
+      grid-template-columns: 148px minmax(0, 1fr) 148px;
+      padding: 14px 8px 8px;
+      gap: 6px;
+    }
+    .lens-hp-pill { height: 24px; padding: 0 6px; }
+    .lens-team-name { font-size: 11px; }
+    .lens-rounds-left { display: none; }
+    .rd-btn { min-width: 22px; font-size: 11px; }
+  }
+</style>
+</head>
+<body class="app-page">
+
+<div class="proto-bar">
+  <span class="proto-title">Deadeye v2</span>
+  <span class="proto-sep"></span>
+  <div class="seg">
+    <a href="index.html">Hub</a>
+    <a href="00-system.html">0 · System</a>
+    <a href="01-library.html">1 · Library</a>
+    <a href="02-overview.html">2a · Overview</a>
+    <a href="05-settings.html">2b · Settings</a>
+    <a href="03-replay-2d.html" aria-current="page">3a · 2D</a>
+    <a href="04-replay-3d.html">3b · 3D</a>
+  </div>
+</div>
+
+<div class="proto-stage" id="protoStage">
+  <div class="app-frame" id="appFrame">
+    <div class="lens-shell">
+
+      <!-- Quiet Topbar -->
+      <header class="lens-topbar">
+        <div class="lens-top-left">
+          <div class="traffic-lights" aria-hidden="true"><span></span><span></span><span></span></div>
+          <a href="01-library.html" class="back-crumb" title="Back to Library">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 3.5L5.5 8 10 12.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="back-crumb-label">Library</span>
+          </a>
+          <span class="lens-map-chip">
+            <span id="topMapLogo"></span>
+            <span>Dust II</span>
+          </span>
+          <nav class="seg" aria-label="Match view">
+            <a href="02-overview.html">Overview</a>
+            <a href="03-replay-2d.html" aria-current="page">2D</a>
+            <a href="04-replay-3d.html">3D</a>
+          </nav>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:6px;">
+          <a href="05-settings.html" class="btn-icon" title="Settings" aria-label="Settings">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M8.6 2.5h2.8l.4 2.1a5.7 5.7 0 011.6.9l2-.8 1.4 2.4-1.6 1.4c.1.5.1 1.1 0 1.6l1.6 1.4-1.4 2.4-2-.8a5.7 5.7 0 01-1.6.9l-.4 2.1H8.6l-.4-2.1a5.7 5.7 0 01-1.6-.9l-2 .8-1.4-2.4 1.6-1.4a6.4 6.4 0 010-1.6L3.2 7.1l1.4-2.4 2 .8a5.7 5.7 0 011.6-.9l.4-2.1z"/><circle cx="10" cy="10" r="2.6"/></svg>
+          </a>
+        </div>
+      </header>
+
+      <!-- Hanging Center Round Clock Pill -->
+      <div class="lens-clock-pill" id="topClock">00:58</div>
+
+      <!-- Seamless Charcoal Arena: Floating CT Team | Frameless Radar | Floating T Team -->
+      <div class="lens-arena">
+        <aside class="lens-team" id="ctTeam"></aside>
+
+        <main class="lens-map-stage">
+          <div class="lens-radar-box" id="radarBox">
+            <img class="lens-radar-img" src="assets/hud/radar/dust2-simpleradar.png" alt="Dust II 2D radar" draggable="false">
+            <svg class="lens-radar-svg" viewBox="0 0 600 600" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <!-- Active smoke cloud near B doors -->
+              <circle cx="246" cy="158" r="24" fill="rgba(182,194,208,0.28)" stroke="rgba(220,230,242,0.52)" stroke-width="1.4" stroke-dasharray="4 3"/>
+              <text x="246" y="162" text-anchor="middle" fill="#E6ECF2" font-size="10" font-weight="700" font-family="SF Mono,monospace">14s</text>
+            </svg>
+            <div id="radarPins"></div>
+          </div>
+        </main>
+
+        <aside class="lens-team" id="tTeam"></aside>
+
+        <!-- Quiet floating kill feed top-right -->
+        <div class="lens-killfeed">
+          <div class="lens-kf-row">
+            <span style="color:var(--lens-t-pin)">xelex</span>
+            <img class="cs-ic" style="height:11px;opacity:0.9" src="assets/hud/weapons/ak47.svg" alt="AK-47">
+            <img class="cs-ic" style="height:11px;opacity:0.85" src="assets/hud/killfeed/smoke_kill.svg" alt="Through smoke">
+            <img class="cs-ic" style="height:11px;opacity:0.85" src="assets/hud/killfeed/headshot.svg" alt="Headshot">
+            <span style="color:var(--lens-ct-pin)">Ax1Le</span>
+          </div>
+          <div class="lens-kf-row">
+            <span style="color:var(--lens-t-pin)">torzsi</span>
+            <img class="cs-ic" style="height:11px;opacity:0.9" src="assets/hud/weapons/ak47.svg" alt="AK-47">
+            <span style="color:var(--lens-ct-pin)">BELCHONOKK</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- CS2LENS Bottom Two-Row Dock -->
+      <footer class="lens-dock">
+        <!-- Row 1: Direct Horizontal Round Strip 01..12 | 13..24 -->
+        <div class="lens-rounds-row">
+          <div class="lens-rounds-left" id="dockMapBadge"></div>
+          <div class="lens-rounds-strip" id="roundsStrip"></div>
+          <div style="width:28px;flex:none;"></div>
+        </div>
+
+        <!-- Row 2: Ultra-Clean Single-Line Media Scrubber -->
+        <div class="lens-controls-row">
+          <button type="button" class="lens-speed-btn" id="speedBtn" title="Playback speed">x1</button>
+          <button type="button" class="lens-play-btn" id="playBtn" title="Play / Pause (Space)" aria-label="Play">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" id="playIcon"><path d="M4.2 2.6l9.2 5.4-9.2 5.4V2.6z"/></svg>
+          </button>
+
+          <div class="lens-scrub-wrap" id="scrubber" title="Scrub round timeline">
+            <div class="lens-scrub-track">
+              <div class="lens-scrub-fill" id="scrubFill" style="width:40%"></div>
+              <span class="lens-scrub-tick t" style="left:31%" title="Kill: xelex → Ax1Le"></span>
+              <span class="lens-scrub-tick t" style="left:56%" title="Kill: torzsi → BELCHONOKK"></span>
+              <div class="lens-scrub-thumb" id="scrubThumb" style="left:40%"></div>
+            </div>
+          </div>
+
+          <span class="lens-time" id="dockClock">00:58</span>
+
+          <div class="lens-tools">
+            <button type="button" class="lens-tool-btn" id="namesToggle" aria-pressed="true" title="Toggle player names (N)">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3.5" width="12" height="9" rx="1.8"/><path d="M5 7h6M5 9.5h4" stroke-linecap="round"/></svg>
+            </button>
+            <button type="button" class="lens-tool-btn" id="muteBtn" aria-pressed="false" title="Mute audio (M)">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 6.2h2.5L9 3.5v9l-3.5-2.7H3V6.2z" stroke-linejoin="round"/><path d="M11.5 5.6a3.5 3.5 0 010 4.8" stroke-linecap="round"/></svg>
+            </button>
+            <button type="button" class="lens-tool-btn" id="zoomBtn" aria-pressed="false" title="Toggle radar zoom (Z)">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.7 10.7L13.8 13.8" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+      </footer>
+
+    </div>
+  </div>
+</div>
+
+<script src="logos.js"></script>
+<script src="modals.js"></script>
+<script>
+const CT_PLAYERS = [
+  { id: 'ax1le',      slot: 1, name: 'Ax1Le',      hp: 0,   armor: 'none',   money: '$2100', wpn: null,          utils: [],                                    kit: false, dead: true,  x: 42, y: 29, yaw: 135 },
+  { id: 'nafany',     slot: 2, name: 'nafany',     hp: 100, armor: 'helmet', money: '$2250', wpn: 'famas',       utils: ['smokegrenade', 'flashbang', 'hegrenade'], kit: true,  dead: false, x: 48, y: 25, yaw: 110 },
+  { id: 'artfr0st',   slot: 3, name: 'ArtFr0st',   hp: 100, armor: 'helmet', money: '$400',  wpn: 'awp',         utils: ['flashbang', 'hegrenade'],            kit: false, dead: false, x: 58, y: 22, yaw: 155 },
+  { id: 'fame',       slot: 4, name: 'fame',       hp: 100, armor: 'helmet', money: '$2250', wpn: 'famas',       utils: ['smokegrenade', 'incgrenade'],        kit: true,  dead: false, x: 25, y: 18, yaw: 90  },
+  { id: 'belchonokk', slot: 5, name: 'BELCHONOKK', hp: 0,   armor: 'none',   money: '$1950', wpn: null,          utils: [],                                    kit: false, dead: true,  x: 61, y: 36, yaw: 45  }
+];
+
+const T_PLAYERS = [
+  { id: 'spinx',   slot: 6, name: 'Spinx',   hp: 100, armor: 'helmet', money: '$50',  wpn: 'ak47',  utils: ['smokegrenade', 'flashbang'], c4: false, dead: false, x: 47, y: 38, yaw: -45 },
+  { id: 'pr',      slot: 7, name: 'PR',      hp: 100, armor: 'helmet', money: '$50',  wpn: 'ak47',  utils: ['flashbang', 'hegrenade'],    c4: false, dead: false, x: 41, y: 45, yaw: -20 },
+  { id: 'torzsi',  slot: 8, name: 'torzsi',  hp: 43,  armor: 'helmet', money: '$400', wpn: 'ak47',  utils: ['smokegrenade'],              c4: false, dead: false, x: 64, y: 44, yaw: -60 },
+  { id: 'xertion', slot: 9, name: 'xertioN', hp: 44,  armor: 'helmet', money: '$0',   wpn: 'glock', utils: ['smokegrenade', 'flashbang'], c4: false, dead: false, x: 44, y: 41, yaw: -30 },
+  { id: 'xelex',   slot: 0, name: 'xelex',   hp: 6,   armor: 'kevlar', money: '$300', wpn: 'ak47',  utils: ['flashbang'],                 c4: true,  dead: false, x: 38, y: 42, yaw: -15 }
+];
+
+const ROUNDS_WIN = ['ct','ct','t','ct','ct','t','t','ct','ct','t','ct','ct','t','t','ct','t','ct','ct','t','t','ct','t','ct','ct'];
+const SPEEDS = ['x0.25', 'x0.5', 'x1', 'x2', 'x4'];
+
+const state = {
+  focus: 'nafany',
+  round: 3,
+  pct: 40,
+  playing: false,
+  speedIdx: 2,
+  showNames: true,
+  muted: false,
+  zoomed: false
+};
+
+document.getElementById('topMapLogo').innerHTML = DEADEYE_LOGOS.mapLogo('dust2', 18);
+document.getElementById('dockMapBadge').innerHTML = DEADEYE_LOGOS.mapLogo('dust2', 22);
+
+function armorIcon(a) {
+  if (a === 'helmet') return `<img class="cs-ic armor" src="assets/hud/weapons/assaultsuit.svg" alt="Kevlar + Helmet">`;
+  if (a === 'kevlar') return `<img class="cs-ic armor" src="assets/hud/weapons/kevlar.svg" alt="Kevlar">`;
+  return `<img class="cs-ic armor none" src="assets/hud/weapons/kevlar.svg" alt="No armor">`;
+}
+
+function renderPlayerRow(p, side) {
+  return `
+    <button type="button" class="lens-player ${p.dead ? 'dead' : ''}" data-pid="${p.id}" aria-selected="${p.id === state.focus}">
+      <div class="lens-hp-pill">
+        <span class="lens-hp-fill ${side}" style="width:${p.dead ? 100 : p.hp}%"></span>
+        <span class="lens-p-name">${p.name}</span>
+        <span class="lens-p-money">${p.money}</span>
+      </div>
+      <div class="lens-gear-row">
+        <div class="lens-gear-left">
+          ${armorIcon(p.armor)}
+          ${p.wpn ? `<img class="cs-ic wpn" src="assets/hud/weapons/${p.wpn}.svg" alt="${p.wpn}">` : ''}
+        </div>
+        <div class="lens-gear-right">
+          ${p.c4 ? `<img class="cs-ic c4" src="assets/hud/weapons/c4.svg" alt="C4">` : ''}
+          ${p.kit ? `<img class="cs-ic kit" src="assets/hud/weapons/defuser.svg" alt="Defuse kit">` : ''}
+          ${(p.utils || []).map(u => `<img class="cs-ic util" src="assets/hud/weapons/${u}.svg" alt="${u}">`).join('')}
+        </div>
+      </div>
+    </button>
+  `;
+}
+
+function renderTeams() {
+  document.getElementById('ctTeam').innerHTML = `
+    <div class="lens-team-head">
+      ${DEADEYE_LOGOS.teamLogo('The One', 22)}
+      <span class="lens-team-name">The One</span>
+      <span class="lens-team-score">2</span>
+    </div>
+    <div class="lens-roster">${CT_PLAYERS.map(p => renderPlayerRow(p, 'ct')).join('')}</div>
+  `;
+
+  document.getElementById('tTeam').innerHTML = `
+    <div class="lens-team-head">
+      ${DEADEYE_LOGOS.teamLogo('MOUZ', 22)}
+      <span class="lens-team-name">MOUZ</span>
+      <span class="lens-team-score">0</span>
+    </div>
+    <div class="lens-roster">${T_PLAYERS.map(p => renderPlayerRow(p, 't')).join('')}</div>
+  `;
+
+  document.querySelectorAll('.lens-player').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.focus = btn.dataset.pid;
+      renderAll();
+    });
+  });
+}
+
+function renderPins() {
+  const host = document.getElementById('radarPins');
+  const all = [...CT_PLAYERS.map(p => ({ ...p, side: 'ct' })), ...T_PLAYERS.map(p => ({ ...p, side: 't' }))];
+  host.innerHTML = all.map(p => {
+    if (p.dead) {
+      return `<span class="lens-dead-x ${p.side}" style="left:${p.x}%;top:${p.y}%;">×</span>`;
+    }
+    const isFocus = p.id === state.focus;
+    return `
+      <div class="lens-pin ${p.side} ${isFocus ? 'focused' : ''}" data-pid="${p.id}" style="left:${p.x}%;top:${p.y}%;">
+        ${(isFocus && p.wpn) ? `<img class="lens-pin-wpn-above" src="assets/hud/weapons/${p.wpn}.svg" alt="${p.wpn}">` : ''}
+        ${state.showNames ? `<span class="lens-pin-tag">${p.name}</span>` : ''}
+        <div class="lens-teardrop" style="--yaw:${p.yaw}deg"></div>
+      </div>
+    `;
+  }).join('');
+
+  host.querySelectorAll('.lens-pin').forEach(el => {
+    el.addEventListener('click', () => {
+      state.focus = el.dataset.pid;
+      renderAll();
+    });
+  });
+}
+
+function renderRounds() {
+  const strip = document.getElementById('roundsStrip');
+  const html = [];
+  ROUNDS_WIN.forEach((winner, idx) => {
+    const r = idx + 1;
+    if (r === 13) html.push('<span class="lens-half-gap" aria-hidden="true"></span>');
+    html.push(`
+      <button type="button" class="rd-btn ${winner}" data-r="${r}" aria-current="${r === state.round ? 'true' : 'false'}" title="Round ${r} (${winner.toUpperCase()} win)">
+        <span>${String(r).padStart(2, '0')}</span>
+        <span class="rd-win-dot"></span>
+      </button>
+    `);
+  });
+  strip.innerHTML = html.join('');
+  strip.querySelectorAll('.rd-btn').forEach(b => b.addEventListener('click', () => {
+    state.round = Number(b.dataset.r);
+    state.pct = 12;
+    renderRounds();
+    updateScrub();
+  }));
+}
+
+function updateScrub() {
+  document.getElementById('scrubFill').style.width = state.pct + '%';
+  document.getElementById('scrubThumb').style.left = state.pct + '%';
+  const sec = Math.round(144 * state.pct / 100);
+  const label = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+  document.getElementById('topClock').textContent = label;
+  document.getElementById('dockClock').textContent = label;
+}
+
+function renderAll() {
+  renderTeams();
+  renderPins();
+  updateScrub();
+}
+
+// Playback & tool controls
+let playTimer = null;
+document.getElementById('playBtn').addEventListener('click', () => {
+  state.playing = !state.playing;
+  document.getElementById('playIcon').innerHTML = state.playing
+    ? '<rect x="3.5" y="2.8" width="3.2" height="10.4" rx="0.8"/><rect x="9.3" y="2.8" width="3.2" height="10.4" rx="0.8"/>'
+    : '<path d="M4.2 2.6l9.2 5.4-9.2 5.4V2.6z"/>';
+  clearInterval(playTimer);
+  if (state.playing) {
+    playTimer = setInterval(() => {
+      state.pct = (state.pct + 0.5) % 100;
+      updateScrub();
+    }, 100);
+  }
+});
+
+document.getElementById('scrubber').addEventListener('click', e => {
+  const r = e.currentTarget.getBoundingClientRect();
+  state.pct = Math.max(0, Math.min(100, ((e.clientX - r.left) / r.width) * 100));
+  updateScrub();
+});
+
+document.getElementById('speedBtn').addEventListener('click', e => {
+  state.speedIdx = (state.speedIdx + 1) % SPEEDS.length;
+  e.currentTarget.textContent = SPEEDS[state.speedIdx];
+});
+
+document.getElementById('namesToggle').addEventListener('click', e => {
+  state.showNames = !state.showNames;
+  e.currentTarget.setAttribute('aria-pressed', String(state.showNames));
+  renderPins();
+});
+
+document.getElementById('muteBtn').addEventListener('click', e => {
+  state.muted = !state.muted;
+  e.currentTarget.setAttribute('aria-pressed', String(state.muted));
+});
+
+document.getElementById('zoomBtn').addEventListener('click', e => {
+  state.zoomed = !state.zoomed;
+  e.currentTarget.setAttribute('aria-pressed', String(state.zoomed));
+  document.getElementById('radarBox').style.transform = state.zoomed ? 'scale(1.28)' : 'scale(1)';
+});
+
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === ' ') { e.preventDefault(); document.getElementById('playBtn').click(); }
+  if (e.key === 'ArrowLeft')  { state.pct = Math.max(0, state.pct - 5); updateScrub(); }
+  if (e.key === 'ArrowRight') { state.pct = Math.min(100, state.pct + 5); updateScrub(); }
+  if (e.key.toLowerCase() === 'n') document.getElementById('namesToggle').click();
+  if (e.key.toLowerCase() === 'm') document.getElementById('muteBtn').click();
+  if (e.key.toLowerCase() === 'z') document.getElementById('zoomBtn').click();
+  if (e.key.toLowerCase() === 'v') window.location.href = '04-replay-3d.html';
+});
+
+renderAll();
+renderRounds();
+</script>
+</body>
+</html>

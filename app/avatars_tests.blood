@@ -1,0 +1,81 @@
+namespace deadeye
+
+test "valid_steam_id accepts 64-bit individual SteamIDs and rejects out-of-range values" {
+    assert valid_steam_id(76_561_197_960_265_728u64)
+    assert valid_steam_id(76_561_198_012_345_678u64)
+    assert valid_steam_id(76_561_202_255_233_023u64)
+
+    assert !valid_steam_id(0)
+    assert !valid_steam_id(1)
+    assert !valid_steam_id(42)
+    assert !valid_steam_id(76_561_197_960_265_727u64)
+    assert !valid_steam_id(76_561_202_255_233_024u64)
+}
+
+test "avatar_cache_path builds deterministic cache path and rejects empty root or invalid ids" {
+    let id: u64 = 76_561_198_012_345_678u64
+    let expected = std.path.join(std.path.join(std.path.join("/data/deadeye", "cache"), "avatars"), "76561198012345678.jpg")
+    assert avatar_cache_path("/data/deadeye", id) == expected
+    assert avatar_cache_path("", id).is_empty()
+    assert avatar_cache_path("/data/deadeye", 0).is_empty()
+    assert avatar_cache_path("/data/deadeye", 99).is_empty()
+}
+
+test "parse_steam_avatar_url extracts CDATA and plain URLs with avatarFull fallback" {
+    let cdata_xml = "<profile><avatarMedium><![CDATA[https://avatars.steamstatic.com/abc123_medium.jpg]]></avatarMedium><avatarFull><![CDATA[https://avatars.steamstatic.com/abc123_full.jpg]]></avatarFull></profile>"
+    assert parse_steam_avatar_url(cdata_xml) == .Some("https://avatars.steamstatic.com/abc123_medium.jpg")
+
+    let plain_xml = "<profile><avatarMedium>  https://avatars.steamstatic.com/plain_medium.jpg  </avatarMedium></profile>"
+    assert parse_steam_avatar_url(plain_xml) == .Some("https://avatars.steamstatic.com/plain_medium.jpg")
+
+    let full_only_xml = "<profile><avatarFull><![CDATA[ https://avatars.steamstatic.com/full_only.jpg ]]></avatarFull></profile>"
+    assert parse_steam_avatar_url(full_only_xml) == .Some("https://avatars.steamstatic.com/full_only.jpg")
+
+    let fallback_xml = "<profile><avatarMedium></avatarMedium><avatarFull>https://avatars.steamstatic.com/fallback_full.jpg</avatarFull></profile>"
+    assert parse_steam_avatar_url(fallback_xml) == .Some("https://avatars.steamstatic.com/fallback_full.jpg")
+
+    let http_xml = "<profile><avatarMedium><![CDATA[http://avatars.steamstatic.com/insecure.jpg]]></avatarMedium></profile>"
+    assert parse_steam_avatar_url(http_xml).is_none()
+
+    let quoted_xml = "<profile><avatarMedium>https://avatars.steamstatic.com/bad\"quote.jpg</avatarMedium></profile>"
+    assert parse_steam_avatar_url(quoted_xml).is_none()
+
+    let ctrl_xml = "<profile><avatarMedium>https://avatars.steamstatic.com/bad\nline.jpg</avatarMedium></profile>"
+    assert parse_steam_avatar_url(ctrl_xml).is_none()
+
+    let broken_cdata = "<profile><avatarMedium><![CDATA[https://avatars.steamstatic.com/unclosed.jpg</avatarMedium></profile>"
+    assert parse_steam_avatar_url(broken_cdata).is_none()
+
+    assert parse_steam_avatar_url("").is_none()
+    assert parse_steam_avatar_url("<profile><steamID>Player</steamID></profile>").is_none()
+}
+
+test "initials_for extracts up to two uppercase alphanumeric initials with fallback" {
+    assert initials_for("Ax1Le") == "AX"
+    assert initials_for("a") == "A"
+    assert initials_for("  nafany ") == "NA"
+    assert initials_for("s1mple") == "S1"
+    assert initials_for("9ine") == "9I"
+    assert initials_for("") == "?"
+    assert initials_for("   ") == "?"
+    assert initials_for("★☆---") == "?"
+}
+
+test "fetch_steam_avatar returns cached path without network and rejects invalid inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-avatars")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let id: u64 = 76_561_198_012_345_678u64
+
+        assert fetch_steam_avatar("", id).is_none()
+        assert fetch_steam_avatar(root, 0).is_none()
+
+        let dest = avatar_cache_path(root, id)
+        let parent = std.path.parent(dest)?
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(dest, [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8])?
+
+        assert fetch_steam_avatar(root, id) == .Some(move dest)
+    }
+}

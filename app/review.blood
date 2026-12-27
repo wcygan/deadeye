@@ -202,6 +202,80 @@ fn Review.goto_round(mut r: Review, i: u64, freeze: bool) {
     r.seek(i, if freeze { rnd.start } else { rnd.live })
 }
 
+// Ensure the review sits on a tick and player with a valid recorded pose so
+// opening 3D (or a match before players connect at round start) works immediately.
+fn Review.ensure_pose(mut r: Review, prefer_alive: bool) -> bool {
+    if !r.ready() { return false }
+    if deadeye.perspective.has_pose(r.frame, r.selected) {
+        if !prefer_alive { return true }
+        if r.actor(r.selected) is .Some(a) && a.alive { return true }
+    }
+    // 1. Prefer a living player with a recorded pose at the current tick.
+    for a in r.frame.players {
+        if a.alive && deadeye.perspective.has_pose(r.frame, a.id) {
+            r.selected = a.id
+            r.changed = true
+            return true
+        }
+    }
+    // 2. Otherwise any player with a recorded pose at the current tick.
+    if !prefer_alive {
+        for a in r.frame.players {
+            if deadeye.perspective.has_pose(r.frame, a.id) {
+                r.selected = a.id
+                r.changed = true
+                return true
+            }
+        }
+    }
+    // 3. Scan forward in the current round (via O(log N) partition_point on SoA) for the first recorded player pose.
+    let rnd = r.summary.rounds[r.round]
+    let snaps = r.data.snapshots.view_of()
+    let start_idx = bloodhound.datasets.partition_point_i32(snaps.tick, r.tick - 1)
+    let target_tick: i32 = -1
+    let target_player: u64 = 0
+    for i in start_idx..snaps.tick.len() {
+        let tk = snaps.tick[i]
+        if tk > rnd.last { break }
+        if tk < r.tick { continue }
+        if target_tick >= 0 && tk > target_tick { break }
+        if !snaps.has_steamid[i] || snaps.steamid[i] == 0 || (snaps.side[i] != 2 && snaps.side[i] != 3) { continue }
+        if !snaps.has_pos[i] || !std.f32.is_finite(snaps.x[i]) || !std.f32.is_finite(snaps.y[i]) || !std.f32.is_finite(snaps.z[i]) { continue }
+        if !std.f32.is_finite(snaps.yaw[i]) || !std.f32.is_finite(snaps.pitch[i]) { continue }
+        if prefer_alive && snaps.health[i] <= 0 { continue }
+        let id = snaps.steamid[i]
+        if target_tick < 0 || id == r.selected {
+            target_tick = tk
+            target_player = id
+        }
+    }
+    if target_tick >= 0 {
+        r.seek(r.round, target_tick)
+        if !deadeye.perspective.has_pose(r.frame, r.selected) && target_player != 0 {
+            r.selected = target_player
+            r.changed = true
+        }
+        return deadeye.perspective.has_pose(r.frame, r.selected)
+    }
+    // 4. Fallback: first recorded positioned snapshot anywhere in any round of the match.
+    for i in 0..snaps.tick.len() {
+        if !snaps.has_steamid[i] || snaps.steamid[i] == 0 || (snaps.side[i] != 2 && snaps.side[i] != 3) { continue }
+        if !snaps.has_pos[i] || !std.f32.is_finite(snaps.x[i]) || !std.f32.is_finite(snaps.y[i]) || !std.f32.is_finite(snaps.z[i]) { continue }
+        if !std.f32.is_finite(snaps.yaw[i]) || !std.f32.is_finite(snaps.pitch[i]) { continue }
+        let tk = snaps.tick[i]
+        let id = snaps.steamid[i]
+        if r.summary.round_at(tk) is .Some(ri) {
+            r.seek(ri, tk)
+            if !deadeye.perspective.has_pose(r.frame, r.selected) {
+                r.selected = id
+                r.changed = true
+            }
+            return deadeye.perspective.has_pose(r.frame, r.selected)
+        }
+    }
+    false
+}
+
 fn lead_in(start: i32, event: i32, rate: f64) -> i32 {
     std.num.max(start.to_i64(), event.to_i64() - std.f64.round(rate * 5.0).to_i64()).to_i32()
 }

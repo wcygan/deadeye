@@ -11,7 +11,7 @@ pub enum Mode { Eyes, Follow, Free }
 
 @derive(Copy)
 pub struct Camera {
-    pub mode: Mode = .Follow
+    pub mode: Mode = .Eyes
     pub position: [f32; 3] = [0.0; 3]
     pub yaw: f32 = 0.0
     pub pitch: f32 = 17.0
