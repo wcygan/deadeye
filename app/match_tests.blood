@@ -265,7 +265,7 @@ test "the Bloodhound trade window is inclusive and scales with the tick rate" {
 // The expected score comes from an independent record in starting CT/T order.
 // No match paths or player identifiers are needed in the source tree.
 test "a cached match reaches the expected score and reconciles every player history" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadeye.ingest.WorkerHost } {
         let expected = std.sys.Env.var("DEADEYE_TEST_SCORE")
         let m = if expected.is_some() {
             let .Some(path) = std.sys.Env.var("DEADEYE_TEST_DEMO") else { assert false; return }
@@ -287,22 +287,37 @@ test "a cached match reaches the expected score and reconciles every player hist
         }
         let s = describe(m)
         let actual = "${s.scores[0]}-${s.scores[1]}"
-        assert actual == (expected ?? "1-0")
+        assert !s.partial && actual == (expected ?? "1-0")
         verify_histories(m, s)
     }
 }
 
-// Reuse the same checks on a pre-imported test collection. All input files
-// for these assertions should be complete competitive matches.
+// A complete competitive match has a freeze end for every played round.
+// The one exception checked here awards the last point during freeze. Read
+// the reason and winner directly from the raw record as an independent check.
 pub fn verify_histories(m: bloodhound.datasets.MatchData, s: Summary) needs { std.r#test.Asserts } {
-    assert !s.partial && !s.players.is_empty()
+    assert !m.rounds.is_empty() && !s.players.is_empty() && !s.rounds.is_empty()
+    let last = m.rounds[m.rounds.len() - 1]
+    let frozen = last.start_tick.is_some() && last.freeze_end_tick.is_none() && last.official_end_tick.is_none() &&
+        !last.is_knife_round && ((last.reason == 17 && last.winner == 3) || (last.reason == 18 && last.winner == 2))
+    assert s.partial == frozen
+    if frozen { assert s.rounds.len() == m.rounds.len() }
     let score: [i32; 2] = [0; 2]
     for i in 0..s.rounds.len() {
         let r = s.rounds[i]
         assert s.round_at(r.start) == .Some(i)
-        assert s.live_at(r.live) == .Some(i)
-        assert s.live_at(r.end) == .Some(i)
-        assert s.live_at(r.last) == .Some(i)
+        let raw = m.rounds[r.source]
+        assert r.end == raw.end_tick && r.confirmed
+        if frozen && i + 1 == s.rounds.len() {
+            assert raw.start_tick == .Some(r.start) && r.number == last.round_num
+            assert s.live_at(r.start).is_none() && s.live_at(r.end).is_none() && s.live_at(r.last).is_none()
+            assert s.round_at(r.last) == .Some(i)
+        } else {
+            assert raw.freeze_end_tick == .Some(r.live)
+            assert s.live_at(r.live) == .Some(i)
+            assert s.live_at(r.end) == .Some(i)
+            assert s.live_at(r.last) == .Some(i)
+        }
         assert r.before[0] == score[0] && r.before[1] == score[1]
         score = r.score(r.end)
         assert score[0] + score[1] == (i + 1).to_i32()
@@ -311,7 +326,10 @@ pub fn verify_histories(m: bloodhound.datasets.MatchData, s: Summary) needs { st
         let credits: i32 = 0
         let deaths: i32 = 0
         for k in m.kills {
-            if s.live_at(k.tick).is_none() { continue }
+            let .Some(i) = s.round_at(k.tick) else { continue }
+            let raw = m.rounds[s.rounds[i].source]
+            let .Some(live) = raw.freeze_end_tick else { continue }
+            if k.tick < live { continue }
             if k.attacker_steamid == .Some(p.id) && counts_as_kill(k) { credits += 1 }
             if k.victim_steamid == .Some(p.id) { deaths += 1 }
         }
@@ -342,4 +360,270 @@ test "a technical reset in freeze cannot trade a death in the previous round" {
     let .Some(i) = s.player_index(3) else { assert false; return }
     let .Some(st) = s.players[i].stats else { assert false; return }
     assert st.deaths == 1 && st.traded_deaths == 0
+}
+
+test "mapped roster matches the live sides, late names and last tick of a full decode" {
+    provide { std.sys.MemFs } {
+        let m = bloodhound.datasets.MatchData.empty()
+        let last = period(2, 2)
+        last.official_end_tick = .None
+        m.rounds = [period(1, 3), move last]
+        m.player_names = ["  ", "Guest", "Later"]
+        let absent = sample(1128, 99, 3)
+        absent.has_steamid = false
+        m.snapshots.push(sample(1127, 1, 2))
+        m.snapshots.push(absent)
+        m.snapshots.push(sample(1128, 1, 3))
+        m.snapshots.push(sample(1800, 2, 2))
+        m.snapshots.push(sample(1801, 97, 3))
+        m.snapshots.push(sample(2128, 1, 2))
+        m.snapshots.push(sample(2128, 2, 3))
+        let guest = sample(2150, 4, 2)
+        guest.name_idx = 0xFFFF
+        m.snapshots.push(guest)
+        guest.name_idx = 0
+        m.snapshots.push(guest)
+        guest.tick = 2151
+        guest.name_idx = 1
+        m.snapshots.push(guest)
+        guest.tick = 2832
+        guest.name_idx = 2
+        m.snapshots.push(guest)
+        std.sys.Fs.write("/snapshot.bhc", bloodhound.cache.encode_match(m))?
+        let cache = bloodhound.cache.CacheView.open("/snapshot.bhc")?
+        defer { let _ = try bloodhound.cache.CacheView.close(move cache) }
+        let full = describe(cache.decode_all()?)
+        let events = cache.decode_events()?
+        assert events.snapshots.len() == 0
+        let (s, _, _) = describe_cached(events, cache)?
+        assert s.scores == full.scores && s.scores == [2, 0]
+        assert s.teams == full.teams && s.partial == full.partial
+        assert s.rounds.len() == 2 && s.rounds[1].last == 2832 && s.rounds[1].ct == 1
+        assert s.players.len() == 3 && s.players.len() == full.players.len()
+        assert s.player_index(99).is_none() && s.player_index(97).is_none()
+        let .Some(i) = s.player_index(4) else { assert false; return }
+        assert s.players[i].team == 0 && s.players[i].name == "Guest"
+        for j in 0..s.players.len() {
+            assert s.players[j].id == full.players[j].id && s.players[j].team == full.players[j].team
+            assert s.players[j].name == full.players[j].name
+        }
+    }
+}
+
+test "a mapped match without snapshots remains partial even with a roster from events" {
+    provide { std.sys.MemFs } {
+        let m = bloodhound.datasets.MatchData.empty()
+        m.rounds = [period(1, 3)]
+        m.kills = [elimination(1150)]
+        std.sys.Fs.write("/empty.bhc", bloodhound.cache.encode_match(m))?
+        let cache = bloodhound.cache.CacheView.open("/empty.bhc")?
+        defer { let _ = try bloodhound.cache.CacheView.close(move cache) }
+        let events = cache.decode_events()?
+        let (s, _, _) = describe_cached(events, cache)?
+        assert s.partial && s.players.len() == 3 && s.scores == [1, 0]
+    }
+}
+
+test "a surrender in freeze scores the point without creating live deaths" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds = [period(1, 3), period(2, 3)]
+    m.rounds[1].freeze_end_tick = .None
+    m.rounds[1].official_end_tick = .None
+    m.rounds[1].reason = 17
+    m.rounds[1].reason_name = "terrorists_surrender"
+    for start in [1130i32, 2010i32] {
+        m.snapshots.push(sample(start, 2, 3))
+        m.snapshots.push(sample(start, 3, 2))
+    }
+    let exit = elimination(2981)
+    exit.attacker_steamid = exit.victim_steamid
+    exit.assister_steamid = .None
+    m.kills = [elimination(1801), move exit]
+    let s = describe(m)
+    assert s.scores == [2, 0] && s.partial
+    assert s.live_at(1801) == .Some(0) && s.round_at(2981) == .Some(1)
+    assert s.live_at(2981).is_none() && s.rounds[1].score(2799) == [1, 0]
+    assert s.rounds[1].score(2800) == [2, 0]
+    let .Some(i) = s.player_index(3) else { assert false; return }
+    let .Some(stats) = s.players[i].stats else { assert false; return }
+    assert stats.deaths == 1 && m.kills.len() == 2
+    verify_histories(m, s)
+    // A recorded live phase is a distinct case, even with the same reason.
+    m.rounds[1].freeze_end_tick = .Some(2128)
+    let normal = describe(m)
+    assert normal.live_at(2981) == .Some(1)
+    let .Some(played) = normal.players[i].stats else { assert false; return }
+    assert played.deaths == 2
+}
+
+priv fn assert_player_stats_eq(a: bloodhound.stats.PlayerStats, b: bloodhound.stats.PlayerStats) needs { std.r#test.Asserts } {
+    assert a.steamid == b.steamid
+    assert a.name == b.name
+    assert a.rounds_played == b.rounds_played
+    assert a.kills == b.kills
+    assert a.deaths == b.deaths
+    assert a.assists == b.assists
+    assert a.flash_assists == b.flash_assists
+    assert a.headshot_kills == b.headshot_kills
+    assert a.headshot_pct == b.headshot_pct
+    assert a.opening_kills == b.opening_kills
+    assert a.opening_deaths == b.opening_deaths
+    assert a.traded_deaths == b.traded_deaths
+    assert a.multikill_2k == b.multikill_2k
+    assert a.multikill_3k == b.multikill_3k
+    assert a.multikill_4k == b.multikill_4k
+    assert a.multikill_5k == b.multikill_5k
+    assert a.kast == b.kast
+    assert a.adr == b.adr
+    assert a.clutches_played == b.clutches_played
+    assert a.clutches_won == b.clutches_won
+    assert a.clutch_1v1 == b.clutch_1v1
+    assert a.clutch_1v2 == b.clutch_1v2
+    assert a.clutch_1v3 == b.clutch_1v3
+    assert a.clutch_1v4 == b.clutch_1v4
+    assert a.clutch_1v5 == b.clutch_1v5
+    assert a.utility_damage == b.utility_damage
+    assert a.flashes_thrown == b.flashes_thrown
+    assert a.enemies_flashed == b.enemies_flashed
+    assert a.flash_duration_dealt == b.flash_duration_dealt
+}
+
+priv fn reference_statistics(s: Summary, m: bloodhound.datasets.MatchData) -> Vec<bloodhound.stats.PlayerStats> {
+    if s.rounds.is_empty() { return [] }
+    let rounds: Vec<bloodhound.datasets.Round> = []
+    for r in s.rounds { rounds.push(m.rounds[r.source].clone()) }
+    let eliminations = m.kills.filter { k => s.live_at(k.tick).is_some() }
+    let damage = m.damages.filter { d => s.live_at(d.tick).is_some() }
+    let blinds = m.blinds.filter { b => s.live_at(b.tick).is_some() }
+    let shots = m.shots.filter { shot => s.live_at(shot.tick).is_some() }
+    let rate = s.rate.to_f32()
+    let trades = bloodhound.datasets.trade_ticks(rate)
+    bloodhound.stats.player_stats(eliminations, damage, blinds, shots, rounds, trades, true, rate)
+}
+
+priv fn assert_scoreboard_parity(s: Summary, m: bloodhound.datasets.MatchData) needs { std.r#test.Asserts } {
+    let expected = reference_statistics(s, m)
+    let actual: Vec<bloodhound.stats.PlayerStats> = []
+    for p in s.players {
+        if p.stats is .Some(st) { actual.push(st.clone()) }
+    }
+    assert actual.len() == expected.len()
+    for exp in expected {
+        let matched = false
+        for act in actual {
+            if act.steamid == exp.steamid {
+                assert_player_stats_eq(act, exp)
+                matched = true
+                break
+            }
+        }
+        assert matched
+    }
+}
+
+priv fn make_kill(tick: i32, att: u64, att_side: str, vic: u64, vic_side: str) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(att),
+        attacker_name: .Some("P${att}"), attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(vic),
+        victim_name: .Some("P${vic}"), victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None, assister_steamid: .None,
+        assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: false, assist_flash: false, dominated: 0, noscope: false,
+        penetrated: 0, revenge: 0, thrusmoke: false, hitgroup: 2, hitgroup_name: "chest",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false
+    }
+}
+
+test "freeze death at 199 does not consume revenge at 240 meant for live death at 220" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds = [bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 800, official_end_tick: .Some(900),
+        winner: 3, winner_side: "counter-terrorist", reason: 8, reason_name: "ct_win", is_knife_round: false
+    }]
+    m.snapshots.push(sample(200, 1, 3))
+    m.snapshots.push(sample(200, 2, 2))
+    m.snapshots.push(sample(200, 3, 2))
+    m.snapshots.push(sample(200, 4, 3))
+    // Freeze death at 199 (T 2 killed by CT 1), live death at 220 (T 3 killed by CT 1),
+    // revenge kill at 240 (CT 1 killed by T 2).
+    m.kills = [
+        make_kill(199, 1, "counter-terrorist", 2, "terrorist"),
+        make_kill(220, 1, "counter-terrorist", 3, "terrorist"),
+        make_kill(240, 2, "terrorist", 1, "counter-terrorist"),
+    ]
+    let s = describe(m)
+    assert s.live_at(199).is_none()
+    assert s.live_at(220) == .Some(0)
+    assert s.live_at(240) == .Some(0)
+    // Player 2 died only in freeze time -> 0 deaths, 1 kill.
+    let .Some(i2) = s.player_index(2) else { assert false; return }
+    let .Some(st2) = s.players[i2].stats else { assert false; return }
+    assert st2.deaths == 0 && st2.traded_deaths == 0 && st2.kills == 1
+    // Player 3's live death at 220 must be traded by revenge at 240.
+    let .Some(i3) = s.player_index(3) else { assert false; return }
+    let .Some(st3) = s.players[i3].stats else { assert false; return }
+    assert st3.deaths == 1 && st3.traded_deaths == 1 && st3.kast == 100.0
+    assert_scoreboard_parity(s, m)
+}
+
+test "player_stats_selected matches prefiltered reference on equal ticks, out-of-order rows, multiple and empty intervals" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    let knife = bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(0), freeze_end_tick: .Some(10),
+        end_tick: 90, official_end_tick: .Some(100),
+        winner: 2, winner_side: "terrorist", reason: 8, reason_name: "t_win", is_knife_round: true
+    }
+    let r1 = bloodhound.datasets.Round {
+        round_num: 2, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 600, official_end_tick: .Some(700),
+        winner: 3, winner_side: "counter-terrorist", reason: 8, reason_name: "ct_win", is_knife_round: false
+    }
+    let r2 = bloodhound.datasets.Round {
+        round_num: 3, start_tick: .Some(1000), freeze_end_tick: .Some(1100),
+        end_tick: 1500, official_end_tick: .Some(1600),
+        winner: 2, winner_side: "terrorist", reason: 17, reason_name: "terrorists_surrender", is_knife_round: false
+    }
+    m.rounds = [move knife, move r1, move r2]
+    m.snapshots.push(sample(200, 1, 3))
+    m.snapshots.push(sample(200, 2, 2))
+    m.snapshots.push(sample(200, 3, 2))
+    m.snapshots.push(sample(1100, 1, 3))
+    // Deliberately out-of-order rows, equal ticks, freeze-time, gap, and multi-round kills.
+    m.kills = [
+        make_kill(240, 2, "terrorist", 1, "counter-terrorist"),
+        make_kill(199, 1, "counter-terrorist", 2, "terrorist"),
+        make_kill(220, 1, "counter-terrorist", 3, "terrorist"),
+        make_kill(220, 1, "counter-terrorist", 2, "terrorist"),
+        make_kill(800, 1, "counter-terrorist", 3, "terrorist"),
+        make_kill(1150, 3, "terrorist", 1, "counter-terrorist"),
+        make_kill(50, 1, "counter-terrorist", 2, "terrorist"),
+        make_kill(1050, 1, "counter-terrorist", 2, "terrorist"),
+    ]
+    m.damages.push(lethal_hit(199))
+    m.damages.push(lethal_hit(220))
+    m.damages.push(lethal_hit(800))
+    m.damages.push(lethal_hit(1150))
+    let s = describe(m)
+    assert_scoreboard_parity(s, m)
+
+    // Explicit empty live intervals via terminal freeze surrender only.
+    let empty_m = bloodhound.datasets.MatchData.empty()
+    empty_m.tickrate = 64.0
+    empty_m.rounds = [bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .None,
+        end_tick: 200, official_end_tick: .None,
+        winner: 3, winner_side: "counter-terrorist", reason: 17, reason_name: "terrorists_surrender", is_knife_round: false
+    }]
+    empty_m.snapshots.push(sample(150, 1, 3))
+    empty_m.kills = [make_kill(150, 1, "counter-terrorist", 2, "terrorist")]
+    let empty_s = describe(empty_m)
+    assert empty_s.scores == [1, 0] && empty_s.rounds[0].freeze_surrender
+    assert_scoreboard_parity(empty_s, empty_m)
 }

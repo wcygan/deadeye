@@ -1,0 +1,179 @@
+namespace deadeye
+
+priv fn test_sample(tick: i32, id: u64, side: u8) -> bloodhound.datasets.PlayerTick {
+    bloodhound.datasets.PlayerTick {
+        tick, steamid: id, has_steamid: true, side,
+        has_pos: true, x: 0.0, y: 0.0, z: 0.0, has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0,
+        velocity: 0.0, pitch: 0.0, yaw: 0.0, health: 100, armor: 0, equipment_value: 0,
+        equipment_value_round_start: 0, money: 800, active_weapon: 0, primary_weapon: 0, secondary_weapon: 0,
+        he_grenades: 0, flashbangs: 0, smoke_grenades: 0, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: 0, flash_duration: 0.0, name_idx: 65535, inventory_mask: 0
+    }
+}
+
+priv fn test_kill(tick: i32, att: u64, att_side: str, vic: u64, vic_side: str) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(att),
+        attacker_name: .Some("P${att}"), attacker_side: .Some(att_side.clone()),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(vic),
+        victim_name: .Some("P${vic}"), victim_side: .Some(vic_side.clone()),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        assister_entity_id: .None, assister_entity_serial: .None, assister_steamid: .None,
+        assister_name: .None, assister_side: .None,
+        assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: false, assist_flash: false, dominated: 0, noscope: false,
+        penetrated: 0, revenge: 0, thrusmoke: false, hitgroup: 2, hitgroup_name: "chest",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false
+    }
+}
+
+priv fn reference_live_trades(r: Review) -> Vec<(u64, u64)> {
+    let window = bloodhound.datasets.trade_ticks(r.summary.rate.to_f32())
+    let kills = r.data.kills
+    let live = Vec.with_capacity<bloodhound.datasets.Kill>(kills.len())
+    let origin = Vec.with_capacity<u64>(kills.len())
+    for i in 0..kills.len() {
+        if r.summary.live_at(kills[i].tick).is_some() {
+            live.push(kills[i].clone())
+            origin.push(i)
+        }
+    }
+    let pairs = bloodhound.datasets.trade_pairs(live.view_of(), window)
+    for pair in mut pairs { pair = (origin[pair.0], origin[pair.1]) }
+    pairs
+}
+
+priv fn make_review(m: bloodhound.datasets.MatchData) -> Review {
+    let summary = deadeye.game.describe(m)
+    Review { data: m.clone(), summary: move summary }
+}
+
+test "live_trades excludes freeze death at 199 and pairs live death at 220 with revenge at 240" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds = [bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 800, official_end_tick: .Some(900),
+        winner: 3, winner_side: "counter-terrorist", reason: 8, reason_name: "ct_win", is_knife_round: false
+    }]
+    m.snapshots.push(test_sample(200, 1, 3))
+    m.snapshots.push(test_sample(200, 2, 2))
+    m.snapshots.push(test_sample(200, 3, 2))
+    m.kills = [
+        test_kill(199, 1, "counter-terrorist", 2, "terrorist"),
+        test_kill(220, 1, "counter-terrorist", 3, "terrorist"),
+        test_kill(240, 2, "terrorist", 1, "counter-terrorist"),
+    ]
+    let r = make_review(m)
+    let pairs = live_trades(r)
+    let expected = reference_live_trades(r)
+    assert pairs == expected
+    assert pairs.len() == 1
+    assert pairs[0] == (1u64, 2u64)
+}
+
+test "live_trades matches prefiltered reference on equal ticks, out-of-order rows, empty and multiple intervals" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 64.0
+    m.rounds = [
+        bloodhound.datasets.Round {
+            round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+            end_tick: 600, official_end_tick: .Some(700),
+            winner: 3, winner_side: "counter-terrorist", reason: 8, reason_name: "ct_win", is_knife_round: false
+        },
+        bloodhound.datasets.Round {
+            round_num: 2, start_tick: .Some(1000), freeze_end_tick: .Some(1100),
+            end_tick: 1500, official_end_tick: .Some(1600),
+            winner: 2, winner_side: "terrorist", reason: 8, reason_name: "t_win", is_knife_round: false
+        },
+    ]
+    m.snapshots.push(test_sample(200, 1, 3))
+    m.snapshots.push(test_sample(200, 2, 2))
+    m.snapshots.push(test_sample(200, 3, 2))
+    m.snapshots.push(test_sample(1100, 1, 3))
+    m.kills = [
+        test_kill(240, 2, "terrorist", 1, "counter-terrorist"),
+        test_kill(199, 1, "counter-terrorist", 2, "terrorist"),
+        test_kill(220, 1, "counter-terrorist", 3, "terrorist"),
+        test_kill(220, 1, "counter-terrorist", 2, "terrorist"),
+        test_kill(800, 1, "counter-terrorist", 3, "terrorist"),
+        test_kill(1140, 3, "terrorist", 1, "counter-terrorist"),
+        test_kill(1120, 1, "counter-terrorist", 2, "terrorist"),
+        test_kill(1099, 1, "counter-terrorist", 3, "terrorist"),
+    ]
+    let r = make_review(m)
+    let pairs = live_trades(r)
+    let expected = reference_live_trades(r)
+    assert pairs == expected
+    // Check that out-of-order round 2 pair keeps original source indices (6, 5).
+    let found_r2 = false
+    for (d, rev) in pairs {
+        if d == 6 && rev == 5 { found_r2 = true }
+    }
+    assert found_r2
+
+    // Empty / terminal freeze surrender returns no pairs.
+    let frozen = bloodhound.datasets.MatchData.empty()
+    frozen.tickrate = 64.0
+    frozen.rounds = [bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .None,
+        end_tick: 200, official_end_tick: .None,
+        winner: 3, winner_side: "counter-terrorist", reason: 17, reason_name: "terrorists_surrender", is_knife_round: false
+    }]
+    frozen.kills = [
+        test_kill(120, 1, "counter-terrorist", 2, "terrorist"),
+        test_kill(150, 2, "terrorist", 1, "counter-terrorist"),
+    ]
+    let fr = make_review(frozen)
+    assert live_trades(fr).is_empty()
+    assert reference_live_trades(fr).is_empty()
+}
+
+test "bidirectional death and trade navigation preserves raw events and missing ticks after cache reload" {
+    let raw = bloodhound.datasets.MatchData.empty()
+    raw.tickrate = 64.0
+    raw.rounds = [bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 800, official_end_tick: .Some(900),
+        winner: 3, winner_side: "counter-terrorist", reason: 8, reason_name: "ct_win", is_knife_round: false
+    }]
+    raw.snapshots.push(test_sample(200, 1, 3))
+    raw.snapshots.push(test_sample(200, 2, 2))
+    raw.snapshots.push(test_sample(200, 3, 2))
+    raw.kills = [
+        test_kill(199, 1, "counter-terrorist", 2, "terrorist"),
+        test_kill(220, 1, "counter-terrorist", 3, "terrorist"),
+        test_kill(240, 2, "terrorist", 1, "counter-terrorist"),
+    ]
+    let encoded = bloodhound.cache.encode_match(raw)
+    let reloaded = bloodhound.cache.decode_match(encoded)?
+    assert reloaded.kills.len() == 3
+    assert reloaded.kills[0].tick == 199
+    assert reloaded.kills[1].tick == 220
+    assert reloaded.kills[2].tick == 240
+    let r = make_review(reloaded)
+    r.round = 0
+    r.selected = 3
+    r.reference = 220
+    r.cue = .Kill(1)
+    r.trade_pairs = .Some(live_trades(r))
+    // Forward: death (idx 1, tick 220) -> revenge (idx 2, tick 240).
+    let .Some(loss) = loss_index(r) else { assert false; return }
+    assert loss == 1
+    let .Some(rev) = revenge_index(r, loss) else { assert false; return }
+    assert rev == 2
+    assert r.data.kills[rev].tick == 240
+    // Reverse: raw event table and missing freeze tick remain intact.
+    let found_death = false
+    let .Some(pairs) = r.trade_pairs else { assert false; return }
+    for (d, rv) in pairs {
+        if rv == rev {
+            assert d == 1 && r.data.kills[d].tick == 220
+            found_death = true
+        }
+    }
+    assert found_death
+    assert r.summary.live_at(199).is_none()
+    assert r.data.kills[0].tick == 199
+}

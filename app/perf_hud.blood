@@ -1,0 +1,139 @@
+namespace deadeye.telemetry
+
+// Allocate only when enabled. Keep the formatted text between paints so even
+// a change of every displayed number needs no string allocation.
+pub struct PerfHud {
+    pub enabled: bool = false
+    pub cadence: str = ""
+    pub resources: str = ""
+    pub last: str = ""
+    pub timing: str = ""
+    pub breakdown: str = ""
+    pub effects: str = ""
+    priv updated_ns: u64 = 0
+    priv hitches: u64 = 0
+}
+
+pub fn PerfHud.off() -> PerfHud { PerfHud {} }
+
+pub fn PerfHud.open() -> PerfHud {
+    let hud = PerfHud {
+        enabled: true,
+        cadence: std.text.with_capacity(96),
+        resources: std.text.with_capacity(96),
+        last: std.text.with_capacity(96),
+        timing: std.text.with_capacity(128),
+        breakdown: std.text.with_capacity(128),
+        effects: std.text.with_capacity(128),
+    }
+    std.text.push(mut hud.cadence, "Waiting for playback")
+    hud
+}
+
+priv fn push_ms(mut text: str, ns: u64) {
+    let tenths = ns / 100_000 + (if ns % 100_000 >= 50_000 { 1u64 } else { 0u64 })
+    if tenths > 9999 {
+        std.text.push(mut text, ">999")
+        return
+    }
+    std.text.push_u64(mut text, tenths / 10)
+    std.text.push(mut text, ".")
+    std.text.push_u64(mut text, tenths % 10)
+}
+
+// A zero sample includes passes that did not run. Preserve the difference
+// between those and measured work shorter than one microsecond.
+priv fn push_duration(mut text: str, ns: u64) {
+    if ns == 0 { std.text.push(mut text, "–"); return }
+    if ns < 1000 { std.text.push(mut text, "<1µs"); return }
+    if ns < 999_500 {
+        std.text.push_u64(mut text, (ns + 500) / 1000)
+        std.text.push(mut text, "µs")
+        return
+    }
+    push_ms(mut text, ns)
+    std.text.push(mut text, "ms")
+}
+
+priv fn PerfHud.refresh_cadence(mut hud: PerfHud, ring: FrameRing) {
+    // Only presented intervals from the latest continuous playback. A zero
+    // interval marks the first frame after a pause or a change of recording.
+    let sorted: [u64; 120] = [0; 120]
+    let count: u64 = 0
+    let total: u64 = 0
+    for i in 0..std.num.min(ring.count, 120u64) {
+        let idx = (ring.head + FRAME_RING_CAP - 1 - i) & (FRAME_RING_CAP - 1)
+        let s = ring.samples[idx]
+        if s.frame_interval_ns == 0 { break }
+        if s.dropped_frames > 0 { continue }
+        let dt = std.num.min(s.frame_interval_ns, 60_000_000_000u64)
+        let j = count
+        while j > 0 && sorted[j - 1] > dt {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = dt
+        count += 1
+        total += dt
+    }
+    std.text.clear(mut hud.cadence)
+    if count == 0 {
+        std.text.push(mut hud.cadence, "Waiting for playback")
+        return
+    }
+    std.text.push_u64(mut hud.cadence, (count * 1_000_000_000 + total / 2) / total)
+    std.text.push(mut hud.cadence, " FPS    p95 ")
+    push_ms(mut hud.cadence, sorted[(count * 95 + 99) / 100 - 1])
+    std.text.push(mut hud.cadence, " ms")
+}
+
+pub fn PerfHud.update(mut hud: PerfHud, ring: FrameRing, now: u64, rss_mib: u32) {
+    if !hud.enabled { return }
+    let new_hitch = hud.hitches != ring.total_hitches
+    if !new_hitch && hud.updated_ns > 0 && now >= hud.updated_ns && now - hud.updated_ns < 250_000_000 { return }
+    hud.updated_ns = now
+    hud.refresh_cadence(ring)
+    std.text.clear(mut hud.resources)
+    std.text.push_u64(mut hud.resources, ring.total_hitches)
+    std.text.push(mut hud.resources, if ring.total_hitches == 1 { " hitch    " } else { " hitches    " })
+    std.text.push_u64(mut hud.resources, rss_mib.to_u64())
+    std.text.push(mut hud.resources, " MiB RSS")
+    if !new_hitch || ring.hitch_count == 0 { return }
+    hud.hitches = ring.total_hitches
+    let h = ring.hitches[(ring.hitch_head + HITCH_RING_CAP - 1) & (HITCH_RING_CAP - 1)]
+    let s = h.sample
+    std.text.clear(mut hud.last)
+    std.text.push(mut hud.last, if h.is_seek { "Last seek hitch  " } else { "Last frame hitch  " })
+    push_ms(mut hud.last, h.frame_ns)
+    std.text.push(mut hud.last, " ms")
+    // A long presentation interval can include time outside this frame.
+    // CPU time and the 3D device interval can overlap the host work.
+    std.text.clear(mut hud.timing)
+    std.text.push(mut hud.timing, "Host ")
+    push_duration(mut hud.timing, s.wall_ns())
+    std.text.push(mut hud.timing, "  CPU ")
+    push_duration(mut hud.timing, s.thread_cpu_ns)
+    if s.gpu_device_ns > 0 {
+        std.text.push(mut hud.timing, "  3D GPU ")
+        push_duration(mut hud.timing, s.gpu_device_ns)
+    }
+    std.text.clear(mut hud.breakdown)
+    if s.event_pump_ns > 0 {
+        std.text.push(mut hud.breakdown, "Jobs ")
+        push_duration(mut hud.breakdown, s.event_pump_ns)
+        std.text.push(mut hud.breakdown, "  ")
+    }
+    std.text.push(mut hud.breakdown, "Tick ")
+    push_duration(mut hud.breakdown, s.tick_resolve_ns)
+    std.text.push(mut hud.breakdown, "  UI ")
+    push_duration(mut hud.breakdown, s.ui_layout_ns + s.scene_prepare_ns)
+    std.text.push(mut hud.breakdown, "  Draw ")
+    push_duration(mut hud.breakdown, s.world_encode_ns + s.gpu_encode_ns)
+    std.text.clear(mut hud.effects)
+    std.text.push(mut hud.effects, "Wait ")
+    push_duration(mut hud.effects, s.world_wait_ns + s.gpu_complete_ns)
+    std.text.push(mut hud.effects, "  Fog ")
+    push_duration(mut hud.effects, s.fog_of_war_ns)
+    std.text.push(mut hud.effects, "  Smoke ")
+    push_duration(mut hud.effects, s.smoke_sim_ns)
+}

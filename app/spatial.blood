@@ -203,7 +203,10 @@ pub fn load_at(map: str, root: str) -> Assets needs { std.sys.Fs, std.tasks.Task
     a
 }
 
+/// Display-only spherical radius for radar/3D smoke estimates.
+/// Never substitute this estimate for validated recorded voxel occupancy.
 pub const SMOKE_RADIUS: f32 = 144.0
+pub const DISPLAY_SMOKE_RADIUS: f32 = SMOKE_RADIUS
 pub const FIRE_RADIUS: f32 = 120.0
 pub const FOV: f32 = 90.0
 const RAD: f32 = std.f32.PI / 180.0
@@ -225,10 +228,12 @@ pub fn observer(p: bloodhound.datasets.PlayerTick) -> bloodhound.map_control.Obs
     }
 }
 
+/// Geometric display-only smoke sphere estimate.
+/// Never treat this occluder as validated recorded smoke occupancy.
 pub fn smoke(pos: [f32; 3]) -> bloodhound.map_control.Occluder {
     bloodhound.map_control.Occluder {
         center: [pos[0], pos[1], pos[2] + 52.0],
-        radius: SMOKE_RADIUS,
+        radius: DISPLAY_SMOKE_RADIUS,
     }
 }
 
@@ -258,17 +263,31 @@ priv fn through_smoke(origin: [f32; 3], target: [f32; 3], smokes: [bloodhound.ma
     false
 }
 
+/// Provenance of the smoke term attached to a `Sight` query.
+/// Geometric sphere estimates stay separate from validated voxel occupancy.
+@derive(Copy, Eq, Show)
+pub enum SmokeEvidence {
+    EstimatedSphere
+    NoneEstimated
+    ValidatedClear
+    ValidatedBlocked
+    UnknownUnsupported
+}
+
 @derive(Copy)
 pub struct Sight {
     pub clear: Option<bool>
     pub in_fov: bool
     pub fov_known: bool
     pub smoked: bool
+    pub smoke_evidence: SmokeEvidence
     pub distance: f32
 }
 
 /// One static eye-to-eye segment. 'clear' never includes smoke, aim, flash,
 /// pitch or a claim that a player actually saw the other player.
+/// `smokes` are display-only sphere estimates; `smoke_evidence` never reports
+/// a validated voxel result here.
 pub fn sight(
     a: Assets,
     viewer: bloodhound.map_control.Observer,
@@ -287,25 +306,55 @@ pub fn sight(
     let clear: Option<bool> = if a.has_mesh() && valid_point(start) && valid_point(end) && dist > std.f32.EPSILON {
         .Some(a.visibility.is_visible(start, end))
     } else { .None }
+    let estimated_smoke = through_smoke(start, end, smokes)
     Sight {
         clear, in_fov, fov_known,
-        smoked: through_smoke(start, end, smokes),
+        smoked: estimated_smoke,
+        smoke_evidence: if estimated_smoke { .EstimatedSphere } else { .NoneEstimated },
         distance: dist,
+    }
+}
+
+/// Sight query combining static geometry with validated recorded smoke occupancy.
+/// Unsupported, missing, or unknown smoke frames produce `SmokeEvidence.UnknownUnsupported`
+/// and never fabricate a clear smoke verdict.
+pub fn sight_with_recorded_smoke(
+    a: Assets,
+    viewer: bloodhound.map_control.Observer,
+    target: bloodhound.map_control.Observer,
+    display_smokes: [bloodhound.map_control.Occluder],
+    m: bloodhound.datasets.MatchData,
+    tick: i32,
+    cell_size: f32,
+    threshold: u32,
+) -> Sight {
+    let base = sight(a, viewer, target, display_smokes)
+    let start = eye(viewer)
+    let end = eye(target)
+    if !valid_point(start) || !valid_point(end) {
+        return Sight { smoke_evidence: .UnknownUnsupported, ..base }
+    }
+    match smoke_ray_verdict(m, tick, start, end, cell_size, threshold) {
+        .Clear => Sight { smoked: false, smoke_evidence: .ValidatedClear, ..base }
+        .Blocked { .. } => Sight { smoked: true, smoke_evidence: .ValidatedBlocked, ..base }
+        .Unknown { .. } => Sight { smoke_evidence: .UnknownUnsupported, ..base }
     }
 }
 
 /// A fan of horizontal rays from the viewer's eye. Each endpoint is a
 /// conservative estimate of the first obstruction within the given range.
-pub fn field(
+pub fn field_into(
+    mut fan: Vec<[f32; 3]>,
     a: Assets,
     viewer: bloodhound.map_control.Observer,
     smokes: [bloodhound.map_control.Occluder],
     range: f32,
-) -> Vec<[f32; 3]> {
-    let .Some(yaw) = viewer.yaw else { return [] }
+) {
+    fan.clear()
+    let .Some(yaw) = viewer.yaw else { return }
     if !a.has_mesh() || viewer.blind || !valid_point(viewer.pos)
-        || !std.f32.is_finite(yaw) || !std.f32.is_finite(range) || range <= 0.0 { return [] }
-    let fan: Vec<[f32; 3]> = Vec.with_capacity(49)
+        || !std.f32.is_finite(yaw) || !std.f32.is_finite(range) || range <= 0.0 { return }
+    fan.reserve(49)
     let start = eye(viewer)
     // All segments share an origin. Bloodhound can check the last few
     // blocking triangles before it traverses the full index again.
@@ -327,16 +376,64 @@ pub fn field(
         }
         fan.push([start[0] + c * lo, start[1] + s * lo, start[2]])
     }
-    fan
 }
 
 pub struct Route {
-    pub points: Vec<[f32; 3]>
-    pub areas: Vec<u32>
-    pub seconds: Option<f64>
+    pub points: Vec<[f32; 3]> = []
+    pub areas: Vec<u32> = []
+    pub seconds: Option<f64> = .None
 }
 
-priv fn no_route() -> Route { Route { points: [], areas: [], seconds: .None } }
+pub fn Route.clear(mut r: Route) {
+    r.points.clear()
+    r.areas.clear()
+    r.seconds = .None
+}
+
+// Lazy graph and control storage for one open review. Bloodhound resets search
+// generations and target buffers on every query, including after endpoint or
+// map changes (even across distinct maps with equal area counts).
+pub struct Queries {
+    primary: Option<bloodhound.nav.DijkstraScratch> = .None
+    control_scratch: Option<bloodhound.map_control.MapControlScratch> = .None
+    control_out: Option<bloodhound.map_control.MapControl> = .None
+    origins: Vec<bloodhound.map_control.Observer> = []
+}
+
+priv fn take_search(mut slot: Option<bloodhound.nav.DijkstraScratch>, n: u64) -> bloodhound.nav.DijkstraScratch {
+    match std.mem.replace(mut slot, .None) {
+        .Some(sc) => move sc
+        .None => bloodhound.nav.DijkstraScratch.new(n)
+    }
+}
+
+priv fn take_control_scratch(
+    mut slot: Option<bloodhound.map_control.MapControlScratch>,
+    n: u64,
+) -> bloodhound.map_control.MapControlScratch {
+    match std.mem.replace(mut slot, .None) {
+        .Some(sc) => move sc
+        .None => bloodhound.map_control.MapControlScratch.new(n)
+    }
+}
+
+priv fn take_control_out(
+    mut slot: Option<bloodhound.map_control.MapControl>,
+    n: u64,
+) -> bloodhound.map_control.MapControl {
+    match std.mem.replace(mut slot, .None) {
+        .Some(out) => move out
+        .None => bloodhound.map_control.MapControl.with_capacity(n)
+    }
+}
+
+/// Release retained area-control scratch and output buffers when leaving
+/// the Vision or Reach layer.
+pub fn Queries.release_control(mut q: Queries) {
+    q.control_scratch = .None
+    q.control_out = .None
+    q.origins.clear()
+}
 
 // A nearest-Z search alone can map a player on an unmeshed upper floor
 // onto an area far below. Allow a step or jump, never an entire storey.
@@ -423,57 +520,111 @@ priv fn can_reach(a: Assets, o: bloodhound.map_control.Observer, fires: [bloodho
 
 /// Bloodhound chooses the directed, minimum-travel-time path. The first
 /// and last point anchor its centroids to the requested positions.
-pub fn route(a: Assets, start: [f32; 3], end: [f32; 3]) -> Route {
-    if !a.has_nav() { return no_route() }
-    let .Some(src) = area_at(a, start) else { return no_route() }
-    let .Some(dst) = area_at(a, end) else { return no_route() }
+pub fn Queries.route_into(mut q: Queries, a: Assets, start: [f32; 3], end: [f32; 3], mut r: Route) {
+    r.clear()
+    if !a.has_nav() { return }
+    let .Some(src) = area_at(a, start) else { return }
+    let .Some(dst) = area_at(a, end) else { return }
     let first = a.nav.areas[src.to_u64()].area_id
     let last = a.nav.areas[dst.to_u64()].area_id
     if first == last {
         let d = bloodhound.geometry.vec3_sub(end, start)
-        let seconds = std.f32.sqrt(bloodhound.geometry.vec3_dot(d, d)).to_f64() / 250.0
-        return Route { points: [start, end], areas: [first], seconds: .Some(seconds) }
+        r.points.push(start)
+        r.points.push(end)
+        r.areas.push(first)
+        r.seconds = .Some(std.f32.sqrt(bloodhound.geometry.vec3_dot(d, d)).to_f64() / 250.0)
+        return
     }
-    let scratch = bloodhound.nav.DijkstraScratch.new(a.nav.area_count())
-    let path = a.nav.find_path_with(first, last, .TravelTime, mut scratch)
-    if path.is_empty() { return no_route() }
-    let points: Vec<[f32; 3]> = Vec.with_capacity(path.len())
-    points.push(start)
-    for i in 1..(path.len() - 1) {
-        let .Some(k) = a.nav.area_idx(path[i]) else { return no_route() }
-        points.push(a.nav.areas[k.to_u64()].centroid)
+    let sc = take_search(mut q.primary, a.nav.area_count())
+    let cost = a.nav.find_path_into(first, last, .TravelTime, mut sc, mut r.areas)
+    q.primary = .Some(move sc)
+    let .Some(seconds) = cost else {
+        r.clear()
+        return
     }
-    points.push(end)
-    Route { points: move points, areas: move path, seconds: .Some(scratch.dist[dst.to_u64()]) }
+    if r.areas.is_empty() {
+        r.clear()
+        return
+    }
+    r.seconds = .Some(seconds)
+    r.points.reserve(r.areas.len())
+    r.points.push(start)
+    for i in 1..(r.areas.len() - 1) {
+        let .Some(k) = a.nav.area_idx(r.areas[i]) else { r.clear(); return }
+        r.points.push(a.nav.areas[k.to_u64()].centroid)
+    }
+    r.points.push(end)
+}
+
+/// Area-weighted control for known living players written into caller-owned
+/// `out` storage, reusing `q.control_scratch` across ticks. Returns `false`
+/// (and clears `out.areas`) when control data is unavailable.
+pub fn Queries.control_into(
+    mut q: Queries,
+    a: Assets,
+    observers: [bloodhound.map_control.Observer],
+    smokes: [bloodhound.map_control.Occluder],
+    fires: [bloodhound.map_control.Occluder],
+    reach: bool,
+    mut out: bloodhound.map_control.MapControl,
+) -> bool {
+    q.origins.clear()
+    out.areas.clear()
+    out.ct_fraction = 0.0
+    out.t_fraction = 0.0
+    out.contested_fraction = 0.0
+    out.neutral_fraction = 0.0
+    out.net_control = 0.0
+    if !a.has_nav() || observers.is_empty() { return false }
+    let params = bloodhound.map_control.Params.default()
+    params.fov = FOV
+    if reach {
+        for o in observers {
+            if can_reach(a, o, fires) { q.origins.push(o) }
+        }
+        if q.origins.is_empty() { return false }
+        let scratch = take_control_scratch(mut q.control_scratch, a.nav.area_count())
+        bloodhound.map_control.reachability_control_into(
+            a.nav, q.origins.view_of(), fires, params, mut scratch, mut out,
+        )
+        q.control_scratch = .Some(move scratch)
+        return true
+    }
+    if !a.has_mesh() { return false }
+    for o in observers {
+        if !o.blind && o.yaw.is_none() { return false }
+    }
+    let scratch = take_control_scratch(mut q.control_scratch, a.nav.area_count())
+    bloodhound.map_control.vision_control_into(
+        a.nav, a.visibility, observers, smokes, params, mut scratch, mut out,
+    )
+    q.control_scratch = .Some(move scratch)
+    true
 }
 
 /// Area-weighted control for known living players. Vision uses the
 /// horizontal field and active smoke. Reachability uses path distance
 /// and the estimated burning areas instead.
-pub fn control(
+pub fn Queries.control(
+    mut q: Queries,
     a: Assets,
     observers: [bloodhound.map_control.Observer],
     smokes: [bloodhound.map_control.Occluder],
     fires: [bloodhound.map_control.Occluder],
     reach: bool,
 ) -> Option<bloodhound.map_control.MapControl> {
-    if !a.has_nav() || observers.is_empty() { return .None }
-    let params = bloodhound.map_control.Params.default()
-    params.fov = FOV
-    if reach {
-        let origins = [o for o in observers if can_reach(a, o, fires)]
-        if origins.is_empty() { return .None }
-        return .Some(bloodhound.map_control.reachability_control(a.nav, origins.view_of(), fires, params))
+    let out = take_control_out(mut q.control_out, a.nav.area_count())
+    if !q.control_into(a, observers, smokes, fires, reach, mut out) {
+        q.control_out = .Some(move out)
+        return .None
     }
-    if !a.has_mesh() { return .None }
-    for o in observers {
-        if !o.blind && o.yaw.is_none() { return .None }
-    }
-    .Some(bloodhound.map_control.vision_control(a.nav, a.visibility, observers, smokes, params))
+    .Some(move out)
 }
 
 /// Only active, positioned players contribute to analysis at this tick.
 /// Keep the player key beside each observation without owning replay data.
+/// `smokes` contains display-only sphere estimates; query validated recorded
+/// smoke occupancy via `smoke_occupancy_at_tick` / `smoke_ray_verdict`.
 pub struct Scene {
     pub ids: Vec<u64> = []
     pub observers: Vec<bloodhound.map_control.Observer> = []
@@ -488,21 +639,16 @@ pub fn Scene.find(s: Scene, id: u64) -> Option<u64> {
     .None
 }
 
-/// Number of usable sources, for reporting the coverage of a reachability estimate.
-pub fn Scene.reach_count(s: Scene, a: Assets) -> u64 {
-    if !a.has_nav() { return 0 }
-    let n: u64 = 0
-    for o in s.observers {
-        if can_reach(a, o, s.fires) { n += 1 }
-    }
-    n
-}
+/// Use the same source set for both the estimate and its coverage label.
+pub fn Queries.reach_count(q: Queries) -> u64 { q.origins.len() }
 
-pub fn scene(frame: deadeye.playback.Frame) -> Scene {
-    let s = Scene {
-        ids: Vec.with_capacity(frame.players.len()),
-        observers: Vec.with_capacity(frame.players.len()),
-    }
+pub fn Scene.refresh(mut s: Scene, frame: deadeye.playback.Frame) {
+    s.ids.clear()
+    s.observers.clear()
+    s.smokes.clear()
+    s.fires.clear()
+    s.ids.reserve(frame.players.len())
+    s.observers.reserve(frame.players.len())
     for actor in frame.players {
         if !actor.alive || !eligible(actor.sample) { continue }
         let o = observer(actor.sample)
@@ -517,5 +663,469 @@ pub fn scene(frame: deadeye.playback.Frame) -> Scene {
         if e.kind == "smoke" { s.smokes.push(smoke(pos)) }
         if e.kind == "fire" { s.fires.push(fire(pos)) }
     }
-    s
+}
+
+// ── Callout provenance (DE #32) ──
+
+/// Explicit origin of a resolved location label.
+/// A `FallbackEstimated` label never overrides a `RecordedSite` or masquerades as `Calibrated`.
+@derive(Copy, Eq, Show)
+pub enum CalloutSource {
+    Calibrated
+    ReviewedCustom
+    RecordedSite
+    FallbackEstimated
+    Unknown
+}
+
+/// Caller-reviewed custom callout volumes pinned to one map/asset revision.
+/// Separate from both default preset hulls and calibrated regions.
+pub struct ReviewedCallouts {
+    pub map_name: str
+    pub build_num: i32
+    pub nav_sha256_hex: str
+    pub mesh_sha256_hex: str
+    pub regions: Vec<bloodhound.map_space.CalloutHull>
+}
+
+pub fn ReviewedCallouts.empty() -> ReviewedCallouts {
+    ReviewedCallouts {
+        map_name: "",
+        build_num: 0,
+        nav_sha256_hex: "",
+        mesh_sha256_hex: "",
+        regions: [],
+    }
+}
+
+priv fn valid_callout_hulls(regions: [bloodhound.map_space.CalloutHull]) -> bool {
+    for h in regions {
+        let name = h.name.trim()
+        if name.is_empty() || name.starts_with("area_") { return false }
+        for axis in 0..3 {
+            if !std.f32.is_finite(h.min[axis]) || !std.f32.is_finite(h.max[axis])
+                || h.min[axis] > h.max[axis] { return false }
+        }
+    }
+    true
+}
+
+priv fn resolve_hulls_checked(regions: [bloodhound.map_space.CalloutHull], pos: [f32; 3]) -> Option<str> {
+    if !valid_point(pos) { return .None }
+    let best_idx: i64 = -1
+    let best_prio: i32 = std.i32.MIN
+    for i in 0..regions.len() {
+        let h = regions[i]
+        if !h.contains(pos) { continue }
+        if best_idx < 0 || h.priority > best_prio {
+            best_prio = h.priority
+            best_idx = i.to_i64()
+        }
+    }
+    if best_idx < 0 { .None } else { .Some(regions[best_idx.to_u64()].name.clone()) }
+}
+
+/// Pin caller-reviewed custom regions to one map name, build number, and asset digests.
+pub fn ReviewedCallouts.from_regions(
+    ms: bloodhound.map_space.MapSpace,
+    move regions: Vec<bloodhound.map_space.CalloutHull>,
+) -> Option<ReviewedCallouts> {
+    let m = ms.manifest
+    if m.map_name.trim().is_empty() || m.build_num <= 0 { return .None }
+    if !valid_callout_hulls(regions.view_of()) { return .None }
+    .Some(ReviewedCallouts {
+        map_name: m.map_name.clone(),
+        build_num: m.build_num,
+        nav_sha256_hex: m.nav_sha256_hex.clone(),
+        mesh_sha256_hex: m.mesh_sha256_hex.clone(),
+        regions: move regions,
+    })
+}
+
+/// Resolve a reviewed custom region only when map identity and asset digests match.
+pub fn ReviewedCallouts.resolve(
+    r: ReviewedCallouts,
+    ms: bloodhound.map_space.MapSpace,
+    pos: [f32; 3],
+) -> Option<str> {
+    let m = ms.manifest
+    if r.regions.is_empty() || r.build_num != m.build_num || r.map_name != m.map_name
+        || r.nav_sha256_hex != m.nav_sha256_hex || r.mesh_sha256_hex != m.mesh_sha256_hex {
+        return .None
+    }
+    resolve_hulls_checked(r.regions.view_of(), pos)
+}
+
+/// Full callout provenance at a single world position or recorded event.
+/// Retains every independent evidence layer so fallback/estimated names cannot
+/// overwrite recorded sites or masquerade as calibrated labels.
+pub struct CalloutProvenance {
+    pub map_name: str
+    pub build_num: i32
+    pub nav_sha256_hex: str
+    pub mesh_sha256_hex: str
+    pub level: str
+    pub source: CalloutSource
+    pub label: Option<str>
+    pub calibrated_name: Option<str>
+    pub reviewed_name: Option<str>
+    pub fallback_name: Option<str>
+    pub recorded_site: Option<str>
+    pub nav_area_id: Option<u32>
+}
+
+pub fn CalloutProvenance.is_calibrated(p: CalloutProvenance) -> bool {
+    p.source == .Calibrated && p.calibrated_name.is_some()
+}
+
+pub fn CalloutProvenance.is_estimated(p: CalloutProvenance) -> bool {
+    p.source == .FallbackEstimated
+}
+
+priv fn normalize_site(site: Option<str>) -> Option<str> {
+    let .Some(s) = site else { return .None }
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    .Some(t.clone())
+}
+
+priv fn level_at(ms: bloodhound.map_space.MapSpace, z: f32) -> str {
+    if !std.f32.is_finite(z) { return "" }
+    let sections = bloodhound.map_space.active_sections(ms, z)
+    if sections.is_empty() { return "" }
+    std.text.join(sections, "|")
+}
+
+/// Resolve callout provenance preserving map, asset version/digests, vertical level,
+/// and independent evidence sources.
+///
+/// Precedence for `label`/`source`:
+/// 1. `RecordedSite` (from demo event, never overridden by fallback/preset bounds)
+/// 2. `Calibrated` (via `bloodhound.map_space.CalloutCalibration.resolve`)
+/// 3. `ReviewedCustom` (via `ReviewedCallouts.resolve`)
+/// 4. `FallbackEstimated` (default manifest hulls / generated `area_*` names)
+/// 5. `Unknown`
+pub fn resolve_callout_provenance(
+    ms: bloodhound.map_space.MapSpace,
+    nav: bloodhound.nav.Nav,
+    calibration: bloodhound.map_space.CalloutCalibration,
+    reviewed: ReviewedCallouts,
+    recorded_site: Option<str>,
+    pos: [f32; 3],
+) -> CalloutProvenance {
+    let m = ms.manifest
+    let recorded = normalize_site(recorded_site)
+    let ok_pos = valid_point(pos)
+    let level = if ok_pos { level_at(ms, pos[2]) } else { "" }
+    let calibrated_name: Option<str> = if ok_pos { calibration.resolve(ms, pos) } else { .None }
+    let reviewed_name: Option<str> = if ok_pos { reviewed.resolve(ms, pos) } else { .None }
+    let fallback_name: Option<str> = if ok_pos { bloodhound.map_space.resolve_callout(ms, pos) } else { .None }
+    let nav_area_id: Option<u32> = if ok_pos && nav.area_count() > 0 { nav.find_area(pos) } else { .None }
+
+    let (source, label): (CalloutSource, Option<str>) = match recorded {
+        .Some(site) => (.RecordedSite, .Some(site.clone()))
+        .None => match calibrated_name {
+            .Some(name) => (.Calibrated, .Some(name.clone()))
+            .None => match reviewed_name {
+                .Some(name) => (.ReviewedCustom, .Some(name.clone()))
+                .None => match fallback_name {
+                    .Some(name) => (.FallbackEstimated, .Some(name.clone()))
+                    .None => (.Unknown, .None)
+                }
+            }
+        }
+    }
+
+    CalloutProvenance {
+        map_name: m.map_name.clone(),
+        build_num: m.build_num,
+        nav_sha256_hex: m.nav_sha256_hex.clone(),
+        mesh_sha256_hex: m.mesh_sha256_hex.clone(),
+        level,
+        source,
+        label,
+        calibrated_name,
+        reviewed_name,
+        fallback_name,
+        recorded_site: recorded,
+        nav_area_id,
+    }
+}
+
+/// Resolve callout provenance for a recorded bomb event without letting coarse
+/// fallback bounds override `event.bombsite`.
+pub fn resolve_bomb_site_callout(
+    ms: bloodhound.map_space.MapSpace,
+    nav: bloodhound.nav.Nav,
+    calibration: bloodhound.map_space.CalloutCalibration,
+    reviewed: ReviewedCallouts,
+    event: bloodhound.datasets.BombEvent,
+) -> CalloutProvenance {
+    if event.x is .Some(x) && event.y is .Some(y) && event.z is .Some(z) {
+        return resolve_callout_provenance(ms, nav, calibration, reviewed, event.bombsite, [x, y, z])
+    }
+    resolve_callout_provenance(ms, nav, calibration, reviewed, event.bombsite, [std.f32.NAN, std.f32.NAN, std.f32.NAN])
+}
+
+// ── Validated recorded smoke occupancy (DE #32) ──
+
+/// Occupancy state for one recorded smoke entity slot at a tick.
+/// Distinguishes inactive (retired), valid empty, missing frame, unknown lifetime,
+/// and unsupported payloads (such as 3,072-byte live voxel frames).
+@derive(Copy, Eq, Show)
+pub enum SmokeOccupancyStatus {
+    ValidatedOccupied
+    ValidatedEmpty
+    Inactive
+    MissingFrame
+    UnknownLifetime
+    UnsupportedPayload { error: bloodhound.dynamic_scene.SmokeVoxelError }
+}
+
+/// Detailed occupancy state for one smoke entity slot, retaining recorded
+/// bloom (`start_tick`) and expiry (`end_tick`) independently.
+pub struct SmokeVolumeState {
+    pub entity_id: i32
+    pub entity_serial: Option<u32>
+    pub start_tick: Option<i32>
+    pub end_tick: Option<i32>
+    pub frame_index: Option<u64>
+    pub frame_tick: Option<i32>
+    pub status: SmokeOccupancyStatus
+    pub volume: Option<bloodhound.dynamic_scene.SmokeVoxelVolume>
+}
+
+/// Tri-state visibility verdict against validated recorded smoke volumes.
+/// Never returns `Clear` when an active or lifetime-unknown slot cannot be validated.
+@derive(Copy, Eq, Show)
+pub enum SmokeRayVerdict {
+    Clear
+    Blocked { entity_id: i32 }
+    Unknown { reason: SmokeOccupancyStatus }
+}
+
+/// Per-tick coverage counts keeping unsupported payloads distinct from lifetime failures.
+@derive(Copy, Eq, Show)
+pub struct SmokeCoverage {
+    pub validated_occupied: u64 = 0
+    pub validated_empty: u64 = 0
+    pub inactive: u64 = 0
+    pub missing_frame: u64 = 0
+    pub unknown_lifetime: u64 = 0
+    pub unsupported_payload: u64 = 0
+}
+
+priv fn smoke_round_start(m: bloodhound.datasets.MatchData, tick: i32) -> i32 {
+    let start = std.i32.MIN
+    for r in m.rounds.view_of() {
+        let t = r.start_tick ?? (r.freeze_end_tick ?? std.i32.MIN)
+        if t <= tick && t > start { start = t }
+    }
+    start
+}
+
+priv fn smoke_has_round_frame(m: bloodhound.datasets.MatchData, entity_id: i32, tick: i32, floor: i32) -> bool {
+    for f in m.smoke_voxels.view_of() {
+        if f.entity_id == entity_id && f.tick >= floor && f.tick <= tick { return true }
+    }
+    false
+}
+
+priv fn smoke_owner_idx(
+    m: bloodhound.datasets.MatchData,
+    entity_id: i32,
+    tick: i32,
+    floor: i32,
+    has_frame: bool,
+) -> Option<u64> {
+    let owner: Option<u64> = .None
+    for i in 0..m.smokes.len() {
+        let s = m.smokes[i]
+        if s.entity_id != entity_id { continue }
+        if s.start_tick < floor && has_frame { continue }
+        if s.start_tick < floor || s.start_tick > tick { continue }
+        if owner is .Some(prev) {
+            if s.start_tick < m.smokes[prev].start_tick { continue }
+        }
+        owner = .Some(i)
+    }
+    owner
+}
+
+priv fn volume_has_occupied_cells(vol: bloodhound.dynamic_scene.SmokeVoxelVolume) -> bool {
+    for b in vol.bits {
+        if b != 0 { return true }
+    }
+    false
+}
+
+/// Inspect one smoke entity slot at `tick` using Bloodhound's inclusive lifetime
+/// retirement (`smoke_frame_at_tick`) and checked voxel conversion (`from_voxel_frame_checked`).
+pub fn smoke_occupancy_at_tick(
+    m: bloodhound.datasets.MatchData,
+    entity_id: i32,
+    tick: i32,
+    cell_size: f32,
+    threshold: u32,
+) -> SmokeVolumeState {
+    let floor = smoke_round_start(m, tick)
+    let has_frame = smoke_has_round_frame(m, entity_id, tick, floor)
+    let owner_idx = smoke_owner_idx(m, entity_id, tick, floor, has_frame)
+    let (entity_serial, start_tick, end_tick): (Option<u32>, Option<i32>, Option<i32>) = match owner_idx {
+        .Some(idx) => {
+            let s = m.smokes[idx]
+            (.Some(s.entity_serial), .Some(s.start_tick), .Some(s.end_tick))
+        }
+        .None => (.None, .None, .None)
+    }
+    let selection = bloodhound.dynamic_scene.smoke_frame_at_tick(m, entity_id, tick)
+    match selection {
+        .Inactive => SmokeVolumeState {
+            entity_id,
+            entity_serial,
+            start_tick,
+            end_tick,
+            frame_index: .None,
+            frame_tick: .None,
+            status: .Inactive,
+            volume: .None,
+        }
+        .MissingFrame => SmokeVolumeState {
+            entity_id,
+            entity_serial,
+            start_tick,
+            end_tick,
+            frame_index: .None,
+            frame_tick: .None,
+            status: .MissingFrame,
+            volume: .None,
+        }
+        .UnknownLifetime { frame_index } => SmokeVolumeState {
+            entity_id,
+            entity_serial,
+            start_tick,
+            end_tick,
+            frame_index,
+            frame_tick: match frame_index {
+                .Some(j) => .Some(m.smoke_voxels[j].tick)
+                .None => .None
+            },
+            status: .UnknownLifetime,
+            volume: .None,
+        }
+        .Active { frame_index } => {
+            let frame = m.smoke_voxels[frame_index]
+            let frame_tick: Option<i32> = .Some(frame.tick)
+            match (try bloodhound.dynamic_scene.SmokeVoxelVolume.from_voxel_frame_checked(frame, cell_size, threshold)) {
+                .Ok(vol) => {
+                    let status: SmokeOccupancyStatus = if volume_has_occupied_cells(vol) {
+                        .ValidatedOccupied
+                    } else {
+                        .ValidatedEmpty
+                    }
+                    SmokeVolumeState {
+                        entity_id,
+                        entity_serial,
+                        start_tick,
+                        end_tick,
+                        frame_index: .Some(frame_index),
+                        frame_tick,
+                        status,
+                        volume: .Some(move vol),
+                    }
+                }
+                .Err(error) => SmokeVolumeState {
+                    entity_id,
+                    entity_serial,
+                    start_tick,
+                    end_tick,
+                    frame_index: .Some(frame_index),
+                    frame_tick,
+                    status: .UnsupportedPayload { error },
+                    volume: .None,
+                }
+            }
+        }
+    }
+}
+
+priv fn push_unique_slot(mut slots: Vec<i32>, id: i32) {
+    for existing in slots.view_of() {
+        if existing == id { return }
+    }
+    slots.push(id)
+}
+
+priv fn smoke_slots(m: bloodhound.datasets.MatchData) -> Vec<i32> {
+    let slots: Vec<i32> = []
+    for s in m.smokes.view_of() {
+        push_unique_slot(mut slots, s.entity_id)
+    }
+    for f in m.smoke_voxels.view_of() {
+        push_unique_slot(mut slots, f.entity_id)
+    }
+    slots
+}
+
+/// Summarize smoke occupancy coverage at `tick`, reporting unsupported voxel payloads
+/// separately from lifetime failures and inactive retired slots.
+pub fn smoke_coverage_at_tick(
+    m: bloodhound.datasets.MatchData,
+    tick: i32,
+    cell_size: f32,
+    threshold: u32,
+) -> SmokeCoverage {
+    let cov = SmokeCoverage {}
+    for slot in smoke_slots(m) {
+        let state = smoke_occupancy_at_tick(m, slot, tick, cell_size, threshold)
+        match state.status {
+            .ValidatedOccupied => cov.validated_occupied += 1
+            .ValidatedEmpty => cov.validated_empty += 1
+            .Inactive => cov.inactive += 1
+            .MissingFrame => cov.missing_frame += 1
+            .UnknownLifetime => cov.unknown_lifetime += 1
+            .UnsupportedPayload { .. } => cov.unsupported_payload += 1
+        }
+    }
+    cov
+}
+
+/// Evaluate segment `[start, end]` against validated recorded smoke volumes at `tick`.
+/// Inactive/retired smokes are ignored; confirmed occupied voxel hits return `Blocked`;
+/// unsupported payloads, missing frames, or unknown lifetimes return `Unknown` rather
+/// than fabricating a `Clear` ray.
+pub fn smoke_ray_verdict(
+    m: bloodhound.datasets.MatchData,
+    tick: i32,
+    start: [f32; 3],
+    end: [f32; 3],
+    cell_size: f32,
+    threshold: u32,
+) -> SmokeRayVerdict {
+    if !valid_point(start) || !valid_point(end) {
+        return .Unknown { reason: .UnknownLifetime }
+    }
+    let first_unknown: Option<SmokeOccupancyStatus> = .None
+    for slot in smoke_slots(m) {
+        let state = smoke_occupancy_at_tick(m, slot, tick, cell_size, threshold)
+        match state.status {
+            .Inactive | .ValidatedEmpty => {}
+            .ValidatedOccupied => {
+                if state.volume is .Some(vol) {
+                    if vol.ray_marched_cells(start, end).blocked {
+                        return .Blocked { entity_id: slot }
+                    }
+                }
+            }
+            other => {
+                if first_unknown.is_none() {
+                    first_unknown = .Some(other)
+                }
+            }
+        }
+    }
+    match first_unknown {
+        .Some(reason) => .Unknown { reason }
+        .None => .Clear
+    }
 }

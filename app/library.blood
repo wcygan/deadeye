@@ -2,6 +2,7 @@ namespace deadeye.library
 
 pub struct Error { pub message: str }
 
+@derive(Eq)
 pub struct Entry {
     pub key: str = ""
     pub path: str = ""
@@ -55,13 +56,17 @@ pub struct Catalog {
     pub notes: Vec<Note>
     pub settings: Map<str, str>
     priv words: Map<str, str>
+    priv positions: Map<str, u64>
 }
 
 pub fn Catalog.empty() -> Catalog {
-    Catalog { entries: [], notes: [], settings: Map.new(), words: Map.new() }
+    Catalog { entries: [], notes: [], settings: Map.new(), words: Map.new(), positions: Map.new() }
 }
 
 pub fn Catalog.find(c: Catalog, key: str) -> Option<u64> {
+    if c.positions.len() == c.entries.len() {
+        return c.positions.lookup(key)
+    }
     for i in 0..c.entries.len() {
         if c.entries[i].key == key { return .Some(i) }
     }
@@ -146,20 +151,51 @@ priv fn database_error(e: bsqlite.Error) -> Error {
     Error { message }
 }
 
-priv fn access<T>(root: str, work: |mut bsqlite.Database| -> Result<T, bsqlite.Error> from { work }) -> T needs { std.sys.Fs } fails { Error } {
+/// The main process may reuse one connection for a CLI batch. Opening the
+/// connection validates the library once and starts no long-lived transaction.
+pub linear struct Connection { db: bsqlite.Database }
+
+// A checked file can still need a durable schema transaction. Keep its
+// connection linear and unavailable to catalog readers until setup succeeds.
+pub linear struct CheckedLibrary { db: bsqlite.Database, version: i64 }
+
+pub fn CheckedLibrary.empty(c: CheckedLibrary) -> bool { c.version == 0 }
+
+pub fn CheckedLibrary.open(root: str) -> CheckedLibrary needs { std.sys.Fs } fails { Error } {
     if root.is_empty() { fail Error { message: "Choose a folder for the match library." } }
-    try {
-        let db = bsqlite.Database.open_rw(std.path.join(root, "library.sqlite3"))?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("PRAGMA foreign_keys=ON")?
-        migrate(mut db)?
-        // A fully synchronized WAL avoids repeated rollback-journal directory
-        // flushes at pause. Windows uses bsqlite's default exclusive journal.
-        if std.path.host_flavor() == .Posix {
-            let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?
+    let db = try { bsqlite.Database.open_rw(std.path.join(root, "library.sqlite3"))? } catch { e => fail database_error(e) }
+    match (try check_version(mut db)) {
+        .Ok(version) => CheckedLibrary { db: move db, version }
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail database_error(e)
         }
-        match work(mut db) { .Err(e) => fail e, .Ok(v) => move v }
-    } catch { e => fail database_error(e) }
+    }
+}
+
+pub fn CheckedLibrary.finish(move c: CheckedLibrary) -> Connection needs { std.sys.Fs } fails { Error } {
+    let CheckedLibrary { db, version } = move c
+    if (try migrate(mut db, version)) is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail database_error(e)
+    }
+    Connection { db: move db }
+}
+
+pub fn Connection.open(root: str) -> Connection needs { std.sys.Fs } fails { Error } {
+    let checked = CheckedLibrary.open(root)?
+    CheckedLibrary.finish(move checked)?
+}
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Fs } {
+    let Connection { db } = move c
+    bsqlite.Database.close(move db)
+}
+
+priv fn access<T>(root: str, work: |mut bsqlite.Database| -> Result<T, bsqlite.Error> from { work }) -> T needs { std.sys.Fs } fails { Error } {
+    let c = Connection.open(root)?
+    defer Connection.close(move c)
+    match work(mut c.db) { .Err(e) => fail database_error(e), .Ok(v) => move v }
 }
 
 // SQLite application_id is ASCII DEYE. Refuse foreign and future libraries
@@ -209,7 +245,8 @@ priv fn add_timers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     ")?
 }
 
-priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn check_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA foreign_keys=ON")?
     let app = first(db.returning("PRAGMA application_id")?)?
     let version = first(db.returning("PRAGMA user_version")?)?
     if app == 0 && version == 0 {
@@ -218,6 +255,15 @@ priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.E
         fail .InvalidHeader
     }
     if version > VERSION { fail .Unsupported }
+    version
+}
+
+priv fn migrate(mut db: bsqlite.Database, version: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Create the schema directly in the durable mode used for imports,
+    // avoiding a rollback-journal commit and a subsequent conversion.
+    if std.path.host_flavor() == .Posix {
+        let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?
+    }
     if version == VERSION { return }
     db.transaction_immediate { mut tx =>
         if version == 0 { initialize(mut tx)? }
@@ -281,30 +327,41 @@ priv fn valid(e: Entry) -> bool {
         && e.round_seconds >= 0 && e.bomb_seconds >= 0 && e.build >= 0
 }
 
+priv const MATCH_COLUMNS: str = "
+    digest, path, bytes, mtime, map, team_a, team_b, score_a, score_b,
+    rounds, players, favorite, tick, player, reviewed, round_seconds, bomb_seconds, partial, build"
+
+priv fn read_match(v: [bsqlite.OwnedVal]) -> Entry fails { bsqlite.Error } {
+    if v.len() != 19 { fail .Corrupt }
+    let e = Entry {
+        key: string(v[0])?, path: string(v[1])?, size: unsigned(v[2])?, mtime: number(v[3])?,
+        map: string(v[4])?, left: string(v[5])?, right: string(v[6])?,
+        score_left: int(v[7])?, score_right: int(v[8])?, rounds: unsigned(v[9])?,
+        players: string(v[10])?, favorite: boolean(v[11])?, tick: int(v[12])?,
+        player: player_id(v[13])?, reviewed: number(v[14])?,
+        round_seconds: int(v[15])?, bomb_seconds: int(v[16])?, partial: boolean(v[17])?, build: int(v[18])?,
+    }
+    if !valid(e) || e.reviewed < 0 { fail .Corrupt }
+    move e
+}
+
 priv fn read_catalog(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
-    let catalog = Catalog.empty()
-    let positions: Map<str, u64> = Map.new()
-    let matches = db.query("
-        SELECT digest, path, bytes, mtime, map, team_a, team_b, score_a, score_b,
-            rounds, players, favorite, tick, player, reviewed, round_seconds, bomb_seconds, partial, build
-        FROM matches ORDER BY rowid DESC")?
+    let matches = db.query("SELECT $MATCH_COLUMNS FROM matches ORDER BY rowid DESC")?
+    let notes = db.query("SELECT id, digest, tick, player, round_no, body, player_name FROM notes ORDER BY id DESC")?
+    let settings = db.query("SELECT name, value FROM settings")?
+    let catalog = Catalog {
+        entries: Vec.with_capacity(matches.rows.len()),
+        notes: Vec.with_capacity(notes.rows.len()),
+        settings: Map.new(),
+        words: Map.new(),
+        positions: Map.new(),
+    }
     for row in matches.rows {
-        let v = row.vals
-        if v.len() != 19 { fail .Corrupt }
-        let e = Entry {
-            key: string(v[0])?, path: string(v[1])?, size: unsigned(v[2])?, mtime: number(v[3])?,
-            map: string(v[4])?, left: string(v[5])?, right: string(v[6])?,
-            score_left: int(v[7])?, score_right: int(v[8])?, rounds: unsigned(v[9])?,
-            players: string(v[10])?, favorite: boolean(v[11])?, tick: int(v[12])?,
-            player: player_id(v[13])?, reviewed: number(v[14])?,
-            round_seconds: int(v[15])?, bomb_seconds: int(v[16])?, partial: boolean(v[17])?, build: int(v[18])?,
-        }
-        if !valid(e) || e.reviewed < 0 { fail .Corrupt }
-        positions.insert(e.key.clone(), catalog.entries.len())
+        let e = read_match(row.vals.view_of())?
+        catalog.positions.insert(e.key.clone(), catalog.entries.len())
         catalog.words.insert(e.key.clone(), search_text(e))
         catalog.entries.push(move e)
     }
-    let notes = db.query("SELECT id, digest, tick, player, round_no, body, player_name FROM notes ORDER BY id DESC")?
     for row in notes.rows {
         let v = row.vals
         if v.len() != 7 { fail .Corrupt }
@@ -312,12 +369,11 @@ priv fn read_catalog(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } f
             id: number(v[0])?, key: string(v[1])?, tick: int(v[2])?,
             player: player_id(v[3])?, round: unsigned(v[4])?, text: string(v[5])?, player_name: string(v[6])?,
         }
-        let .Some(i) = positions.lookup(note.key) else { fail .Corrupt }
+        let .Some(i) = catalog.positions.lookup(note.key) else { fail .Corrupt }
         if note.id < 1 || note.round == 0 || note.round > std.i32.MAX.to_u64() { fail .Corrupt }
         catalog.entries[i].notes += 1
         catalog.notes.push(move note)
     }
-    let settings = db.query("SELECT name, value FROM settings")?
     for row in settings.rows {
         if row.vals.len() != 2 { fail .Corrupt }
         catalog.settings.insert(string(row.vals[0])?, string(row.vals[1])?)
@@ -331,11 +387,17 @@ priv fn snapshot(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } fails
 
 /// Return one consistent snapshot for the UI. No file handle survives this call.
 pub fn load(root: str) -> Catalog needs { std.sys.Fs } fails { Error } {
-    access(root) { mut db => try snapshot(mut db) }?
+    let c = Connection.open(root)?
+    defer Connection.close(move c)
+    c.load()?
 }
 
-priv fn write_entry(mut db: bsqlite.Database, e: Entry) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params("
+pub fn Connection.load(mut c: Connection) -> Catalog needs { std.sys.Fs } fails { Error } {
+    try { snapshot(mut c.db)? } catch { e => fail database_error(e) }
+}
+
+priv fn write_entry(mut db: bsqlite.Database, e: Entry) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.returning_params("
         INSERT INTO matches (
             digest, path, bytes, mtime, map, team_a, team_b, score_a, score_b, rounds,
             players, round_seconds, bomb_seconds, partial, favorite, tick, player, build
@@ -345,7 +407,8 @@ priv fn write_entry(mut db: bsqlite.Database, e: Entry) needs { std.sys.Fs } fai
             map=excluded.map, team_a=excluded.team_a, team_b=excluded.team_b,
             score_a=excluded.score_a, score_b=excluded.score_b, rounds=excluded.rounds,
             players=excluded.players, round_seconds=excluded.round_seconds,
-            bomb_seconds=excluded.bomb_seconds, partial=excluded.partial, build=excluded.build",
+            bomb_seconds=excluded.bomb_seconds, partial=excluded.partial, build=excluded.build
+        RETURNING $MATCH_COLUMNS",
         [text(e.key), text(e.path), .Int(e.size.to_i64()), .Int(e.mtime), text(e.map),
          text(e.left), text(e.right), .Int(e.score_left.to_i64()), .Int(e.score_right.to_i64()),
          .Int(e.rounds.to_i64()), text(e.players), .Int(e.round_seconds.to_i64()),
@@ -353,10 +416,90 @@ priv fn write_entry(mut db: bsqlite.Database, e: Entry) needs { std.sys.Fs } fai
          .Int(e.tick.to_i64()), text("${e.player}"), .Int(e.build.to_i64())])?
 }
 
-/// Reimporting updates the source path and derived metadata only.
-pub fn upsert(root: str, entry: Entry) needs { std.sys.Fs } fails { Error } {
-    if !valid(entry) { fail Error { message: "The demo has invalid library metadata." } }
-    access(root) { mut db => try write_entry(mut db, entry) }?
+pub struct ImportBatch {
+    priv entries: Vec<Entry>
+    pub load_start_ns: u64
+    pub load_ns: u64
+}
+
+/// One durable transaction per drain. Validate the authoritative rows
+/// returned by SQLite while rollback is still possible. The UI only
+/// receives the new metadata after the synchronized commit succeeds.
+pub fn Connection.upsert_batch(mut c: Connection, entries: [Entry]) -> ImportBatch
+    needs { std.sys.Fs } fails { Error } {
+    if entries.is_empty() { return ImportBatch { entries: [], load_start_ns: 0, load_ns: 0 } }
+    for e in entries {
+        if !valid(e) { fail Error { message: "The demo has invalid library metadata." } }
+    }
+    try { write_batch(mut c.db, entries)? } catch { e => fail database_error(e) }
+}
+
+priv fn write_batch(mut db: bsqlite.Database, entries: [Entry]) -> ImportBatch needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let results: Vec<bsqlite.RowSet> = Vec.with_capacity(entries.len())
+        for e in entries { results.push(write_entry(mut tx, e)?) }
+        let load_start_ns = std.perf.now_ns()
+        let rows: Vec<Entry> = Vec.with_capacity(entries.len())
+        for found in results {
+            if found.rows.len() != 1 { fail bsqlite.Error.Corrupt }
+            rows.push(read_match(found.rows[0].vals.view_of())?)
+        }
+        ImportBatch { entries: move rows, load_start_ns, load_ns: std.perf.now_ns() - load_start_ns }
+    }?
+}
+
+/// The main process holds the library lock and keeps this catalog current.
+/// Upserts only affect matches. Insertion order matters if several receipts
+/// share a digest. A conflict keeps the existing rowid and note count.
+pub fn Catalog.apply_batch(mut catalog: Catalog, move changes: ImportBatch) -> bool {
+    if catalog.positions.len() != catalog.entries.len() {
+        catalog.positions = Map.new()
+        for i in 0..catalog.entries.len() {
+            catalog.positions.insert(catalog.entries[i].key.clone(), i)
+        }
+    }
+    let changed = false
+    let added: Vec<Entry> = []
+    let added_pos: Map<str, u64> = Map.new()
+    for e in move changes.entries {
+        if catalog.positions.lookup(e.key) is .Some(i) {
+            e.notes = catalog.entries[i].notes
+            if e == catalog.entries[i] { continue }
+            changed = true
+            catalog.words.insert(e.key.clone(), search_text(e))
+            catalog.entries[i] = move e
+        } else if added_pos.lookup(e.key) is .Some(j) {
+            if e == added[j] { continue }
+            changed = true
+            catalog.words.insert(e.key.clone(), search_text(e))
+            added[j] = move e
+        } else {
+            changed = true
+            catalog.words.insert(e.key.clone(), search_text(e))
+            added_pos.insert(e.key.clone(), added.len())
+            added.push(move e)
+        }
+    }
+    if !added.is_empty() {
+        let count_new = added.len()
+        let merged: Vec<Entry> = Vec.with_capacity(count_new + catalog.entries.len())
+        let positions: Map<str, u64> = Map.new()
+        let k = count_new
+        while k > 0 {
+            k -= 1
+            let .Ok(entry) = try added.pop() else { break }
+            positions.insert(entry.key.clone(), merged.len())
+            merged.push(move entry)
+        }
+        for i in 0..catalog.entries.len() {
+            let entry = catalog.entries[i].clone()
+            positions.insert(entry.key.clone(), merged.len())
+            merged.push(move entry)
+        }
+        catalog.entries = move merged
+        catalog.positions = move positions
+    }
+    changed
 }
 
 priv fn require_one(count: i64) fails { bsqlite.Error } {

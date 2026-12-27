@@ -44,7 +44,7 @@ fn live_phase(r: Review) -> str {
     let rnd = r.summary.rounds[r.round]
     let b = r.frame.bomb
     if r.tick >= rnd.end && rnd.confirmed { return if rnd.winner == 3 { "CT WIN" } else if rnd.winner == 2 { "T WIN" } else { "ENDED" } }
-    if r.tick < rnd.live { return "FREEZE" }
+    if rnd.freeze_surrender || r.tick < rnd.live { return "FREEZE" }
     if b.defusing != 0 { return "DEFUSING" }
     if b.state == "planted" { return "C4  ${b.site}" }
     if b.state == "planting" { return "PLANTING" }
@@ -64,50 +64,29 @@ fn actor_status(r: Review, a: deadeye.playback.Actor) -> str {
     ""
 }
 
-fn loadout(p: bloodhound.datasets.PlayerTick) -> str {
-    let items: Vec<str> = []
-    if p.smoke_grenades > 0 { items.push("Smoke") }
-    if p.flashbangs > 0 { items.push(if p.flashbangs == 1 { "Flash" } else { "Flash ×${p.flashbangs}" }) }
-    if p.he_grenades > 0 { items.push("HE") }
-    if p.fire_grenades > 0 { items.push("Fire") }
-    if p.decoy_grenades > 0 { items.push("Decoy") }
-    if items.is_empty() { return "No grenades" }
-    std.text.join(items, "   ·   ")
+priv fn add_item(mut out: str, name: str, compact: bool) {
+    if !out.is_empty() { std.text.push(mut out, if compact { " " } else { "   ·   " }) }
+    std.text.push(mut out, name)
+}
+
+priv fn utility_text(mut out: str, p: bloodhound.datasets.PlayerTick, compact: bool) {
+    if p.smoke_grenades > 0 { add_item(mut out, if compact { "S" } else { "Smoke" }, compact) }
+    if p.flashbangs > 0 {
+        add_item(mut out, if compact { "F" } else { "Flash" }, compact)
+        if p.flashbangs > 1 {
+            if !compact { std.text.push(mut out, " ×") }
+            std.text.push_u64(mut out, p.flashbangs.to_u64())
+        }
+    }
+    if p.he_grenades > 0 { add_item(mut out, "HE", compact) }
+    if p.fire_grenades > 0 { add_item(mut out, if compact { "M" } else { "Fire" }, compact) }
+    if p.decoy_grenades > 0 { add_item(mut out, if compact { "D" } else { "Decoy" }, compact) }
 }
 
 priv fn compact_utility(p: bloodhound.datasets.PlayerTick) -> str {
-    let items: Vec<str> = []
-    if p.smoke_grenades > 0 { items.push("S") }
-    if p.flashbangs > 0 {
-        items.push(if p.flashbangs > 1 { "F${p.flashbangs}" } else { "F" })
-    }
-    if p.he_grenades > 0 { items.push("HE") }
-    if p.fire_grenades > 0 { items.push("M") }
-    if p.decoy_grenades > 0 { items.push("D") }
-    std.text.join(items, " ")
-}
-
-priv fn uppercase_ascii(name: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for ch in name.chars() {
-        let up: u32 = if ch >= 97u32 && ch <= 122u32 { ch - 32u32 } else { ch }
-        if up < 128u32 {
-            out.push_byte(up.to_u8())
-        } else if up < 0x800u32 {
-            out.push_byte((0xC0u32 | (up >> 6)).to_u8())
-            out.push_byte((0x80u32 | (up & 0x3Fu32)).to_u8())
-        } else if up < 0x10000u32 {
-            out.push_byte((0xE0u32 | (up >> 12)).to_u8())
-            out.push_byte((0x80u32 | ((up >> 6) & 0x3Fu32)).to_u8())
-            out.push_byte((0x80u32 | (up & 0x3Fu32)).to_u8())
-        } else {
-            out.push_byte((0xF0u32 | (up >> 18)).to_u8())
-            out.push_byte((0x80u32 | ((up >> 12) & 0x3Fu32)).to_u8())
-            out.push_byte((0x80u32 | ((up >> 6) & 0x3Fu32)).to_u8())
-            out.push_byte((0x80u32 | (up & 0x3Fu32)).to_u8())
-        }
-    }
-    out.to_str() catch { std.Malformed { .. } => name.clone() }
+    let out = ""
+    utility_text(mut out, p, true)
+    move out
 }
 
 priv fn short_label(name: str, limit: u64) -> str {
@@ -134,7 +113,7 @@ fn App.actor_row(s: App, mut v: ui.View<Msg>, i: u64, side: u8, bar_w: f32) {
 
     v.col_at("player", i, ui.Box { gap: 4.0 }) { mut v =>
         v.on_click(.Player(player.id))
-        v.describe(0, "Select ${player.name}")
+        describe_parts(mut v, "Select ", player.name)
 
         // Top HP bar pill (27px)
         let pill_style = v.style(ui.Style {
@@ -219,10 +198,10 @@ fn App.rail(s: App, mut v: ui.View<Msg>, layout: Stage, ct: bool) {
 
     v.col(key, ui.Box {
         w: px(layout.rail), h: .Fill, justify: .Center, gap: 10.0,
-        pad: ui.Insets.xy(pad_x, 12.0), style: color_box(mut v, LENS_BG)
+        pad: ui.Insets.xy(pad_x, 12.0)
     }) { mut v =>
         v.row("head", ui.Box { h: px(24.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
-            cell(mut v, "name", uppercase_ascii(r.summary.teams[team]), .Fill, 13.0, INK, ui.FACE_BOLD, .Left)
+            cell(mut v, "name", std.text.ascii_upper_str(r.summary.teams[team]), .Fill, 13.0, INK, ui.FACE_BOLD, .Left)
             text(mut v, "score", "${scores[team]}", 15.0, INK, ui.FACE_TABULAR_MONO)
         }
         if count > 5 || layout.height < 350.0 {
@@ -246,7 +225,7 @@ fn App.lens_clock_pill(s: App, mut v: ui.View<Msg>) {
     let r = s.review
     let b = r.frame.bomb
     let danger = b.state == "planted" || b.defusing != 0
-    let label = if danger { live_phase(r) } else { timestamp_padded(r.clock_at(r.tick)) }
+    let label = if danger { live_phase(r) } else { r.clock_label(true) }
     v.col("lens-clock", ui.Box { h: .Fill, align: .Center, justify: .Start, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
         v.row("clock", ui.Box {
             w: .Hug, align: .Center, justify: .Center,
@@ -259,17 +238,15 @@ fn App.lens_clock_pill(s: App, mut v: ui.View<Msg>) {
 }
 
 fn App.lens_killfeed(s: App, mut v: ui.View<Msg>) {
-    let r = s.review
+    let r: view Review = s.review
     let n = r.frame.kills.len()
     if n == 0 { return }
     let shown = std.num.min(n, 4u64)
     v.col("feed", ui.Box { h: .Fill, align: .End, justify: .Start, gap: 4.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
         for i in 0..shown {
             let index = r.frame.kills[n - 1 - i]
-            let k = r.data.kills[index]
+            let k: view bloodhound.datasets.Kill = r.data.kills[index]
             let victim = k.victim_steamid ?? 0
-            let attacker = k.attacker_name ?? "World"
-            let target = k.victim_name ?? "Unknown"
             let gun = deadeye.playback.label(k.weapon)
             let active = r.cue == .Kill(index)
             let pill = v.style(ui.Style {
@@ -284,14 +261,16 @@ fn App.lens_killfeed(s: App, mut v: ui.View<Msg>) {
                 w: .Hug, h: px(22.0), align: .Center, gap: 6.0,
                 pad: ui.Insets.xy(8.0, 0.0), style: pill
             }) { mut v =>
+                let attacker: view str = event_actor_name(k.attacker_name, "World")
+                let target: view str = event_actor_name(k.victim_name, "Unknown")
                 v.on_click(.Watch { round: r.round, tick: k.tick, id: victim, cue: .Kill(index) })
-                v.describe(0, "$attacker killed $target with $gun")
-                text(mut v, "attacker", short_label(attacker, 16), 11.0, lens_event_color(k.attacker_side), ui.FACE_MEDIUM)
+                describe_parts(mut v, attacker, " killed ", target, " with ", gun)
+                text(mut v, "attacker", short_actor(k.attacker_name, "World"), 11.0, lens_event_color(k.attacker_side), ui.FACE_MEDIUM)
                 text(mut v, "gun", gun, 10.5, SUB, ui.FACE_REGULAR)
                 if k.headshot {
                     text(mut v, "hs", "HS", 9.5, DANGER, ui.FACE_BOLD)
                 }
-                text(mut v, "victim", short_label(target, 16), 11.0, lens_event_color(k.victim_side), ui.FACE_MEDIUM)
+                text(mut v, "victim", short_actor(k.victim_name, "Unknown"), 11.0, lens_event_color(k.victim_side), ui.FACE_MEDIUM)
             }
         }
     }
@@ -299,4 +278,15 @@ fn App.lens_killfeed(s: App, mut v: ui.View<Msg>) {
 
 fn event_color(side: Option<str>) -> u32 {
     if side == .Some("counter-terrorist") { CT } else if side == .Some("terrorist") { T } else { DIM }
+}
+
+fn event_actor_name(name: Option<str>, fallback: str) -> view str {
+    match name {
+        .Some(n) => n
+        .None => fallback
+    }
+}
+
+priv fn short_actor(name: Option<str>, fallback: str) -> str {
+    if name is .Some(n) { short_label(n, 16) } else { fallback.clone() }
 }

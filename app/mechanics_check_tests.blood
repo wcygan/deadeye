@@ -1,0 +1,303 @@
+namespace deadeye.mechanics_check
+
+priv fn close_f32(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+priv fn close_f64(a: f64, b: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff < 1e-6
+}
+
+priv fn mk_shot(
+    tick: i32,
+    weapon: str,
+    speed_at_fire: f32,
+    pre_speed: f32,
+    has_subtick: bool,
+    click_when: Option<f32>,
+    rel_btn: Option<u64>,
+    rel_dt: Option<f32>,
+    press_btn: Option<u64>,
+    press_dt: Option<f32>,
+) -> bloodhound.datasets.ShotContext {
+    bloodhound.datasets.ShotContext {
+        tick,
+        round_num: 3,
+        steamid: .Some(101),
+        side: .Some("counter-terrorist"),
+        weapon: weapon.clone(),
+        x: .Some(0.0),
+        y: .Some(0.0),
+        z: .Some(0.0),
+        pitch: 0.0,
+        yaw: 0.0,
+        inaccuracy: .Some(0.005),
+        stance_bits: 0,
+        speed_curve_xy: [pre_speed, pre_speed * 0.8, pre_speed * 0.5, speed_at_fire, speed_at_fire * 0.5, 0.0],
+        vx: speed_at_fire,
+        vy: 0.0,
+        vz: 0.0,
+        aim_delta_6t_deg: 1.5,
+        aim_delta_16t_deg: 4.0,
+        has_subtick,
+        click_when,
+        m1_hold_ms: if click_when.is_some() { .Some(25.0) } else { .None },
+        last_move_release_btn: rel_btn,
+        last_move_release_dt_ms: rel_dt,
+        last_move_press_btn: press_btn,
+        last_move_press_dt_ms: press_dt,
+        subtick_pitch: if has_subtick { .Some(0.0) } else { .None },
+        subtick_yaw: if has_subtick { .Some(0.5) } else { .None },
+        subtick_aim_vel_deg_s: if has_subtick { .Some(90.0) } else { .None },
+    }
+}
+
+test "required dataset mask checks both DS_SHOT_CONTEXT and DS_SUBTICK" {
+    let required = required_dataset_mask()
+    assert has_required_datasets(required)
+    assert has_required_datasets_bits(bloodhound.datasets.DS_PRESET_MECHANICS)
+    assert !has_required_datasets(bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SHOT_CONTEXT))
+    assert !has_required_datasets(bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_SUBTICK))
+    assert !has_required_datasets(bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL))
+}
+
+test "raw weapon names are preserved while rifle thresholds match with and without weapon_ prefix" {
+    assert weapon_has_event_prefix("weapon_m4a1_silencer")
+    assert !weapon_has_event_prefix("m4a1_silencer")
+    assert canonical_weapon_name("weapon_m4a1") == "m4a1"
+    assert canonical_weapon_name("weapon_m4a1_silencer") == "m4a1_silencer"
+    assert canonical_weapon_name("m4a1_silencer") == "m4a1_silencer"
+    assert canonical_weapon_name("weapon_weapon_m4a1") == "weapon_m4a1"
+
+    let rifles = ["ak47", "m4a1", "m4a1_silencer", "famas", "galilar", "aug", "sg556", "awp", "ssg08"]
+    for i in 0..rifles.len() {
+        let name = rifles[i]
+        let prefixed = "weapon_${name}"
+        assert thresholds_match_prefix_variants(prefixed, 0)
+        assert thresholds_match_prefix_variants(prefixed, bloodhound.datasets.STANCE_CROUCHED)
+        assert thresholds_match_prefix_variants(prefixed, bloodhound.datasets.STANCE_SCOPED)
+        assert close_f32(expected_speed_threshold(prefixed, 0), expected_speed_threshold(name, 0))
+        assert close_f32(
+            expected_speed_threshold(prefixed, bloodhound.datasets.STANCE_SCOPED),
+            expected_speed_threshold(name, bloodhound.datasets.STANCE_SCOPED),
+        )
+    }
+
+    let shots = [
+        mk_shot(100, "weapon_m4a1", 75.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(101, "m4a1", 75.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(102, "weapon_m4a1_silencer", 75.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(103, "m4a1_silencer", 75.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(104, "weapon_ak47", 70.0, 215.0, false, .None, .None, .None, .None, .None),
+        mk_shot(105, "ak47", 70.0, 215.0, false, .None, .None, .None, .None, .None),
+    ]
+    let report = extract_verified_mechanics(shots)
+    assert report.total_shots == 6
+    assert report.threshold_mismatch_count == 0
+    assert report.shots[0].raw_weapon == "weapon_m4a1"
+    assert report.shots[1].raw_weapon == "m4a1"
+    assert report.shots[2].raw_weapon == "weapon_m4a1_silencer"
+    assert report.shots[3].raw_weapon == "m4a1_silencer"
+    assert report.shots[4].raw_weapon == "weapon_ak47"
+    assert report.shots[5].raw_weapon == "ak47"
+    assert report.per_weapon.len() == 6
+    assert find_weapon_summary(report, "weapon_m4a1_silencer").is_some()
+    assert find_weapon_summary(report, "m4a1_silencer").is_some()
+    assert find_weapon_summary(report, "weapon_nonexistent").is_none()
+}
+
+test "both M4 variants respect 75.0, 76.5 boundary, and 77.0 u/s against 76.5 threshold" {
+    let shots = [
+        mk_shot(200, "weapon_m4a1", 75.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(201, "weapon_m4a1", 76.5, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(202, "weapon_m4a1", 77.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(203, "m4a1", 75.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(204, "m4a1", 76.5, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(205, "m4a1", 77.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(206, "weapon_m4a1_silencer", 75.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(207, "weapon_m4a1_silencer", 76.5, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(208, "weapon_m4a1_silencer", 77.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(209, "m4a1_silencer", 75.0, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(210, "m4a1_silencer", 76.5, 225.0, false, .None, .None, .None, .None, .None),
+        mk_shot(211, "m4a1_silencer", 77.0, 225.0, false, .None, .None, .None, .None, .None),
+    ]
+    let report = extract_verified_mechanics(shots)
+    assert report.threshold_mismatch_count == 0
+    for i in 0..12 {
+        assert close_f32(report.shots[i].accurate_speed_threshold, M4_ACCURATE_SPEED_THRESHOLD)
+        assert report.shots[i].threshold_matches_expected
+    }
+    for base in [0u64, 3u64, 6u64, 9u64] {
+        assert report.shots[base + 0].deceleration_estimate.is_accurate_at_fire
+        assert report.shots[base + 1].deceleration_estimate.is_accurate_at_fire
+        assert !report.shots[base + 2].deceleration_estimate.is_accurate_at_fire
+    }
+    assert find_weapon_summary(report, "weapon_m4a1") is .Some(w) && w.shot_count == 3 && w.accurate_count == 2
+    assert find_weapon_summary(report, "m4a1_silencer") is .Some(w) && w.shot_count == 3 && w.accurate_count == 2
+}
+
+test "click hint and complete opposing move pair gate intervals and keep evidence strictly separate" {
+    let left = bloodhound.subtick.IN_MOVELEFT
+    let right = bloodhound.subtick.IN_MOVERIGHT
+    let fwd = bloodhound.subtick.IN_FORWARD
+    let back = bloodhound.subtick.IN_BACK
+
+    // 0: Qualifying A/D pair with click_when = 0.0 (real zero click fraction).
+    let ok_ad = mk_shot(300, "weapon_ak47", 20.0, 215.0, true, .Some(0.0), .Some(left), .Some(8.0), .Some(right), .Some(20.0))
+    // 1: Qualifying W/S pair.
+    let ok_ws = mk_shot(310, "weapon_m4a1_silencer", 20.0, 225.0, true, .Some(0.5), .Some(fwd), .Some(12.0), .Some(back), .Some(18.0))
+    // 2: Release 12 ms before fire with NO click hint and NO opposing press -> FireTick fallback only.
+    let rel_no_click = mk_shot(320, "weapon_ak47", 20.0, 215.0, true, .None, .Some(left), .Some(12.0), .None, .None)
+    // 3: Complete opposing pair but NO click hint -> FireTick fallback only, never click timing.
+    let pair_no_click = mk_shot(330, "weapon_ak47", 20.0, 215.0, true, .None, .Some(left), .Some(14.0), .Some(right), .Some(22.0))
+    // 4: Click hint present, missing opposite press button.
+    let missing_press = mk_shot(340, "weapon_ak47", 20.0, 215.0, true, .Some(0.5), .Some(left), .Some(9.0), .None, .None)
+    // 5: Click hint present, missing release button.
+    let missing_release = mk_shot(350, "weapon_ak47", 20.0, 215.0, true, .Some(0.5), .None, .None, .Some(right), .Some(15.0))
+    // 6: Click hint present, same button pressed and released (not opposing).
+    let same_btn = mk_shot(360, "weapon_ak47", 20.0, 215.0, true, .Some(0.5), .Some(left), .Some(11.0), .Some(left), .Some(19.0))
+    // 7: Click hint present, orthogonal A + W (not opposing).
+    let ortho_btn = mk_shot(370, "weapon_ak47", 20.0, 215.0, true, .Some(0.5), .Some(left), .Some(11.0), .Some(fwd), .Some(19.0))
+    // 8: Click hint present, opposing buttons, but missing press dt_ms.
+    let missing_pdt = mk_shot(380, "weapon_ak47", 20.0, 215.0, true, .Some(0.5), .Some(left), .Some(11.0), .Some(right), .None)
+    // 9: Speed-based deceleration present, but has_subtick = false -> decel estimate only.
+    let decel_only = mk_shot(390, "weapon_ak47", 20.0, 215.0, false, .None, .None, .None, .None, .None)
+    // 10: Invalid out-of-range click_when = 1.5 -> rejected as MissingClickHint.
+    let bad_click = mk_shot(400, "weapon_ak47", 20.0, 215.0, true, .Some(1.5), .Some(left), .Some(10.0), .Some(right), .Some(20.0))
+
+    let report = extract_verified_mechanics([
+        ok_ad, ok_ws, rel_no_click, pair_no_click, missing_press,
+        missing_release, same_btn, ortho_btn, missing_pdt, decel_only, bad_click,
+    ])
+
+    // All 11 shots decelerated sharply from high speed -> decel estimate fires on all of them,
+    // proving decel estimate NEVER fabricates click evidence or fire-tick button timing.
+    assert report.decel_estimate_count == 11
+    assert report.click_intervals.qualifying_count == 2
+    assert report.fire_tick_fallback_count == 2
+    assert report.missing_click_hint_count == 3
+    assert report.incomplete_opposing_pair_count == 5
+
+    // 0: ok_ad
+    assert report.shots[0].click_interval_status == .Qualified
+    assert report.shots[0].movement_reference == .Some(bloodhound.subtick.MovementReference.Click)
+    assert report.shots[0].timing_to_fire.is_none()
+    assert report.shots[0].observed_click_timing is .Some(t0)
+        && t0.source_tick == 300
+        && close_f32(t0.click_when, 0.0)
+        && t0.release_btn == left
+        && t0.press_btn == right
+        && close_f32(t0.release_to_click_ms, 8.0)
+        && close_f32(t0.press_to_click_ms, 20.0)
+        && close_f32(t0.ad_overlap_ms, 12.0)
+
+    // 1: ok_ws
+    assert report.shots[1].click_interval_status == .Qualified
+    assert report.shots[1].observed_click_timing is .Some(t1)
+        && t1.source_tick == 310
+        && t1.release_btn == fwd
+        && t1.press_btn == back
+        && close_f32(t1.release_to_click_ms, 12.0)
+        && close_f32(t1.ad_overlap_ms, 6.0)
+
+    // 2: rel_no_click — strictly FireTick fallback, never click timing.
+    assert report.shots[2].click_interval_status == .MissingClickHint
+    assert report.shots[2].movement_reference == .Some(bloodhound.subtick.MovementReference.FireTick)
+    assert report.shots[2].observed_click_timing.is_none()
+    assert report.shots[2].timing_to_fire is .Some(f2)
+        && f2.source_tick == 320
+        && f2.release_btn == .Some(left)
+        && f2.release_to_fire_ms == .Some(12.0)
+        && f2.press_btn.is_none()
+        && !f2.is_opposing_pair
+
+    // 3: pair_no_click — opposing pair present, but no click hint so still FireTick only.
+    assert report.shots[3].click_interval_status == .MissingClickHint
+    assert report.shots[3].observed_click_timing.is_none()
+    assert report.shots[3].timing_to_fire is .Some(f3)
+        && f3.source_tick == 330
+        && f3.release_btn == .Some(left)
+        && f3.press_btn == .Some(right)
+        && f3.is_opposing_pair
+
+    // 4..8: incomplete or non-opposing pairs.
+    assert report.shots[4].click_interval_status == .MissingPress && report.shots[4].observed_click_timing.is_none()
+    assert report.shots[5].click_interval_status == .MissingRelease && report.shots[5].observed_click_timing.is_none()
+    assert report.shots[6].click_interval_status == .NotOpposingPair && report.shots[6].observed_click_timing.is_none()
+    assert report.shots[7].click_interval_status == .NotOpposingPair && report.shots[7].observed_click_timing.is_none()
+    assert report.shots[8].click_interval_status == .MissingPress && report.shots[8].observed_click_timing.is_none()
+
+    // 9: decel_only — counter_strafed_estimate is true, zero subtick/timing evidence.
+    assert report.shots[9].click_interval_status == .NoSubtick
+    assert report.shots[9].deceleration_estimate.counter_strafed_estimate
+    assert report.shots[9].timing_to_fire.is_none()
+    assert report.shots[9].observed_click_timing.is_none()
+
+    // 10: bad_click — out-of-range click_when is rejected.
+    assert report.shots[10].click_interval_status == .MissingClickHint
+    assert report.shots[10].observed_click_timing.is_none()
+    assert report.shots[10].timing_to_fire.is_none()
+
+    // Sample tick provenance remains visible and distinguishes prior frames from fire frame.
+    let win = report.shots[0].deceleration_estimate.sample_ticks
+    assert win.prior_t3 == 297 && win.prior_t2 == 298 && win.prior_t1 == 299
+    assert win.fire_tick == 300 && win.post_t1 == 301 && win.post_t2 == 302
+    assert is_fire_tick_sample(win.fire_tick, 300)
+    assert !is_fire_tick_sample(win.prior_t1, 300)
+    assert is_prior_snapshot(win.prior_t1, 300)
+    assert !is_prior_snapshot(win.fire_tick, 300)
+}
+
+test "real zero interval is preserved while zero qualifying intervals yield absent mean" {
+    let left = bloodhound.subtick.IN_MOVELEFT
+    let right = bloodhound.subtick.IN_MOVERIGHT
+
+    // Valid observations [0.0, 12.0] ms -> raw_sum 12.0, count 2, mean Some(6.0).
+    let zero_obs = mk_shot(500, "weapon_m4a1_silencer", 15.0, 225.0, true, .Some(0.0), .Some(left), .Some(0.0), .Some(right), .Some(12.0))
+    let twelve_obs = mk_shot(510, "weapon_m4a1_silencer", 15.0, 225.0, true, .Some(0.5), .Some(left), .Some(12.0), .Some(right), .Some(20.0))
+    let valid_report = extract_verified_mechanics([zero_obs.clone(), twelve_obs])
+    assert valid_report.click_intervals.qualifying_count == 2
+    assert close_f64(valid_report.click_intervals.raw_sum_ms, 12.0)
+    assert valid_report.click_intervals.mean_ms is .Some(mean) && close_f64(mean, 6.0)
+    assert find_weapon_summary(valid_report, "weapon_m4a1_silencer") is .Some(ws)
+        && ws.click_intervals.qualifying_count == 2
+        && close_f64(ws.click_intervals.raw_sum_ms, 12.0)
+        && ws.click_intervals.mean_ms is .Some(wm) && close_f64(wm, 6.0)
+
+    // Single valid 0.0 ms observation -> mean is Some(0.0), NOT None.
+    let only_zero = extract_verified_mechanics([zero_obs])
+    assert only_zero.click_intervals.qualifying_count == 1
+    assert close_f64(only_zero.click_intervals.raw_sum_ms, 0.0)
+    assert only_zero.click_intervals.mean_ms is .Some(zm) && close_f64(zm, 0.0)
+
+    // Zero qualifying intervals (empty input) -> mean is None, never 0.0.
+    let empty_report = extract_verified_mechanics([])
+    assert empty_report.total_shots == 0
+    assert empty_report.click_intervals.qualifying_count == 0
+    assert close_f64(empty_report.click_intervals.raw_sum_ms, 0.0)
+    assert empty_report.click_intervals.mean_ms.is_none()
+
+    // Zero qualifying intervals (present shots, all excluded) -> mean is None, never 0.0.
+    let excluded = [
+        mk_shot(600, "weapon_ak47", 20.0, 215.0, true, .None, .Some(left), .Some(12.0), .Some(right), .Some(20.0)),
+        mk_shot(610, "weapon_ak47", 20.0, 215.0, true, .Some(0.5), .Some(left), .Some(12.0), .None, .None),
+        mk_shot(620, "weapon_ak47", 20.0, 215.0, false, .None, .None, .None, .None, .None),
+    ]
+    let none_report = extract_verified_mechanics(excluded)
+    assert none_report.total_shots == 3
+    assert none_report.click_intervals.qualifying_count == 0
+    assert close_f64(none_report.click_intervals.raw_sum_ms, 0.0)
+    assert none_report.click_intervals.mean_ms.is_none()
+
+    // MatchData wrapper preserves the same result and ignores negative deltas.
+    let bad_delta = mk_shot(630, "weapon_ak47", 20.0, 215.0, true, .Some(0.5), .Some(left), .Some(-1.0), .Some(right), .Some(10.0))
+    let m = bloodhound.datasets.MatchData.empty()
+    m.shot_contexts.push(bad_delta)
+    let m_report = extract_verified_mechanics_from_match(m)
+    assert m_report.invalid_delta_count == 1
+    assert m_report.shots[0].click_interval_status == .InvalidDelta
+    assert m_report.shots[0].observed_click_timing.is_none()
+    assert m_report.click_intervals.qualifying_count == 0
+    assert m_report.click_intervals.mean_ms.is_none()
+}

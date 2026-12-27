@@ -1,0 +1,57 @@
+namespace deadeye
+
+// Local --dev only. Route the offline release check through the same scene
+// controls as a human review. Never synthesize input outside this window.
+priv fn review_click(mut w: ui.Scene<Msg>, mut s: App, id: ui.Id) -> bool {
+    let .Some(box) = w.rect_of(id) else { return false }
+    let x = box.x + box.w * 0.5
+    let y = box.y + box.h * 0.5
+    if box.w <= 0.0 || box.h <= 0.0 || x <= 0.0 || y <= 0.0 || x >= w.vp().w || y >= w.vp().h { return false }
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    true
+}
+
+fn App.dev_review(mut s: App, mut w: ui.Scene<Msg>, cmd: DevCommand) -> DevOutcome {
+    let failed = DevOutcome { ok: false, message: "Review control unavailable in this view" }
+    if !s.dev_mode || s.dropping || !s.loading.is_empty() || s.confirming { return failed }
+    let content = ui.key("root").child("content")
+    let i = if cmd.slot > 0 { cmd.slot - 1 } else { 0 }
+    match cmd.control {
+        "player" => {
+            if s.page != .Overview || s.dialog != .None || cmd.slot == 0 || i >= s.review.summary.players.len() { return failed }
+            let team = s.review.summary.players[i].team
+            let board = content.child("overview").child("stats").child("boards").child("team").index(team)
+            if !review_click(mut w, mut s, board.child("player").index(i).child("select")) || s.dialog != .Moments { return failed }
+        }
+        "death" => {
+            if s.dialog != .Moments || s.review.feed != .Deaths || cmd.slot == 0 || i >= s.review.events.len() { return failed }
+            let rows = ui.key("root").child("overlay").child("dialog").child("Deaths")
+            if !review_click(mut w, mut s, rows.child("event-$i")) || s.page != .Radar { return failed }
+        }
+        "bookmark" => {
+            if s.page != .Saved || s.dialog != .None || cmd.slot == 0 || i >= s.catalog.notes.len() { return failed }
+            let id = s.catalog.notes[i].id
+            let row = content.child("bookmarks").child("list${s.saved_offset}").child("note-$id")
+            if !review_click(mut w, mut s, row.child("open")) || s.tasks.is_empty() { return failed }
+        }
+        "note" | "save" => {
+            if s.dialog != .Note || s.note_id != 0 || w.focused() != note_id() { return failed }
+            if cmd.control == "note" {
+                if cmd.text.len() > 2048 { return failed }
+                w.input(mut s, .Commit { text: cmd.text.clone() })
+            } else {
+                w.input(mut s, .Key { key: .Enter })
+                if !s.confirming { return failed }
+            }
+        }
+        "lead" | "event" | "switch" | "mark" => {
+            if !s.review.ready() || !s.page.playback() || s.dialog != .None { return failed }
+            if (cmd.control == "lead" || cmd.control == "event") && s.review.reference < 0 { return failed }
+            let ch = match cmd.control { "lead" => 'r', "event" => 'g', "switch" => 'v', _ => 'b' }
+            w.input(mut s, .Key { key: .Char { ch } })
+        }
+        _ => return failed
+    }
+    DevOutcome { changed: true }
+}

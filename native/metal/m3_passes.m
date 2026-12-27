@@ -310,6 +310,110 @@ static void m3_dispatch_2d(id<MTLComputeCommandEncoder> comp, uint32_t w, uint32
     [comp dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
+static void m3_encode_gpu_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
+                               const DeyeM3FrameUniform *wf, const float cullVP[16],
+                               uint32_t slot, BOOL enableHiz) {
+    DYE3Program *p = ctx->program;
+    M3GpuCullUniform gu;
+    memcpy(gu.view_proj, wf->view_proj, 64);
+    memcpy(gu.prev_vp, cullVP, 64);
+    gu.eye[0] = wf->eye[0]; gu.eye[1] = wf->eye[1]; gu.eye[2] = wf->eye[2]; gu.eye[3] = 1.0f;
+    m3_extract_frustum_planes(wf->view_proj, gu.planes);
+    gu.meta[0] = ctx->mapOrderTotal;
+    gu.meta[1] = ctx->hizW;
+    gu.meta[2] = ctx->hizH;
+    gu.meta[3] = (ctx->hizMipCount > 0u) ? (ctx->hizMipCount - 1u) : 0u;
+    gu.flags[0] = enableHiz ? 1u : 0u;
+    gu.flags[1] = 0u; gu.flags[2] = 0u; gu.flags[3] = 0u;
+
+    id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
+    if (!comp) return;
+    [comp setComputePipelineState:p->cullAndEncodeIcbPipe];
+    [comp useResource:ctx->mapIcb[slot] usage:MTLResourceUsageWrite];
+    [comp setBytes:&gu length:sizeof(gu) atIndex:0];
+    [comp setBuffer:ctx->mapOrderBuf offset:0 atIndex:1];
+    [comp setBuffer:ctx->batchesBuf offset:0 atIndex:2];
+    [comp setBuffer:ctx->batchBoundsBuf offset:0 atIndex:3];
+    [comp setBuffer:ctx->mapIcbArgBuf[slot] offset:0 atIndex:4];
+    [comp setBuffer:ctx->geomBuf offset:0 atIndex:5];
+    [comp setBuffer:ctx->hizStatsBuf[slot] offset:0 atIndex:6];
+    [comp setTexture:ctx->hizPyramid atIndex:0];
+    const uint32_t tg = 64u;
+    [comp dispatchThreadgroups:MTLSizeMake((ctx->mapOrderTotal + tg - 1u) / tg, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    [comp endEncoding];
+}
+
+static void m3_encode_hiz_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
+                               const DeyeM3FrameUniform *wf, const float cullVP[16],
+                               uint32_t slot, uint32_t totalWorldDraws, id<MTLBuffer> visBuf) {
+    DYE3Program *p = ctx->program;
+    M3HizCullUniform hu;
+    memcpy(hu.prev_vp, cullVP, 64);
+    hu.eye[0] = wf->eye[0]; hu.eye[1] = wf->eye[1]; hu.eye[2] = wf->eye[2]; hu.eye[3] = 1.0f;
+    hu.meta[0] = totalWorldDraws;
+    hu.meta[1] = ctx->hizW;
+    hu.meta[2] = ctx->hizH;
+    hu.meta[3] = (ctx->hizMipCount > 0u) ? (ctx->hizMipCount - 1u) : 0u;
+    id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
+    if (!comp) return;
+    [comp setComputePipelineState:p->hizCullBatchesPipe];
+    [comp setBytes:&hu length:sizeof(hu) atIndex:0];
+    [comp setBuffer:visBuf offset:0 atIndex:1];
+    [comp setBuffer:ctx->batchesBuf offset:0 atIndex:2];
+    [comp setBuffer:ctx->batchBoundsBuf offset:0 atIndex:3];
+    [comp setBuffer:ctx->dynIndirectArgs[slot] offset:0 atIndex:4];
+    [comp setBuffer:ctx->hizStatsBuf[slot] offset:0 atIndex:5];
+    [comp setTexture:ctx->hizPyramid atIndex:0];
+    const uint32_t tg = 64u;
+    [comp dispatchThreadgroups:MTLSizeMake((totalWorldDraws + tg - 1u) / tg, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    [comp endEncoding];
+}
+
+// Conservative depth-only opaque occluder pass for camera cuts / frame 0.
+// Never touches color targets, fragment shaders, or Pass 5 state so rendered
+// pixels remain bit-exact while restoring ~80% Hi-Z occlusion culling immediately.
+static void m3_encode_cut_depth_pass(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
+                                     const DeyeM3FrameUniform *wf, uint32_t slot, int msaaIdx,
+                                     BOOL gpuDriven, const M3DrawRange stageOpaque[2]) {
+    DYE3Program *p = ctx->program;
+    if (!p->depthOnlyPipe[msaaIdx] || !ctx->slotsBuf || !ctx->geomBuf) return;
+    MTLRenderPassDescriptor *dp = [MTLRenderPassDescriptor renderPassDescriptor];
+    if (msaaIdx == 1) {
+        if (!ctx->skyDepthMsaa || !ctx->hizDepth1x) return;
+        dp.depthAttachment.texture = ctx->skyDepthMsaa;
+        dp.depthAttachment.resolveTexture = ctx->hizDepth1x;
+        dp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterMin;
+        dp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    } else {
+        if (!ctx->msaaDepth) return;
+        dp.depthAttachment.texture = ctx->msaaDepth;
+        dp.depthAttachment.storeAction = MTLStoreActionStore;
+    }
+    dp.depthAttachment.loadAction = MTLLoadActionClear;
+    dp.depthAttachment.clearDepth = 0.0;
+
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:dp];
+    if (!enc) return;
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setDepthStencilState:p->dsReversedGreaterWrite];
+    [enc setRenderPipelineState:p->depthOnlyPipe[msaaIdx]];
+    [enc setVertexBytes:wf length:sizeof(DeyeM3FrameUniform) atIndex:0];
+    [enc setVertexBuffer:ctx->slotsBuf offset:0 atIndex:1];
+    [enc setVertexBuffer:ctx->geomBuf offset:0 atIndex:2];
+    if (gpuDriven) {
+        [enc useResource:ctx->mapIcb[slot] usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [enc useResource:ctx->geomBuf usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        m3_icb_draw_stage(ctx, enc, slot, DEYE_M3_STAGE_OPAQUE);
+    } else {
+        m3_draw_stage_cull(ctx, enc, nil, stageOpaque,
+                           ctx->stageBuckets[DEYE_M3_STAGE_OPAQUE],
+                           ctx->stageBucketCount[DEYE_M3_STAGE_OPAQUE]);
+    }
+    [enc endEncoding];
+}
+
 static void m3_build_hiz_pyramid(DYE3Context *ctx, id<MTLCommandBuffer> cmd, id<MTLTexture> srcDepthTex, int mode) {
     // mode: 0 = R32Float 1x, 1 = Depth32Float 1x (hizDepth1x / msaaDepth 1x), 2 = Depth32Float MSAA4
     if (!ctx->hizPyramid || ctx->hizMipCount == 0 || !ctx->hizMipViews[0] || !srcDepthTex) return;
@@ -588,37 +692,24 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         float camDistSq = dx*dx + dy*dy + dz*dz;
         float fwdDot = curFwd[0]*ctx->prevForward[0] + curFwd[1]*ctx->prevForward[1] + curFwd[2]*ctx->prevForward[2];
         const BOOL hizActive = hasHizBounds && ctx->hizValid && (camDistSq <= 1.5f * 1.5f) && (fwdDot >= 0.92f);
+        const BOOL cutDepthReady = (ctx->slotsBuf != nil && ctx->geomBuf != nil && ctx->batches != nil &&
+                                    p->depthOnlyPipe[msaaIdx] != nil &&
+                                    ((msaaIdx == 1 && ctx->skyDepthMsaa != nil && ctx->hizDepth1x != nil) ||
+                                     (msaaIdx == 0 && ctx->msaaDepth != nil)));
+        const BOOL cutHasOpaque = gpuDriven
+            ? ((ctx->mapStageCount[DEYE_M3_STAGE_OPAQUE][0] + ctx->mapStageCount[DEYE_M3_STAGE_OPAQUE][1]) > 0u)
+            : ((ctx->stageBucketCount[DEYE_M3_STAGE_OPAQUE][0] + ctx->stageBucketCount[DEYE_M3_STAGE_OPAQUE][1]) > 0u);
+        BOOL cutFrameHiz = hasHizBounds && !hizActive && cutDepthReady && cutHasOpaque;
 
         id<MTLBuffer> hizIndirectBuf = nil;
-        if (ctx->hizStatsBuf) memset(ctx->hizStatsBuf.contents, 0, 16);
+        id<MTLBuffer> cutVisBuf = nil;
+        uint32_t cutTotalWorldDraws = 0;
+        // This slot's previous command has finished. Never zero a counter
+        // that a different in-flight slot could still be incrementing.
+        memset(ctx->hizStatsBuf[slot].contents, 0, 16);
         if (gpuDriven) {
-            M3GpuCullUniform gu;
-            memcpy(gu.view_proj, wf.view_proj, 64);
-            memcpy(gu.prev_vp, ctx->prevViewProj, 64);
-            gu.eye[0] = wf.eye[0]; gu.eye[1] = wf.eye[1]; gu.eye[2] = wf.eye[2]; gu.eye[3] = 1.0f;
-            m3_extract_frustum_planes(wf.view_proj, gu.planes);
-            gu.meta[0] = ctx->mapOrderTotal;
-            gu.meta[1] = ctx->hizW;
-            gu.meta[2] = ctx->hizH;
-            gu.meta[3] = (ctx->hizMipCount > 0u) ? (ctx->hizMipCount - 1u) : 0u;
-            gu.flags[0] = hizActive ? 1u : 0u;
-            gu.flags[1] = 0u; gu.flags[2] = 0u; gu.flags[3] = 0u;
-
-            id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
-            [comp setComputePipelineState:p->cullAndEncodeIcbPipe];
-            [comp useResource:ctx->mapIcb[slot] usage:MTLResourceUsageWrite];
-            [comp setBytes:&gu length:sizeof(gu) atIndex:0];
-            [comp setBuffer:ctx->mapOrderBuf offset:0 atIndex:1];
-            [comp setBuffer:ctx->batchesBuf offset:0 atIndex:2];
-            [comp setBuffer:ctx->batchBoundsBuf offset:0 atIndex:3];
-            [comp setBuffer:ctx->mapIcbArgBuf[slot] offset:0 atIndex:4];
-            [comp setBuffer:ctx->geomBuf offset:0 atIndex:5];
-            [comp setTexture:ctx->hizPyramid atIndex:0];
-            const uint32_t tg = 64u;
-            [comp dispatchThreadgroups:MTLSizeMake((ctx->mapOrderTotal + tg - 1u) / tg, 1, 1)
-                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-            [comp endEncoding];
-        } else if (hizActive) {
+            m3_encode_gpu_cull(ctx, cmd, &wf, ctx->prevViewProj, slot, hizActive);
+        } else if (hizActive || cutFrameHiz) {
             uint32_t totalWorldDraws = 0;
             for (uint32_t s = 0; s < DEYE_M3_NUM_STAGES; s++) {
                 for (int c = 0; c < 2; c++) {
@@ -653,29 +744,21 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                         ctx->dynIndirectArgs[slot] = [dev newBufferWithLength:cap options:MTLResourceStorageModePrivate];
                     }
                     if (visBuf && ctx->dynIndirectArgs[slot]) {
-                        M3HizCullUniform hu;
-                        memcpy(hu.prev_vp, ctx->prevViewProj, 64);
-                        hu.eye[0] = wf.eye[0]; hu.eye[1] = wf.eye[1]; hu.eye[2] = wf.eye[2]; hu.eye[3] = 1.0f;
-                        hu.meta[0] = totalWorldDraws;
-                        hu.meta[1] = ctx->hizW;
-                        hu.meta[2] = ctx->hizH;
-                        hu.meta[3] = (ctx->hizMipCount > 0u) ? (ctx->hizMipCount - 1u) : 0u;
-                        id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
-                        [comp setComputePipelineState:p->hizCullBatchesPipe];
-                        [comp setBytes:&hu length:sizeof(hu) atIndex:0];
-                        [comp setBuffer:visBuf offset:0 atIndex:1];
-                        [comp setBuffer:ctx->batchesBuf offset:0 atIndex:2];
-                        [comp setBuffer:ctx->batchBoundsBuf offset:0 atIndex:3];
-                        [comp setBuffer:ctx->dynIndirectArgs[slot] offset:0 atIndex:4];
-                        [comp setBuffer:ctx->hizStatsBuf offset:0 atIndex:5];
-                        [comp setTexture:ctx->hizPyramid atIndex:0];
-                        const uint32_t tg = 64u;
-                        [comp dispatchThreadgroups:MTLSizeMake((totalWorldDraws + tg - 1u) / tg, 1, 1)
-                             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                        [comp endEncoding];
-                        hizIndirectBuf = ctx->dynIndirectArgs[slot];
+                        if (hizActive) {
+                            m3_encode_hiz_cull(ctx, cmd, &wf, ctx->prevViewProj, slot, totalWorldDraws, visBuf);
+                            hizIndirectBuf = ctx->dynIndirectArgs[slot];
+                        } else {
+                            cutVisBuf = visBuf;
+                            cutTotalWorldDraws = totalWorldDraws;
+                        }
+                    } else {
+                        cutFrameHiz = NO;
                     }
+                } else {
+                    cutFrameHiz = NO;
                 }
+            } else {
+                cutFrameHiz = NO;
             }
         }
 
@@ -780,9 +863,26 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         }
 
         // =====================================================================
+        // PASS 2b (Camera Cut / Frame 0): Conservative Depth-Only Two-Phase Hi-Z
+        // =====================================================================
+        // Runs after Pass 2 so memoryless 4x skyDepthMsaa is free, and before
+        // Pass 3/5 so all downstream passes stay bit-exact while culling ~80%
+        // of occluded world batches on the very first frame after a camera cut.
+        id<MTLTexture> sceneDepth1x = (msaaIdx == 1) ? ctx->hizDepth1x : ctx->msaaDepth;
+        if (cutFrameHiz && sceneDepth1x) {
+            m3_encode_cut_depth_pass(ctx, cmd, &wf, slot, msaaIdx, gpuDriven, stageRanges[DEYE_M3_STAGE_OPAQUE]);
+            m3_build_hiz_pyramid(ctx, cmd, sceneDepth1x, 1);
+            if (gpuDriven) {
+                m3_encode_gpu_cull(ctx, cmd, &wf, wf.view_proj, slot, YES);
+            } else if (cutVisBuf && cutTotalWorldDraws > 0) {
+                m3_encode_hiz_cull(ctx, cmd, &wf, wf.view_proj, slot, cutTotalWorldDraws, cutVisBuf);
+                hizIndirectBuf = ctx->dynIndirectArgs[slot];
+            }
+        }
+
+        // =====================================================================
         // PASS 3: Depth + Octahedral View-Normal Prepass (Medium/Ultra)
         // =====================================================================
-        id<MTLTexture> sceneDepth1x = (msaaIdx == 1) ? ctx->hizDepth1x : ctx->msaaDepth;
         if (runPrepass) {
             MTLRenderPassDescriptor *pp = [MTLRenderPassDescriptor renderPassDescriptor];
             pp.colorAttachments[0].texture = ctx->msaaNormal;
@@ -1467,8 +1567,20 @@ uint64_t deye_m3_finish(uint64_t host) {
         if (waitCmd) {
             [waitCmd waitUntilCompleted];
             MTLCommandBufferStatus st = waitCmd.status;
-            if (st == MTLCommandBufferStatusCompleted && waitCmd.GPUEndTime > waitCmd.GPUStartTime) {
-                ctx->lastGpuMs = (waitCmd.GPUEndTime - waitCmd.GPUStartTime) * 1000.0;
+            // Read only at the existing completion boundary. No separate
+            // synchronization or texture readback is needed for telemetry.
+            const uint32_t *counts = ctx->hizStatsBuf[ctx->activeSlot].contents;
+            ctx->lastHizCulled = st == MTLCommandBufferStatusCompleted ? counts[0] : 0;
+            ctx->lastHizTested = st == MTLCommandBufferStatusCompleted ? counts[1] : 0;
+            ctx->lastGpuMs = 0.0;
+            ctx->lastGpuStartNs = 0;
+            if (st == MTLCommandBufferStatusCompleted) {
+                double a = waitCmd.GPUStartTime;
+                double b = waitCmd.GPUEndTime;
+                if (a > 0.0 && b > a) {
+                    ctx->lastGpuMs = (b - a) * 1000.0;
+                    ctx->lastGpuStartNs = (uint64_t)(a * 1e9);
+                }
             }
             if (ctx->pendingCmd == waitCmd) ctx->pendingCmd = nil;
             if (ctx->slotCmd[ctx->activeSlot] == waitCmd) ctx->slotCmd[ctx->activeSlot] = nil;
@@ -1616,14 +1728,26 @@ uint64_t deye_m3_draw_staged(uint64_t host, const DeyeM3FrameConfig *cfg) {
     return deye_m3_finish(host);
 }
 
+// Blood UI and the world renderer both use the default Metal device.
+// Its allocation counter also covers a radar-only window with no 3D context.
+uint64_t deye_m3_device_bytes(void) {
+    static id<MTLDevice> device;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ device = MTLCreateSystemDefaultDevice(); });
+    return device.currentAllocatedSize;
+}
+
 uint64_t deye_m3_last_timings(uint64_t host, DeyeM3Timings *out_timings) {
     @autoreleasepool {
         DYE3Context *ctx = deye_m3_lookup(host);
         if (!ctx || !out_timings) return 0;
         out_timings->cpu_encode_ms  = ctx->lastCpuEncodeMs;
         out_timings->gpu_ms         = ctx->lastGpuMs;
+        out_timings->gpu_start_ns   = ctx->lastGpuStartNs;
         out_timings->archive_hit    = ctx->program->archiveHit ? 1u : 0u;
         out_timings->pipeline_count = ctx->program->pipelineCount;
+        out_timings->hiz_culled = ctx->lastHizCulled;
+        out_timings->hiz_tested = ctx->lastHizTested;
         return 1;
     }
 }

@@ -1,24 +1,117 @@
 namespace deadeye
 
 const IMPORT_WORKERS: u64 = 4
+// Keep one import worker progressing during active replay/scrubbing so imports
+// never starve while freeing the remaining CPU cores for foreground frames.
+const REPLAY_IMPORT_WORKERS: u64 = 1
+// Bound per-frame draining of background results while replay is active so a
+// burst of worker completions cannot stall a frame past the 16.6 ms budget.
+const REPLAY_MAX_RECEIPTS_PER_FRAME: u64 = 4
+const REPLAY_MAX_COMPLETE_PER_FRAME: u64 = 1
+const REPLAY_MAX_LISTS_PER_FRAME: u64 = 1
+const REPLAY_MAX_AVATARS_PER_FRAME: u64 = 1
+const REPLAY_MAX_PACK_UPDATES_PER_FRAME: u64 = 2
+const REPLAY_MAX_PACK_DONE_PER_FRAME: u64 = 1
+
+// Bound the full process pool, not only the number of parser segments.
+// PoolTasks also runs the hashes and cache checksum. Leave the desktop's
+// own scheduler and the parent environment untouched.
+struct WorkerLaunch {
+    program: str
+    env: Vec<str>
+}
+
+fn worker_launch(program: str, threads: u64) -> WorkerLaunch needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name != "BLOOD_THREADS" { env.push("$name=$value") }
+    }
+    env.push("BLOOD_THREADS=$threads")
+    WorkerLaunch { program: program.clone(), env: move env }
+}
 
 struct Import {
     id: u64
     path: str
     job: str
     rebuilding: str = ""
+    absent_bytes: Option<u64> = .None
 }
 
 struct Receipt {
     id: u64
     complete: bool = false
     canceled: bool = false
+    worker_lost: bool = false
     report: deadeye.ingest.Report
 }
 
+struct ImportSource {
+    path: str
+    size: u64 = 0
+}
+
 struct Discovered {
-    paths: Vec<str> = []
+    files: Vec<ImportSource> = []
     problems: Vec<str> = []
+}
+
+// The scanner sorts sizes in descending order. A one-recording CLI job
+// can use the whole pool. Only one of several possible copies runs at once.
+fn Discovered.concurrency(d: Discovered, limit: u64) -> u64 {
+    let count: u64 = 0
+    let prev: u64 = 0
+    for file in d.files {
+        let size = file.size
+        if size == 0 || size != prev { count += 1 }
+        if count >= limit { return limit }
+        prev = size
+    }
+    std.num.max(1u64, count)
+}
+
+// Estimate how many bytes the busiest child will receive.
+// A free child still takes the next real job, even if the estimate is off.
+priv fn Discovered.last_load(d: Discovered, workers: u64) -> u64 {
+    let load: [u64; 4] = [0; 4]
+    let last: u64 = 0
+    for file in d.files {
+        let lane: u64 = 0
+        for w in 1..workers {
+            if load[w] < load[lane] { lane = w }
+        }
+        load[lane] += file.size
+        last = std.num.max(last, load[lane])
+    }
+    last
+}
+
+// With only a few waves, largest-first can leave a child idle for a whole
+// recording. Keep the two largest inputs first for peak RSS and try one
+// exchange per child. Bound the search. Possible copies still follow the
+// separate rule in Queue.next_waiting.
+fn Discovered.balance(mut d: Discovered, workers: u64) {
+    let n = d.files.len()
+    if workers < 3 || workers > IMPORT_WORKERS || n <= workers || n > 4 * workers { return }
+    if d.files[0].size > std.u64.MAX / n { return }
+    for i in 1..n {
+        if d.files[i].size == 0 || d.files[i].size >= d.files[i - 1].size { return }
+    }
+    let best = d.last_load(workers)
+    for _ in 0..workers {
+        let start: u64 = 0
+        let end: u64 = 0
+        for i in 2..n {
+            for j in (i + 1)..n {
+                d.files.swap(i, j)
+                let candidate = d.last_load(workers)
+                d.files.swap(i, j)
+                if candidate < best { best = candidate; start = i; end = j }
+            }
+        }
+        if start == end { break }
+        d.files.swap(start, end)
+    }
 }
 
 enum Scan { Demos { id: u64, paths: Vec<str> }, Storage(str) }
@@ -37,7 +130,8 @@ fn discover(paths: [str], number: u64, stop: std.sync.Atomic<u64>) -> Discovered
         if stat is .Ok(s) && s.kind == .Dir {
             folders.push(path.clone())
         } else if std.text.lower(path).ends_with(".dem") {
-            found.paths.push(path.clone())
+            let size = if stat is .Ok(info) && info.kind == .File { info.len } else { 0 }
+            found.files.push(ImportSource { path: path.clone(), size })
         } else {
             found.problems.push("Choose a folder or an uncompressed .dem file.")
         }
@@ -55,18 +149,25 @@ fn discover(paths: [str], number: u64, stop: std.sync.Atomic<u64>) -> Discovered
             let path = std.path.join(folder, f.name)
             if !seen.insert(path.clone()) { continue }
             if f.kind == .Dir { folders.push(move path) }
-            else if f.kind == .File && std.text.lower(f.name).ends_with(".dem") { found.paths.push(move path) }
+            else if f.kind == .File && std.text.lower(f.name).ends_with(".dem") {
+                let size = match (try std.sys.Fs.lstat(path)) { .Ok(st) => st.len, .Err(_) => 0 }
+                found.files.push(ImportSource { path: move path, size })
+            }
         }
     }
-    if found.paths.is_empty() && found.problems.is_empty() {
+    if found.files.is_empty() && found.problems.is_empty() {
         found.problems.push("No uncompressed .dem files found in this folder.")
     }
-    found.paths.sort()
+    // Start long recordings first while each isolated parser still has a
+    // small heap. A tie keeps the folder order deterministic.
+    found.files.sort_by { a, b =>
+        if a.size == b.size { a.path.cmp(b.path) } else { b.size.cmp(a.size) }
+    }
     found
 }
 
-fn failed_job(id: u64, message: str) -> Receipt {
-    Receipt { id, complete: true, report: deadeye.ingest.Report { complete: true, message: message.clone() } }
+fn failed_job(id: u64, message: str, worker_lost: bool = false) -> Receipt {
+    Receipt { id, complete: true, worker_lost, report: deadeye.ingest.Report { complete: true, message: message.clone() } }
 }
 
 fn is_job_canceled(
@@ -78,14 +179,8 @@ fn is_job_canceled(
     c3: std.sync.Atomic<u64>,
 ) -> bool {
     if cancel_all.load(.Acquire) >= id { return true }
-    let slot = id % IMPORT_WORKERS
-    let single = match slot {
-        0 => c0.load(.Acquire)
-        1 => c1.load(.Acquire)
-        2 => c2.load(.Acquire)
-        _ => c3.load(.Acquire)
-    }
-    single == id
+    c0.load(.Acquire) == id || c1.load(.Acquire) == id ||
+        c2.load(.Acquire) == id || c3.load(.Acquire) == id
 }
 
 struct OpenRequest {
@@ -101,6 +196,7 @@ struct OpenRequest {
 }
 
 struct Loaded {
+    timing: deadeye.telemetry.ReviewLoad = deadeye.telemetry.ReviewLoad {}
     order: u64
     key: str
     error: str = ""
@@ -277,17 +373,22 @@ fn resolve_map_pack(q: PackLookup) -> (str, str) needs { std.sys.Fs } {
 priv fn load_recording(root: str, req: OpenRequest) -> Loaded needs { std.sys.Fs } {
     let e = req.entry
     let result = Loaded { order: req.order, key: e.key.clone(), compare: req.compare }
-    let .Ok(data) = try deadeye.ingest.load(root, e.key) else {
+    let verify = std.perf.now_ns()
+    let .Ok((data, decode)) = try deadeye.ingest.load_profiled(root, e.key) else {
         result.error = "The replay cache is missing, damaged or out of date. Rebuild it from the original demo."
         return result
     }
+    result.timing.verify = deadeye.telemetry.StageSpan { start_ns: verify, dur_ns: decode.start_ns - verify }
+    result.timing.decode = decode
+    let indexing = std.perf.now_ns()
     let summary = deadeye.game.describe(data)
     if summary.rounds.is_empty() || summary.map != e.map {
         result.error = "No matching playable rounds. Rebuild the cache from the original demo."
         return result
     }
     let index = deadeye.playback.index(data)
-    let r = Review { key: e.key.clone(), summary: move summary, data: move data, index: move index,
+    let frame = deadeye.playback.Frame.reserved(index, summary.players.len())
+    let r = Review { key: e.key.clone(), summary: move summary, data: move data, index: move index, frame: move frame,
         round_seconds: e.round_seconds, bomb_seconds: e.bomb_seconds }
     r.selected = if r.summary.player_index(e.player).is_some() { e.player }
         else if !r.summary.players.is_empty() { r.summary.players[0].id } else { 0 }
@@ -297,8 +398,8 @@ priv fn load_recording(root: str, req: OpenRequest) -> Loaded needs { std.sys.Fs
         let _ = r.ensure_pose(false)
         r.mark_dirty = false
     }
-    r.rebuild_events()
     result.review = move r
+    result.timing.index = deadeye.telemetry.StageSpan.since(indexing)
     result
 }
 
@@ -312,10 +413,17 @@ priv fn radar_files(req: OpenRequest, dir: str) -> MapPixels needs { std.sys.Fs 
     read_radar(dir, map, true)
 }
 
+priv fn load_radar(req: OpenRequest, dir: str) -> (MapPixels, deadeye.telemetry.StageSpan) needs { std.sys.Fs } {
+    let start = std.perf.now_ns()
+    let images = radar_files(req, dir)
+    (move images, deadeye.telemetry.StageSpan.since(start))
+}
+
 priv fn load_spatial_with_pack(
     geometry: str,
     lookup: PackLookup,
-) -> (deadeye.spatial.Assets, str, str) needs { std.sys.Fs, std.tasks.Tasks } {
+) -> (deadeye.spatial.Assets, str, str, deadeye.telemetry.StageSpan) needs { std.sys.Fs, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
     let spatial = deadeye.spatial.load_at(lookup.map, geometry)
     let (pack_path, shared_dir) = resolve_map_pack(lookup)
     if !spatial.has_mesh() && !pack_path.is_empty() {
@@ -326,7 +434,7 @@ priv fn load_spatial_with_pack(
             }
         }
     }
-    (move spatial, move pack_path, move shared_dir)
+    (move spatial, move pack_path, move shared_dir, deadeye.telemetry.StageSpan.since(start))
 }
 
 // The recording, calibrated images and spatial assets share no mutable state.
@@ -334,12 +442,13 @@ priv fn load_spatial_with_pack(
 // set before the UI can display any coordinates. A comparison reuses the map.
 fn load_review(root: str, home: str, req: OpenRequest) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } {
     if req.compare { return load_recording(root, req) }
+    let start = std.perf.now_ns()
     let map = req.entry.map
     let patch = deadeye.spatial.find_at(map, home)
     let geometry = if req.spatial.is_empty() { patch } else { req.spatial }
-    let (result, radar, spatial_bundle) = all {
+    let (result, radar_bundle, spatial_bundle) = all {
         load_recording(root, req),
-        radar_files(req, patch),
+        load_radar(req, patch),
         load_spatial_with_pack(geometry, PackLookup {
             map: map.clone(),
             packs_dir: req.packs.clone(),
@@ -350,9 +459,15 @@ fn load_review(root: str, home: str, req: OpenRequest) -> Loaded needs { std.sys
         })
     }
     if !result.error.is_empty() { return result }
-    let (spatial, pack_path, shared_dir) = move spatial_bundle
+    let (radar, images) = move radar_bundle
+    let (spatial, pack_path, shared_dir, geometry_load) = move spatial_bundle
+    result.timing.radar = images
+    result.timing.spatial = geometry_load
+    let validate = std.perf.now_ns()
     spatial.check_positions(result.review.data)
     radar.validate(result.review.data)
+    result.timing.validate = deadeye.telemetry.StageSpan.since(validate)
+    result.timing.total = deadeye.telemetry.StageSpan.since(start)
     result.spatial = move spatial
     result.radar = move radar
     result.pack_path = move pack_path
@@ -363,18 +478,25 @@ fn load_review(root: str, home: str, req: OpenRequest) -> Loaded needs { std.sys
 // Each lane has at most one outstanding request. A queued folder cannot
 // starve opening an existing cached review. The main loop owns SQLite.
 linear struct Lanes {
+    workers: u64 = IMPORT_WORKERS
+    base_workers: u64 = IMPORT_WORKERS
+    throttled: bool = false
     scans: std.sync.Channel<Scan>
     lists: std.sync.Channel<ScanResult>
+    staged_lists: std.sync.Channel<ScanResult>
     imports: std.sync.Channel<Import>
     receipts: std.sync.Channel<Receipt>
+    staged_receipts: std.sync.Channel<Receipt>
     opens: std.sync.Channel<OpenRequest>
     loaded: std.sync.Channel<Loaded>
     pack_reqs: std.sync.Channel<PackRequest>
     pack_updates: std.sync.Channel<PackProgress>
+    staged_pack_updates: std.sync.Channel<PackProgress>
     world3d_reqs: std.sync.Channel<World3DRequest>
     world3d_ready: std.sync.Channel<World3DLoaded>
     avatar_reqs: std.sync.Channel<AvatarRequest>
     avatar_done: std.sync.Channel<AvatarResult>
+    staged_avatar_done: std.sync.Channel<AvatarResult>
     cancel: std.sync.Atomic<u64>
     cancel0: std.sync.Atomic<u64>
     cancel1: std.sync.Atomic<u64>
@@ -382,31 +504,148 @@ linear struct Lanes {
     cancel3: std.sync.Atomic<u64>
     stop: std.sync.Atomic<u64>
     pack_cancel: std.sync.Atomic<u64>
+    foreground_active: std.sync.Atomic<u64>
 }
 
 fn Lanes.new() -> Lanes {
     Lanes {
-        scans: std.sync.Channel.unbounded(), lists: std.sync.Channel.unbounded()
-        imports: std.sync.Channel.new(IMPORT_WORKERS), receipts: std.sync.Channel.unbounded()
+        scans: std.sync.Channel.unbounded(),
+        lists: std.sync.Channel.unbounded(), staged_lists: std.sync.Channel.unbounded()
+        imports: std.sync.Channel.new(IMPORT_WORKERS),
+        receipts: std.sync.Channel.unbounded(), staged_receipts: std.sync.Channel.unbounded()
         opens: std.sync.Channel.new(1), loaded: std.sync.Channel.new(1)
-        pack_reqs: std.sync.Channel.new(1), pack_updates: std.sync.Channel.unbounded()
+        pack_reqs: std.sync.Channel.new(1),
+        pack_updates: std.sync.Channel.unbounded(), staged_pack_updates: std.sync.Channel.unbounded()
         world3d_reqs: std.sync.Channel.new(1), world3d_ready: std.sync.Channel.new(1)
-        avatar_reqs: std.sync.Channel.new(64), avatar_done: std.sync.Channel.unbounded()
+        avatar_reqs: std.sync.Channel.new(64),
+        avatar_done: std.sync.Channel.unbounded(), staged_avatar_done: std.sync.Channel.unbounded()
         cancel: std.sync.Atomic.new(0),
         cancel0: std.sync.Atomic.new(0), cancel1: std.sync.Atomic.new(0),
         cancel2: std.sync.Atomic.new(0), cancel3: std.sync.Atomic.new(0),
         stop: std.sync.Atomic.new(0),
         pack_cancel: std.sync.Atomic.new(0),
+        foreground_active: std.sync.Atomic.new(0),
     }
 }
 
-fn Lanes.cancel_job(j: Lanes, id: u64) {
-    match id % IMPORT_WORKERS {
-        0 => j.cancel0.store(id, .Release)
-        1 => j.cancel1.store(id, .Release)
-        2 => j.cancel2.store(id, .Release)
-        _ => j.cancel3.store(id, .Release)
+fn Lanes.configure_workers(mut j: Lanes, workers: u64) {
+    let clamped = std.num.clamp(workers, 1u64, IMPORT_WORKERS)
+    j.base_workers = clamped
+    j.workers = if j.throttled { std.num.min(clamped, REPLAY_IMPORT_WORKERS) } else { clamped }
+}
+
+fn Lanes.target_workers(j: Lanes, foreground_active: bool) -> u64 {
+    let base = std.num.clamp(j.base_workers, 1u64, IMPORT_WORKERS)
+    if foreground_active { std.num.min(base, REPLAY_IMPORT_WORKERS) } else { base }
+}
+
+// Dynamically cap concurrent import dispatch while foreground replay is active,
+// keeping at least one worker progressing, and restore full concurrency immediately
+// once playback pauses or returns to the catalog.
+fn Lanes.sync_foreground(mut j: Lanes, foreground_active: bool) -> u64 {
+    if !j.throttled && j.workers != j.base_workers && j.workers > 0 {
+        j.base_workers = std.num.clamp(j.workers, 1u64, IMPORT_WORKERS)
     }
+    let target = j.target_workers(foreground_active)
+    j.workers = target
+    j.throttled = foreground_active
+    j.foreground_active.store(if foreground_active { 1u64 } else { 0u64 }, .Release)
+    target
+}
+
+// Move completed worker receipts into the channel drained by App.pump_imports.
+// When throttled, cap per-frame volume and stop after one complete receipt so
+// SQLite upsert + catalog refresh never burst inside a single replay frame.
+// When idle/paused, drain everything in FIFO order for full batch throughput.
+fn Lanes.forward_receipts(j: Lanes, throttled: bool) -> (u64, bool) {
+    let forwarded: u64 = 0
+    let complete_seen: u64 = 0
+    let capped = false
+    loop {
+        if throttled && (forwarded >= REPLAY_MAX_RECEIPTS_PER_FRAME || complete_seen >= REPLAY_MAX_COMPLETE_PER_FRAME) {
+            capped = true
+            break
+        }
+        let .Ok(receipt) = j.staged_receipts.try_recv() else { break }
+        let is_complete = receipt.complete
+        let _ = j.receipts.try_send(move receipt)
+        forwarded += 1
+        if is_complete { complete_seen += 1 }
+    }
+    (forwarded, capped)
+}
+
+fn Lanes.forward_lists(j: Lanes, throttled: bool) -> (u64, bool) {
+    let forwarded: u64 = 0
+    let capped = false
+    loop {
+        if throttled && forwarded >= REPLAY_MAX_LISTS_PER_FRAME {
+            capped = true
+            break
+        }
+        let .Ok(item) = j.staged_lists.try_recv() else { break }
+        let _ = j.lists.try_send(move item)
+        forwarded += 1
+    }
+    (forwarded, capped)
+}
+
+fn Lanes.forward_avatars(j: Lanes, throttled: bool) -> (u64, bool) {
+    let forwarded: u64 = 0
+    let capped = false
+    loop {
+        if throttled && forwarded >= REPLAY_MAX_AVATARS_PER_FRAME {
+            capped = true
+            break
+        }
+        let .Ok(item) = j.staged_avatar_done.try_recv() else { break }
+        let _ = j.avatar_done.try_send(move item)
+        forwarded += 1
+    }
+    (forwarded, capped)
+}
+
+fn Lanes.forward_pack_updates(j: Lanes, throttled: bool) -> (u64, bool) {
+    let forwarded: u64 = 0
+    let done_seen: u64 = 0
+    let capped = false
+    loop {
+        if throttled && (forwarded >= REPLAY_MAX_PACK_UPDATES_PER_FRAME || done_seen >= REPLAY_MAX_PACK_DONE_PER_FRAME) {
+            capped = true
+            break
+        }
+        let .Ok(item) = j.staged_pack_updates.try_recv() else { break }
+        let is_done = item.done
+        let _ = j.pack_updates.try_send(move item)
+        forwarded += 1
+        if is_done { done_seen += 1 }
+    }
+    (forwarded, capped)
+}
+
+fn Lanes.forward_staged(j: Lanes, throttled: bool) -> bool {
+    let (_, lists_capped) = j.forward_lists(throttled)
+    let (_, receipts_capped) = j.forward_receipts(throttled)
+    let (_, avatars_capped) = j.forward_avatars(throttled)
+    let (_, packs_capped) = j.forward_pack_updates(throttled)
+    lists_capped || receipts_capped || avatars_capped || packs_capped
+}
+
+// The UI owns these slots until it drains the terminal receipt. IDs do
+// not identify lanes: job 5 can start while job 1 is still running.
+fn Lanes.cancel_job(j: Lanes, id: u64) {
+    if is_job_canceled(id, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3) { return }
+    if j.cancel0.load(.Acquire) == 0 { j.cancel0.store(id, .Release) }
+    else if j.cancel1.load(.Acquire) == 0 { j.cancel1.store(id, .Release) }
+    else if j.cancel2.load(.Acquire) == 0 { j.cancel2.store(id, .Release) }
+    else { j.cancel3.store(id, .Release) }
+}
+
+fn Lanes.retire_job(j: Lanes, id: u64) {
+    if j.cancel0.load(.Acquire) == id { j.cancel0.store(0, .Release) }
+    if j.cancel1.load(.Acquire) == id { j.cancel1.store(0, .Release) }
+    if j.cancel2.load(.Acquire) == id { j.cancel2.store(0, .Release) }
+    if j.cancel3.load(.Acquire) == id { j.cancel3.store(0, .Release) }
 }
 
 fn pack_progress_from_event(map: str, ev: deadeye.source2.FetchEvent) -> PackProgress {
@@ -719,6 +958,7 @@ priv fn take_line(mut pending: std.bytes.Bytes) -> Option<str> {
 
 fn import_one_persistent(
     root: str,
+    launch: WorkerLaunch,
     request: Import,
     cancel: std.sync.Atomic<u64>,
     c0: std.sync.Atomic<u64>,
@@ -733,19 +973,22 @@ fn import_one_persistent(
         return (Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }, move worker)
     }
     let t_import_start = std.perf.now_ns()
+    let spawn_start_ns: u64 = 0
     let child_spawn_ns: u64 = 0
     let child = match move worker {
         .Some(c) => move c
         .None => {
-            let .Ok(program) = try std.sys.Process.self_path() else {
+            if launch.program.is_empty() {
                 return (failed_job(request.id, "Cannot locate Deadeye. Reopen the application."), .None)
             }
-            let cmd = std.sys.command(program)
+            let cmd = std.sys.command(launch.program)
+            cmd.env = .Some(launch.env.clone())
             cmd.args = ["--ingest-worker", root.clone()]
             cmd.stdout = .Capture
             cmd.stderr = .Inherit
             let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
             let t_spawn0 = std.perf.now_ns()
+            spawn_start_ns = t_spawn0
             let .Ok(spawned) = try std.sys.spawn_io(cmd, options) else {
                 return (failed_job(request.id, "Could not start the import worker."), .None)
             }
@@ -759,16 +1002,18 @@ fn import_one_persistent(
         job: request.job.clone(),
         path: request.path.clone(),
         rebuild: request.rebuilding.clone(),
+        absent_bytes: request.absent_bytes,
     }
     let payload = "${std.json.encode(req)}\n"
     if (try child.write_all(std.bytes.of_str(payload).view_of())).is_err() {
         std.sys.IoChild.abort(move child)
         pending.clear()
-        return (failed_job(request.id, "The import worker stopped unexpectedly. Retry the import."), .None)
+        return (failed_job(request.id, "The import worker stopped unexpectedly. Retry the import.", true), .None)
     }
     let buf = std.bytes.Bytes.new()
     let progress: u64 = 0
     let line_opt: Option<str> = .None
+    let last_progress = t_import_start
     loop {
         if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
             std.sys.IoChild.abort(move child)
@@ -784,7 +1029,7 @@ fn import_one_persistent(
             .Ok(0) => {
                 std.sys.IoChild.abort(move child)
                 pending.clear()
-                return (failed_job(request.id, "The parser stopped before finishing. Check the recording and available disk space."), .None)
+                return (failed_job(request.id, "The parser stopped before finishing. Check the recording and available disk space.", true), .None)
             }
             .Ok(_) => {
                 pending.push_bytes(buf.view_of())
@@ -794,10 +1039,15 @@ fn import_one_persistent(
                 if e.kind != .TimedOut && e.kind != .WouldBlock {
                     std.sys.IoChild.abort(move child)
                     pending.clear()
-                    return (failed_job(request.id, "The parser stopped before finishing. Check the recording and available disk space."), .None)
+                    return (failed_job(request.id, "The parser stopped before finishing. Check the recording and available disk space.", true), .None)
                 }
             }
         }
+        // Workers publish progress at most every 25 ms. Keep the short
+        // pipe timeout for cancellation without polling disk on each wake.
+        let now = std.perf.now_ns()
+        if now - last_progress < 16_000_000 { continue }
+        last_progress = now
         if deadeye.ingest.read_job(root, request.job) is .Some(report)
             && report.progress > progress && !report.complete {
             progress = report.progress
@@ -810,17 +1060,22 @@ fn import_one_persistent(
     let .Ok(report) = (try std.json.decode<deadeye.ingest.Report>(line)) else {
         return (failed_job(request.id, "Could not decode the import worker's response."), .Some(move child))
     }
-    if !report.complete {
-        return (failed_job(request.id, "Import interrupted. Choose the demo again to retry."), .Some(move child))
+    if !report.complete || report.progress != 100 || report.path != request.path ||
+        (report.success && (!deadeye.ingest.valid_key(report.key) || report.rounds == 0)) {
+        std.sys.IoChild.abort(move child)
+        pending.clear()
+        return (failed_job(request.id, "Unexpected response from the import worker."), .None)
     }
+    report.profile.spawn_start_ns = spawn_start_ns
     report.profile.child_spawn_ns = child_spawn_ns
     report.profile.total_import_ns = std.perf.now_ns() - t_import_start
-    if report.profile.start_ns == 0 { report.profile.start_ns = t_import_start }
+    report.profile.start_ns = t_import_start
     (Receipt { id: request.id, complete: true, report: move report }, .Some(move child))
 }
 
 fn parse_work(
     root: str,
+    launch: WorkerLaunch,
     imports: std.sync.Channel<Import>,
     receipts: std.sync.Channel<Receipt>,
     cancel: std.sync.Atomic<u64>,
@@ -828,22 +1083,36 @@ fn parse_work(
     c1: std.sync.Atomic<u64>,
     c2: std.sync.Atomic<u64>,
     c3: std.sync.Atomic<u64>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    lane: u32,
+) needs { std.sys.Fs, std.sys.Process } {
     let worker: Option<std.sys.IoChild> = .None
     let pending = std.bytes.Bytes.new()
     loop {
         let .Ok(next) = try imports.recv() else { break }
         if imports.is_closed() { break }
-        let (receipt, next_worker) = import_one_persistent(root, next, cancel, c0, c1, c2, c3, receipts, move worker, mut pending)
+        let started = std.perf.now_ns()
+        let (receipt, next_worker) = import_one_persistent(root, launch, next, cancel, c0, c1, c2, c3, receipts, move worker, mut pending)
         worker = move next_worker
-        let _ = receipts.send(move receipt)
+        if receipt.worker_lost {
+            // The old child has been reaped. A cache it finished before the
+            // pipe closed is safe to reopen. No catalog write has occurred.
+            // Retry once, honoring cancellation and preserving rebuild checks.
+            next.absent_bytes = .Some(0)
+            let (retried, replacement) = import_one_persistent(root, launch, next, cancel, c0, c1, c2, c3, receipts, move worker, mut pending)
+            worker = move replacement
+            retried.report.profile.start_ns = started
+            retried.report.profile.total_import_ns = std.perf.now_ns() - started
+            retried.report.profile.lane = lane
+            retried.report.profile.worker_restarts = 1
+            let _ = receipts.send(move retried)
+        } else {
+            receipt.report.profile.lane = lane
+            let _ = receipts.send(move receipt)
+        }
     }
     if move worker is .Some(w) {
-        w.close_stdin()
-        match (try std.sys.IoChild.wait(move w)) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
+        // Signal EOF, drain the reply pipe and reap the child together.
+        let _ = try std.sys.IoChild.close_exit(move w)
     }
 }
 
@@ -894,26 +1163,33 @@ fn Lanes.finish(j: Lanes) {
     std.sync.Channel.close(j.loaded)
     std.sync.Channel.close(j.pack_reqs)
     std.sync.Channel.close(j.pack_updates)
+    std.sync.Channel.close(j.staged_pack_updates)
     std.sync.Channel.close(j.world3d_reqs)
     std.sync.Channel.close(j.world3d_ready)
     std.sync.Channel.close(j.avatar_reqs)
     std.sync.Channel.close(j.avatar_done)
+    std.sync.Channel.close(j.staged_avatar_done)
 }
 
 fn Lanes.release(move j: Lanes) {
-    let Lanes { scans, lists, imports, receipts, opens, loaded, pack_reqs, pack_updates, world3d_reqs, world3d_ready,
-        avatar_reqs, avatar_done,
-        cancel: _, cancel0: _, cancel1: _, cancel2: _, cancel3: _, stop: _, pack_cancel: _ } = move j
+    let Lanes { workers: _, base_workers: _, throttled: _, scans, lists, staged_lists, imports, receipts, staged_receipts, opens, loaded,
+        pack_reqs, pack_updates, staged_pack_updates, world3d_reqs, world3d_ready,
+        avatar_reqs, avatar_done, staged_avatar_done,
+        cancel: _, cancel0: _, cancel1: _, cancel2: _, cancel3: _, stop: _, pack_cancel: _, foreground_active: _ } = move j
     std.sync.Channel.release(move scans)
     std.sync.Channel.release(move lists)
+    std.sync.Channel.release(move staged_lists)
     std.sync.Channel.release(move imports)
     std.sync.Channel.release(move receipts)
+    std.sync.Channel.release(move staged_receipts)
     std.sync.Channel.release(move opens)
     std.sync.Channel.release(move loaded)
     std.sync.Channel.release(move pack_reqs)
     std.sync.Channel.release(move pack_updates)
+    std.sync.Channel.release(move staged_pack_updates)
     std.sync.Channel.release(move world3d_reqs)
     std.sync.Channel.release(move world3d_ready)
     std.sync.Channel.release(move avatar_reqs)
     std.sync.Channel.release(move avatar_done)
+    std.sync.Channel.release(move staged_avatar_done)
 }

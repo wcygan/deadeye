@@ -231,6 +231,8 @@ test "App FetchPack, live progress, CancelPack, hot-reload and DeleteMapPack tra
         defer std.r#test.TempDir.close(move td)?
         let root = td.path()
 
+        let connection = deadeye.library.Connection.open(root)?
+        defer deadeye.library.Connection.close(move connection)
         let j = Lanes.new()
         defer Lanes.release(move j)
         let sh = ui.Window.headless(.Dark)
@@ -260,7 +262,7 @@ test "App FetchPack, live progress, CancelPack, hot-reload and DeleteMapPack tra
             percent: 48, bytes_done: 120_000_000, bytes_total: 250_000_000,
             detail: "Downloading pak01_022.vpk",
         })
-        assert s.pump(j, mut sh)
+        assert s.pump(j, mut sh, mut connection)
         assert s.pack_state.active && s.pack_state.percent == 48 && s.pack_state.step == 2
         assert s.pack_state.bytes_done == 120_000_000 && s.pack_state.detail == "Downloading pak01_022.vpk"
 
@@ -272,7 +274,7 @@ test "App FetchPack, live progress, CancelPack, hot-reload and DeleteMapPack tra
             map: "de_nuke", done: true, ok: false, canceled: true,
             error_kind: "cancelled", message: "Download canceled. Click Resume to continue.",
         })
-        assert s.pump(j, mut sh)
+        assert s.pump(j, mut sh, mut connection)
         assert !s.pack_state.active && s.pack_job.is_empty()
         assert s.pack_state.last_canceled && s.pack_state.last_error.is_empty() && !s.error
 
@@ -312,7 +314,7 @@ test "App FetchPack, live progress, CancelPack, hot-reload and DeleteMapPack tra
             radar_ready: true, percent: 100,
             message: "3D assets ready for Nuke.",
         })
-        assert s.pump(j, mut sh)
+        assert s.pump(j, mut sh, mut connection)
         assert !s.pack_state.active && s.pack_job.is_empty()
         assert s.pack_path == pack_file
         assert s.shared_dir == std.path.join(managed, "shared")
@@ -432,5 +434,46 @@ test "guided 3D onboarding, live progress bar and Settings CS2 Assets pass layou
             onboarding_click(mut w, mut s, canc_id)
             assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
         }
+    }
+}
+
+test "parallel artwork preparation preserves the map picker and checks missing assets on demand" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Desktop, ui.WindowHost, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-window-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let maps = std.path.join(root, "maps")
+        let folder = std.path.join(maps, "de_nuke")
+        std.sys.Fs.make_dir_all(folder)?
+        let pic = image.Image { w: 512, h: 128, pixels: Vec.filled(512 * 128 * 4, 200) }
+        let webp = image.webp_encode(pic)?
+        std.sys.Fs.write("$folder/badge.webp", webp)?
+        std.sys.Fs.write("$folder/banner.webp", webp)?
+        std.sys.Fs.write("$root/deadeye.png", image.png.encode(pic)?)?
+        let tall = image.Image { w: 32, h: 2048, pixels: Vec.filled(32 * 2048 * 4, 200) }
+        std.sys.Fs.write("$root/tall.png", image.png.encode(tall)?)?
+        let thumb = thumbnail("$root/tall.png", 104, 1024)
+        assert thumb.w == 16 && thumb.h == 1024
+        let s = App { root: root.clone(), resources: root.clone(), destination: .Overview }
+        s.prefs.maps = maps.clone()
+        s.library.maps = ["de_nuke", "de_nuke", "de_extra", "../invalid"]
+        let sh = s.open_window(Start { w: 1080.0, h: 700.0, benchmark: 1 })
+        defer sh.close()
+        assert sh.is_open() && !s.logo.is_none()
+        assert !s.assets.checked
+        assert s.library.badges.len() == active_duty_list().len() + 1
+        assert s.library.map_banners.len() == s.library.badges.len()
+        assert !s.library.badges.contains("../invalid")
+        assert !(s.library.badges.lookup("de_nuke") ?? ui.ImageId.none()).is_none()
+        assert !(s.library.map_banners.lookup("de_nuke") ?? ui.ImageId.none()).is_none()
+        assert (s.library.map_banners.lookup("de_extra") ?? ui.ImageId.none()).is_none()
+        let badge = s.library.badges.lookup("de_nuke")
+        s.load_badges(mut sh)
+        assert badge == s.library.badges.lookup("de_nuke")
+        assert s.replay_open.art.start_ns >= s.replay_open.banners.start_ns + s.replay_open.banners.dur_ns
+        s.show_loaded(Loaded { order: s.order, key: "with", review: onboarding_review(), pack_path: "local.pack" }, mut sh)
+        assert !s.assets.checked && !s.banner.is_none()
+        s.show_loaded(Loaded { order: s.order, key: "without", review: onboarding_review() }, mut sh)
+        assert s.assets.checked
     }
 }

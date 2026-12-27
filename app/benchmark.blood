@@ -16,34 +16,42 @@ priv fn report_times(label: str, mut samples: Vec<u64>) needs { std.sys.Stdio } 
 struct Pace {
     previous: u64 = 0
     presented: u64 = 0
+    advanced: u64 = 0
     intervals: Vec<u64> = []
     import_intervals: Vec<u64> = []
     steps: Vec<u64> = []
     total: u64 = 0
 }
 
-fn Pace.record(mut p: Pace, start: u64, importing: bool) {
-    let now = std.perf.now_ns()
-    if p.previous != 0 {
-        let elapsed = now - p.previous
-        p.intervals.push(elapsed)
-        p.total += elapsed
-        p.steps.push(now - start)
-        if importing { p.import_intervals.push(elapsed) }
+// A 64 Hz recording can produce more than 64 visual frames per second.
+// Record each requested presentation, retaining the tick count for --pace N.
+fn Pace.record(mut p: Pace, start: u64, end: u64, changed_tick: bool, presented: bool, importing: bool) -> u64 {
+    let elapsed = if p.previous != 0 { end - p.previous } else { 0 }
+    if changed_tick { p.advanced += 1 }
+    if presented {
+        p.presented += 1
+        if p.previous != 0 {
+            p.intervals.push(elapsed)
+            p.total += elapsed
+            if importing { p.import_intervals.push(elapsed) }
+        }
+        p.previous = end
     }
-    p.previous = now
+    p.steps.push(end - start)
+    elapsed
 }
 
 fn Pace.report(mut p: Pace) needs { std.sys.Stdio } {
     if p.total == 0 { return }
     let rate = p.intervals.len().to_f32() * 1_000_000_000.0 / p.total.to_f32()
-    std.sys.Stdio.eprintln("Window playback   ${decimal(rate)} changed frames submitted per second   presented=${p.presented}")
+    let ticks = p.advanced.to_f32() * 1_000_000_000.0 / p.total.to_f32()
+    std.sys.Stdio.eprintln("Window playback   ${decimal(rate)} frames/s   ${decimal(ticks)} changed ticks/s   presented=${p.presented}")
     report_times("playback_interval", mut p.intervals)
     report_times("while_importing", mut p.import_intervals)
     report_times("tick_to_submit", mut p.steps)
 }
 
-priv fn view_mode_code(page: Page) -> u8 {
+fn view_mode_code(page: Page) -> u8 {
     match page {
         .Radar => deadeye.telemetry.VIEW_RADAR_2D
         .World => deadeye.telemetry.VIEW_WORLD_3D
@@ -51,7 +59,7 @@ priv fn view_mode_code(page: Page) -> u8 {
     }
 }
 
-priv fn layer_bitmask(layer: Layer) -> u32 {
+fn layer_bitmask(layer: Layer) -> u32 {
     match layer {
         .Plain => 0u32
         .Sight => 1u32
@@ -66,14 +74,92 @@ priv fn layer_bitmask(layer: Layer) -> u32 {
     }
 }
 
-priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, mut pixels: [u8], scrub: bool)
-    -> bool needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, std.sys.Stdio } {
-    let timeline = ui.key("root").child("content").child("timeline").child("scrub")
-    let .Some(track) = w.rect_of(timeline) else { return false }
+fn scrubber_id(page: Page) -> ui.Id {
+    let root = ui.key("root").child("content")
+    if page == .World {
+        root.child("world-fullscreen").child("world-dock-wrap").child("world-dock").child("dock-top").child("scrub")
+    } else {
+        root.child("transport").child("scrub")
+    }
+}
+
+// Keep the requested camera at the exact sampled tick. When a seek or a
+// playback step crosses an elimination, follow another recorded pose.
+fn App.measure_pose(mut s: App) -> bool {
+    if s.page != .World || s.world.mode == .Free { return true }
+    let eyes = s.world.mode == .Eyes
+    if s.review.actor(s.review.selected) is .Some(a) && (!eyes || a.alive)
+        && deadeye.perspective.has_pose(s.review.frame, a.id) { return true }
+    let next: u64 = 0
+    for a in s.review.frame.players {
+        if (!eyes || a.alive) && deadeye.perspective.has_pose(s.review.frame, a.id)
+            && s.review.summary.player_index(a.id).is_some() {
+            next = a.id
+            break
+        }
+    }
+    if next == 0 { return false }
+    s.choose(next)
+    s.camera_subject_changes += 1
+    true
+}
+
+fn App.frame_sample(s: App, start: u64, ticks_start: u64, resolved: u64, encoded: u64, prepared: u64, ready: u64,
+    layout: u64, sent: u64, end: u64, cpu_start: u64, cpu_end: u64, staged: bool) -> deadeye.telemetry.FrameSample
+    needs { deadeye.render3d.Metal3 } {
+    let fs = deadeye.telemetry.FrameSample {
+        start_ns: start,
+        event_pump_ns: ticks_start - start,
+        tick_resolve_ns: resolved - ticks_start,
+        world_encode_ns: encoded - resolved,
+        scene_prepare_ns: prepared - encoded,
+        world_wait_ns: ready - prepared,
+        ui_layout_ns: layout - ready,
+        gpu_encode_ns: sent - layout,
+        gpu_complete_ns: end - sent,
+        thread_cpu_ns: if cpu_start > 0 && cpu_end > cpu_start { cpu_end - cpu_start } else { 0 },
+        fog_of_war_ns: s.analysis_visibility_ns,
+        vram_mib: deadeye.render3d.device_mib(),
+        rss_mib: ((std.perf.rss_bytes() ?? 0) / 1_048_576).to_u32(),
+    }
+    if staged && s.world3d_active {
+        fs.fog_of_war_ns += s.world3d.visibility_ns
+        fs.smoke_sim_ns = s.world3d.smoke_sim_ns
+        if deadeye.render3d.last_timings(s.world3d.host) is .Some(t) {
+            fs.gpu_start_ns = t.gpu_start_ns
+            fs.gpu_device_ns = (t.gpu_ms * 1_000_000.0).to_u64()
+            fs.hiz_tested = t.hiz_tested
+            fs.hiz_culled = t.hiz_culled
+            if t.hiz_tested > 0 {
+                fs.hiz_culled_pct = (100 * t.hiz_culled.to_u64() / t.hiz_tested.to_u64()).to_u8()
+            }
+        }
+    }
+    fs
+}
+
+priv fn read_frame(sh: ui.Window, mut pixels: [u8], readback: u64, expected: u64) -> Option<ReadbackTimings>
+    needs { Desktop, ui.WindowHost } {
+    let timing = [ReadbackTimings {}]
+    let size = if readback != 0 { Desktop.readback_complete(readback, expected, mut pixels, mut timing) }
+        else { sh.read_pixels(mut pixels) }
+    if size == expected && expected > 0 { .Some(timing[0]) } else { .None }
+}
+
+priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, mut pixels: [u8], readback: u64, scrub: bool)
+    -> bool needs { Desktop, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, std.sys.Stdio } {
+    let bytes = s.measured_width.to_u64() * s.measured_height.to_u64() * 4
+    let timeline = scrubber_id(s.page)
+    let track = w.rect_of(timeline) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    if scrub && (track.w <= 0.0 || track.h <= 0.0) {
+        std.sys.Stdio.eprintln("The replay scrubber is not visible.")
+        return false
+    }
     let label = if scrub { "seek" } else { "playback" }
-    let state: Vec<u64> = []
-    let submitted: Vec<u64> = []
-    let completed: Vec<u64> = []
+    let state = Vec.with_capacity<u64>(count)
+    let submitted = Vec.with_capacity<u64>(count)
+    let completed = Vec.with_capacity<u64>(count)
+    if scrub { s.seek_trace = Vec.with_capacity(count) }
     let y = track.y + track.h * 0.5
     let base = std.perf.now_ns()
     s.review.running = !scrub
@@ -83,13 +169,22 @@ priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, co
     let lmask = layer_bitmask(s.layer)
     let map_name = s.review.summary.map.clone()
     let prev_frame_ns: u64 = 0
-    for i in 0..count {
+    let excluded: u64 = 0
+    for i in 0..(count + 4093) {
+        if completed.len() == count { break }
         // Visit the whole track non-sequentially, without random ambient state.
         let x = track.x + track.w * (1 + ((i * 1613 + 857) % 4093)).to_f32() / 4095.0
         let prev_tick = s.review.tick
+        s.analysis_visibility_ns = 0
+        let heap_start = deadeye.telemetry.ThreadHeap.now()
+        let cpu_start = Desktop.thread_cpu_ns()
         let start = std.perf.now_ns()
         if scrub {
             w.input(mut s, .Down { x, y })
+            if !w.is_dragging() || w.drag_id() != timeline {
+                std.sys.Stdio.eprintln("The timeline did not capture the seek.")
+                return false
+            }
             w.input(mut s, .Up { x, y })
             if w.is_dragging() || s.review.running { return false }
         } else {
@@ -99,10 +194,19 @@ priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, co
                 continue
             }
         }
+        if !s.measure_pose() {
+            if !scrub { return false }
+            excluded += 1
+            continue
+        }
         let now = std.perf.now_ns()
-        s.sync_world3d(mut sh, w.vp())
-        let t_scene = std.perf.now_ns()
+        let staged = s.page == .World && s.ensure_world3d_ready_sync(mut sh) && s.stage_world3d(sh, w.vp())
+        if s.page == .World && s.world3d.ready && !staged { return false }
+        let t_scene = if staged { std.perf.now_ns() } else { now }
         s.prepare_scene(mut w, mut sh)
+        let prepared = std.perf.now_ns()
+        s.finish_world3d(mut sh, mut w, staged, readback)
+        let ready = if staged { std.perf.now_ns() } else { prepared }
         if !s.can_measure() {
             std.sys.Stdio.eprintln("View unavailable at tick ${s.review.tick}. Stopped before timing a fallback screen.")
             return false
@@ -110,30 +214,34 @@ priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, co
         let kind = w.step_host(s, mut sh)
         let t_layout = std.perf.now_ns()
         if kind is .Idle && !sh.has_pending_offscreen() { return false }
-        let _ = sh.present_offscreen(mut w, kind, false)
+        if sh.present_offscreen(mut w, kind, false) == 0 { return false }
         let sent = std.perf.now_ns()
-        if sh.read_pixels(mut pixels) != pixels.len() { return false }
+        let .Some(timing) = read_frame(sh, mut pixels, readback, bytes) else { return false }
         let end = std.perf.now_ns()
+        let cpu_end = Desktop.thread_cpu_ns()
+        let heap = heap_start.elapsed()
         state.push(now - start)
         submitted.push(sent - start)
         completed.push(end - start)
         let tick_delta = s.review.tick - prev_tick
-        let rss_mib = ((std.perf.rss_bytes() ?? 0) / 1_048_576).to_u32()
-        let fs = deadeye.telemetry.FrameSample {
-            tick_resolve_ns: now - start,
-            ui_layout_ns: t_layout - t_scene,
-            gpu_encode_ns: (t_scene - now) + (sent - t_layout),
-            gpu_complete_ns: end - sent,
-            frame_interval_ns: if prev_frame_ns > 0 { end - prev_frame_ns } else { 0 },
-            rss_mib,
-        }
+        let fs = s.frame_sample(start, start, now, t_scene, prepared, ready, t_layout, sent, end, cpu_start, cpu_end, staged)
+        fs.heap = heap
+        fs.ui_start_ns = timing.ui_start_ns
+        fs.ui_device_ns = timing.ui_device_ns
+        fs.readback_start_ns = timing.readback_start_ns
+        fs.readback_device_ns = timing.readback_device_ns
+        fs.frame_interval_ns = if prev_frame_ns > 0 { end - prev_frame_ns } else { 0 }
         prev_frame_ns = end
         if scrub {
+            s.seek_trace.push(fs)
             s.frame_ring.record_seek(end - start, fs, map_name, tick_delta, lmask, vm)
         } else {
             s.frame_ring.record_frame(fs, map_name, tick_delta, lmask, vm)
         }
+        s.hud.update(s.frame_ring, end, fs.rss_mib)
     }
+    if scrub { s.excluded_seeks = excluded }
+    if excluded > 0 { std.sys.Stdio.eprintln("Excluded $excluded seeks without a recorded camera pose.") }
     if scrub {
         s.bench_seek_submit = submitted.clone()
         s.bench_seek_complete = completed.clone()
@@ -144,24 +252,29 @@ priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, co
     report_times("${label}_state", mut state)
     report_times("${label}_submit", mut submitted)
     report_times("${label}_complete", mut completed)
-    !completed.is_empty()
+    completed.len() == count
 }
 
 fn App.can_measure(s: App) -> bool {
     s.review.ready() && ((s.page == .Radar && !s.radar.id.is_none()) || (s.page == .World && s.world_ok))
 }
 
-fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, start: u64) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, std.sys.Stdio } {
+fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, start: u64, readback: u64) -> bool
+    needs { Desktop, std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, std.sys.Stdio } {
     if !s.can_measure() {
         std.sys.Stdio.eprintln("A recording and working map assets are required to measure playback.")
         return false
     }
     let size = sh.pixel_size()
+    s.measured_width = size.w
+    s.measured_height = size.h
     let n = size.w.to_u64() * size.h.to_u64() * 4
     if n == 0 || n > 155_000_000 { return false }
-    let pixels: Vec<u8> = Vec.filled(n, 0)
-    if sh.read_pixels(mut pixels.items.slice_mut(0, n)) != n { return false }
+    // Metal reads the full composite into shared, CPU-visible storage.
+    // Only the portable backend needs an additional host buffer.
+    let cap = if readback == 0 { n } else { 0 }
+    let pixels: Vec<u8> = Vec.filled(cap, 0)
+    if read_frame(sh, mut pixels.items.slice_mut(0, cap), readback, n).is_none() { return false }
     s.first_frame_ns = std.perf.now_ns() - start
     let first = s.first_frame_ns / 1000
     std.sys.Stdio.eprintln("first_frame_us=$first  pixels=${size.w}x${size.h}  rounds=${s.review.summary.rounds.len()}")
@@ -172,8 +285,9 @@ fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, 
     let lead = s.review.lead
     let subject = s.review.subject
     let camera = s.camera
+    let world = s.world
     let round = s.review.round
-    if !s.measure_pass(mut w, mut sh, count, mut pixels.items.slice_mut(0, n), true) {
+    if !s.measure_pass(mut w, mut sh, count, mut pixels.items.slice_mut(0, cap), readback, true) {
         std.sys.Stdio.eprintln("Seek measurement could not complete.")
         return false
     }
@@ -184,26 +298,71 @@ fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, 
     s.review.lead = lead
     s.review.subject = subject
     s.camera = camera
-    s.measure_pass(mut w, mut sh, count, mut pixels.items.slice_mut(0, n), false)
+    s.world = world
+    s.world_dock_shown = false
+    s.measure_pass(mut w, mut sh, count, mut pixels.items.slice_mut(0, cap), readback, false)
+}
+
+// Permit repeated runs to replace a trace, while protecting recordings,
+// baselines and library files from a mistaken output path.
+fn trace_destination(path: str) -> bool needs { std.sys.Fs } {
+    if std.text.lower(path).ends_with(".dem") { return false }
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f
+        .Err(e) => return e.kind == .NotFound
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return false }
+    if stat.kind != .File { return false }
+    let prefix = "{\"traceEvents\":["
+    let bytes = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_at(fd, 0, prefix.len(), mut bytes)).is_err() { return false }
+    std.bytes.eq(bytes.view_of(), prefix)
+}
+
+// Queue time ends at the last catalog publication during replay. The import
+// command also closes its catalog connection before reporting. Partial jobs
+// keep their individual spans but cannot supply a batch throughput.
+fn App.import_duration(s: App, import_only: bool, now: u64) -> u64 {
+    if s.import_wall_start_ns == 0 || s.import_profiles.is_empty() || s.queue.pending() ||
+        !s.queue.diagnostics.is_empty() || s.import_profiles.len() != s.queue.rows.len() { return 0 }
+    let end = if import_only { now } else { s.import_ready_ns }
+    if end > s.import_wall_start_ns && end <= now { end - s.import_wall_start_ns } else { 0 }
+}
+
+fn App.finish_pace(mut s: App, mut meter: Pace, opt: Start, start: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, Desktop }
+{
+    if meter.presented == 0 {
+        std.sys.Stdio.eprintln("No frames were presented during playback measurement.")
+        return 7
+    }
+    meter.report()
+    s.measured_ticks = meter.advanced
+    if meter.advanced != opt.pace {
+        std.sys.Stdio.eprintln("Playback measurement interrupted after ${meter.advanced} of ${opt.pace} tick advances.")
+    }
+    s.emit_telemetry(opt, "pace", start)
 }
 
 fn App.emit_telemetry(s: App, opt: Start, mode: str, t0_ns: u64) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, Desktop }
 {
-    if !opt.profile_json && opt.trace_path.is_empty() && opt.compare_baseline.is_empty() {
-        return 0
+    let interrupted = mode == "pace" && s.measured_ticks != opt.pace
+    if !opt.telemetry() { return if interrupted { 7 } else { 0 } }
+    if s.frame_ring.retained() != s.frame_ring.total_recorded {
+        std.sys.Stdio.eprintln("Playback exceeded the frame sample capacity. No partial report was written.")
+        return 7
     }
     let now_ns = std.perf.now_ns()
-    let wall_ns = if s.import_wall_start_ns > 0 && now_ns >= s.import_wall_start_ns {
-        now_ns - s.import_wall_start_ns
-    } else if now_ns >= t0_ns {
-        now_ns - t0_ns
-    } else {
-        0
-    }
+    let wall_ns = s.import_duration(mode == "import", now_ns)
+    let brand: [u8; 64] = [0; 64]
+    let length = Desktop.cpu_brand(mut brand)
     let report = deadeye.telemetry.ProfileReport {
         mode: mode.clone(),
-        cpu_cores: std.tasks.Tasks.width(),
+        cpu_cores: std.os.cpu_count(),
+        task_threads: std.tasks.Tasks.width(),
+        cpu_model: deadeye.telemetry.cpu_model(std.text.from_utf8_slice(brand[0..length]) ?? ""),
         peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0,
         import_summary: deadeye.telemetry.summarize_imports(s.import_profiles.view_of(), wall_ns),
         sqlite: s.sqlite_tracker.snapshot(),
@@ -216,27 +375,79 @@ fn App.emit_telemetry(s: App, opt: Start, mode: str, t0_ns: u64) -> u8
             s.bench_play_complete.view_of(),
         ),
     }
+    let elapsed_ns = if now_ns >= t0_ns { now_ns - t0_ns } else { 0 }
+    // TelemetryHost (deye_resource_snapshot) is ready in app/telemetry.blood;
+    // until main.blood provides TelemetryHost at the root, populate only the
+    // counters available through std.perf here and explicitly report the rest
+    // in counter_scopes and missing_counters.
+    let res_delta = deadeye.telemetry.ResourceDelta {
+        scope: "process",
+        wall_ns: elapsed_ns,
+        max_rss_bytes: report.peak_rss_bytes,
+        valid_mask: if report.peak_rss_bytes > 0 { deadeye.telemetry.RES_MAX_RSS } else { 0 },
+    }
+    report.with_contention_metadata(move res_delta)
+    if mode == "import" {
+        report.import_summary.library_open_ns = s.library_open.dur_ns
+        if s.import_wall_start_ns >= t0_ns && now_ns >= s.import_wall_start_ns {
+            report.import_summary.startup_ns = s.import_wall_start_ns - t0_ns
+            report.import_summary.entry_to_ready_ns = now_ns - t0_ns
+        }
+    } else {
+        let world = s.page == .World
+        report.replay = deadeye.telemetry.ReplayWorkload {
+            view: if world { "world" } else { "radar" },
+            renderer: if !world { "radar" } else if s.world3d_active { "pack" } else { "mesh" },
+            camera: if world { camera_slug(s.world.mode) } else { "" },
+            quality: if world { deadeye.render3d.quality_name(s.prefs.quality) } else { "" },
+            width_px: s.measured_width,
+            height_px: s.measured_height,
+            recording_bytes: if s.catalog.find(s.review.key) is .Some(idx) { s.catalog.entries[idx].size } else { 0 },
+            samples: if mode == "pace" { opt.pace } else { opt.benchmark },
+            layers: layer_bitmask(s.layer),
+            xray: world && s.prefs.xray,
+            hud: s.hud.enabled,
+            during_import: !opt.during.is_empty(),
+        }
+        report.frame_summary.playback_ready_ns = s.playback_ready_ns
+        report.frame_summary.tick_advances = s.measured_ticks
+        report.frame_summary.excluded_seeks = s.excluded_seeks
+        report.frame_summary.camera_subject_changes = s.camera_subject_changes
+    }
     if opt.profile_json {
         let json = "${std.json.encode(report)}\n"
-        try { std.sys.Stdio.write_out(std.bytes.of_str(json).view_of())? } catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("Warning: could not write --profile-json to stdout.")
+        if (try std.sys.Stdio.write_out(std.bytes.of_str(json).view_of())).is_err() {
+            std.sys.Stdio.eprintln("Could not write the profile to stdout.")
+            return 8
         }
     }
     if !opt.trace_path.is_empty() {
-        let trace_json = deadeye.telemetry.encode_chrome_trace(s.import_traces.view_of(), s.frame_ring, t0_ns)
+        if opt.trace_path == opt.compare_baseline || !trace_destination(opt.trace_path) {
+            std.sys.Stdio.eprintln("Choose a new trace file or an existing Chrome trace.")
+            return 8
+        }
+        let trace_json = deadeye.telemetry.encode_chrome_trace(s.import_traces.view_of(), s.seek_trace.view_of(),
+            s.frame_ring, t0_ns, s.library_open, s.replay_open, s.first_frame_ns)
         if (try std.sys.Fs.write_atomic(opt.trace_path, std.bytes.of_str(trace_json).view_of())) is .Err(_) {
-            std.sys.Stdio.eprintln("Could not write trace file to ${opt.trace_path}.")
+            std.sys.Stdio.eprintln("Could not write trace file.")
             return 8
         }
     }
+    // Keep evidence of a display stall without promoting an interrupted
+    // measurement. The requested count stays in replay.samples so a later
+    // comparison also rejects this profile as a baseline.
+    if interrupted { return 7 }
     if !opt.compare_baseline.is_empty() {
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(opt.compare_baseline)
-        let .Some(raw) = move raw_opt else {
-            std.sys.Stdio.eprintln("Could not read baseline file ${opt.compare_baseline}.")
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(opt.compare_baseline, 1_048_576) else {
+            std.sys.Stdio.eprintln("Could not read baseline file.")
+            return 8
+        }
+        let .Ok(raw) = try bytes.to_str() else {
+            std.sys.Stdio.eprintln("Invalid Deadeye baseline profile JSON.")
             return 8
         }
         let .Ok(base) = (try std.json.decode<deadeye.telemetry.ProfileReport>(raw)) else {
-            std.sys.Stdio.eprintln("Baseline file ${opt.compare_baseline} is not a valid Deadeye profile JSON.")
+            std.sys.Stdio.eprintln("Invalid Deadeye baseline profile JSON.")
             return 8
         }
         let cmp = deadeye.telemetry.compare_baseline(report, base)

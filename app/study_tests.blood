@@ -13,6 +13,40 @@ priv fn summary() -> deadeye.game.Summary {
     }
 }
 
+priv fn trail(m: bloodhound.datasets.MatchData, s: deadeye.game.Summary, round: u64, tick: i32,
+    id: u64, seconds: f64, f: Filter) -> Vec<Point> {
+    let points: Vec<Point> = []
+    trail_into(mut points, m, deadeye.playback.index(m), s, round, tick, id, seconds, f)
+    points
+}
+
+@budget(max_heap_allocs: 0)
+priv fn refresh(mut points: Vec<Point>, m: bloodhound.datasets.MatchData, idx: deadeye.playback.Index,
+    s: deadeye.game.Summary, tick: i32, f: Filter) {
+    trail_into(mut points, m, idx, s, 0, tick, 3, 5.0, f)
+}
+
+test "trail storage survives repeated lethal cues, reverse seeks and empty filters" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let s = summary()
+    for tick in [101i32, 105, 109, 113, 117] { m.snapshots.push(deadeye.game.sample(tick, 3, 2)) }
+    m.damages = [deadeye.game.lethal_hit(109), deadeye.game.lethal_hit(103)]
+    m.kills = [deadeye.game.elimination(109), deadeye.game.elimination(103)]
+    let idx = deadeye.playback.index(m)
+    let points: Vec<Point> = []
+    trail_into(mut points, m, idx, s, 0, 117, 3, 5.0, Filter {})
+    assert points.len() == 4 && points[0].start && points[1].start
+    assert points[2].start && points[2].tick == 113 && !points[3].start
+    refresh(mut points, m, idx, s, 109, Filter {})
+    assert points.len() == 2 && points[1].tick == 105
+    refresh(mut points, m, idx, s, 99, Filter {})
+    assert points.is_empty()
+    refresh(mut points, m, idx, s, 117, Filter { side: 3 })
+    assert points.is_empty()
+    refresh(mut points, m, idx, s, 117, Filter { id: 3 })
+    assert points.len() == 4 && points[2].start && !points[3].start
+}
+
 test "trail breaks at deaths, missing observations, floor changes, teleports and resets" {
     let m = bloodhound.datasets.MatchData.empty()
     let s = summary()
@@ -64,15 +98,16 @@ test "openings align at freeze end, use the recorded side and stop before afterm
         m.snapshots.push(deadeye.game.sample(tick, 2, if tick < 500 { 3 } else { 2 }))
         m.snapshots.push(deadeye.game.sample(tick, 3, if tick < 500 { 2 } else { 3 }))
     }
+    let idx = deadeye.playback.index(m)
     let ct = Filter { side: 3 }
-    let a = routes(m, s, 0, 1.0, ct)
-    let b = routes(m, s, 1, 1.0, ct)
+    let a = routes(m, idx, s, 0, 1.0, ct)
+    let b = routes(m, idx, s, 1, 1.0, ct)
     assert a.len() == 1 && b.len() == 1
     assert a[0].id == 2 && a[0].side == 3 && a[0].round == 0
     assert b[0].id == 3 && b[0].side == 3 && b[0].round == 1
     assert a[0].points.len() == 1 && a[0].points[0].tick == 101
     assert b[0].points.len() == 1 && b[0].points[0].tick == 601
-    let full = routes(m, s, 0, 30.0, Filter { id: 2 })
+    let full = routes(m, idx, s, 0, 30.0, Filter { id: 2 })
     assert full.len() == 1 && full[0].points.len() == 2 && full[0].points[1].tick == 165
     let after = trail(m, s, 0, 401, 2, 1.0, ct)
     assert after.len() == 1 && after[0].tick == 401
@@ -80,10 +115,10 @@ test "openings align at freeze end, use the recorded side and stop before afterm
     assert trail(m, s, 0, 601, 2, 1.0, ct).is_empty()
     assert trail(m, s, 0, 165, 2, 0.0, ct).is_empty()
     assert trail(m, s, 0, 165, 2, 1.0, Filter { id: 3 }).is_empty()
-    assert routes(m, s, 2, 1.0, ct).is_empty()
-    assert routes(m, s, 0, std.f64.INFINITY, ct).is_empty()
+    assert routes(m, idx, s, 2, 1.0, ct).is_empty()
+    assert routes(m, idx, s, 0, std.f64.INFINITY, ct).is_empty()
     s.map = "de_nuke"
-    assert routes(m, s, 0, 1.0, ct).is_empty()
+    assert routes(m, idx, s, 0, 1.0, ct).is_empty()
 }
 
 priv fn placed(tick: i32) -> bloodhound.datasets.Kill {
@@ -204,4 +239,369 @@ test "unknown smoke sides do not become repeat evidence" {
     let verified = smokes(m, s, Filter { id: 3, side: 2 })
     assert verified.len() == 1 && verified[0].rounds == 2
     assert verified[0].samples[0].id == 3 && verified[0].samples[1].side == 2
+}
+
+priv fn smoke_throw_row(
+    slot: i32, serial: u32, round_num: i32, throw_tick: i32,
+    detonate_tick: Option<i32>, expire_tick: Option<i32>,
+) -> bloodhound.datasets.GrenadeThrow {
+    bloodhound.datasets.GrenadeThrow {
+        entity_id: slot, entity_serial: serial, round_num, throw_tick,
+        detonate_tick, expire_tick,
+        thrower_steamid: .Some(3), thrower_name: .None, thrower_side: .Some("terrorist"),
+        grenade_type: "smokegrenade",
+        throw_x: 0.0, throw_y: 0.0, throw_z: 0.0,
+        pitch: 0.0, yaw: 0.0, throw_vx: 0.0, throw_vy: 0.0, throw_vz: 0.0,
+        init_vx: 0.0, init_vy: 0.0, init_vz: 0.0,
+        release_button: "", throw_type: "", practice_cmd: "",
+        landing_x: 10.0, landing_y: 0.0, landing_z: 0.0, bounces: 0,
+        release_place_idx: 0xFFFF, landing_place_idx: 0xFFFF, fire_cells: [],
+        subtick_when: .None, jump_to_release_ms: .None, click_buttons: 0,
+    }
+}
+
+priv fn long_summary() -> deadeye.game.Summary {
+    deadeye.game.Summary {
+        rounds: [
+            deadeye.game.Round { source: 0, number: 1, start: 50, live: 100, end: 1000, last: 1100, ct: 0, winner: 3 },
+            deadeye.game.Round { source: 1, number: 2, start: 1200, live: 1300, end: 2200, last: 2300, ct: 1, winner: 2 }
+        ],
+        players: [
+            deadeye.game.Player { id: 2, name: "North", team: 0 },
+            deadeye.game.Player { id: 3, name: "South", team: 1 }
+        ]
+    }
+}
+
+test "long smoke flights over 320 ticks link strictly by serial without slot reuse" {
+    let s = long_summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    let b1 = bloom(521, 10.0)
+    b1.entity_id = 11
+    b1.entity_serial = 2
+    b1.end_tick = 1600
+    let b2 = bloom(917, 200.0)
+    b2.entity_id = 12
+    b2.entity_serial = 5
+    b2.end_tick = 1900
+    // Post-result bloom preserved in raw data but excluded from live_count.
+    let after = bloom(1050, 400.0)
+    after.entity_id = 13
+    after.entity_serial = 1
+    after.end_tick = 1100
+    m.smokes = [move b1, move b2, move after]
+
+    let earlier_serial = projectile(100)
+    earlier_serial.entity_id = 11
+    earlier_serial.entity_serial = 1
+    earlier_serial.end_tick = 600
+    let real_long = projectile(100)
+    real_long.entity_id = 11
+    real_long.entity_serial = 2
+    real_long.end_tick = 521
+    let real_long_dup = projectile(100)
+    real_long_dup.entity_id = 11
+    real_long_dup.entity_serial = 2
+    real_long_dup.end_tick = 521
+    let later_reused = projectile(530)
+    later_reused.entity_id = 11
+    later_reused.entity_serial = 3
+    later_reused.end_tick = 900
+    let ultra_long = projectile(100)
+    ultra_long.entity_id = 12
+    ultra_long.entity_serial = 5
+    ultra_long.end_tick = 917
+    let after_throw = projectile(1010)
+    after_throw.entity_id = 13
+    after_throw.entity_serial = 1
+    after_throw.end_tick = 1050
+    m.grenades = [move earlier_serial, move real_long, move real_long_dup, move later_reused, move ultra_long, move after_throw]
+    m.grenade_throws = [
+        smoke_throw_row(11, 2, 1, 100, .Some(521), .Some(1600)),
+        // Missing detonate_tick in optional throw table must not break the valid Grenade link.
+        smoke_throw_row(12, 5, 1, 100, .None, .Some(1900)),
+    ]
+
+    let ev = reconcile_smokes(m, s)
+    assert ev.records.len() == 3
+    assert ev.live_count == 2 && ev.post_result_count == 1 && ev.outside_round_count == 0
+    assert ev.linked_count == 3 && ev.missing_count == 0 && ev.ambiguous_count == 0
+    assert ev.long_flight_count == 2 && ev.disagreement_count == 0
+
+    let r0 = ev.records[0]
+    assert r0.link_status == .Linked && r0.throw_source == .Both && r0.phase == .Live
+    assert r0.throw_tick == .Some(100) && r0.bloom_tick == 521 && r0.flight_ticks == .Some(421)
+    assert r0.seek_ticks() == (.Some(100), 521)
+    assert r0.projectile.entity_id == .Some(11) && r0.projectile.entity_serial == .Some(2)
+
+    let r1 = ev.records[1]
+    assert r1.link_status == .Linked && r1.throw_source == .Grenade && r1.phase == .Live
+    assert r1.throw_tick == .Some(100) && r1.bloom_tick == 917 && r1.flight_ticks == .Some(817)
+
+    let r2 = ev.records[2]
+    assert r2.link_status == .Linked && r2.phase == .PostResult
+    assert r2.throw_tick == .Some(1010) && r2.bloom_tick == 1050 && r2.flight_ticks == .Some(40)
+
+    let groups = smokes(m, s, Filter {})
+    assert groups.len() == 3
+}
+
+test "smoke reconciliation rejects missing observations, invalid lifetimes and ambiguous throws" {
+    let s = long_summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    // 0: mid-flight frame only (missing start observation).
+    let missing_start = bloom(450, 0.0)
+    missing_start.entity_id = 1
+    missing_start.entity_serial = 1
+    // 1: inverted lifetime in Grenade must not link.
+    let inverted_bloom = bloom(460, 200.0)
+    inverted_bloom.entity_id = 2
+    inverted_bloom.entity_serial = 1
+    // 2: GrenadeThrow with missing detonate_tick alone cannot fabricate a link.
+    let unconfirmed_throw = bloom(470, 400.0)
+    unconfirmed_throw.entity_id = 3
+    unconfirmed_throw.entity_serial = 1
+    // 3: Grenade links cleanly while optional GrenadeThrow disagrees on detonate_tick.
+    let disagreed_bloom = bloom(480, 600.0)
+    disagreed_bloom.entity_id = 4
+    disagreed_bloom.entity_serial = 1
+    // 4: Grenade and GrenadeThrow disagree on release tick for same detonate_tick -> ambiguous.
+    let conflict_release = bloom(490, 800.0)
+    conflict_release.entity_id = 5
+    conflict_release.entity_serial = 1
+    // 5: Two distinct Grenade launches spanning same bloom -> ambiguous.
+    let double_launch = bloom(500, 1000.0)
+    double_launch.entity_id = 6
+    double_launch.entity_serial = 1
+    // 6: GrenadeThrow only with exact matching detonate_tick -> linked.
+    let throw_only = bloom(510, 1200.0)
+    throw_only.entity_id = 7
+    throw_only.entity_serial = 1
+    m.smokes = [
+        move missing_start, move inverted_bloom, move unconfirmed_throw,
+        move disagreed_bloom, move conflict_release, move double_launch, move throw_only,
+    ]
+
+    let mid_only = projectile(100)
+    mid_only.tick = 104
+    mid_only.entity_id = 1
+    mid_only.entity_serial = 1
+    mid_only.end_tick = 450
+
+    let inverted = projectile(200)
+    inverted.entity_id = 2
+    inverted.entity_serial = 1
+    inverted.end_tick = 150
+
+    let disagreed_g = projectile(120)
+    disagreed_g.entity_id = 4
+    disagreed_g.entity_serial = 1
+    disagreed_g.end_tick = 480
+
+    let conflict_g = projectile(130)
+    conflict_g.entity_id = 5
+    conflict_g.entity_serial = 1
+    conflict_g.end_tick = 490
+
+    let dbl_a = projectile(140)
+    dbl_a.entity_id = 6
+    dbl_a.entity_serial = 1
+    dbl_a.end_tick = 600
+    let dbl_b = projectile(150)
+    dbl_b.entity_id = 6
+    dbl_b.entity_serial = 1
+    dbl_b.end_tick = 600
+    m.grenades = [move mid_only, move inverted, move disagreed_g, move conflict_g, move dbl_a, move dbl_b]
+
+    m.grenade_throws = [
+        smoke_throw_row(3, 1, 1, 110, .None, .Some(500)),
+        smoke_throw_row(4, 1, 1, 120, .Some(410), .Some(500)),
+        smoke_throw_row(5, 1, 1, 135, .Some(490), .Some(500)),
+        smoke_throw_row(7, 1, 1, 160, .Some(510), .Some(520)),
+    ]
+
+    let ev = reconcile_smokes(m, s)
+    assert ev.records.len() == 7
+    assert ev.linked_count == 2 && ev.missing_count == 3 && ev.ambiguous_count == 2
+    assert ev.disagreement_count == 2
+    assert ev.records[0].link_status == .MissingObservation && ev.records[0].throw_tick.is_none()
+    assert ev.records[1].link_status == .MissingObservation && ev.records[1].throw_tick.is_none()
+    assert ev.records[2].link_status == .MissingObservation && ev.records[2].throw_tick.is_none()
+    assert ev.records[3].link_status == .Linked && ev.records[3].throw_source == .Grenade
+    assert ev.records[3].throw_table_disagreed && ev.records[3].throw_tick == .Some(120)
+    assert ev.records[4].link_status == .Ambiguous && ev.records[4].throw_table_disagreed && ev.records[4].throw_tick.is_none()
+    assert ev.records[5].link_status == .Ambiguous && ev.records[5].candidate_count == 2 && ev.records[5].throw_tick.is_none()
+    assert ev.records[6].link_status == .Linked && ev.records[6].throw_source == .GrenadeThrow && ev.records[6].throw_tick == .Some(160)
+}
+
+priv fn flash_det(
+    round_num: i32, tick: i32, ordinal: u64, slot: i32, serial: Option<u32>, x: f32,
+) -> bloodhound.datasets.FlashDetonation {
+    bloodhound.datasets.FlashDetonation {
+        round_num, tick, ordinal,
+        entity_id: .Some(slot), entity_serial: serial,
+        thrower_entity_id: .Some(20), thrower_entity_serial: .Some(7), thrower_steamid: .Some(3),
+        x: .Some(x), y: .Some(0.0), z: .Some(0.0),
+    }
+}
+
+priv fn flash_blind(tick: i32, victim_id: i32, victim_sid: u64, dur: f32) -> bloodhound.datasets.Blind {
+    bloodhound.datasets.Blind {
+        tick,
+        attacker_entity_id: .Some(20), attacker_entity_serial: .Some(7),
+        attacker_steamid: .Some(3), attacker_name: .None, attacker_side: .Some("terrorist"),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .Some(victim_id), victim_entity_serial: .Some(1),
+        victim_steamid: .Some(victim_sid), victim_name: .None, victim_side: .Some("counter-terrorist"),
+        victim_x: .Some(0.0), victim_y: .Some(0.0), victim_z: .Some(0.0),
+        duration: dur,
+    }
+}
+
+priv fn flash_attr(
+    round_num: i32, tick: i32, victim_id: i32, victim_sid: u64, dur: f32,
+    blind_idx: Option<u64>, candidate_count: u64, selected_ordinal: Option<u64>,
+    method: bloodhound.datasets.FlashMatchMethod,
+) -> bloodhound.datasets.BlindAttribution {
+    bloodhound.datasets.BlindAttribution {
+        round_num, tick,
+        victim_entity_id: victim_id, victim_entity_serial: 1,
+        victim_steamid: .Some(victim_sid), duration: dur,
+        blind_idx, candidate_count, selected_ordinal, method,
+    }
+}
+
+test "flash evidence mask is opt-in and distinguishes unrequested from empty stream" {
+    let base = bloodhound.datasets.DatasetMask.awpy_v3_7()
+    assert !base.has(bloodhound.datasets.DS_FLASH_EVIDENCE)
+    assert !flash_evidence_mask(base, false).has(bloodhound.datasets.DS_FLASH_EVIDENCE)
+    let opt_in = flash_evidence_mask(base, true)
+    assert opt_in.has(bloodhound.datasets.DS_FLASH_EVIDENCE)
+
+    let s = long_summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    let unrequested = reconcile_flashes_for_mask(m, s, base)
+    assert unrequested.availability == .Unavailable
+    assert unrequested.detonations.is_empty() && unrequested.attributions.is_empty()
+
+    let empty_decoded = reconcile_flashes_for_mask(m, s, opt_in)
+    assert empty_decoded.availability == .Available
+    assert empty_decoded.detonations.is_empty() && empty_decoded.attributions.is_empty()
+    assert !FlashEvidence.event_keys_equal(unrequested, empty_decoded)
+
+    // Unrequested call still stays .Unavailable even if rows exist on MatchData.
+    m.flash_detonations.push(flash_det(1, 200, 0, 30, .Some(1), 0.0))
+    let ignored = reconcile_flashes(m, s, false)
+    assert ignored.availability == .Unavailable && ignored.detonations.is_empty()
+}
+
+test "flash evidence handles same-tick double pops, all four methods, post-result and wasted guard" {
+    let s = long_summary()
+    let m = bloodhound.datasets.MatchData.empty()
+
+    // Det 0: live unique flash at tick 520 (long flight > 320 ticks from release at 150).
+    // Det 1 & 2: simultaneous live double-flash at tick 600 with distinct ordinals and serials (nearest estimate).
+    // Det 3 & 4: simultaneous live double-flash at tick 650 (ambiguous -> neither can be called wasted).
+    // Det 5: live zero-victim flash at tick 700 with NO uncertain victim on tick -> confirmed zero victims.
+    // Det 6: live zero-victim flash at tick 750 sharing tick with an unlinked blind row -> NOT wasted.
+    // Det 7: post-result flash at tick 1040 -> excluded from live counts and NOT wasted.
+    m.flash_detonations = [
+        flash_det(1, 520, 0, 31, .Some(11), 0.0),
+        flash_det(1, 600, 0, 32, .Some(12), -5.0),
+        flash_det(1, 600, 1, 33, .Some(13), 50.0),
+        flash_det(1, 650, 0, 34, .Some(14), 0.0),
+        flash_det(1, 650, 1, 35, .Some(15), 0.0),
+        flash_det(1, 700, 0, 36, .Some(16), 0.0),
+        flash_det(1, 750, 0, 37, .Some(17), 0.0),
+        flash_det(1, 1040, 0, 38, .Some(18), 0.0),
+    ]
+    let f_proj = projectile(150)
+    f_proj.grenade_type = "flashbang"
+    f_proj.entity_id = 31
+    f_proj.entity_serial = 11
+    f_proj.end_tick = 520
+    let wrong_serial = projectile(140)
+    wrong_serial.grenade_type = "flashbang"
+    wrong_serial.entity_id = 31
+    wrong_serial.entity_serial = 10
+    wrong_serial.end_tick = 600
+    m.grenades = [move f_proj, move wrong_serial]
+
+    m.blinds = [
+        flash_blind(520, 4, 400, 2.5),
+        flash_blind(600, 5, 500, 1.8),
+        flash_blind(650, 6, 600, 1.2),
+        // Unlinked blind row at tick 750 has no BlindAttribution entry.
+        flash_blind(750, 7, 700, 1.1),
+    ]
+    m.blind_attributions = [
+        flash_attr(1, 520, 4, 400, 2.5, .Some(0), 1, .Some(0), .Unique),
+        flash_attr(1, 600, 5, 500, 1.8, .Some(1), 2, .Some(0), .Nearest),
+        flash_attr(1, 650, 6, 600, 1.2, .Some(2), 2, .Some(0), .Ambiguous),
+        flash_attr(1, 800, 8, 800, 0.9, .None, 0, .None, .Absent),
+    ]
+    // Kill-feed flash assist remains separate and must not alter flash evidence counts.
+    let kf = deadeye.game.elimination(705)
+    kf.assist_flash = true
+    m.kills = [move kf]
+
+    let ev = reconcile_flashes(m, s, true)
+    assert ev.availability == .Available
+    assert ev.detonations.len() == 8 && ev.attributions.len() == 4
+    assert ev.live_detonation_count == 7 && ev.post_result_detonation_count == 1 && ev.outside_round_detonation_count == 0
+    assert ev.live_attribution_count == 4 && ev.post_result_attribution_count == 0
+    assert ev.unique_count == 1 && ev.nearest_count == 1 && ev.ambiguous_count == 1 && ev.absent_count == 1
+    assert ev.unlinked_blind_count == 1 && ev.inconsistent_blind_count == 0
+
+    // Independent keys for same-tick double flash.
+    let k0 = FlashKey { round_num: 1, tick: 600, ordinal: 0 }
+    let k1 = FlashKey { round_num: 1, tick: 600, ordinal: 1 }
+    let i0 = ev.find_detonation(k0)
+    let i1 = ev.find_detonation(k1)
+    assert i0 == .Some(1) && i1 == .Some(2)
+    assert ev.detonations[1].projectile.entity_serial == .Some(12)
+    assert ev.detonations[2].projectile.entity_serial == .Some(13)
+
+    // Release tick recovered strictly by serial beyond 320 ticks.
+    assert ev.detonations[0].throw_tick == .Some(150)
+    assert ev.detonations[0].linked_blind_count == 1 && ev.detonations[0].unique_blind_count == 1
+
+    // Attribution method semantics.
+    let a_unique = ev.attributions[0]
+    assert a_unique.is_unique_link && !a_unique.is_estimate && a_unique.blind_consistent
+    assert a_unique.detonation_key == .Some(FlashKey { round_num: 1, tick: 520, ordinal: 0 })
+    assert a_unique.projectile.entity_id == .Some(31) && a_unique.projectile.entity_serial == .Some(11)
+
+    let a_nearest = ev.attributions[1]
+    assert !a_nearest.is_unique_link && a_nearest.is_estimate && a_nearest.candidate_count == 2
+    assert a_nearest.detonation_key == .Some(k0) && a_nearest.blind_idx == .Some(1)
+
+    let a_ambig = ev.attributions[2]
+    assert !a_ambig.is_unique_link && !a_ambig.is_estimate && a_ambig.candidate_count == 2
+    assert a_ambig.detonation_key == .Some(FlashKey { round_num: 1, tick: 650, ordinal: 0 })
+
+    let a_absent = ev.attributions[3]
+    assert a_absent.method == .Absent && a_absent.detonation_key.is_none()
+    assert a_absent.blind_idx.is_none() && a_absent.selected_ordinal.is_none() && a_absent.blind_consistent
+
+    // Wasted-flash guards.
+    assert ev.detonations[3].has_uncertain_victim && !ev.detonations[3].can_classify_wasted()
+    assert ev.detonations[4].has_uncertain_victim && !ev.detonations[4].can_classify_wasted()
+    assert ev.detonations[5].confirmed_zero_victims && ev.detonations[5].can_classify_wasted()
+    assert ev.detonations[6].has_uncertain_victim && !ev.detonations[6].confirmed_zero_victims
+    assert !ev.detonations[6].can_classify_wasted()
+    assert ev.detonations[7].phase == .PostResult && !ev.detonations[7].can_classify_wasted()
+
+    // Key equality holds on re-reconciliation and detects drift.
+    let again = reconcile_flashes(m, s, true)
+    assert FlashEvidence.event_keys_equal(ev, again)
+    m.blind_attributions[1].method = .Ambiguous
+    let drifted = reconcile_flashes(m, s, true)
+    assert !FlashEvidence.event_keys_equal(ev, drifted)
+
+    // Inconsistent blind row is flagged rather than silently trusted.
+    m.blinds[0].duration = 9.0
+    let bad = reconcile_flashes(m, s, true)
+    assert bad.inconsistent_blind_count == 1 && !bad.attributions[0].blind_consistent
+    assert !bad.attributions[0].is_unique_link
 }

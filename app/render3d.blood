@@ -140,16 +140,10 @@ pub struct AnalysisRay {
     pub radius: f32
 }
 
-pub struct AnalysisPath {
-    pub side: u8
-    pub points: Vec<[f32; 3]>
-}
-
 pub struct RenderOverlay {
     pub xray: bool = false
     pub subtick: f32 = 0.0
     pub rays: Vec<AnalysisRay> = []
-    pub paths: Vec<AnalysisPath> = []
 }
 
 @derive(Copy)
@@ -553,6 +547,9 @@ pub struct GpuTimings {
     pub gpu_ms: f64 = 0.0
     pub archive_hit: u32 = 0
     pub pipeline_count: u32 = 0
+    pub hiz_culled: u32 = 0
+    pub hiz_tested: u32 = 0
+    pub gpu_start_ns: u64 = 0
 }
 
 // ============================================================================
@@ -615,8 +612,10 @@ pub shareable extern service Metal3 {
                 patches: [GpuFirePatch], sprites: [GpuFireSprite]) -> u64 = "deye_m3_stage_fx"
     fn begin_staged(host: u64, @ptr cfg: [GpuFrameConfig]) -> u64 = "deye_m3_begin_staged"
     fn finish(host: u64) -> u64 = "deye_m3_finish"
+    fn readback_world(host: u64, token: u64) -> u64 = "deye_readback_world"
     fn draw_staged(host: u64, @ptr cfg: [GpuFrameConfig]) -> u64 = "deye_m3_draw_staged"
 
+    fn device_bytes() -> u64 = "deye_m3_device_bytes"
     fn last_timings(host: u64, @ptr mut out_timings: [GpuTimings]) -> u64 = "deye_m3_last_timings"
     fn readback_bgra8(host: u64, mut dst_bgra: [u8], @ptr mut out_w: [u32], @ptr mut out_h: [u32]) -> u64 = "deye_m3_readback_bgra8"
 }
@@ -1456,9 +1455,54 @@ priv struct TeamModel {
     parts: Vec<MeshPartRef>
 }
 
-priv struct ActorRig {
+// Resolve animation names once when loading a pack. A pose uses only
+// small value keys, including on missing-clip and death fallbacks.
+@derive(Copy, Eq, Hash)
+priv enum PoseStyle { Rifle, Pistol, Knife }
+
+@derive(Copy, Eq, Hash)
+priv enum PoseMotion { Idle, Low, Jump, JumpLow, JumpRun, Walk, Run, Crouch, Death }
+
+@derive(Copy, Eq, Hash)
+priv enum PoseDirection { Still, N, S, W, E }
+
+priv fn pose_clip_key(name: str) -> Option<(PoseMotion, PoseDirection, PoseStyle)> {
+    if name == "death_chest_a" { return .Some((.Death, .Still, .Rifle)) }
+    let .Ok(parts) = try std.text.rsplit_once(name, "_") else { return .None }
+    let style: PoseStyle = match parts.after {
+        "rifle" => .Rifle
+        "knife" => .Knife
+        "pistol" => .Pistol
+        _ => return .None
+    }
+    match parts.before {
+        "idle" => return .Some((.Idle, .Still, style))
+        "idle_crouch" => return .Some((.Low, .Still, style))
+        "jump_stand" => return .Some((.Jump, .Still, style))
+        "jump_crouch_stand" => return .Some((.JumpLow, .Still, style))
+        "jump_n" => return .Some((.JumpRun, .Still, style))
+        _ => {}
+    }
+    let .Ok(step) = try std.text.split_once(parts.before, "_") else { return .None }
+    let gait: PoseMotion = match step.before {
+        "run" => .Run
+        "walk" => .Walk
+        "crouch" => .Crouch
+        _ => return .None
+    }
+    let dir: PoseDirection = match step.after {
+        "n" => .N
+        "s" => .S
+        "w" => .W
+        "e" => .E
+        _ => return .None
+    }
+    .Some((gait, dir, style))
+}
+
+struct ActorRig {
     parents: Vec<Option<u16>>
-    clips: Map<str, CompiledClip>
+    clips: Map<(PoseMotion, PoseDirection, PoseStyle), CompiledClip>
     upper_bone: u64
     item_bone: Option<u64>
     wpn_bone: Option<u64>
@@ -1469,7 +1513,7 @@ priv struct ActorRig {
     t: TeamModel
 }
 
-priv fn ActorRig.empty() -> ActorRig {
+fn ActorRig.empty() -> ActorRig {
     ActorRig {
         parents: [], clips: Map.new(), upper_bone: 0, item_bone: .None,
         wpn_bone: .None, head_bone: .None,
@@ -1509,24 +1553,25 @@ priv fn ease01(x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-priv fn weapon_style(weapon_id: u8) -> str {
+priv fn weapon_style(weapon_id: u8) -> PoseStyle {
     let name = bloodhound.tables.weapon_name_by_id(weapon_id)
     match name {
         "deagle" | "glock" | "hkp2000" | "usp_silencer" | "usp_silencer_off"
-            | "elite" | "fiveseven" | "tec9" | "cz75a" | "revolver" | "p250" => "pistol"
+            | "elite" | "fiveseven" | "tec9" | "cz75a" | "revolver" | "p250" => .Pistol
         "c4" | "molotov" | "incgrenade" | "flashbang" | "decoy"
-            | "hegrenade" | "smokegrenade" | "bayonet" => "knife"
-        _ => if name.starts_with("knife") { "knife" } else { "rifle" }
+            | "hegrenade" | "smokegrenade" | "bayonet" => .Knife
+        _ => if name.starts_with("knife") { .Knife } else { .Rifle }
     }
 }
 
 // Evaluates AnimGraph2 bone matrices into `bones_out`, returning (left_ankle, right_ankle, wpn_world, head_pos).
-priv fn ActorRig.eval_pose(
+fn ActorRig.eval_pose(
     rig: ActorRig,
     skin: [SkinJoint],
     a: deadeye.playback.Actor,
     tick_f: f32,
     tickrate: f64,
+    mut rig_mats: Vec<[f32; 16]>,
     mut bones_out: Vec<[f32; 16]>,
 ) -> ([f32; 3], [f32; 3], [f32; 16], [f32; 3]) {
     let p = a.sample
@@ -1545,8 +1590,8 @@ priv fn ActorRig.eval_pose(
     let lvx = cy * vx + sy * vy
     let lvy = -sy * vx + cy * vy
     let speed = std.f32.hypot(lvx, lvy)
-    let heading = if lvx >= 0.0 { "n" } else { "s" }
-    let strafe = if lvy >= 0.0 { "w" } else { "e" }
+    let heading: PoseDirection = if lvx >= 0.0 { .N } else { .S }
+    let strafe: PoseDirection = if lvy >= 0.0 { .W } else { .E }
     let lateral = std.f32.abs(lvy) / std.f32.max(std.f32.abs(lvx) + std.f32.abs(lvy), 0.01)
     let weight = std.f32.clamp((speed - 5.0) / 78.0, 0.0, 1.0)
     let run = ease01((speed - 125.0) / 60.0)
@@ -1555,21 +1600,18 @@ priv fn ActorRig.eval_pose(
     let phase = std.f32.fract(time_s * 1.45)
     let jumping = std.f32.abs(vz) > 40.0
 
-    let idle_key = if jumping {
-        if crouched { "jump_crouch_stand_$style" } else if speed > 45.0 { "jump_n_$style" } else { "jump_stand_$style" }
-    } else if crouched { "idle_crouch_$style" } else { "idle_$style" }
+    let idle_key: PoseMotion = if jumping {
+        if crouched { .JumpLow } else if speed > 45.0 { .JumpRun } else { .Jump }
+    } else if crouched { .Low } else { .Idle }
     let idle_phase = if jumping { std.f32.clamp(0.5 - vz / 750.0, 0.0, 1.0) } else { phase }
 
-    let gait = if crouched { "crouch" } else if run > 0.5 { "run" } else { "walk" }
-    let fwd_key = "${gait}_${heading}_$style"
-    let side_key = "${gait}_${strafe}_$style"
-
+    let gait: PoseMotion = if crouched { .Crouch } else if run > 0.5 { .Run } else { .Walk }
     // Death clip blend when player is dead.
     let dead_blend: f32 = 0.0
     let dead_phase: f32 = 1.0
     let settle = MAT4_ID
-    let fallback_clip = rig.clips.get_view("idle_rifle")
-    let death_clip: Option<view CompiledClip> = if !a.alive { rig.clips.get_view("death_chest_a") } else { .None }
+    let fallback_clip = rig.clips.get_view((.Idle, .Still, .Rifle))
+    let death_clip: Option<view CompiledClip> = if !a.alive { rig.clips.get_view((.Death, .Still, .Rifle)) } else { .None }
     if !a.alive {
         let age: f32 = if a.death is .Some(dt) { std.f32.max(0.0, (tick_f - dt.to_f32()) / hz) } else { 1.0 }
         dead_blend = ease01(age / 0.14)
@@ -1585,16 +1627,16 @@ priv fn ActorRig.eval_pose(
     }
 
     // Hoist all clip hash-map lookups and frame indices outside the inner bone loop.
-    let idle_opt = rig.clips.get_view(idle_key)
+    let idle_opt = rig.clips.get_view((idle_key, .Still, style))
     let idle_clip = if idle_opt.is_some() { idle_opt } else { fallback_clip }
     let (ia, ib, ifr) = if idle_clip is .Some(ic) { clip_frame_blend(ic, idle_phase) } else { (0u64, 0u64, 0.0f32) }
 
     let use_move = !jumping && weight > 0.01
-    let fwd_opt: Option<view CompiledClip> = if use_move { rig.clips.get_view(fwd_key) } else { .None }
+    let fwd_opt: Option<view CompiledClip> = if use_move { rig.clips.get_view((gait, heading, style)) } else { .None }
     let fwd_clip: Option<view CompiledClip> = if !use_move { .None } else if fwd_opt.is_some() { fwd_opt } else { fallback_clip }
     let (fa, fb, ffr) = if fwd_clip is .Some(fc) { clip_frame_blend(fc, phase) } else { (0u64, 0u64, 0.0f32) }
 
-    let side_opt: Option<view CompiledClip> = if use_move { rig.clips.get_view(side_key) } else { .None }
+    let side_opt: Option<view CompiledClip> = if use_move { rig.clips.get_view((gait, strafe, style)) } else { .None }
     let side_clip: Option<view CompiledClip> = if !use_move { .None } else if side_opt.is_some() { side_opt } else { fallback_clip }
     let (sa, sb, sfr) = if side_clip is .Some(sc) { clip_frame_blend(sc, phase) } else { (0u64, 0u64, 0.0f32) }
 
@@ -1609,7 +1651,7 @@ priv fn ActorRig.eval_pose(
     let pivot_dn = mat4_translate([0.0, 0.0, -(eye_h - 10.0)])
     let bend = mat4_mul(mat4_mul(pivot_up, mat4_rot_y(pitch_deg * RAD * 0.72)), pivot_dn)
 
-    let rig_mats = Vec.with_capacity<[f32; 16]>(count)
+    rig_mats.clear()
     for k in 0..count {
         let j = if idle_clip is .Some(ic) { sample_clip_bone(ic, count, ia, ib, ifr, k) } else { id_xf }
         if use_move {
@@ -1910,25 +1952,32 @@ priv fn eval_vm_skin_indexed(
     mut out: Vec<[f32; 16]>,
 ) {
     let jn = joints.len()
-    let local_out = Vec.with_capacity<[f32; 16]>(jn)
+    let base = out.len()
     for i in 0..jn {
         let j = joints[i]
         let m = if rig_idx[i] is .Some(k) {
-            mat4_mul(world[k], j.inverse_bind)
+            mat4_mul(moved, mat4_mul(world[k], j.inverse_bind))
         } else if j.parent is .Some(par) && par.to_u64() < i {
-            local_out[par.to_u64()]
+            out[base + par.to_u64()]
         } else {
-            MAT4_ID
+            moved
         }
-        local_out.push(m)
-        out.push(mat4_mul(moved, m))
+        out.push(m)
     }
 }
 
-priv fn sample_vm_clip_locals(clip: VmClipCompiled, elapsed_s: f32, looped: bool) -> Vec<BoneXform> {
-    let bn = clip.bone_count
-    let out = Vec.with_capacity<BoneXform>(bn)
-    if bn == 0 || clip.frames == 0 { return out }
+@derive(Copy)
+priv struct VmSample {
+    first: u64
+    second: u64
+    fraction: f32
+}
+
+priv fn VmSample.bone(s: VmSample, clip: VmClipCompiled, i: u64) -> BoneXform {
+    clip.locals[s.first + i].mix(clip.locals[s.second + i], s.fraction)
+}
+
+priv fn vm_sample(clip: VmClipCompiled, elapsed_s: f32, looped: bool) -> VmSample {
     let last = clip.frames - 1
     let last_f = last.to_f32()
     let fps = if clip.fps > 0.0 && std.f32.is_finite(clip.fps) { clip.fps } else { 30.0 }
@@ -1940,13 +1989,7 @@ priv fn sample_vm_clip_locals(clip: VmClipCompiled, elapsed_s: f32, looped: bool
     }
     let fa = std.num.min(std.f32.floor(fpos).to_u64(), last)
     let fb = std.num.min(fa + 1, last)
-    let frac = fpos - fa.to_f32()
-    for i in 0..bn {
-        let xa = clip.locals[fa * bn + i]
-        let xb = clip.locals[fb * bn + i]
-        out.push(xa.mix(xb, frac))
-    }
-    out
+    VmSample { first: fa * clip.bone_count, second: fb * clip.bone_count, fraction: fpos - fa.to_f32() }
 }
 
 priv fn eval_vm_entry_bones(
@@ -1960,6 +2003,7 @@ priv fn eval_vm_entry_bones(
     blend_mix: f32,
     sway_x: f32,
     sway_z: f32,
+    mut world: Vec<[f32; 16]>,
     mut out: Vec<[f32; 16]>,
 ) {
     let total = vm.arm_joints.len() + vm.item_joints.len()
@@ -1975,18 +2019,20 @@ priv fn eval_vm_entry_bones(
         for _ in 0..total { out.push(moved) }
         return
     }
-    let locals = sample_vm_clip_locals(clip, elapsed_s, looped)
-    if before_clip is .Some(bi) && blend_mix < 1.0 && bi < vm.clips.len() && vm.clips[bi].bone_count == bn {
-        let before_locals = sample_vm_clip_locals(vm.clips[bi], before_elapsed, before_looped)
-        let t = ease01(blend_mix)
-        for i in 0..bn {
-            locals[i] = before_locals[i].mix(locals[i], t)
-        }
-    }
-
-    let world = Vec.with_capacity<[f32; 16]>(bn)
+    // Sample each joint directly into the hierarchy. Crossfades reuse
+    // the same matrix buffer as third-person poses, with no local arrays.
+    let current = vm_sample(clip, elapsed_s, looped)
+    let prev: Option<(u64, VmSample)> = if before_clip is .Some(bi) && blend_mix < 1.0
+        && bi < vm.clips.len() && vm.clips[bi].bone_count == bn && vm.clips[bi].frames != 0 {
+        .Some((bi, vm_sample(vm.clips[bi], before_elapsed, before_looped)))
+    } else { .None }
+    let t = ease01(blend_mix)
+    world.clear()
     for i in 0..bn {
-        let xf = locals[i]
+        let xf = current.bone(clip, i)
+        if prev is .Some((bi, sample)) {
+            xf = sample.bone(vm.clips[bi], i).mix(xf, t)
+        }
         let local = mat4_from_quat_trans(xf.rot, xf.pos)
         let par_idx: Option<u64> = if clip.parents[i] is .Some(par) && par.to_u64() < i {
             .Some(par.to_u64())
@@ -2188,7 +2234,7 @@ priv struct CachedActorPose {
 
 @derive(Copy)
 priv struct CachedSmoke {
-    key: (i32, i32, i32, i32)
+    key: (i32, [u32; 3])
     volume_id: u32
     origin: [f32; 3]
     box_min: [f32; 3]
@@ -2199,8 +2245,8 @@ priv struct CachedSmoke {
 priv struct BlastMaskKey {
     volume_id: u32
     count: u32
-    b0: deadeye.smoke_sim.BlastKey
-    b1: deadeye.smoke_sim.BlastKey
+    origin: [u32; 3]
+    blasts: [deadeye.smoke_sim.BlastKey; 4]
 }
 
 @derive(Copy)
@@ -2233,6 +2279,7 @@ priv struct SharedWorldAssets {
     pov_clip_spans: Map<str, deadeye.pack.Span> = Map.new()
     held_props: Map<str, HeldWeaponProp> = Map.new()
     held_missing: Set<str> = Set.new()
+    vm_missing: Set<str> = Set.new()
     vm_pack_path: str = ""
     pov_pack_path: str = ""
     sidecar_dir: str = ""
@@ -2270,6 +2317,8 @@ pub struct World {
     pub last_tags: Vec<PlayerTag> = []
     pub pose_cache_hits: u64 = 0
     pub smoke_sim_count: u64 = 0
+    pub smoke_sim_ns: u64 = 0
+    pub visibility_ns: u64 = 0
     pub pov_kit_count: u64 = 0
 
     priv map_items: Vec<CullItem> = []
@@ -2311,13 +2360,14 @@ pub struct World {
     priv pending_upgrades: Vec<PendingTexUpgrade> = []
     priv pending_cursor: u64 = 0
     priv stream_shared_path: str = ""
-    priv he_dets: Vec<deadeye.smoke_sim.HeDetonation> = []
-    priv he_dets_len: u64 = 0
-    priv he_dets_sig: u64 = 0
+    priv smoke_scratch: deadeye.smoke_sim.SmokeScratch = deadeye.smoke_sim.SmokeScratch {}
+    priv scratch_blasts: Vec<deadeye.smoke_sim.SmokeBlast> = []
+    priv scratch_mask: Vec<u8> = []
     priv scratch_vis_batches: Vec<u32> = []
     priv scratch_sky_batches: Vec<u32> = []
     priv scratch_players: Vec<GpuPlayerInstance> = []
     priv scratch_bones: Vec<[f32; 16]> = []
+    priv scratch_pose: Vec<[f32; 16]> = []
     priv scratch_props: Vec<GpuPropInstance> = []
     priv scratch_trails: Vec<GpuTrailVertex> = []
     priv scratch_trails_dt: Vec<GpuTrailVertex> = []
@@ -2351,8 +2401,8 @@ pub struct WorldCache {
     priv entries: Vec<CachedWorldEntry> = []
     priv next_seq: u64 = 0
     priv shared: Option<SharedWorldAssets> = .None
-    priv shared_host: u64 = 0
-    priv shared_key: str = ""
+    priv shared_dir: str = ""
+    priv fallback_shared_dir: str = ""
 }
 
 pub fn WorldCache.empty() -> WorldCache { WorldCache {} }
@@ -2360,8 +2410,8 @@ pub fn WorldCache.clear(mut c: WorldCache) {
     c.entries.clear()
     c.host = 0
     c.shared = .None
-    c.shared_host = 0
-    c.shared_key = ""
+    c.shared_dir = ""
+    c.fallback_shared_dir = ""
 }
 
 /// O(1) main-thread check whether `(pack_path, quality)` is already resident in Metal 3's VRAM LRU cache.
@@ -2574,13 +2624,12 @@ priv fn upload_geometry_and_textures(
         let cs2_dir = discover_cs2_game_dir(game_dir, home_dir)
         if !cs2_dir.is_empty() {
             if (try deadeye.source2.resolve_compact_scene_textures(cs2_dir, scene)) is .Ok(resolved) {
-                let _ = Metal3.begin_upload(host)
+                if Metal3.begin_upload(host) == 0 { return false }
                 let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
                 let ok_t = ok_g && upload_scene_textures_inner(
                     host, map_tex_bytes, scene, true, resolved.table, resolved.index, resolved.data.view_of(), parallax_map,
                 )
-                let _ = Metal3.end_upload(host)
-                return ok_t
+                return Metal3.end_upload(host) != 0 && ok_t
             }
         }
     }
@@ -2591,11 +2640,10 @@ priv fn upload_geometry_and_textures(
             defer deadeye.pack.Pack.close(move sp)
             if (try sp.shared_textures()) is .Ok(st) {
                 let st_idx = deadeye.pack.SharedTextureIndex.build(st)
-                let _ = Metal3.begin_upload(host)
+                if Metal3.begin_upload(host) == 0 { return false }
                 let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
                 let ok_t = ok_g && upload_scene_textures_inner(host, map_tex_bytes, scene, true, st, st_idx, sp.textures(), parallax_map)
-                let _ = Metal3.end_upload(host)
-                return ok_t
+                return Metal3.end_upload(host) != 0 && ok_t
             }
         }
     }
@@ -2603,11 +2651,10 @@ priv fn upload_geometry_and_textures(
     let empty_st = deadeye.pack.SharedTextures.empty()
     let empty_idx = deadeye.pack.SharedTextureIndex.empty()
     let empty_bytes: [u8; 0] = []
-    let _ = Metal3.begin_upload(host)
+    if Metal3.begin_upload(host) == 0 { return false }
     let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
     let ok_t = ok_g && upload_scene_textures_inner(host, map_tex_bytes, scene, false, empty_st, empty_idx, empty_bytes, parallax_map)
-    let _ = Metal3.end_upload(host)
-    ok_t
+    Metal3.end_upload(host) != 0 && ok_t
 }
 
 priv fn upload_shared_players(
@@ -2616,82 +2663,7 @@ priv fn upload_shared_players(
     mut sa: SharedWorldAssets,
 ) -> Option<ActorRig> needs { std.sys.Fs, Metal3 } {
     let .Ok(pp) = (try deadeye.pack.open_players_pack(path)) else { return .None }
-    let base_idx: Option<u64> = .None
-    for i in 0..pp.clips.len() {
-        if pp.clips[i].name == "idle_rifle" { base_idx = .Some(i); break }
-    }
-    let .Some(bi) = base_idx else { return .None }
-    let base_bones: Vec<str> = [s.clone() for s in pp.clips[bi].bones]
-    let base_parents: Vec<Option<u16>> = [par for par in pp.clips[bi].parents]
-    let base_locals: Vec<[f32; 7]> = [loc for loc in pp.clips[bi].locals]
-    let bone_count = base_bones.len()
-    if bone_count == 0 || bone_count > 128 { return .None }
-    let bone_map = Map.new<str, u64>()
-    for k in 0..bone_count { bone_map.insert(base_bones[k].clone(), k) }
-    let upper = bone_map.lookup("spine_2") ?? 0
-    let item = bone_map.lookup("wpnPivot")
-    let wpn = bone_map.lookup("wpn")
-    let wpn2 = if wpn.is_some() { wpn } else { bone_map.lookup("weapon_hand_R") }
-    let wpn3 = if wpn2.is_some() { wpn2 } else { bone_map.lookup("hand_R") }
-    let wpn_bone = if wpn3.is_some() { wpn3 } else { item }
-    let head0 = bone_map.lookup("head_0")
-    let head1 = if head0.is_some() { head0 } else { bone_map.lookup("neck_0") }
-    let head_bone = if head1.is_some() { head1 } else { bone_map.lookup("spine_3") }
-    let l_ankle = bone_map.lookup("ankle_L")
-    let r_ankle = bone_map.lookup("ankle_R")
-
-    let clips_map = Map.new<str, CompiledClip>()
-    for c in pp.clips {
-        let frames = c.frames()
-        if c.bones.is_empty() || frames == 0 { continue }
-        let c_map = Map.new<str, u64>()
-        for j in 0..c.bones.len() { c_map.insert(c.bones[j].clone(), j) }
-        let idx_map = Vec.with_capacity<Option<u64>>(bone_count)
-        for k in 0..bone_count { idx_map.push(c_map.lookup(base_bones[k])) }
-        let channels = Vec.with_capacity<BoneXform>(bone_count * frames)
-        for f in 0..frames {
-            let row_off = f * c.bones.len()
-            for k in 0..bone_count {
-                let row = if idx_map[k] is .Some(ci) { c.locals[row_off + ci] } else { base_locals[k] }
-                channels.push(BoneXform.decode(row))
-            }
-        }
-        clips_map.insert(c.name.clone(), CompiledClip { frames, seconds: c.seconds(), channels: move channels })
-    }
-
-    let ct_skin = compile_skin(bone_map, pp.ct)
-    let t_skin = compile_skin(bone_map, pp.t)
-    let ct_parts: Vec<MeshPartRef> = []
-    for part in pp.ct.parts {
-        let mid = sa.next_mesh_id; sa.next_mesh_id += 1
-        let tid = SHARED_TEX_FLAG | sa.next_shared_tex_slot; sa.next_shared_tex_slot += 1
-        let verts = pack_skinned_part_verts(part, 0.0, 1.0)
-        if Metal3.upload_skinned_mesh(host, mid, verts.view_of(), part.indices.view_of()) != 0
-            && upload_rgba8_2d(host, tid, part.width, part.height, part.rgba.view_of(), true) {
-            ct_parts.push(MeshPartRef { mesh_id: mid, texture_id: tid })
-        }
-    }
-    let t_parts: Vec<MeshPartRef> = []
-    for part in pp.t.parts {
-        let mid = sa.next_mesh_id; sa.next_mesh_id += 1
-        let tid = SHARED_TEX_FLAG | sa.next_shared_tex_slot; sa.next_shared_tex_slot += 1
-        let verts = pack_skinned_part_verts(part, 0.0, 1.0)
-        if Metal3.upload_skinned_mesh(host, mid, verts.view_of(), part.indices.view_of()) != 0
-            && upload_rgba8_2d(host, tid, part.width, part.height, part.rgba.view_of(), true) {
-            t_parts.push(MeshPartRef { mesh_id: mid, texture_id: tid })
-        }
-    }
-    if ct_parts.is_empty() && t_parts.is_empty() { return .None }
-    .Some(ActorRig {
-        parents: move base_parents,
-        clips: move clips_map,
-        upper_bone: upper,
-        item_bone: item,
-        wpn_bone, head_bone,
-        l_ankle, r_ankle,
-        ct: TeamModel { skin: move ct_skin, parts: move ct_parts },
-        t: TeamModel { skin: move t_skin, parts: move t_parts },
-    })
+    upload_decoded_players(host, pp, mut sa)
 }
 
 priv fn load_vm_index_into(mut sa: SharedWorldAssets) needs { std.sys.Fs } {
@@ -2757,7 +2729,8 @@ priv fn ensure_pov_finishes_loaded(mut w: World) needs { std.sys.Fs } {
 
 priv struct DecodedHeldWeapon {
     key: str
-    model: Option<deadeye.pack.Skinned>
+    model: deadeye.pack.Skinned
+    clips: Option<Vec<deadeye.pack.Clip>> = .None
 }
 
 priv struct DecodedVmBundle {
@@ -2766,7 +2739,7 @@ priv struct DecodedVmBundle {
     weapons: Vec<DecodedHeldWeapon>
 }
 
-priv fn decode_vm_bundle(vm_pack_path: str, sidecar_dir: str) -> DecodedVmBundle needs { std.sys.Fs } {
+priv fn decode_vm_bundle(vm_pack_path: str, sidecar_dir: str, plan: WeaponPlan) -> DecodedVmBundle needs { std.sys.Fs } {
     if vm_pack_path.is_empty() { return DecodedVmBundle { index: .None, arms: .None, weapons: [] } }
     let pack_size: u64 = if (try std.sys.Fs.stat(vm_pack_path)) is .Ok(st) { st.len } else { 0 }
     let .Ok(pack) = (try deadeye.pack.Pack.open(vm_pack_path)) else {
@@ -2795,19 +2768,14 @@ priv fn decode_vm_bundle(vm_pack_path: str, sidecar_dir: str) -> DecodedVmBundle
     let arms: Option<deadeye.pack.Skinned> = if (try deadeye.pack.decode_skinned_at(sec, idx.arms, "arms")) is .Ok(a) {
         .Some(move a)
     } else { .None }
-    let core_weapons: [str; 37] = [
-        "ak47", "m4a1", "m4a1_silencer", "awp", "glock", "usp_silencer", "hkp2000", "deagle",
-        "p250", "mp9", "mac10", "famas", "galilar", "ssg08", "tec9", "fiveseven",
-        "cz75a", "elite", "revolver", "mp7", "mp5sd", "ump45", "p90", "bizon",
-        "aug", "sg556", "xm1014", "nova", "mag7", "sawedoff", "scar20", "g3sg1",
-        "knife", "knife_t", "flashbang", "smokegrenade", "hegrenade",
-    ]
-    let weapons = Vec.with_capacity<DecodedHeldWeapon>(core_weapons.len())
-    for wkey in core_weapons {
-        let model: Option<deadeye.pack.Skinned> = if idx.items.lookup(wkey) is .Some(span) {
-            if (try deadeye.pack.decode_skinned_at(sec, span.model, wkey)) is .Ok(m) { .Some(move m) } else { .None }
+    let weapons = Vec.with_capacity<DecodedHeldWeapon>(plan.held.len())
+    for wkey in plan.held {
+        let .Some(span) = idx.items.lookup(wkey) else { continue }
+        let .Ok(model) = (try deadeye.pack.decode_skinned_at(sec, span.model, wkey)) else { continue }
+        let clips: Option<Vec<deadeye.pack.Clip>> = if plan.eyes.contains(wkey) {
+            if (try deadeye.pack.decode_clips_at(sec, span.clips, wkey)) is .Ok(c) { .Some(move c) } else { .None }
         } else { .None }
-        weapons.push(DecodedHeldWeapon { key: wkey.clone(), model: move model })
+        weapons.push(DecodedHeldWeapon { key: wkey.clone(), model: move model, clips: move clips })
     }
     DecodedVmBundle { index: .Some(move idx), arms: move arms, weapons: move weapons }
 }
@@ -2849,8 +2817,9 @@ priv fn upload_decoded_players(host: u64, pp: deadeye.pack.PlayersPack, mut sa: 
     let l_ankle = bone_map.lookup("ankle_L")
     let r_ankle = bone_map.lookup("ankle_R")
 
-    let clips_map = Map.new<str, CompiledClip>()
+    let clips_map = Map.new<(PoseMotion, PoseDirection, PoseStyle), CompiledClip>()
     for c in pp.clips {
+        let .Some(key) = pose_clip_key(c.name) else { continue }
         let frames = c.frames()
         if c.bones.is_empty() || frames == 0 { continue }
         let c_map = Map.new<str, u64>()
@@ -2865,7 +2834,7 @@ priv fn upload_decoded_players(host: u64, pp: deadeye.pack.PlayersPack, mut sa: 
                 channels.push(BoneXform.decode(row))
             }
         }
-        clips_map.insert(c.name.clone(), CompiledClip { frames, seconds: c.seconds(), channels: move channels })
+        clips_map.insert(key, CompiledClip { frames, seconds: c.seconds(), channels: move channels })
     }
 
     let ct_skin = compile_skin(bone_map, pp.ct)
@@ -3027,28 +2996,54 @@ pub fn select_viewmodel_clip_indices(names: [str]) -> (u64, Option<u64>, Option<
 priv fn ensure_viewmodel_uploaded(host: u64, mut w: World, wkey: str) -> bool needs { std.sys.Fs, Metal3 } {
     if wkey.is_empty() { return false }
     if w.shared.viewmodels.items.contains(wkey) { return true }
+    if w.shared.vm_missing.contains(wkey) { return false }
     ensure_vm_index_loaded(mut w)
     ensure_pov_finishes_loaded(mut w)
     if w.shared.next_mesh_id >= 512 { return false }
-    let .Some(idx) = w.shared.vm_index else { return false }
-    let .Some(span) = idx.items.lookup(wkey) else { return false }
+    let .Some(idx) = w.shared.vm_index else { w.shared.vm_missing.insert(wkey.clone()); return false }
+    let .Some(span) = idx.items.lookup(wkey) else { w.shared.vm_missing.insert(wkey.clone()); return false }
     let arms_span = idx.arms
-    if w.shared.vm_pack_path.is_empty() { return false }
+    if w.shared.vm_pack_path.is_empty() { w.shared.vm_missing.insert(wkey.clone()); return false }
 
-    let .Ok(pack) = (try deadeye.pack.Pack.open(w.shared.vm_pack_path)) else { return false }
+    let .Ok(pack) = (try deadeye.pack.Pack.open(w.shared.vm_pack_path)) else {
+        w.shared.vm_missing.insert(wkey.clone())
+        return false
+    }
     defer deadeye.pack.Pack.close(move pack)
-    let .Ok(sec) = (try pack.section(.ViewModels)) else { return false }
+    let .Ok(sec) = (try pack.section(.ViewModels)) else {
+        w.shared.vm_missing.insert(wkey.clone())
+        return false
+    }
     if w.shared.vm_arms.is_none() {
-        let .Ok(decoded_arms) = (try deadeye.pack.decode_skinned_at(sec, arms_span, "arms")) else { return false }
+        let .Ok(decoded_arms) = (try deadeye.pack.decode_skinned_at(sec, arms_span, "arms")) else {
+            w.shared.vm_missing.insert(wkey.clone())
+            return false
+        }
         w.shared.vm_arms = .Some(move decoded_arms)
     }
-    let .Some(arms) = w.shared.vm_arms else { return false }
-    let .Ok(item_model) = (try deadeye.pack.decode_skinned_at(sec, span.model, wkey)) else { return false }
-    if item_model.parts.is_empty() { return false }
+    let .Ok(item_model) = (try deadeye.pack.decode_skinned_at(sec, span.model, wkey)) else {
+        w.shared.vm_missing.insert(wkey.clone())
+        return false
+    }
+    if item_model.parts.is_empty() {
+        w.shared.vm_missing.insert(wkey.clone())
+        return false
+    }
     let raw_clips = if (try deadeye.pack.decode_clips_at(sec, span.clips, wkey)) is .Ok(cs) { move cs } else { [] }
-    if !w.shared.pov_pack_path.is_empty() {
-        if w.shared.pov_clip_spans.lookup(wkey) is .Some(cspan) {
-            if (try std.sys.Fs.open(w.shared.pov_pack_path, .ReadNonBlock)) is .Ok(pfd) {
+    if !upload_viewmodel(host, mut w.shared, wkey, item_model, move raw_clips) {
+        w.shared.vm_missing.insert(wkey.clone())
+        return false
+    }
+    true
+}
+
+priv fn upload_viewmodel(host: u64, mut sa: SharedWorldAssets, wkey: str,
+    item_model: deadeye.pack.Skinned, move raw_clips: Vec<deadeye.pack.Clip>) -> bool needs { std.sys.Fs, Metal3 } {
+    if sa.next_mesh_id >= 512 { return false }
+    let .Some(arms) = sa.vm_arms else { return false }
+    if !sa.pov_pack_path.is_empty() {
+        if sa.pov_clip_spans.lookup(wkey) is .Some(cspan) {
+            if (try std.sys.Fs.open(sa.pov_pack_path, .ReadNonBlock)) is .Ok(pfd) {
                 defer std.sys.Fs.close_quiet(move pfd)
                 if (try std.sys.Fs.mmap_ro_fd(pfd)) is .Ok(pmap) {
                     defer { let _ = try std.ReadMap.close(move pmap) }
@@ -3102,8 +3097,8 @@ priv fn ensure_viewmodel_uploaded(host: u64, mut w: World, wkey: str) -> bool ne
         slot += 1
     }
     if verts.is_empty() || indices.is_empty() { return false }
-    let mid = w.shared.next_mesh_id; w.shared.next_mesh_id += 1
-    let tid = SHARED_TEX_FLAG | w.shared.next_shared_tex_slot; w.shared.next_shared_tex_slot += 1
+    let mid = sa.next_mesh_id; sa.next_mesh_id += 1
+    let tid = SHARED_TEX_FLAG | sa.next_shared_tex_slot; sa.next_shared_tex_slot += 1
     if Metal3.upload_skinned_mesh(host, mid, verts.view_of(), indices.view_of()) == 0
         || !upload_rgba8_2d(host, tid, atlas_w, atlas_h, atlas.view_of(), true) {
         return false
@@ -3119,7 +3114,7 @@ priv fn ensure_viewmodel_uploaded(host: u64, mut w: World, wkey: str) -> bool ne
         clips.push(compile_vm_clip(cl, arm_joints.view_of(), item_joints.view_of()))
     }
     let (idle_idx, shoot_idx, reload_idx, draw_idx) = select_viewmodel_clip_indices(clip_names.view_of())
-    w.shared.viewmodels.items.insert(wkey.clone(), VmEntry {
+    sa.viewmodels.items.insert(wkey.clone(), VmEntry {
         mesh_id: mid,
         texture_id: tid,
         arm_joints: move arm_joints,
@@ -3153,17 +3148,22 @@ priv fn ensure_held_prop_uploaded(host: u64, mut w: World, wkey: str) -> bool ne
         w.shared.held_missing.insert(wkey.clone())
         return false
     }
+    upload_held_prop(host, mut w.shared, wkey, item_model)
+}
+
+priv fn upload_held_prop(host: u64, mut sa: SharedWorldAssets, wkey: str,
+    item_model: deadeye.pack.Skinned) -> bool needs { Metal3 } {
     if item_model.parts.is_empty() || item_model.joints.is_empty() {
-        w.shared.held_missing.insert(wkey.clone())
+        sa.held_missing.insert(wkey.clone())
         return false
     }
     let inverse_bind = item_model.joints[0].inverse_bind
     let parts: Vec<MeshPartRef> = []
     for p in item_model.parts {
-        if p.positions.is_empty() || p.indices.is_empty() || w.shared.next_prop_id >= 512 { continue }
+        if p.positions.is_empty() || p.indices.is_empty() || sa.next_prop_id >= 512 { continue }
         if wkey == "molotov" && p.positions.len() == 4 && p.indices.len() == 6 { continue }
-        let pid = w.shared.next_prop_id; w.shared.next_prop_id += 1
-        let tid = SHARED_TEX_FLAG | w.shared.next_shared_tex_slot; w.shared.next_shared_tex_slot += 1
+        let pid = sa.next_prop_id; sa.next_prop_id += 1
+        let tid = SHARED_TEX_FLAG | sa.next_shared_tex_slot; sa.next_shared_tex_slot += 1
         let verts = Vec.with_capacity<GpuPropVertex>(p.positions.len())
         for i in 0..p.positions.len() {
             verts.push(GpuPropVertex { pos: p.positions[i], normal: p.normals[i], uv: p.uvs[i] })
@@ -3175,10 +3175,10 @@ priv fn ensure_held_prop_uploaded(host: u64, mut w: World, wkey: str) -> bool ne
         }
     }
     if parts.is_empty() {
-        w.shared.held_missing.insert(wkey.clone())
+        sa.held_missing.insert(wkey.clone())
         return false
     }
-    w.shared.held_props.insert(wkey.clone(), HeldWeaponProp { parts: move parts, inverse_bind })
+    sa.held_props.insert(wkey.clone(), HeldWeaponProp { parts: move parts, inverse_bind })
     true
 }
 
@@ -3265,6 +3265,7 @@ pub fn warmup(cache_dir: str) needs { Metal3 } {
 }
 
 pub struct PackSources {
+    pub weapons: WeaponPlan = WeaponPlan {}
     pub cache_dir: str = ""
     pub sidecar_dir: str = ""
     pub pack_path: str = ""
@@ -3811,26 +3812,24 @@ priv fn upload_geom_and_sidecar_textures(
             defer deadeye.pack.Pack.close(move sp)
             if (try sp.shared_textures()) is .Ok(st) {
                 let st_idx = deadeye.pack.SharedTextureIndex.build(st)
-                let _ = Metal3.begin_upload(host)
+                if Metal3.begin_upload(host) == 0 { return false }
                 let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
                 let ok_t = ok_g && upload_cached_textures_inner(
                     host, map_tex_bytes, sc, true, st, st_idx, sp.textures(), progressive, max_dim, mut pending,
                 )
-                let _ = Metal3.end_upload(host)
-                return ok_t
+                return Metal3.end_upload(host) != 0 && ok_t
             }
         }
     }
     let empty_st = deadeye.pack.SharedTextures.empty()
     let empty_idx = deadeye.pack.SharedTextureIndex.empty()
     let empty_bytes: [u8; 0] = []
-    let _ = Metal3.begin_upload(host)
+    if Metal3.begin_upload(host) == 0 { return false }
     let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
     let ok_t = ok_g && upload_cached_textures_inner(
         host, map_tex_bytes, sc, false, empty_st, empty_idx, empty_bytes, progressive, max_dim, mut pending,
     )
-    let _ = Metal3.end_upload(host)
-    ok_t
+    Metal3.end_upload(host) != 0 && ok_t
 }
 
 /// Upgrades up to `budget` queued mip-2 placeholder textures to full mip-0..N asynchronously via
@@ -3949,23 +3948,28 @@ priv fn take_cached_world(mut cache: WorldCache, map_key: u64) -> Option<World> 
     }
     if (try cache.entries.pop()).is_err() { return .None }
     if std.mem.take(mut cache.shared) is .Some(sa) {
-        w.has_players = sa.has_players
-        w.has_viewmodel = sa.has_viewmodel
-        w.has_effects = sa.has_effects
-        w.pov_kit_count = sa.pov_kit_count
-        w.shared = move sa
+        w.attach_shared(move sa)
     }
     .Some(move w)
 }
 
-priv fn load_or_take_shared(host: u64, src: PackSources, mut cache: WorldCache) -> SharedWorldAssets
-    needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
-    let skey = "${src.shared_dir}|${src.fallback_shared_dir}"
-    if cache.shared_host == host && cache.shared_key == skey {
-        if std.mem.take(mut cache.shared) is .Some(sa) {
-            return move sa
-        }
-    }
+priv fn World.attach_shared(mut w: World, move sa: SharedWorldAssets) {
+    w.has_players = sa.has_players
+    w.has_viewmodel = sa.has_viewmodel
+    w.has_effects = sa.has_effects
+    w.pov_kit_count = sa.pov_kit_count
+    w.shared = move sa
+}
+
+priv struct DecodedShared {
+    assets: SharedWorldAssets
+    players: Option<deadeye.pack.PlayersPack>
+    effects: Option<deadeye.pack.Effects>
+    pov: PovMeta
+    viewmodels: DecodedVmBundle
+}
+
+priv fn decode_shared(src: PackSources) -> DecodedShared needs { std.sys.Fs, std.tasks.Tasks } {
     let sa = SharedWorldAssets {}
     sa.sidecar_dir = if !src.sidecar_dir.is_empty() { src.sidecar_dir.clone() } else { src.cache_dir.clone() }
     let pp_path = open_optional_shared(src.shared_dir, src.fallback_shared_dir, "players-v1.pack") ?? ""
@@ -3973,54 +3977,47 @@ priv fn load_or_take_shared(host: u64, src: PackSources, mut cache: WorldCache) 
     sa.pov_pack_path = open_optional_shared(src.shared_dir, src.fallback_shared_dir, "pov-v1.pack") ?? ""
     let ef_path = open_optional_shared(src.shared_dir, src.fallback_shared_dir, "effects.pack") ?? ""
 
-    // Decode all 4 shared packs concurrently across P-cores, then upload to Metal cleanly on caller thread.
-    let (pp_opt, ef_opt, pov_res, vm_bundle) = all {
+    // Close the large viewmodel mapping before decoding the smaller packs.
+    // Both stages fit inside the map upload on a cold world load.
+    let vm_bundle = decode_vm_bundle(sa.vm_pack_path, sa.sidecar_dir, src.weapons)
+    let (pp_opt, ef_opt, pov_res) = all {
         decode_players_opt(pp_path),
         decode_effects_opt(ef_path),
-        decode_pov_finishes_cached(sa.pov_pack_path.clone(), sa.sidecar_dir.clone()),
-        decode_vm_bundle(sa.vm_pack_path.clone(), sa.sidecar_dir.clone()),
+        decode_pov_finishes_cached(sa.pov_pack_path, sa.sidecar_dir),
     }
-    if pp_opt is .Some(pp) {
+    DecodedShared {
+        assets: move sa, players: move pp_opt, effects: move ef_opt,
+        pov: move pov_res, viewmodels: move vm_bundle,
+    }
+}
+
+priv fn upload_shared(host: u64, move decoded: DecodedShared) -> SharedWorldAssets needs { std.sys.Fs, Metal3 } {
+    let sa = move decoded.assets
+    if move decoded.players is .Some(pp) {
         if upload_decoded_players(host, pp, mut sa) is .Some(rig) {
             sa.rig = move rig
             sa.has_players = true
         }
     }
-    let pov_meta = move pov_res
+    let pov_meta = move decoded.pov
     sa.pov_loaded = true
     sa.pov_finishes = move pov_meta.finishes
     sa.pov_clip_spans = move pov_meta.clip_spans
     sa.pov_kit_count = pov_meta.kit_count
+    let vm_bundle = move decoded.viewmodels
     if vm_bundle.index is .Some(idx) {
         sa.vm_loaded = true
         sa.has_viewmodel = !idx.items.is_empty()
         sa.vm_index = .Some(move idx)
         sa.vm_arms = move vm_bundle.arms
-        for item in vm_bundle.weapons {
-            if item.model is .Some(item_model) && !item_model.parts.is_empty() && !item_model.joints.is_empty() {
-                let inverse_bind = item_model.joints[0].inverse_bind
-                let parts: Vec<MeshPartRef> = []
-                for p in item_model.parts {
-                    if p.positions.is_empty() || p.indices.is_empty() || sa.next_prop_id >= 512 { continue }
-                    let pid = sa.next_prop_id; sa.next_prop_id += 1
-                    let tid = SHARED_TEX_FLAG | sa.next_shared_tex_slot; sa.next_shared_tex_slot += 1
-                    let verts = Vec.with_capacity<GpuPropVertex>(p.positions.len())
-                    for i in 0..p.positions.len() {
-                        verts.push(GpuPropVertex { pos: p.positions[i], normal: p.normals[i], uv: p.uvs[i] })
-                    }
-                    if Metal3.upload_prop_mesh(host, pid, verts.view_of(), p.indices.view_of()) != 0
-                        && upload_rgba8_2d(host, tid, p.width, p.height, p.rgba.view_of(), false) {
-                        parts.push(MeshPartRef { mesh_id: pid, texture_id: tid })
-                    }
-                }
-                if !parts.is_empty() { sa.held_props.insert(item.key.clone(), HeldWeaponProp { parts: move parts, inverse_bind }) }
-                else { sa.held_missing.insert(item.key.clone()) }
-            } else {
-                sa.held_missing.insert(item.key.clone())
+        for item in move vm_bundle.weapons {
+            let _ = upload_held_prop(host, mut sa, item.key, item.model)
+            if item.clips is .Some(clips) && !item.model.parts.is_empty() {
+                let _ = upload_viewmodel(host, mut sa, item.key, item.model, move clips)
             }
         }
     }
-    if ef_opt is .Some(ef) {
+    if move decoded.effects is .Some(ef) {
         upload_decoded_effects(host, ef, mut sa)
     }
     // Procedural C4 prop mesh (always available for dropped/planted bomb).
@@ -4032,13 +4029,40 @@ priv fn load_or_take_shared(host: u64, src: PackSources, mut cache: WorldCache) 
         && upload_rgba8_2d(host, c4_tid, 1, 1, c4_rgba, false) {
         sa.c4_mesh = .Some(MeshPartRef { mesh_id: c4_pid, texture_id: c4_tid })
     }
-    cache.shared_host = host
-    cache.shared_key = move skey
     move sa
 }
 
 priv fn prepare_host_with_pack(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_key: u64, mut cache: WorldCache) -> World
     needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
+    // Overlap CPU decode with the map blits. Only this thread touches the Metal
+    // context, and each mapped upload still completes before its pack closes.
+    let decoded: Option<DecodedShared> = .None
+    let w = if cache.shared.is_some() {
+        prepare_map(host, src, pack, map_key)
+    } else {
+        scope {
+            let task = fork { decode_shared(src) }
+            let map = prepare_map(host, src, pack, map_key)
+            decoded = .Some(std.tasks.Task.join_ok(move task))
+            move map
+        }
+    }
+    if !w.ready {
+        let _ = Metal3.end_upload(host)
+        return move w
+    }
+    if move decoded is .Some(bundle) {
+        w.attach_shared(upload_shared(host, move bundle))
+    }
+    if Metal3.end_upload(host) == 0 { return World.empty() }
+    if std.mem.take(mut cache.shared) is .Some(sa) {
+        w.attach_shared(move sa)
+    }
+    move w
+}
+
+priv fn prepare_map(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_key: u64) -> World
+    needs { std.sys.Fs, Metal3 } {
     Metal3.reset_map(host)
     let max_dim = max_tex_dim_for_quality(src.quality)
     Metal3.set_max_tex_dim(host, max_dim)
@@ -4094,11 +4118,11 @@ priv fn prepare_host_with_pack(host: u64, src: PackSources, pack: deadeye.pack.P
 
     // Upload GPU scene tables straight from flat sidecar arrays.
     if !sc.materials.is_empty() && Metal3.upload_materials(host, sc.materials.view_of()) == 0 { return World.empty() }
-    if !sc.probes_gpu.is_empty() { let _ = Metal3.upload_probes(host, sc.probes_gpu.view_of()) }
-    if !sc.env_maps.is_empty() { let _ = Metal3.upload_env_maps(host, sc.env_maps.view_of()) }
-    if !sc.indoor_lights.is_empty() { let _ = Metal3.upload_indoor_lights(host, sc.indoor_lights.view_of()) }
+    if !sc.probes_gpu.is_empty() && Metal3.upload_probes(host, sc.probes_gpu.view_of()) == 0 { return World.empty() }
+    if !sc.env_maps.is_empty() && Metal3.upload_env_maps(host, sc.env_maps.view_of()) == 0 { return World.empty() }
+    if !sc.indoor_lights.is_empty() && Metal3.upload_indoor_lights(host, sc.indoor_lights.view_of()) == 0 { return World.empty() }
     if !sc.slots.is_empty() && Metal3.upload_slots(host, sc.slots.view_of()) == 0 { return World.empty() }
-    if !sc.slot_lists.is_empty() { let _ = Metal3.upload_slot_lists(host, sc.slot_lists.view_of()) }
+    if !sc.slot_lists.is_empty() && Metal3.upload_slot_lists(host, sc.slot_lists.view_of()) == 0 { return World.empty() }
     if !sc.batches.is_empty() && Metal3.upload_batches(host, sc.batches.view_of()) == 0 { return World.empty() }
     // Always upload batch bounds for GPU-driven frustum + Hi-Z ICB culling!
     let has_batch_bounds = sc.batches.len() >= HIZ_MIN_DRAWS && sc.total_tris >= HIZ_MIN_TRIS && !sc.batch_bounds.is_empty()
@@ -4127,11 +4151,14 @@ priv fn prepare_host_with_pack(host: u64, src: PackSources, pack: deadeye.pack.P
     let smk_vol = generate_smoke_volume_32()
     let _ = Metal3.upload_smoke_volume_3d(host, 0, 32, smk_vol.view_of())
 
-    // Reuse persistent shared players, effects, C4, and lazy viewmodel/POV caches across map loads!
-    let sa = load_or_take_shared(host, src, mut cache)
     let pending_total = pending.len()
-    let w = World {
+    let world = World {
         ready: true,
+        smoke_cache: Vec.with_capacity(16),
+        blast_mask_cache: Vec.with_capacity(4),
+        smoke_scratch: deadeye.smoke_sim.SmokeScratch.reserved(),
+        scratch_mask: Vec.with_capacity(deadeye.smoke_sim.VOXELS * 4),
+        scratch_blasts: Vec.with_capacity(deadeye.smoke_sim.MAX_BLASTS),
         host,
         map_key,
         map_name: move sc.map_name,
@@ -4140,10 +4167,6 @@ priv fn prepare_host_with_pack(host: u64, src: PackSources, pack: deadeye.pack.P
         material_count: sc.materials.len(),
         texture_count: sc.texture_count.to_u64(),
         total_tris: sc.total_tris,
-        has_players: sa.has_players,
-        has_viewmodel: sa.has_viewmodel,
-        has_effects: sa.has_effects,
-        pov_kit_count: sa.pov_kit_count,
         loaded_max_tex_dim: max_dim,
         sidecar_hit,
         lru_hit: false,
@@ -4166,14 +4189,12 @@ priv fn prepare_host_with_pack(host: u64, src: PackSources, pack: deadeye.pack.P
         skybox: sc.skybox,
         post_look: move sc.post_look,
         probes: move sc.probes_cpu,
-        shared: move sa,
         pending_upgrades: move pending,
         pending_cursor: 0,
         stream_shared_path: shared_tex_path ?? "",
     }
-    // Single flush for all table/shared/C4 upload blits (zero redundant GPU syncs).
-    let _ = Metal3.end_upload(host)
-    w
+    reserve_tracers(mut world)
+    world
 }
 
 /// Loads a map `.pack` onto `host`, hitting Metal 3's in-process VRAM LRU cache (`< 5 ms`) when resident.
@@ -4186,7 +4207,14 @@ pub fn prepare_cached(host: u64, src: PackSources, mut cache: WorldCache) -> Wor
     if cache.host != host {
         let cache_bytes = std.bytes.of_str(src.cache_dir)
         if Metal3.create(host, cache_bytes.view_of()) == 0 { return World.empty() }
+    }
+    // A resident map can reference textures from either shared pack root.
+    // Invalidate those entries together with cached weapon and effect lookups.
+    if cache.host != host || cache.shared_dir != src.shared_dir || cache.fallback_shared_dir != src.fallback_shared_dir {
+        cache.clear()
         cache.host = host
+        cache.shared_dir = src.shared_dir.clone()
+        cache.fallback_shared_dir = src.fallback_shared_dir.clone()
     }
 
     let max_dim = max_tex_dim_for_quality(src.quality)
@@ -4195,7 +4223,7 @@ pub fn prepare_cached(host: u64, src: PackSources, mut cache: WorldCache) -> Wor
     let has_cpu = for e in cache.entries {
         if e.map_key == map_key { break true }
     } else { false }
-    if has_cpu {
+    if has_cpu && cache.shared.is_some() {
         Metal3.set_max_tex_dim(host, max_dim)
         if Metal3.activate_cached_map(host, map_key) != 0 {
             if take_cached_world(mut cache, map_key) is .Some(cached_w) {
@@ -4206,19 +4234,6 @@ pub fn prepare_cached(host: u64, src: PackSources, mut cache: WorldCache) -> Wor
     }
 
     prepare_host_with_pack(host, src, pack, map_key, mut cache)
-}
-
-/// Loads a map `.pack` and optional shared packs onto the Metal 3 device for `host`.
-/// Returns `World` with `ready = false` on any error so callers fall back cleanly.
-priv fn prepare_host(host: u64, src: PackSources) -> World
-    needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
-    let empty_cache = WorldCache.empty()
-    prepare_cached(host, src, mut empty_cache)
-}
-
-pub fn prepare(host: u64, src: PackSources) -> World
-    needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
-    prepare_host(host, src)
 }
 
 // ============================================================================
@@ -4339,6 +4354,49 @@ priv fn moving_shadow_proj(sun_src: [f32; 3], quality: u32, centers: [[f32; 3]])
 // Per-Frame Assembly & Submission
 // ============================================================================
 
+/// Use the same continuous segments as the radar. The renderer can
+/// borrow recorded points until staging has produced its own vertices.
+priv fn push_path(mut verts: Vec<GpuTrailVertex>, path: deadeye.study.Route) {
+    let color: [f32; 4] = if path.side == 3 { [0.42, 0.76, 1.0, 0.84] } else { [1.0, 0.80, 0.42, 0.84] }
+    for i in 1..path.points.len() {
+        let b = path.points[i]
+        if b.start { continue }
+        let a = path.points[i - 1]
+        let pa: [f32; 3] = [a.x, a.y, a.z + 10.0]
+        let pb: [f32; 3] = [b.x, b.y, b.z + 10.0]
+        if v3_finite(pa) && v3_finite(pb) { push_trail_segment(mut verts, pa, pb, 1.15, color) }
+    }
+}
+
+// Reserve one simultaneous shot per player in a 5v5. Longer utility paths
+// share the trail buffer and can grow it without truncating the scene.
+priv fn reserve_tracers(mut world: World) {
+    let shots = 10u64
+    world.scratch_cues.reserve(2 * shots)
+    world.scratch_glows.reserve(shots)
+    world.scratch_trails.reserve(24 * shots) // four sides, two triangles each
+}
+
+priv fn push_tracer(
+    mut cues: Vec<GpuGlowInstance>, mut glows: Vec<GpuGlowInstance>, mut trails: Vec<GpuTrailVertex>,
+    origin: [f32; 3], end_pt: [f32; 3], tick: i32, age: f32, fade: f32,
+) {
+    // Luminous tracer streak (Replay cue tag 5.0 + 3D trail core) and muzzle flash glow.
+    cues.push(GpuGlowInstance {
+        centre: [origin[0], origin[1], origin[2], 5.0],
+        color: [end_pt[0], end_pt[1], end_pt[2], fade * 0.95],
+    })
+    cues.push(GpuGlowInstance {
+        centre: [origin[0], origin[1], origin[2], 1.0],
+        color: [9.5, (tick % 17).to_f32() * 0.37, age, fade * 0.90],
+    })
+    glows.push(GpuGlowInstance {
+        centre: [origin[0], origin[1], origin[2], 18.0 * fade],
+        color: [1.0, 0.72, 0.30, 0.85 * fade],
+    })
+    push_trail_segment(mut trails, origin, end_pt, 0.32, [3.2, 1.7, 0.48, 0.72 * fade])
+}
+
 priv fn push_trail_segment(mut verts: Vec<GpuTrailVertex>, a: [f32; 3], b: [f32; 3], radius: f32, color: [f32; 4]) {
     let d = v3_sub(b, a)
     let l = v3_len(d)
@@ -4426,6 +4484,32 @@ priv fn grenade_model_key(kind: str) -> str {
     }
 }
 
+pub struct WeaponPlan {
+    pub held: Vec<str> = []
+    pub eyes: Vec<str> = []
+}
+
+// Only decode props actually used in this recording. For first-person
+// cameras, reuse those same decoded weapon meshes to prepare the current
+// round. Unseen weapons on later rounds and cached maps stay lazy.
+pub fn recorded_weapons(data: bloodhound.datasets.MatchData, start: i32, last: i32, eyes: bool) -> WeaponPlan {
+    let seen: [u8; 256] = [0; 256]
+    let plan = WeaponPlan {}
+    let snap = data.snapshots.view_of()
+    for i in 0..snap.active_weapon.len() {
+        let id = snap.active_weapon[i]
+        let index = id.to_u64()
+        let warm = eyes && snap.tick[i] >= start && snap.tick[i] <= last
+        if seen[index] == 2 || (seen[index] == 1 && !warm) { continue }
+        seen[index] = if warm { 2 } else { 1 }
+        let name = viewmodel_key(id)
+        if name.is_empty() { continue }
+        if !plan.held.contains(name) { plan.held.push(name.clone()) }
+        if warm && !plan.eyes.contains(name) { plan.eyes.push(move name) }
+    }
+    plan
+}
+
 priv fn viewmodel_key(weapon_id: u8) -> str {
     let name = bloodhound.tables.weapon_name_by_id(weapon_id)
     if name.is_empty() { return "" }
@@ -4491,6 +4575,7 @@ priv fn ray_hits_smoke(eye: [f32; 3], target: [f32; 3], utility: [deadeye.playba
 }
 
 priv fn should_draw_xray(
+    mut elapsed_ns: u64,
     col: bloodhound.geometry.VisibilityMesh,
     eye: [f32; 3],
     feet: [f32; 3],
@@ -4498,6 +4583,8 @@ priv fn should_draw_xray(
     utility: [deadeye.playback.Effect],
     is_follow_target: bool,
 ) -> bool {
+    let start = std.perf.now_ns()
+    defer { elapsed_ns += std.perf.now_ns() - start }
     let chest: [f32; 3] = [feet[0], feet[1], (feet[2] + head[2]) * 0.5]
     if ray_hits_smoke(eye, chest, utility) { return true }
     if col.tri_count == 0 { return !is_follow_target }
@@ -4629,17 +4716,18 @@ priv fn lookup_or_sim_smoke(
     start_tick: i32,
     fallback_vis: bloodhound.geometry.VisibilityMesh,
 ) -> CachedSmoke needs { std.sys.Fs, Metal3 } {
-    let key = (start_tick, std.f32.round(pos[0]).to_i32(), std.f32.round(pos[1]).to_i32(), std.f32.round(pos[2]).to_i32())
+    let key = (start_tick, deadeye.smoke_sim.position_key(pos))
     for c in world.smoke_cache {
         if c.key == key { return c }
     }
-    let col = if fallback_vis.tri_count > 0 {
+    let col: view bloodhound.geometry.VisibilityMesh = if fallback_vis.tri_count > 0 {
         fallback_vis
     } else {
         ensure_smoke_collider(mut world)
         world.smoke_collider
     }
-    let vol = deadeye.smoke_sim.simulate_smoke(pos, col, world.sun_dir_src)
+    deadeye.smoke_sim.simulate_smoke_into(mut world.smoke_scratch, pos, col, world.sun_dir_src)
+    let vol: view deadeye.smoke_sim.SmokeVolume = world.smoke_scratch.volume
     let vol_id = world.next_smoke_slot
     world.next_smoke_slot = if world.next_smoke_slot >= 15 { 1 } else { world.next_smoke_slot + 1 }
     let uploaded = Metal3.upload_smoke_volume_3d(host, vol_id, deadeye.smoke_sim.DIM.to_u32(), vol.rgba.view_of()) != 0
@@ -4661,6 +4749,19 @@ priv fn lookup_or_sim_smoke(
     entry
 }
 
+// Volume slots are recycled. The mask also depends on its grid origin
+// and on the ordered blast in each of the four RGBA channels.
+priv fn mask_key(volume_id: u32, origin: [f32; 3], blasts: [deadeye.smoke_sim.SmokeBlast]) -> BlastMaskKey {
+    let empty = deadeye.smoke_sim.BlastKey { tick: -1, position: [0u32; 3] }
+    let keys = [empty; 4]
+    let count = std.num.min(blasts.len(), MAX_SMOKE_BLASTS)
+    for i in 0..count { keys[i] = blasts[i].key }
+    BlastMaskKey {
+        volume_id, count: count.to_u32(), blasts: keys,
+        origin: deadeye.smoke_sim.position_key(origin),
+    }
+}
+
 priv fn lookup_or_build_blast_mask(
     host: u64,
     mut world: World,
@@ -4670,26 +4771,20 @@ priv fn lookup_or_build_blast_mask(
     fallback_vis: bloodhound.geometry.VisibilityMesh,
 ) -> u32 needs { std.sys.Fs, Metal3 } {
     if blasts.is_empty() { return NONE }
-    let zero_bk = deadeye.smoke_sim.BlastKey { tick: -1, qx: 0, qy: 0, qz: 0 }
-    let bkey = BlastMaskKey {
-        volume_id,
-        count: blasts.len().to_u32(),
-        b0: blasts[0].key,
-        b1: if blasts.len() > 1 { blasts[1].key } else { zero_bk },
-    }
+    let bkey = mask_key(volume_id, origin, blasts)
     for c in world.blast_mask_cache {
         if c.key == bkey { return c.mask_id }
     }
-    let col = if fallback_vis.tri_count > 0 {
+    let col: view bloodhound.geometry.VisibilityMesh = if fallback_vis.tri_count > 0 {
         fallback_vis
     } else {
         ensure_smoke_collider(mut world)
         world.smoke_collider
     }
-    let mask = deadeye.smoke_sim.build_blast_mask_32(origin, blasts, col)
+    deadeye.smoke_sim.build_mask_into(mut world.scratch_mask, origin, blasts, col)
     let mid = world.next_mask_slot
     world.next_mask_slot = (world.next_mask_slot + 1) % 4
-    if Metal3.upload_smoke_mask_3d(host, mid, deadeye.smoke_sim.DIM.to_u32(), mask.view_of()) == 0 {
+    if Metal3.upload_smoke_mask_3d(host, mid, deadeye.smoke_sim.DIM.to_u32(), world.scratch_mask.view_of()) == 0 {
         return NONE
     }
     let entry = CachedBlastMask { key: bkey, mask_id: mid }
@@ -4742,13 +4837,17 @@ priv fn assemble_and_submit(
     camera: deadeye.perspective.Camera,
     assets: deadeye.spatial.Assets,
     data: bloodhound.datasets.MatchData,
+    he_dets: [deadeye.smoke_sim.HeDetonation],
     frame: deadeye.playback.Frame,
     player: u64,
     tick: i32,
     tickrate: f64,
     overlay: RenderOverlay,
+    paths: [deadeye.study.Route],
     async_begin: bool,
 ) -> u64 needs { std.sys.Fs, Metal3 } {
+    world.smoke_sim_ns = 0
+    world.visibility_ns = 0
     if !world.ready || host == 0 || host != world.host || width == 0 || height_px == 0 { return 0 }
     if frame.players.len() > 64 || frame.utility.len() > 128 { return 0 }
     let w_px = std.num.clamp(width, 1u32, 4096u32)
@@ -4870,6 +4969,7 @@ priv fn assemble_and_submit(
     // Dynamic actors (skinned CS2 agents), held weapons, props, trails, X-ray, tracers, fire, smoke, and dynamic lights.
     let players = std.mem.take(mut world.scratch_players); players.clear()
     let bones = std.mem.take(mut world.scratch_bones); bones.clear()
+    let pose = std.mem.take(mut world.scratch_pose)
     let props = std.mem.take(mut world.scratch_props); props.clear()
     let trails = std.mem.take(mut world.scratch_trails); trails.clear()
     let trails_dt = std.mem.take(mut world.scratch_trails_dt); trails_dt.clear()
@@ -4883,12 +4983,13 @@ priv fn assemble_and_submit(
     let point_colors: [[f32; 4]; 8] = [[0.0; 4]; 8]
     let point_falloffs: [[f32; 4]; 8] = [[1.0, INCH, 0.0, 0.0]; 8]
     let point_count: u32 = 0
-    let projected_tags: Vec<PlayerTag> = []
+    let projected_tags = std.mem.take(mut world.last_tags)
+    projected_tags.clear()
 
     let sun_local: [f32; 4] = if world.has_sun {
         [world.sun_color[0], world.sun_color[1], world.sun_color[2], 1.0]
     } else { [0.0; 4] }
-    let tracer_col = if world.smoke_collider.tri_count > 0 { world.smoke_collider } else { assets.visibility }
+    let tracer_col: view bloodhound.geometry.VisibilityMesh = if world.smoke_collider.tri_count > 0 { world.smoke_collider } else { assets.visibility }
 
     // Per-tick pose caching: evaluate AnimGraph2 bones once per unique (tick, player poses) and reuse on camera orbit!
     if world.has_players {
@@ -4902,10 +5003,10 @@ priv fn assemble_and_submit(
             for a in frame.players {
                 if !known_player(a.sample) { continue }
                 let is_ct = a.sample.side == 3
-                let team_model = if is_ct { world.shared.rig.ct } else { world.shared.rig.t }
+                let team_model: view TeamModel = if is_ct { world.shared.rig.ct } else { world.shared.rig.t }
                 if team_model.parts.is_empty() { continue }
                 let bone_offset = world.cached_bones.len().to_u32()
-                let (la, ra, wpn_mat, head) = world.shared.rig.eval_pose(team_model.skin.view_of(), a, tick_f, tickrate, mut world.cached_bones)
+                let (la, ra, wpn_mat, head) = world.shared.rig.eval_pose(team_model.skin.view_of(), a, tick_f, tickrate, mut pose, mut world.cached_bones)
                 world.cached_poses.push(CachedActorPose {
                     id: a.id,
                     side: a.sample.side,
@@ -4948,7 +5049,7 @@ priv fn assemble_and_submit(
             if !cam.eyes && d2 < 14.0 * 14.0 { continue }
 
             let is_ct = cp_side == 3
-            let team_model = if is_ct { world.shared.rig.ct } else { world.shared.rig.t }
+            let team_model: view TeamModel = if is_ct { world.shared.rig.ct } else { world.shared.rig.t }
             let center_scene = source_to_scene([cp_feet[0], cp_feet[1], cp_feet[2] + 38.0])
             let player_light = sample_local_light(world.probes.view_of(), sun_local, world.map_meta.shadow_mask, center_scene)
             let rim: f32 = if cp_id == player { 0.25 } else if cp_flash > 0.0 { 0.20 } else { 0.0 }
@@ -4989,7 +5090,7 @@ priv fn assemble_and_submit(
                 }
 
                 // Toggleable 3D X-ray silhouettes (rendered ONLY for players occluded by walls or smoke).
-                if overlay.xray && should_draw_xray(
+                if overlay.xray && should_draw_xray(mut world.visibility_ns,
                     tracer_col, cam.eye_src, cp_feet, cp_head, frame.utility.view_of(),
                     cp_id == player && camera.mode == .Follow,
                 ) {
@@ -5025,7 +5126,7 @@ priv fn assemble_and_submit(
             let p = a.sample
             let feet: [f32; 3] = [p.x, p.y, p.z]
             let head: [f32; 3] = [p.x, p.y, p.z + (if (p.status_bits & (1 << 3)) != 0 { 54.0 } else { 72.0 })]
-            if overlay.xray && should_draw_xray(
+            if overlay.xray && should_draw_xray(mut world.visibility_ns,
                 tracer_col, cam.eye_src, feet, head, frame.utility.view_of(),
                 a.id == player && camera.mode == .Follow,
             ) {
@@ -5098,20 +5199,7 @@ priv fn assemble_and_submit(
         }
         let end_pt = end_opt ?? raycast_shot_end(tracer_col, origin, dir, 3600.0)
         if v3_len(v3_sub(end_pt, origin)) > 4.0 {
-            // Luminous tracer streak (Replay cue tag 5.0 + 3D trail core) and muzzle flash glow.
-            cues.push(GpuGlowInstance {
-                centre: [origin[0], origin[1], origin[2], 5.0],
-                color: [end_pt[0], end_pt[1], end_pt[2], fade * 0.95],
-            })
-            cues.push(GpuGlowInstance {
-                centre: [origin[0], origin[1], origin[2], 1.0],
-                color: [9.5, (s.tick % 17).to_f32() * 0.37, age_f, fade * 0.90],
-            })
-            glows.push(GpuGlowInstance {
-                centre: [origin[0], origin[1], origin[2], 18.0 * fade],
-                color: [1.0, 0.72, 0.30, 0.85 * fade],
-            })
-            push_trail_segment(mut trails, origin, end_pt, 0.32, [3.2, 1.7, 0.48, 0.72 * fade])
+            push_tracer(mut cues, mut glows, mut trails, origin, end_pt, s.tick, age_f, fade)
         }
     }
 
@@ -5121,16 +5209,8 @@ priv fn assemble_and_submit(
             push_trail_segment(mut trails_dt, r.a, r.b, std.f32.max(r.radius, 0.5), r.color)
         }
     }
-    for path in overlay.paths {
-        let col: [f32; 4] = if path.side == 3 { [0.42, 0.76, 1.0, 0.84] } else { [1.0, 0.80, 0.42, 0.84] }
-        for i in 1..path.points.len() {
-            let pa = path.points[i - 1]
-            let pb = path.points[i]
-            if v3_finite(pa) && v3_finite(pb) {
-                push_trail_segment(mut trails_dt, [pa[0], pa[1], pa[2] + 10.0], [pb[0], pb[1], pb[2] + 10.0], 1.15, col)
-            }
-        }
-    }
+
+    for path in paths { push_path(mut trails_dt, path) }
 
     // Utility: grenade trails/props, active fires, and true 32^3 flood-filled volumetric smoke clouds + HE blast holes.
     let smoke_frame = GpuSmokeFrame {
@@ -5183,6 +5263,7 @@ priv fn assemble_and_submit(
             continue
         }
         if e.kind == "smoke" && smoke_frame.cloud_count < MAX_SMOKE_CLOUDS.to_u32() {
+            let smoke_start = std.perf.now_ns()
             let ci = smoke_frame.cloud_count.to_u64()
             let elapsed = std.f32.max(0.0, (tick - e.start).to_f32() / hz)
             let remain = std.f32.max(0.0, (e.end - tick).to_f32() / hz)
@@ -5194,19 +5275,8 @@ priv fn assemble_and_submit(
                 if side == 3 { tint = [0.72, 0.85, 1.06, 0.0] }
                 else if side == 2 { tint = [1.08, 0.84, 0.54, 0.0] }
             }
-            // Check for overlapping HE grenade detonations to carve real blast holes (O(log N) cached index)!
-            let g_len = data.grenades.len()
-            let g_sig: u64 = if g_len > 0 {
-                let g0 = data.grenades[0]
-                let gn = data.grenades[g_len - 1]
-                mix_hash_u64(mix_hash_u64(g_len, g0.tick.to_u64()), mix_hash_u64(gn.tick.to_u64(), gn.entity_serial.to_u64()))
-            } else { 0 }
-            if g_len != world.he_dets_len || g_sig != world.he_dets_sig {
-                world.he_dets = deadeye.smoke_sim.extract_he_detonations(data.grenades.view_of())
-                world.he_dets_len = g_len
-                world.he_dets_sig = g_sig
-            }
-            let blasts = deadeye.smoke_sim.find_smoke_blasts_indexed(world.he_dets.view_of(), e.start, sim.box_min, sim.box_max, tick, hz)
+            let blasts = std.mem.take(mut world.scratch_blasts)
+            deadeye.smoke_sim.find_blasts_into(mut blasts, he_dets, e.start, sim.box_min, sim.box_max, tick, hz)
             let blast_mask_id = lookup_or_build_blast_mask(host, mut world, sim.volume_id, sim.origin, blasts.view_of(), assets.visibility)
             let blast_pos: [[f32; 4]; 4] = [[0.0, 0.0, 0.0, -1.0]; 4]
             let blast_params: [[f32; 4]; 4] = [[0.0; 4]; 4]
@@ -5216,6 +5286,7 @@ priv fn assemble_and_submit(
                 blast_pos[bi] = [b.pos[0], b.pos[1], b.pos[2], b.dt_s]
                 blast_params[bi] = [b.radius, b.feather, b.duration, 0.0]
             }
+            world.scratch_blasts = move blasts
             let has_mask: f32 = if blast_mask_id != NONE { 1.0 } else { 0.0 }
             smoke_frame.clouds[ci] = GpuSmokeCloud {
                 origin: [sim.origin[0], sim.origin[1], sim.origin[2], deadeye.smoke_sim.GRID_SIZE_HU],
@@ -5231,6 +5302,7 @@ priv fn assemble_and_submit(
             union_min = v3_min(union_min, sim.box_min)
             union_max = v3_max(union_max, sim.box_max)
             smoke_frame.cloud_count += 1
+            world.smoke_sim_ns += std.perf.now_ns() - smoke_start
         } else if e.kind == "fire" {
             let age = std.f32.max(0.0, (tick - e.start).to_f32() / hz)
             let remain = std.f32.max(0.0, (e.end - tick).to_f32() / hz)
@@ -5400,7 +5472,7 @@ priv fn assemble_and_submit(
                     eval_vm_entry_bones(
                         vm, clip_idx, clip_elapsed, clip_looped,
                         before_clip, before_elapsed, before_looped, blend_mix,
-                        sway_x, sway_z, mut bones,
+                        sway_x, sway_z, mut pose, mut bones,
                     )
 
                     if world.shared.pov_finishes.get_view(wkey) is .Some(fin) {
@@ -5502,6 +5574,7 @@ priv fn assemble_and_submit(
     world.scratch_sky_batches = move visible_sky_batches
     world.scratch_players = move players
     world.scratch_bones = move bones
+    world.scratch_pose = move pose
     world.scratch_props = move props
     world.scratch_trails = move trails
     world.scratch_trails_dt = move trails_dt
@@ -5525,13 +5598,15 @@ pub fn render_to_host_full(
     camera: deadeye.perspective.Camera,
     assets: deadeye.spatial.Assets,
     data: bloodhound.datasets.MatchData,
+    he_dets: [deadeye.smoke_sim.HeDetonation],
     frame: deadeye.playback.Frame,
     player: u64,
     tick: i32,
     tickrate: f64,
     overlay: RenderOverlay,
+    paths: [deadeye.study.Route],
 ) -> u64 needs { std.sys.Fs, Metal3 } {
-    assemble_and_submit(host, mut world, width, height_px, quality, camera, assets, data, frame, player, tick, tickrate, overlay, false)
+    assemble_and_submit(host, mut world, width, height_px, quality, camera, assets, data, he_dets, frame, player, tick, tickrate, overlay, paths, false)
 }
 
 /// Backwards-compatible synchronous host render helper (no extra MatchData/overlays).
@@ -5550,7 +5625,7 @@ priv fn render_to_host(
 ) -> u64 needs { std.sys.Fs, Metal3 } {
     assemble_and_submit(
         host, mut world, width, height_px, quality, camera, assets,
-        bloodhound.datasets.MatchData.empty(), frame, player, tick, tickrate, RenderOverlay {}, false,
+        bloodhound.datasets.MatchData.empty(), [], frame, player, tick, tickrate, RenderOverlay {}, [], false,
     )
 }
 
@@ -5564,21 +5639,26 @@ pub fn begin_render(
     camera: deadeye.perspective.Camera,
     assets: deadeye.spatial.Assets,
     data: bloodhound.datasets.MatchData,
+    he_dets: [deadeye.smoke_sim.HeDetonation],
     frame: deadeye.playback.Frame,
     player: u64,
     tick: i32,
     tickrate: f64,
     overlay: RenderOverlay,
+    paths: [deadeye.study.Route],
 ) -> bool needs { std.sys.Fs, ui.WindowHost, Metal3 } {
     assemble_and_submit(
         sh.host_handle(), mut world, width, height_px, quality, camera, assets,
-        data, frame, player, tick, tickrate, overlay, true,
+        data, he_dets, frame, player, tick, tickrate, overlay, paths, true,
     ) != 0
 }
 
-/// Completes an async Metal 3 frame submitted by `begin_render` and binds the output zero-copy into the UI slot.
-pub fn finish_render(mut sh: ui.Window) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, Metal3 } {
-    let tex = Metal3.finish(sh.host_handle())
+/// Bind the world texture without copying. The offscreen reader can order
+/// both commands on one queue and check completion after the composite.
+pub fn finish_render(mut sh: ui.Window, readback: u64 = 0) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, Metal3 } {
+    let tex = if readback != 0 && std.os.target() is .MacOs {
+        Metal3.readback_world(sh.host_handle(), readback)
+    } else { Metal3.finish(sh.host_handle()) }
     tex != 0 && sh.bind_external(SLOT, .MetalTexture, tex, false)
 }
 
@@ -5592,15 +5672,17 @@ pub fn render(
     camera: deadeye.perspective.Camera,
     assets: deadeye.spatial.Assets,
     data: bloodhound.datasets.MatchData,
+    he_dets: [deadeye.smoke_sim.HeDetonation],
     frame: deadeye.playback.Frame,
     player: u64,
     tick: i32,
     tickrate: f64,
     overlay: RenderOverlay,
+    paths: [deadeye.study.Route],
 ) -> bool needs { std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost, Metal3 } {
     let tex = render_to_host_full(
         sh.host_handle(), mut world, width, height_px, quality, camera, assets,
-        data, frame, player, tick, tickrate, overlay,
+        data, he_dets, frame, player, tick, tickrate, overlay, paths,
     )
     tex != 0 && sh.bind_external(SLOT, .MetalTexture, tex, false)
 }
@@ -5619,7 +5701,11 @@ priv fn release_host(host: u64, mut world: World) needs { Metal3 } {
     world = World.empty()
 }
 
-priv fn last_timings(host: u64) -> Option<GpuTimings> needs { Metal3 } {
+pub fn device_mib() -> u32 needs { Metal3 } {
+    (Metal3.device_bytes() / 1_048_576).to_u32()
+}
+
+pub fn last_timings(host: u64) -> Option<GpuTimings> needs { Metal3 } {
     let out = [GpuTimings {}]
     if Metal3.last_timings(host, mut out) != 0 { .Some(out[0]) } else { .None }
 }

@@ -103,7 +103,7 @@ static id<MTLLibrary> m3_try_load_prebuilt_lib(id<MTLDevice> dev, NSURL *archive
         if (!lib) continue;
         // Verify prebuilt library contains all 3 shader modules (world + fx + post).
         if ([lib newFunctionWithName:@"map_opaque"] &&
-            [lib newFunctionWithName:@"cull_and_encode_icb"] &&
+            [lib newFunctionWithName:@"cull_and_encode_icb_counted"] &&
             [lib newFunctionWithName:@"hiz_spd_top"] &&
             [lib newFunctionWithName:@"smoke_upsample_composite"] &&
             [lib newFunctionWithName:@"post_exposure_fused"] &&
@@ -343,6 +343,10 @@ static DYE3Program *m3_compile_program(NSURL *archiveURL) {
                                                           @"prepass_mask_a2c", @"map_vertex", @"prepass_mask", NORM, MTLPixelFormatInvalid, DEPTH, sc, (sc > 1), NO, YES, M3BlendNone);
                 p->prepassPipe[m][0][1] = p->prepassPipe[m][0][0];
 
+                p->depthOnlyPipe[m] = m3_make_rpso_ex(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
+                                                      @"depth_only_opaque", @"map_vertex", nil,
+                                                      MTLPixelFormatInvalid, MTLPixelFormatInvalid, DEPTH, sc, NO, NO, YES, M3BlendNone);
+
                 p->mapPipe[m][0] = m3_make_rpso_ex(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
                                                    @"map_opaque", @"map_vertex", @"map_opaque", HDR, MTLPixelFormatInvalid, DEPTH, sc, NO, NO, YES, M3BlendNone);
                 p->mapPipe[m][1] = m3_make_rpso_ex(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
@@ -414,7 +418,7 @@ static DYE3Program *m3_compile_program(NSURL *archiveURL) {
             p->hizSpdTopPipe          = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"hiz_spd_top");
             p->hizSpdTailPipe         = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"hiz_spd_tail");
             p->hizCullBatchesPipe     = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"hiz_cull_batches");
-            p->cullAndEncodeIcbPipe   = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"cull_and_encode_icb");
+            p->cullAndEncodeIcbPipe   = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"cull_and_encode_icb_counted");
             p->gtaoMainPipe           = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"gtao_main");
             p->gtaoDenoisePipe        = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"gtao_denoise");
 
@@ -678,6 +682,8 @@ BOOL deye_m3_ensure_targets(DYE3Context *ctx, uint32_t w, uint32_t h, uint32_t q
         }
         ctx->skyBg          = nil;
         ctx->skyDepthHalf   = nil;
+        ctx->movingShadowDepth = nil;
+        ctx->movingShadowSize  = 0u;
 
         // Post-processing exposure (1x1) & 4-level bloom pyramid (RG11B10Float on Apple7+ = 2x less BW).
         if (!ctx->postExposure) {
@@ -744,9 +750,10 @@ BOOL deye_m3_ensure_targets(DYE3Context *ctx, uint32_t w, uint32_t h, uint32_t q
         }
     }
 
+    const uint32_t qualityShadow = (quality == DEYE_M3_QUALITY_ULTRA ? 2048u : (quality == DEYE_M3_QUALITY_HIGH ? 1536u : (quality == DEYE_M3_QUALITY_MEDIUM ? 1536u : 1024u)));
     const uint32_t desiredShadow = needShadow
-        ? (quality == DEYE_M3_QUALITY_ULTRA ? 2048u : (quality == DEYE_M3_QUALITY_HIGH ? 1536u : (quality == DEYE_M3_QUALITY_MEDIUM ? 1536u : 1024u)))
-        : 1u;
+        ? qualityShadow
+        : (ctx->movingShadowSize > 1u ? ctx->movingShadowSize : 1u);
     if (!ctx->movingShadowDepth || ctx->movingShadowSize != desiredShadow) {
         ctx->movingShadowSize = desiredShadow;
         ctx->movingShadowDepth = m3_tex2d(dev, desiredShadow, desiredShadow, MTLPixelFormatDepth32Float, 1,
@@ -801,9 +808,10 @@ uint64_t deye_m3_create(uint64_t host, const char *cache_dir, size_t cache_dir_l
         for (uint32_t i = 0; i < DEYE_M3_OUTPUT_RING_SIZE; i++) {
             ctx->tex2dTableDirty[i] = YES;
             ctx->retiredTex[i] = [NSMutableArray new];
+            ctx->hizStatsBuf[i] = [prog->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            if (!ctx->hizStatsBuf[i]) return 0;
         }
         ctx->parallaxTableDirty = YES;
-        ctx->hizStatsBuf = [prog->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
         ctx->defZeroBuf = [prog->device newBufferWithLength:256 options:MTLResourceStorageModeShared];
         if (ctx->defZeroBuf) memset(ctx->defZeroBuf.contents, 0, 256);
         deye_m3_make_defaults(ctx);

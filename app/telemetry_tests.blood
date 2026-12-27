@@ -114,6 +114,42 @@ priv fn drive_seeks(mut ring: FrameRing) {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn drive_long_capture(mut ring: FrameRing) {
+    for i in 0..1200u64 {
+        let early = i < 80
+        ring.record_frame(FrameSample {
+            start_ns: (i + 1) * 30_000_000,
+            heap: if early { ThreadHeap { allocs: 2, bytes: 80 } } else { ThreadHeap {} },
+            frame_interval_ns: if i == 0 { 0 } else { 8_000_000 },
+            tick_resolve_ns: if early { 9_000_000 } else { 90_000 },
+            thread_cpu_ns: if early { 2_000_000 } else { 50_000 },
+            vram_mib: if early { 4000 } else { 900 },
+            hiz_tested: 10, hiz_culled: if early { 8 } else { 0 },
+        }, "", 1, 0, VIEW_WORLD_3D)
+    }
+}
+
+test "a long profile keeps early frames across multiple HUD wraps without allocating" {
+    let ring = FrameRing.new()
+    ring.reserve_frames(1200)
+    drive_long_capture(mut ring)
+    assert ring.count == FRAME_RING_CAP && ring.retained() == 1200
+    for i in 0..1200u64 { assert ring.retained_frame(i).start_ns == (i + 1) * 30_000_000 }
+    let f = summarize_frames(ring, 0, [], [], [], [])
+    assert f.playback_heap.samples == 1200 && f.playback_heap.allocating_samples == 80
+    assert f.playback_heap.total_allocs == 160 && f.playback_heap.total_bytes == 6400
+    assert f.playback_heap.max_allocs == 2 && f.playback_heap.max_bytes == 80
+    assert f.seek_heap.samples == 0
+    assert f.wall_ns.count == 1200 && f.frame_interval_ns.count == 1199
+    assert f.wall_ns.p95_ns == 9_000_000 && f.work_ns.p95_ns == 2_000_000
+    assert f.peak_vram_mib == 4000 && f.hiz_tested == 12000 && f.hiz_culled == 640
+    let short = FrameRing.new()
+    short.reserve_frames(513)
+    drive_long_capture(mut short)
+    assert short.retained() == 513 && short.total_recorded == 1200
+}
+
 test "FrameRing record_frame does zero heap allocations across ring wrap and 60 hitches" {
     let ring = FrameRing.new()
     drive_frames(mut ring)
@@ -141,8 +177,8 @@ test "FrameRing record_frame does zero heap allocations across ring wrap and 60 
     assert oldest.frame_ns == 25_000_000
     assert oldest.tick_delta == 280
     assert oldest.active_layers == 3
-    assert oldest.rss_mib == 1234
-    assert oldest.gpu_encode_ns == 5_000_000
+    assert oldest.sample.rss_mib == 1234
+    assert oldest.sample.gpu_encode_ns == 5_000_000
     let newest_idx = (ring.hitch_head + 31) & (HITCH_RING_CAP - 1)
     let newest = ring.hitches[newest_idx]
     assert newest.map_str() == "de_dust2"
@@ -182,40 +218,68 @@ test "FrameRing record_seek does zero heap allocations for fast and slow seeks" 
 
 // ── Import and frame summaries ──────────────────────────────────────────
 
+test "CPU labels suppress unrecognized brands and machine-specific suffixes" {
+    assert cpu_model("Apple M5 Max") == "Apple M5 Max"
+    assert cpu_model("Apple M1") == "Apple M1"
+    for value in ["", "Apple M", "Apple M5 Max\n", "Apple M5 Max (private)", "Apple M五", "private"] {
+        assert cpu_model(value) == "unknown"
+    }
+}
+
 test "summarize_imports computes percentiles throughput and aggregate counts" {
     let profiles: Vec<ImportProfile> = Vec.with_capacity(100)
     for i in 0..100u64 {
         let p = ImportProfile {
+            lane: (i % 4).to_u32(),
+            task_threads: 4,
+            child_cpu_ns: (i + 1) * 2000,
             bh_prep_ns: 10,
             bh_parse_ns: (i + 1) * 100,
             bh_merge_ns: 20,
-            bh_stats_ns: 30,
+            bh_stats_ns: 30, unmap_ns: 90, match_summary_ns: 60,
             bh_l2_ns: 40,
             total_import_ns: (i + 1) * 1000,
             input_bytes: 1_000_000,
             decompressed_bytes: 2_000_000,
             bhc_bytes: 250_000,
             stage_bytes: 100_000,
+            parse_allocs: 2,
+            worker_segment_count: 3,
+            zero_duration_segment_count: if i == 10 { 1 } else { 0 },
+            segment_heap_allocs: i,
+            segment_heap_bytes: 256 * i,
             child_peak_rss_bytes: 10_000 + i * 100,
             worker_p50_ns: 1000,
             worker_max_ns: 1000 + i * 10,
             schema_cache_hits: 2,
             schema_cache_misses: 1,
             cached: i < 3,
-            fallback_sequential: i == 0 || i == 5,
+            fallback_sequential: i >= 4 && i <= 6,
+            sequential_scan: i == 4 || i == 6,
+            retry_start_ns: if i == 5 || i == 6 { 123_000 } else { 0 },
+            retry_ns: if i == 5 || i == 6 { 23_000 } else { 0 },
         }
         profiles.push(p)
     }
     let sum = summarize_imports(profiles.view_of(), 50_000_000)
     assert sum.demo_count == 100
+    assert sum.active_lanes == 4 && sum.max_child_threads == 4
+    assert sum.total_child_cpu_ns == 10_100_000 && sum.child_cpu_ns.p95_ns == 190_000
     assert sum.cached_count == 3
-    assert sum.fallback_sequential_count == 2
+    assert sum.fallback_sequential_count == 3
+    assert sum.round_retry_count == 2 && sum.sequential_scan_count == 2
+    assert sum.total_discarded_parse_ns == 46_000
+    assert sum.worker_segment_count == 300 && sum.zero_duration_segment_count == 1
     assert sum.wall_ns == 50_000_000
     assert sum.total_input_bytes == 100_000_000
     assert sum.total_decompressed_bytes == 200_000_000
     assert sum.total_bhc_bytes == 25_000_000
     assert sum.total_stage_bytes == 10_000_000
+    assert sum.total_parse_allocs == 200
+    assert sum.total_segment_heap_allocs == 4_950
+    assert sum.total_segment_heap_bytes == 1_267_200
     assert sum.max_child_peak_rss_bytes == 19_900
+    assert sum.unmap_ns.p95_ns == 90 && sum.match_summary_ns.p50_ns == 60
     assert sum.schema_cache_hits == 200
     assert sum.schema_cache_misses == 100
     assert close(sum.wall_throughput_gb_s, 2.0)
@@ -349,11 +413,37 @@ test "SqliteTracker snapshot computes commit percentiles and busy retries" {
 
 // ── Chrome trace export ─────────────────────────────────────────────────
 
+test "opening a review preserves parallel loads and exports only relative times" {
+    let origin = 17_000_000_000_000u64
+    let replay = ReplayOpen {
+        window: StageSpan { start_ns: origin + 2_000, dur_ns: 9_000 },
+        load: ReviewLoad {
+            total: StageSpan { start_ns: origin + 1_000, dur_ns: 12_000 },
+            verify: StageSpan { start_ns: origin + 3_000, dur_ns: 2_000 },
+            decode: StageSpan { start_ns: origin + 5_000, dur_ns: 4_000 },
+            spatial: StageSpan { start_ns: origin + 1_000, dur_ns: 9_500 },
+        },
+    }
+    let ring = FrameRing.new()
+    let trace = encode_chrome_trace([], [], ring, origin, StageSpan {}, replay, 20_000)
+    assert trace.contains("\"first_frame\"") && trace.contains("\"window_open\"")
+    assert trace.contains("\"bhc_decode\"") && trace.contains("\"bhc_verify\"")
+    assert trace.contains("\"review_load\"") && trace.contains("\"spatial_load\"")
+    assert !trace.contains("17000000") && !trace.contains("world_prepare")
+    let batch = encode_chrome_trace([], [], ring, origin)
+    assert !batch.contains("first_frame") && !batch.contains("deadeye.review")
+}
+
 test "encode_chrome_trace emits valid PII-free JSON with all phase lanes" {
     let profile = ImportProfile {
-        start_ns: 1_000_000,
+        start_ns: 1_000_000, total_import_ns: 945_000,
+        retry_start_ns: 1_130_000,
+        retry_ns: 123_000,
         child_spawn_ns: 10_000,
         mmap_ns: 20_000,
+        unmap_start_ns: 1_500_000, unmap_ns: 11_000,
+        summary_start_ns: 1_510_000, match_summary_ns: 100_000,
+        stats_start_ns: 1_520_000,
         fingerprint_ns: 30_000,
         bh_prep_ns: 40_000,
         bh_parse_ns: 50_000,
@@ -362,6 +452,7 @@ test "encode_chrome_trace emits valid PII-free JSON with all phase lanes" {
         bhc_encode_ns: 80_000,
         bhc_write_ns: 90_000,
         duckdb_append_ns: 100_000,
+        sqlite_start_ns: 1_900_000,
         sqlite_commit_ns: 110_000,
     }
     let spans: Vec<WorkerSpanRecord> = Vec.with_capacity(2)
@@ -382,9 +473,10 @@ test "encode_chrome_trace emits valid PII-free JSON with all phase lanes" {
         decompressed_bytes: 8192,
         entity_updates: 20,
         fast_skips_limit0: 6,
+        heap_allocs: 13, heap_bytes: 1456,
     })
     let imports: Vec<ImportTraceItem> = Vec.with_capacity(1)
-    imports.push(ImportTraceItem { profile, spans })
+    imports.push(ImportTraceItem { profile, spans, publish_ns: 125_000 })
     let ring = FrameRing.new()
     ring.record_frame(
         FrameSample {
@@ -399,13 +491,19 @@ test "encode_chrome_trace emits valid PII-free JSON with all phase lanes" {
         1u32,
         VIEW_RADAR_2D,
     )
-    let trace = encode_chrome_trace(imports.view_of(), ring, 1_000_000)
+    let trace = encode_chrome_trace(imports.view_of(), [FrameSample { start_ns: 2_000_000,
+        heap: ThreadHeap { allocs: 3, bytes: 72 }, world_wait_ns: 1_200_000 }],
+        ring, 1_000_000, StageSpan { start_ns: 1_000_000, dur_ns: 7_500 })
     let cur = std.json.Cursor.new(trace)
     let _ = cur.field("traceEvents")?
     assert trace.contains("\"displayTimeUnit\"")
+    assert trace.contains("\"worker_request\"") && trace.contains("\"catalog_update\"")
     assert trace.contains("\"child_spawn\"")
     assert trace.contains("\"mmap\"")
+    assert trace.contains("\"unmap\"") && trace.contains("\"match_summary\"")
+    assert trace.contains("deadeye.summary.0")
     assert trace.contains("\"fingerprint\"")
+    assert trace.contains("\"bh_discarded_parse\"")
     assert trace.contains("\"bh_prep\"")
     assert trace.contains("\"bh_parse\"")
     assert trace.contains("\"bh_merge\"")
@@ -413,12 +511,18 @@ test "encode_chrome_trace emits valid PII-free JSON with all phase lanes" {
     assert trace.contains("\"bhc_encode\"")
     assert trace.contains("\"bhc_write\"")
     assert trace.contains("\"duckdb_append\"")
+    assert trace.contains("\"library_open\"")
     assert trace.contains("\"sqlite_commit\"")
+    assert trace.contains("\"heap_allocs\":3,\"heap_bytes\":72")
     assert trace.contains("\"bh_worker_seg\"")
+    assert trace.contains("\"heap_allocs\":0,\"heap_bytes\":0")
+    assert trace.contains("\"heap_allocs\":13,\"heap_bytes\":1456")
     assert trace.contains("\"tick_resolve\"")
     assert trace.contains("\"ui_layout\"")
     assert trace.contains("\"gpu_encode\"")
     assert trace.contains("\"gpu_complete\"")
+    assert trace.contains("\"world_wait\"")
+    assert trace.contains("\"deadeye.seek\"")
     assert trace.contains("\"deadeye.import.host\"")
     assert trace.contains("\"deadeye.storage\"")
     assert trace.contains("\"bloodhound.worker.0\"")
@@ -439,10 +543,17 @@ test "encode_chrome_trace emits valid PII-free JSON with all phase lanes" {
 
 priv fn demo_report(total_p95_ns: u64, peak_rss_bytes: u64) -> ProfileReport {
     ProfileReport {
+        mode: "import",
         peak_rss_bytes,
         import_summary: ImportSummary {
-            total_import_ns: LatencyStats { p95_ns: total_p95_ns },
-            bh_parse_ns: LatencyStats { p95_ns: 50_000 },
+            demo_count: 1,
+            total_input_bytes: 1000,
+            wall_ns: 120_000,
+            startup_ns: 30_000,
+            library_open_ns: 25_000,
+            entry_to_ready_ns: 150_000,
+            total_import_ns: LatencyStats { count: 1, p95_ns: total_p95_ns },
+            bh_parse_ns: LatencyStats { count: 1, p95_ns: 50_000 },
             max_child_peak_rss_bytes: 500_000,
         },
         frame_summary: FrameSummary {
@@ -451,6 +562,16 @@ priv fn demo_report(total_p95_ns: u64, peak_rss_bytes: u64) -> ProfileReport {
             playback_submit_ns: LatencyStats { p95_ns: 4_000_000 },
         },
     }
+}
+
+test "baseline also catches initialization regressions before the first import" {
+    let base = demo_report(100_000, 1_000_000)
+    let cur = demo_report(100_000, 1_000_000)
+    cur.import_summary.startup_ns = 60_000
+    cur.import_summary.entry_to_ready_ns = 180_000
+    let res = compare_baseline(cur, base)
+    assert !res.passed && res.failures.len() == 1
+    assert res.failures[0].contains("entry_to_ready_ns")
 }
 
 test "compare_baseline passes within 10 percent latency and 5 percent RSS" {
@@ -487,4 +608,461 @@ test "compare_baseline fails when fallback_sequential_count is nonzero" {
     assert !res.passed
     assert res.failures.len() == 1
     assert res.failures[0].contains("fallback_sequential")
+}
+
+test "frame attribution separates wall CPU and GPU and never exports arbitrary map text" {
+    let r = FrameRing.new()
+    let s = FrameSample {
+        start_ns: 123_000_000,
+        thread_cpu_ns: 1_500_000,
+        tick_resolve_ns: 200_000,
+        world_encode_ns: 2_000_000,
+        world_wait_ns: 6_000_000,
+        scene_prepare_ns: 500_000,
+        ui_layout_ns: 300_000,
+        gpu_encode_ns: 2_000_000,
+        gpu_complete_ns: 5_600_000,
+        gpu_start_ns: 124_000_000,
+        gpu_device_ns: 7_000_000,
+        ui_start_ns: 132_500_000,
+        ui_device_ns: 450_000,
+        readback_start_ns: 134_100_000,
+        readback_device_ns: 220_000,
+        fog_of_war_ns: 500_000,
+        smoke_sim_ns: 750_000,
+        hiz_tested: 100,
+        hiz_culled: 52,
+        hiz_culled_pct: 52,
+        vram_mib: 1100,
+    }
+    // Nested timings and exactly-on-threshold operations are not hitches.
+    assert s.wall_ns() == FRAME_HITCH_NS
+    r.record_frame(s, "de_dust2", 1, 0, VIEW_WORLD_3D)
+    r.record_seek(SEEK_HITCH_NS, s, "de_dust2", 1, 0, VIEW_WORLD_3D)
+    assert r.total_hitches == 0
+    r.record_seek(SEEK_HITCH_NS + 1, s, "private/user.dem", -20, 0, VIEW_WORLD_3D)
+    r.record_frame(FrameSample { frame_interval_ns: FRAME_HITCH_NS + 1, hiz_tested: 30 },
+        "de_dust2\nsecret", 0, 0, VIEW_WORLD_3D)
+    let report = summarize_frames(r, 0, [], [], [], [])
+    assert report.hitch_count == 2 && report.seek_hitches == 1
+    assert report.wall_ns.p95_ns == FRAME_HITCH_NS
+    assert report.work_ns.count == 1 && report.work_ns.p95_ns == 1_500_000
+    assert report.peak_vram_mib == 1100
+    assert report.hiz_tested == 130 && report.hiz_culled_pct == 40
+    assert report.gpu_device_ns.count == 1
+    assert report.ui_device_ns.count == 1 && report.ui_device_ns.p95_ns == 450_000
+    assert report.readback_device_ns.count == 1 && report.readback_device_ns.p95_ns == 220_000
+    let h = report.hitches[0]
+    assert h.is_seek && h.map_name.is_empty()
+    assert report.after_readback_ns.count == 1 && report.after_readback_ns.p95_ns == 5_280_000
+    assert h.after_readback_ns == 5_280_000 && report.hitches[1].after_readback_ns == 0
+    assert h.vram_mib == 1100 && h.hiz_culled_pct == 52
+    assert h.smoke_sim_ns == 750_000 && h.fog_of_war_ns == 500_000
+    assert h.gpu_device_ns == 7_000_000 && h.world_wait_ns == 6_000_000
+    assert h.ui_device_ns == 450_000 && h.readback_device_ns == 220_000
+    assert report.hitches[1].map_name.is_empty()
+    let encoded = std.json.encode(report)
+    assert !encoded.contains("private") && !encoded.contains("secret")
+    let trace = encode_chrome_trace([], [s], r, 120_000_000)
+    assert trace.contains("deadeye.seek") && trace.contains("world_wait")
+    assert trace.contains("deadeye.gpu") && trace.contains("world_device")
+    assert trace.contains("deadeye.composite")
+    assert trace.contains("ui_device") && trace.contains("readback_device")
+    assert !encoded.contains("ui_start_ns") && !encoded.contains("readback_start_ns")
+    assert !trace.contains("private") && !trace.contains("secret")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn advance_hud(mut hud: PerfHud, mut ring: FrameRing) {
+    for i in 0..640u64 {
+        let frame = FrameSample { frame_interval_ns: 8_333_333, ui_layout_ns: 800_000 }
+        ring.record_frame(frame, "de_dust2", 0, 0, VIEW_RADAR_2D)
+        hud.update(ring, (i + 1) * 8_333_333, 512)
+    }
+    ring.record_seek(12_345_000, FrameSample { fog_of_war_ns: 1_790, smoke_sim_ns: 290,
+        event_pump_ns: 1_100_000, ui_layout_ns: 5_645_000, thread_cpu_ns: 850_000, gpu_device_ns: 3_001_123,
+        world_wait_ns: 4_000_000, world_encode_ns: 1_600_000 }, "custom", 0, 0, VIEW_WORLD_3D)
+    hud.update(ring, 640 * 8_333_333 + 1, 620)
+}
+
+test "HUD formats cadence and the last hitch without allocations and refreshes immediately on a hitch" {
+    let r = FrameRing.new()
+    let hud = PerfHud.open()
+    advance_hud(mut hud, mut r)
+    assert hud.cadence == "120 FPS    p95 8.3 ms"
+    assert hud.resources == "1 hitch    620 MiB RSS"
+    assert hud.last == "Last seek hitch  12.3 ms"
+    assert hud.timing == "Host 12.3ms  CPU 850µs  3D GPU 3.0ms"
+    assert hud.breakdown == "Jobs 1.1ms  Tick –  UI 5.6ms  Draw 1.6ms"
+    assert hud.effects == "Wait 4.0ms  Fog 2µs  Smoke <1µs"
+    r.record_frame(FrameSample { frame_interval_ns: 23_000_000, tick_resolve_ns: 999_500,
+        ui_layout_ns: 999_499, thread_cpu_ns: 1000 }, "", 0, 0, VIEW_RADAR_2D)
+    hud.update(r, 640 * 8_333_333 + 2, 620)
+    assert hud.last == "Last frame hitch  23.0 ms"
+    assert hud.timing == "Host 2.0ms  CPU 1µs"
+    assert hud.breakdown == "Tick 1.0ms  UI 999µs  Draw –"
+    assert hud.effects == "Wait –  Fog –  Smoke –"
+    r.record_frame(FrameSample {}, "", 0, 0, VIEW_RADAR_2D)
+    hud.update(r, 6_000_000_000, 620)
+    assert hud.cadence == "Waiting for playback"
+}
+
+priv fn replay_report(mode: str) -> ProfileReport {
+    let samples = LatencyStats { count: 60, p95_ns: 1_000_000 }
+    ProfileReport {
+        mode: mode.clone(), peak_rss_bytes: 1_000_000,
+        replay: ReplayWorkload {
+            view: "world", renderer: "pack", camera: "follow", quality: "high",
+            width_px: 2880, height_px: 1800, samples: 60, recording_bytes: 16384,
+        },
+        frame_summary: FrameSummary {
+            frames_recorded: 60, tick_advances: 60, frame_interval_ns: samples,
+            playback_heap: HeapSummary { samples: 60 },
+            seek_heap: HeapSummary { samples: if mode == "benchmark" { 60 } else { 0 } },
+            first_frame_ns: 100_000_000,
+            playback_ready_ns: if mode == "pace" { 120_000_000 } else { 0 },
+            wall_ns: samples, work_ns: samples, seek_submit_ns: samples, seek_complete_ns: samples,
+            playback_submit_ns: samples, playback_complete_ns: samples,
+        },
+    }
+}
+
+test "compare_baseline refuses missing, cached, undersampled and incompatible measurements" {
+    let base = demo_report(100_000, 1_000_000)
+    assert !compare_baseline(base, ProfileReport {}).passed
+    let c = demo_report(100_000, 1_000_000)
+    c.import_summary.wall_ns = 132_001
+    assert !compare_baseline(c, base).passed
+    c.import_summary.wall_ns = 132_000
+    assert compare_baseline(c, base).passed
+    c.import_summary.cached_count = 1
+    assert !compare_baseline(c, base).passed
+    c.import_summary.cached_count = 0
+    c.import_summary.bh_parse_ns.p95_ns = 0
+    assert !compare_baseline(c, base).passed
+    c.import_summary.bh_parse_ns.p95_ns = 18_446_744_073_709_551_615
+    assert !compare_baseline(c, base).passed
+    let bench = replay_report("benchmark")
+    let cur = replay_report("benchmark")
+    assert compare_baseline(cur, bench).passed
+    cur.frame_summary.wall_ns.count = 59
+    assert !compare_baseline(cur, bench).passed
+    cur.frame_summary.wall_ns.count = 60
+    cur.frame_summary.work_ns.count = 59
+    assert !compare_baseline(cur, bench).passed
+    cur.frame_summary.work_ns.count = 60
+    assert !compare_baseline(cur, replay_report("pace")).passed
+    cur.replay.renderer = "mesh"
+    assert !compare_baseline(cur, bench).passed
+    cur.replay.renderer = "pack"
+    cur.replay.camera = "eyes"
+    assert !compare_baseline(cur, bench).passed
+    cur.replay.camera = "follow"
+    cur.replay.height_px = 900
+    assert !compare_baseline(cur, bench).passed
+    cur.replay.height_px = 1800
+    cur.frame_summary.seek_complete_ns.count = 59
+    assert !compare_baseline(cur, bench).passed
+}
+
+test "interrupted pace measurements cannot be used for either side of a comparison" {
+    let complete = replay_report("pace")
+    let partial = replay_report("pace")
+    partial.frame_summary.tick_advances = 59
+    assert !compare_baseline(partial, complete).passed
+    assert !compare_baseline(complete, partial).passed
+    assert !compare_baseline(partial, partial).passed
+    partial.frame_summary.tick_advances = 60
+    partial.frame_summary.frame_interval_ns.count = 59
+    assert !compare_baseline(partial, complete).passed
+    partial.frame_summary.frame_interval_ns.count = 60
+    partial.replay.samples = 61
+    partial.frame_summary.tick_advances = 61
+    assert !compare_baseline(partial, partial).passed
+}
+
+test "compare_baseline includes time to first image and readiness for live playback" {
+    let base = replay_report("benchmark")
+    let cur = replay_report("benchmark")
+    cur.frame_summary.first_frame_ns = 110_000_000
+    assert compare_baseline(cur, base).passed
+    cur.frame_summary.first_frame_ns += 1
+    assert !compare_baseline(cur, base).passed
+    cur.frame_summary.first_frame_ns = 0
+    assert !compare_baseline(cur, base).passed
+    let live = replay_report("pace")
+    let pace = replay_report("pace")
+    live.frame_summary.playback_ready_ns = 132_000_000
+    assert compare_baseline(live, pace).passed
+    live.frame_summary.playback_ready_ns += 1
+    assert !compare_baseline(live, pace).passed
+    live.frame_summary.playback_ready_ns = live.frame_summary.first_frame_ns - 1
+    assert !compare_baseline(live, pace).passed
+}
+
+test "compare_baseline requires complete allocation counters and preserves zero" {
+    let measured = replay_report("benchmark")
+    let reference = replay_report("benchmark")
+    reference.frame_summary.playback_heap.samples = 0
+    assert !compare_baseline(measured, reference).passed
+    reference.frame_summary.playback_heap.samples = 60
+    measured.frame_summary.seek_heap.samples = 59
+    assert !compare_baseline(measured, reference).passed
+    measured.frame_summary.seek_heap.samples = 60
+    measured.frame_summary.playback_heap.total_bytes = 32
+    assert !compare_baseline(measured, measured).passed
+    let nonzero = HeapSummary { samples: 60, allocating_samples: 1, total_allocs: 1,
+        total_bytes: 32, max_allocs: 1, max_bytes: 32 }
+    measured.frame_summary.playback_heap = nonzero
+    assert compare_baseline(measured, reference).failures.len() == 2
+    assert compare_baseline(reference, measured).passed
+    reference.frame_summary.playback_heap = nonzero
+    measured.frame_summary.seek_heap = nonzero
+    assert compare_baseline(measured, reference).failures.len() == 2
+    reference.frame_summary.seek_heap = nonzero
+    assert compare_baseline(measured, reference).passed
+    measured.frame_summary.seek_heap.total_allocs += 1
+    measured.frame_summary.seek_heap.max_allocs += 1
+    assert compare_baseline(measured, reference).failures.len() == 1
+    let live = replay_report("pace")
+    live.frame_summary.playback_heap = nonzero
+    assert !compare_baseline(live, replay_report("pace")).passed
+    live.frame_summary.seek_heap = nonzero
+    assert !compare_baseline(live, live).passed
+}
+
+test "compare_baseline detects CPU, completion, hitch and drop regressions independently" {
+    let pace = replay_report("pace")
+    let cur = replay_report("pace")
+    cur.frame_summary.work_ns.p95_ns = 1_100_001
+    assert !compare_baseline(cur, pace).passed
+    cur.frame_summary.work_ns.p95_ns = 1_100_000
+    assert compare_baseline(cur, pace).passed
+    cur.frame_summary.dropped_frames = 1
+    assert !compare_baseline(cur, pace).passed
+    let bench = replay_report("benchmark")
+    let now = replay_report("benchmark")
+    now.frame_summary.playback_complete_ns.p95_ns = 1_100_001
+    assert !compare_baseline(now, bench).passed
+    now.frame_summary.playback_complete_ns.p95_ns = 1_000_000
+    now.frame_summary.hitch_count = 1
+    bench.frame_summary.hitch_count = 1
+    bench.frame_summary.seek_hitches = 1
+    assert !compare_baseline(now, bench).passed
+    now.frame_summary.seek_hitches = 1
+    assert compare_baseline(now, bench).passed
+}
+
+test "a completed transfer can precede the UI callback and the CPU readback call" {
+    let frame = FrameSample { start_ns: 10_000, gpu_encode_ns: 20_000, gpu_complete_ns: 500,
+        readback_start_ns: 17_000, readback_device_ns: 1_000 }
+    assert frame.after_readback() == 12_500
+    frame.readback_start_ns = 29_500
+    assert frame.after_readback() == 0
+    frame.readback_start_ns = 31_000
+    assert frame.after_readback() == 0
+    frame.readback_start_ns = 5_000
+    assert frame.after_readback() == 0
+    frame.readback_start_ns = 11_000
+    frame.readback_device_ns = 0
+    assert frame.after_readback() == 0
+}
+
+test "a requested concurrent import must finish to support a playback comparison" {
+    let r = replay_report("pace")
+    r.replay.during_import = true
+    assert !compare_baseline(r, r).passed
+    r.import_summary.demo_count = 1
+    r.import_summary.total_input_bytes = 2000
+    assert !compare_baseline(r, r).passed
+    r.import_summary.wall_ns = 100
+    assert compare_baseline(r, r).passed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_heap_samples(mut ring: FrameRing) {
+    let start = ThreadHeap.now()
+    ring.record_frame(FrameSample { heap: start.elapsed() }, "", 1, 0, VIEW_RADAR_2D)
+    ring.record_seek(700_000, FrameSample { heap: ThreadHeap { allocs: 1, bytes: 64 } }, "", 10, 0, VIEW_RADAR_2D)
+    ring.record_seek(11_000_000, FrameSample { heap: ThreadHeap { allocs: 4, bytes: 300 } }, "", 12, 0, VIEW_RADAR_2D)
+}
+
+test "UI thread heap requests remain separate for seeks, playback and hitches" {
+    let ring = FrameRing.new()
+    record_heap_samples(mut ring)
+    let f = summarize_frames(ring, 0, [], [], [], [])
+    assert f.playback_heap.samples == 1 && f.playback_heap.allocating_samples == 0
+    assert f.playback_heap.total_bytes == 0 && f.playback_heap.max_allocs == 0
+    assert f.seek_heap.samples == 2 && f.seek_heap.allocating_samples == 2
+    assert f.seek_heap.total_allocs == 5 && f.seek_heap.total_bytes == 364
+    assert f.seek_heap.max_allocs == 4 && f.seek_heap.max_bytes == 300
+    assert f.hitches.len() == 1 && f.hitches[0].heap_allocs == 4 && f.hitches[0].heap_bytes == 300
+}
+
+// ── DE #19 contention diagnostics & closed schema ───────────────────────
+
+test "CpuServiceSummary computes effective cores and rejects unavailable clocks" {
+    let matched = CpuServiceSummary.from_interval("process", "CLOCK_PROCESS_CPUTIME_ID", 200_000_000, 600_000_000, true)
+    assert matched.matched_interval
+    assert matched.scope == "process"
+    assert matched.cpu_clock == "CLOCK_PROCESS_CPUTIME_ID"
+    assert close(matched.effective_cores, 3.0)
+
+    let zero_wall = CpuServiceSummary.from_interval("process", "CLOCK_PROCESS_CPUTIME_ID", 0, 100, true)
+    assert !zero_wall.matched_interval
+    assert zero_wall.effective_cores == 0.0
+
+    let missing = CpuServiceSummary.from_interval("process", "CLOCK_PROCESS_CPUTIME_ID", 100_000_000, 50_000_000, false)
+    assert !missing.matched_interval
+    assert missing.scope == "unavailable"
+    assert missing.cpu_clock == "unavailable"
+    assert missing.cpu_time_ns == 0
+    assert missing.effective_cores == 0.0
+}
+
+test "ResourceDelta honors valid_mask and labels unavailable counters explicitly" {
+    let start = RawResourceSnapshot {
+        process_cpu_ns: 100,
+        minor_faults: 10,
+        major_faults: 2,
+        valid_mask: RES_PROCESS_CPU | RES_MINOR_FAULTS,
+    }
+    let end = RawResourceSnapshot {
+        process_cpu_ns: 500,
+        minor_faults: 25,
+        major_faults: 9,
+        max_rss_bytes: 4096,
+        valid_mask: RES_PROCESS_CPU | RES_MINOR_FAULTS | RES_MAJOR_FAULTS | RES_MAX_RSS,
+    }
+    let delta = ResourceDelta.from_snapshots(start, end, 200, "process")
+    assert delta.has(RES_PROCESS_CPU)
+    assert delta.has(RES_MINOR_FAULTS)
+    assert !delta.has(RES_MAJOR_FAULTS)
+    assert delta.has(RES_MAX_RSS)
+    assert delta.cpu_time_ns == 400
+    assert delta.minor_faults == 15
+    assert delta.major_faults == 0
+    assert delta.max_rss_bytes == 4096
+
+    let missing = default_missing_counters(delta)
+    assert missing.contains("major_faults")
+    assert missing.contains("inblock_ops")
+    assert missing.contains("sqlite_internal_busy_retries")
+    assert missing.contains("scheduler_runqueue_wait_ns")
+    assert missing.contains("cpu_frequency_hz")
+    assert missing.contains("gpu_occupancy_pct")
+    assert !missing.contains("process_cpu_time_ns")
+    assert !missing.contains("minor_faults")
+    assert !missing.contains("max_rss_bytes")
+
+    let scopes = default_counter_scopes(delta)
+    assert scopes.len() == 12
+    assert scopes[0].counter == "process_cpu_time_ns" && scopes[0].unit == "ns" && scopes[0].available
+    assert scopes[4].counter == "major_faults" && !scopes[4].available
+    assert scopes[11].counter == "sqlite_internal_busy_retries" && !scopes[11].available
+}
+
+test "ProfileReport emits closed PII-free JSON with caveat and camera cuts" {
+    let report = demo_report(100_000, 1_000_000)
+    report.frame_summary.camera_subject_changes = 4
+    let delta = ResourceDelta {
+        scope: "process",
+        wall_ns: 100_000_000,
+        cpu_time_ns: 250_000_000,
+        minor_faults: 33,
+        max_rss_bytes: 99_000_000,
+        valid_mask: RES_PROCESS_CPU | RES_MINOR_FAULTS | RES_MAX_RSS,
+    }
+    report.with_contention_metadata(move delta)
+    assert report.caveat == "wall_ns minus cpu_time_ns is not scheduler delay"
+    assert report.cpu_service.matched_interval
+    assert close(report.cpu_service.effective_cores, 2.5)
+    assert report.frame_summary.camera_subject_changes == 4
+
+    let encoded = std.json.encode(report)
+    assert encoded.contains("\"caveat\":\"wall_ns minus cpu_time_ns is not scheduler delay\"")
+    assert encoded.contains("\"counter_scopes\":[")
+    assert encoded.contains("\"missing_counters\":[")
+    assert encoded.contains("\"cpu_service\":{")
+    assert encoded.contains("\"process_resources\":{")
+    assert encoded.contains("\"camera_subject_changes\":4")
+    assert encoded.contains("\"busy_retry_scope\":\"observed_errors_only\"")
+    // Closed schema & strictly PII-free.
+    assert !encoded.contains("/")
+    assert !encoded.contains("\\")
+    assert !encoded.contains(".dem")
+    assert !encoded.contains("Users")
+    assert !encoded.contains("alice")
+
+    let decoded = try std.json.decode<ProfileReport>(encoded)
+    assert decoded.is_ok()
+    if decoded is .Ok(r) {
+        assert r.schema_version == 2
+        assert r.caveat == CONTENTION_CAVEAT
+        assert r.frame_summary.camera_subject_changes == 4
+        assert r.counter_scopes.len() == 12
+        assert r.missing_counters.contains("scheduler_runqueue_wait_ns")
+    }
+}
+
+test "SqliteTracker tracks observable busy failures separately from unobservable internal retries" {
+    assert is_sqlite_busy_error("Another process is using the library. Close it and try again.")
+    assert is_sqlite_busy_error("database is LOCKED")
+    assert is_sqlite_busy_error("SQLITE_BUSY")
+    assert !is_sqlite_busy_error("Cannot read library.sqlite3.")
+    assert !is_sqlite_busy_error("The library is full.")
+
+    let t = SqliteTracker {}
+    t.record_commit(500, 0)
+    t.record_busy_failure()
+    t.record_busy_failure()
+    let snap = t.snapshot()
+    assert snap.commit_count == 1
+    assert snap.busy_retries == 0
+    assert snap.busy_failures == 2
+    assert snap.busy_retry_scope == "observed_errors_only"
+}
+
+// ── DE #26 trace counter export ─────────────────────────────────────────
+
+test "encode_chrome_trace exports bounded frame counters and distinguishes absent from zero" {
+    let ring = FrameRing.new()
+    // Frame 1: all 8 counters measured, including real zero hiz_culled (hiz_tested > 0) and dropped_frames = 0.
+    let measured = FrameSample {
+        start_ns: 10_000_000,
+        heap: ThreadHeap { allocs: 2, bytes: 96 },
+        thread_cpu_ns: 946_000,
+        tick_resolve_ns: 100_000,
+        ui_layout_ns: 200_000,
+        gpu_encode_ns: 300_000,
+        gpu_complete_ns: 400_000,
+        fog_of_war_ns: 12_500,
+        smoke_sim_ns: 3_400,
+        rss_mib: 612,
+        vram_mib: 1024,
+        hiz_tested: 40,
+        hiz_culled: 0,
+        dropped_frames: 0,
+    }
+    ring.record_frame(measured, "de_mirage", 1, 0, VIEW_WORLD_3D)
+    // Frame 2: unmeasured optional counters (thread_cpu_ns, rss_mib, vram_mib, hiz_* all 0);
+    // fog_of_war_ns, smoke_sim_ns, and dropped_frames remain real zeros.
+    let minimal = FrameSample {
+        start_ns: 20_000_000,
+        tick_resolve_ns: 100_000,
+        ui_layout_ns: 200_000,
+    }
+    ring.record_frame(minimal, "de_mirage", 2, 0, VIEW_RADAR_2D)
+
+    let trace = encode_chrome_trace([], [], ring, 0)
+    // Measured frame preserves heap keys and emits all 8 counters in one args object.
+    assert trace.contains("\"heap_allocs\":2,\"heap_bytes\":96,\"thread_cpu_ns\":946000,\"fog_of_war_ns\":12500,\"smoke_sim_ns\":3400,\"rss_mib\":612,\"vram_mib\":1024,\"hiz_tested\":40,\"hiz_culled\":0,\"dropped_frames\":0")
+    // Minimal frame omits unmeasured optional counters while keeping real zeros.
+    assert trace.contains("\"heap_allocs\":0,\"heap_bytes\":0,\"fog_of_war_ns\":0,\"smoke_sim_ns\":0,\"dropped_frames\":0}")
+    // Single args object per event (no duplicate keys).
+    assert !trace.contains("\"args\":{\"heap_allocs\":2,\"heap_bytes\":96},\"args\":")
+    // Strictly PII-free.
+    assert !trace.contains("/")
+    assert !trace.contains("\\")
+    assert !trace.contains(".dem")
 }

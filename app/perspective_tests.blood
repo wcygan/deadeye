@@ -186,7 +186,7 @@ test "perspective renders distinct, repeatable Metal images and releases the tex
 // Exercise the real worker and playback frame in an isolated library.
 // Sample across whole matches to include both empty lanes and active utility.
 test "perspective benchmark on a local demo" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, Metal } {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadeye.ingest.WorkerHost, ui.WindowHost, ui.MacUnsafeHost, Metal } {
         let sh = ui.Window.open(960.0, 600.0, "Perspective", .Dark, .Headless { scale: .Retina2x })
         defer { sh.close() }
         assert sh.is_open()
@@ -233,7 +233,8 @@ test "perspective benchmark on a local demo" {
             if span <= 0 { continue }
             for j in 0..12 {
                 let tick = (live + j.to_i64() * span / 12).to_i32()
-                let frame = deadeye.playback.smooth(m, index, r.start, tick, r.last)
+                let frame = deadeye.playback.Frame {}
+                deadeye.playback.smooth_into(mut frame, m, index, r.start, tick, r.last, 0.0)
                 for actor in frame.players {
                     if !actor.alive || !known(actor.sample) { continue }
                     let camera = Camera {}

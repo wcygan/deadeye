@@ -1,7 +1,178 @@
 namespace deadeye.telemetry
 
 /// Bloodhound commit pinned in `package.blood` and `worker/cache.blood`.
-pub const BLOODHOUND_REV: str = "e3a8a9cf4f37d09999045bb850428c8c5d54157f"
+pub const BLOODHOUND_REV: str = "790b7b4372351542081811e4990ef3b8fd76e5cf"
+
+/// Explicit caveat emitted in closed JSON telemetry reports.
+/// Never equate wall_ns - cpu_time_ns with scheduler delay.
+pub const CONTENTION_CAVEAT: str = "wall_ns minus cpu_time_ns is not scheduler delay"
+
+/// Valid-mask bit flags matching `deye_resource_snapshot` in `native/desktop.m`.
+pub const RES_PROCESS_CPU: u32 = 1u32 << 0
+pub const RES_RUSAGE_CPU: u32 = 1u32 << 1
+pub const RES_MINOR_FAULTS: u32 = 1u32 << 2
+pub const RES_MAJOR_FAULTS: u32 = 1u32 << 3
+pub const RES_INBLOCK: u32 = 1u32 << 4
+pub const RES_OUBLOCK: u32 = 1u32 << 5
+pub const RES_VOL_CSW: u32 = 1u32 << 6
+pub const RES_INVOL_CSW: u32 = 1u32 << 7
+pub const RES_MAX_RSS: u32 = 1u32 << 8
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct RawResourceSnapshot {
+    pub user_cpu_ns: u64 = 0
+    pub sys_cpu_ns: u64 = 0
+    pub process_cpu_ns: u64 = 0
+    pub minor_faults: u64 = 0
+    pub major_faults: u64 = 0
+    pub inblock_ops: u64 = 0
+    pub oublock_ops: u64 = 0
+    pub voluntary_ctx_switches: u64 = 0
+    pub involuntary_ctx_switches: u64 = 0
+    pub max_rss_bytes: u64 = 0
+    pub valid_mask: u32 = 0
+    pub reserved: u32 = 0
+}
+
+pub shareable extern service TelemetryHost {
+    fn resource_snapshot(@ptr mut out: [RawResourceSnapshot]) -> u32 = "deye_resource_snapshot"
+}
+
+pub fn capture_resource_snapshot() -> RawResourceSnapshot needs { TelemetryHost } {
+    let buf: [RawResourceSnapshot; 1] = [RawResourceSnapshot {}]
+    let mask = TelemetryHost.resource_snapshot(mut buf)
+    let snap = buf[0]
+    snap.valid_mask = mask
+    snap
+}
+
+/// Describes the unit, scope, and availability of a telemetry counter.
+@derive(Eq, std.Json)
+pub struct CounterScope {
+    pub counter: str = ""
+    pub unit: str = ""
+    pub scope: str = ""
+    pub available: bool = false
+}
+
+/// Matched CPU and wall interval summary (never computes wall_ns - cpu_time_ns).
+@derive(Eq, std.Json)
+pub struct CpuServiceSummary {
+    pub scope: str = "unavailable"
+    pub cpu_clock: str = "unavailable"
+    pub wall_ns: u64 = 0
+    pub cpu_time_ns: u64 = 0
+    pub effective_cores: f64 = 0.0
+    pub matched_interval: bool = false
+}
+
+pub fn CpuServiceSummary.from_interval(scope: str, cpu_clock: str, wall_ns: u64, cpu_time_ns: u64, available: bool) -> CpuServiceSummary {
+    if !available || wall_ns == 0 {
+        return CpuServiceSummary {
+            scope: if available { scope.clone() } else { "unavailable" },
+            cpu_clock: if available { cpu_clock.clone() } else { "unavailable" },
+            wall_ns,
+            cpu_time_ns: if available { cpu_time_ns } else { 0 },
+            effective_cores: 0.0,
+            matched_interval: false,
+        }
+    }
+    CpuServiceSummary {
+        scope: scope.clone(),
+        cpu_clock: cpu_clock.clone(),
+        wall_ns,
+        cpu_time_ns,
+        effective_cores: cpu_time_ns.to_f64() / wall_ns.to_f64(),
+        matched_interval: true,
+    }
+}
+
+/// Resource counter delta over a matched wall interval with explicit validity mask.
+@derive(Eq, std.Json)
+pub struct ResourceDelta {
+    pub scope: str = "process"
+    pub wall_ns: u64 = 0
+    pub cpu_time_ns: u64 = 0
+    pub user_cpu_ns: u64 = 0
+    pub sys_cpu_ns: u64 = 0
+    pub minor_faults: u64 = 0
+    pub major_faults: u64 = 0
+    pub inblock_ops: u64 = 0
+    pub oublock_ops: u64 = 0
+    pub voluntary_ctx_switches: u64 = 0
+    pub involuntary_ctx_switches: u64 = 0
+    pub max_rss_bytes: u64 = 0
+    pub valid_mask: u32 = 0
+}
+
+pub fn ResourceDelta.has(d: ResourceDelta, flag: u32) -> bool {
+    (d.valid_mask & flag) != 0
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0 }
+}
+
+pub fn ResourceDelta.from_snapshots(start: RawResourceSnapshot, end: RawResourceSnapshot, wall_ns: u64, scope: str = "process") -> ResourceDelta {
+    let valid = start.valid_mask & end.valid_mask
+    ResourceDelta {
+        scope: scope.clone(),
+        wall_ns,
+        cpu_time_ns: if (valid & RES_PROCESS_CPU) != 0 { sat_sub(end.process_cpu_ns, start.process_cpu_ns) } else { 0 },
+        user_cpu_ns: if (valid & RES_RUSAGE_CPU) != 0 { sat_sub(end.user_cpu_ns, start.user_cpu_ns) } else { 0 },
+        sys_cpu_ns: if (valid & RES_RUSAGE_CPU) != 0 { sat_sub(end.sys_cpu_ns, start.sys_cpu_ns) } else { 0 },
+        minor_faults: if (valid & RES_MINOR_FAULTS) != 0 { sat_sub(end.minor_faults, start.minor_faults) } else { 0 },
+        major_faults: if (valid & RES_MAJOR_FAULTS) != 0 { sat_sub(end.major_faults, start.major_faults) } else { 0 },
+        inblock_ops: if (valid & RES_INBLOCK) != 0 { sat_sub(end.inblock_ops, start.inblock_ops) } else { 0 },
+        oublock_ops: if (valid & RES_OUBLOCK) != 0 { sat_sub(end.oublock_ops, start.oublock_ops) } else { 0 },
+        voluntary_ctx_switches: if (valid & RES_VOL_CSW) != 0 { sat_sub(end.voluntary_ctx_switches, start.voluntary_ctx_switches) } else { 0 },
+        involuntary_ctx_switches: if (valid & RES_INVOL_CSW) != 0 { sat_sub(end.involuntary_ctx_switches, start.involuntary_ctx_switches) } else { 0 },
+        max_rss_bytes: if (end.valid_mask & RES_MAX_RSS) != 0 { end.max_rss_bytes } else { 0 },
+        valid_mask: valid | (end.valid_mask & RES_MAX_RSS),
+    }
+}
+
+pub fn default_counter_scopes(delta: ResourceDelta) -> Vec<CounterScope> {
+    let out: Vec<CounterScope> = Vec.with_capacity(12)
+    out.push(CounterScope { counter: "process_cpu_time_ns", unit: "ns", scope: "process", available: delta.has(RES_PROCESS_CPU) })
+    out.push(CounterScope { counter: "thread_cpu_time_ns", unit: "ns", scope: "thread", available: true })
+    out.push(CounterScope { counter: "user_sys_cpu_ns", unit: "ns", scope: "process", available: delta.has(RES_RUSAGE_CPU) })
+    out.push(CounterScope { counter: "minor_faults", unit: "count", scope: "process", available: delta.has(RES_MINOR_FAULTS) })
+    out.push(CounterScope { counter: "major_faults", unit: "count", scope: "process", available: delta.has(RES_MAJOR_FAULTS) })
+    out.push(CounterScope { counter: "inblock_ops", unit: "count", scope: "process", available: delta.has(RES_INBLOCK) })
+    out.push(CounterScope { counter: "oublock_ops", unit: "count", scope: "process", available: delta.has(RES_OUBLOCK) })
+    out.push(CounterScope { counter: "voluntary_ctx_switches", unit: "count", scope: "process", available: delta.has(RES_VOL_CSW) })
+    out.push(CounterScope { counter: "involuntary_ctx_switches", unit: "count", scope: "process", available: delta.has(RES_INVOL_CSW) })
+    out.push(CounterScope { counter: "max_rss_bytes", unit: "bytes", scope: "process", available: delta.has(RES_MAX_RSS) })
+    out.push(CounterScope { counter: "sqlite_busy_failures", unit: "count", scope: "host_error_boundary", available: true })
+    out.push(CounterScope { counter: "sqlite_internal_busy_retries", unit: "count", scope: "bsqlite_internal", available: false })
+    out
+}
+
+pub fn default_missing_counters(delta: ResourceDelta) -> Vec<str> {
+    let out: Vec<str> = []
+    if !delta.has(RES_PROCESS_CPU) { out.push("process_cpu_time_ns") }
+    if !delta.has(RES_RUSAGE_CPU) { out.push("user_sys_cpu_ns") }
+    if !delta.has(RES_MINOR_FAULTS) { out.push("minor_faults") }
+    if !delta.has(RES_MAJOR_FAULTS) { out.push("major_faults") }
+    if !delta.has(RES_INBLOCK) { out.push("inblock_ops") }
+    if !delta.has(RES_OUBLOCK) { out.push("oublock_ops") }
+    if !delta.has(RES_VOL_CSW) { out.push("voluntary_ctx_switches") }
+    if !delta.has(RES_INVOL_CSW) { out.push("involuntary_ctx_switches") }
+    if !delta.has(RES_MAX_RSS) { out.push("max_rss_bytes") }
+    out.push("sqlite_internal_busy_retries")
+    out.push("scheduler_runqueue_wait_ns")
+    out.push("cpu_frequency_hz")
+    out.push("gpu_occupancy_pct")
+    out
+}
+
+/// Returns true when a `deadeye.library.Error.message` indicates SQLite BUSY/LOCKED.
+pub fn is_sqlite_busy_error(message: str) -> bool {
+    let low = std.text.lower(message)
+    low.contains("another process is using the library") || low.contains("busy") || low.contains("locked")
+}
 
 /// Hitch thresholds (nanoseconds): 16.6 ms for frames, 10.0 ms for seeks.
 pub const FRAME_HITCH_NS: u64 = 16_600_000
@@ -20,8 +191,33 @@ pub const VIEW_WORLD_3D: u8 = 2
 /// Contains no file paths, demo filenames, player names, SteamIDs, or keys.
 @derive(Copy, Eq, std.Json)
 pub struct ImportProfile {
+    pub lane: u32 = 0
+    pub task_threads: u64 = 0
+    pub child_cpu_ns: u64 = 0
+    pub stats_start_ns: u64 = 0
+    pub decode_start_ns: u64 = 0
+    pub cache_restore_ns: u64 = 0
+    pub spawn_start_ns: u64 = 0
+    pub mmap_start_ns: u64 = 0
+    pub unmap_start_ns: u64 = 0
+    pub summary_start_ns: u64 = 0
+    pub read_ahead_start_ns: u64 = 0
+    pub read_ahead_ns: u64 = 0
+    pub fingerprint_start_ns: u64 = 0
+    pub prep_start_ns: u64 = 0
+    pub scan_start_ns: u64 = 0
+    pub parse_start_ns: u64 = 0
+    pub merge_start_ns: u64 = 0
+    pub encode_start_ns: u64 = 0
+    pub write_start_ns: u64 = 0
+    pub retry_start_ns: u64 = 0
+    pub retry_ns: u64 = 0
+    pub sequential_scan: bool = false
     pub child_spawn_ns: u64 = 0
+    pub worker_restarts: u64 = 0
     pub mmap_ns: u64 = 0
+    pub unmap_ns: u64 = 0
+    pub match_summary_ns: u64 = 0
     pub fingerprint_ns: u64 = 0
     pub bh_prep_ns: u64 = 0
     pub bh_keyframe_scan_ns: u64 = 0
@@ -32,7 +228,11 @@ pub struct ImportProfile {
     pub bhc_encode_ns: u64 = 0
     pub bhc_write_ns: u64 = 0
     pub stage_write_ns: u64 = 0
+    pub duckdb_start_ns: u64 = 0
     pub duckdb_append_ns: u64 = 0
+    pub sqlite_start_ns: u64 = 0
+    pub catalog_start_ns: u64 = 0
+    pub catalog_load_ns: u64 = 0
     pub sqlite_commit_ns: u64 = 0
     pub total_import_ns: u64 = 0
     pub input_bytes: u64 = 0
@@ -40,6 +240,18 @@ pub struct ImportProfile {
     pub bhc_bytes: u64 = 0
     pub stage_bytes: u64 = 0
     pub child_peak_rss_bytes: u64 = 0
+    pub mapped_rss_bytes: u64 = 0
+    pub parse_peak_rss_bytes: u64 = 0
+    pub parse_rss_bytes: u64 = 0
+    pub encode_peak_rss_bytes: u64 = 0
+    // The caller and decoder counts overlap when a segment runs inline.
+    // Keep them separate. Requested bytes measure traffic, not live memory.
+    pub parse_allocs: u64 = 0
+    pub worker_segment_count: u64 = 0
+    pub zero_duration_segment_count: u64 = 0
+    pub segment_heap_allocs: u64 = 0
+    pub segment_heap_bytes: u64 = 0
+    pub encode_allocs: u64 = 0
     pub worker_count: u64 = 0
     pub worker_min_ns: u64 = 0
     pub worker_p50_ns: u64 = 0
@@ -53,6 +265,41 @@ pub struct ImportProfile {
     pub fallback_sequential: bool = false
     pub cached: bool = false
     pub start_ns: u64 = 0
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct StageSpan {
+    pub start_ns: u64 = 0
+    pub dur_ns: u64 = 0
+}
+
+pub fn StageSpan.since(start_ns: u64) -> StageSpan {
+    StageSpan { start_ns, dur_ns: std.perf.now_ns() - start_ns }
+}
+
+// Loading can overlap window creation. Preserve the original stamps across
+// the lane handoff. Only relative times and fixed labels reach the trace.
+@derive(Copy, Eq)
+pub struct ReviewLoad {
+    pub total: StageSpan = StageSpan {}
+    pub verify: StageSpan = StageSpan {}
+    pub decode: StageSpan = StageSpan {}
+    pub index: StageSpan = StageSpan {}
+    pub radar: StageSpan = StageSpan {}
+    pub spatial: StageSpan = StageSpan {}
+    pub validate: StageSpan = StageSpan {}
+}
+
+@derive(Copy, Eq)
+pub struct ReplayOpen {
+    pub window: StageSpan = StageSpan {}
+    pub logo: StageSpan = StageSpan {}
+    pub badges: StageSpan = StageSpan {}
+    pub banners: StageSpan = StageSpan {}
+    pub art: StageSpan = StageSpan {}
+    pub load: ReviewLoad = ReviewLoad {}
+    pub install: StageSpan = StageSpan {}
+    pub world: StageSpan = StageSpan {}
 }
 
 pub fn ImportProfile.bh_total_ns(p: ImportProfile) -> u64 {
@@ -95,6 +342,8 @@ pub struct WorkerSpanRecord {
     pub decompressed_bytes: u64 = 0
     pub entity_updates: u64 = 0
     pub fast_skips_limit0: u64 = 0
+    pub heap_allocs: u64 = 0
+    pub heap_bytes: u64 = 0
 }
 
 pub fn WorkerSpanRecord.from_bh(s: bloodhound.profile.WorkerSpan) -> WorkerSpanRecord {
@@ -106,6 +355,8 @@ pub fn WorkerSpanRecord.from_bh(s: bloodhound.profile.WorkerSpan) -> WorkerSpanR
         decompressed_bytes: s.decompressed_bytes,
         entity_updates: s.entity_updates,
         fast_skips_limit0: s.fast_skips_limit0,
+        heap_allocs: s.heap_allocs,
+        heap_bytes: s.heap_bytes,
     }
 }
 
@@ -122,7 +373,7 @@ pub struct QueryProfile {
 }
 
 /// SQLite catalog & WAL telemetry.
-@derive(Copy, Eq, std.Json)
+@derive(Eq, std.Json)
 pub struct SqliteProfile {
     pub wal_bytes: u64 = 0
     pub catalog_load_ns: u64 = 0
@@ -131,6 +382,8 @@ pub struct SqliteProfile {
     pub commit_p95_ns: u64 = 0
     pub commit_max_ns: u64 = 0
     pub busy_retries: u64 = 0
+    pub busy_failures: u64 = 0
+    pub busy_retry_scope: str = "observed_errors_only"
 }
 
 /// Rolling SQLite commit tracker (lives in main process).
@@ -138,12 +391,17 @@ pub struct SqliteTracker {
     pub wal_bytes: u64 = 0
     pub catalog_load_ns: u64 = 0
     pub busy_retries: u64 = 0
+    pub busy_failures: u64 = 0
     pub commit_samples_ns: Vec<u64> = []
 }
 
 pub fn SqliteTracker.record_commit(mut t: SqliteTracker, elapsed_ns: u64, busy_retries: u64) {
     t.commit_samples_ns.push(elapsed_ns)
     t.busy_retries += busy_retries
+}
+
+pub fn SqliteTracker.record_busy_failure(mut t: SqliteTracker) {
+    t.busy_failures += 1
 }
 
 pub fn SqliteTracker.snapshot(t: SqliteTracker) -> SqliteProfile {
@@ -156,12 +414,65 @@ pub fn SqliteTracker.snapshot(t: SqliteTracker) -> SqliteProfile {
         commit_p95_ns: stats.p95_ns,
         commit_max_ns: stats.max_ns,
         busy_retries: t.busy_retries,
+        busy_failures: t.busy_failures,
+        busy_retry_scope: "observed_errors_only",
     }
+}
+
+// Blood allocation requests on the UI thread only. Measure over exactly
+// the same work as thread_cpu_ns. Native driver and worker heaps are separate.
+@derive(Copy, Eq)
+pub struct ThreadHeap {
+    pub allocs: u64 = 0
+    pub bytes: u64 = 0
+}
+
+pub fn ThreadHeap.now() -> ThreadHeap {
+    ThreadHeap { allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() }
+}
+
+pub fn ThreadHeap.elapsed(initial: ThreadHeap) -> ThreadHeap {
+    ThreadHeap { allocs: std.perf.heap_allocs() - initial.allocs, bytes: std.perf.heap_bytes() - initial.bytes }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct HeapSummary {
+    pub samples: u64 = 0
+    pub allocating_samples: u64 = 0
+    pub total_allocs: u64 = 0
+    pub total_bytes: u64 = 0
+    pub max_allocs: u64 = 0
+    pub max_bytes: u64 = 0
+}
+
+priv fn HeapSummary.record(mut h: HeapSummary, sample: ThreadHeap) {
+    h.samples += 1
+    if sample.allocs > 0 { h.allocating_samples += 1 }
+    h.total_allocs += sample.allocs
+    h.total_bytes += sample.bytes
+    h.max_allocs = std.num.max(h.max_allocs, sample.allocs)
+    h.max_bytes = std.num.max(h.max_bytes, sample.bytes)
 }
 
 /// Single frame sample stored in the fixed 512-frame ring (zero heap allocations).
 @derive(Copy, Eq)
 pub struct FrameSample {
+    pub heap: ThreadHeap = ThreadHeap {}
+    pub thread_cpu_ns: u64 = 0
+    pub start_ns: u64 = 0
+    // Uptime timestamps stay in memory. Trace events use relative offsets.
+    pub gpu_start_ns: u64 = 0
+    pub ui_start_ns: u64 = 0
+    pub readback_start_ns: u64 = 0
+    pub world_encode_ns: u64 = 0
+    pub scene_prepare_ns: u64 = 0
+    pub world_wait_ns: u64 = 0
+    pub gpu_device_ns: u64 = 0
+    pub ui_device_ns: u64 = 0
+    pub readback_device_ns: u64 = 0
+    pub hiz_tested: u32 = 0
+    pub hiz_culled: u32 = 0
+    pub event_pump_ns: u64 = 0
     pub tick_resolve_ns: u64 = 0
     pub fog_of_war_ns: u64 = 0
     pub smoke_sim_ns: u64 = 0
@@ -175,8 +486,22 @@ pub struct FrameSample {
     pub hiz_culled_pct: u8 = 0
 }
 
-pub fn FrameSample.work_ns(s: FrameSample) -> u64 {
-    s.tick_resolve_ns + s.fog_of_war_ns + s.smoke_sim_ns + s.ui_layout_ns + s.gpu_encode_ns + s.gpu_complete_ns
+pub fn FrameSample.wall_ns(s: FrameSample) -> u64 {
+    // Contiguous CPU wall intervals only. Visibility and smoke are nested
+    // in world/scene preparation. Device time may overlap both the CPU and wait.
+    s.event_pump_ns + s.tick_resolve_ns + s.world_encode_ns + s.scene_prepare_ns + s.world_wait_ns +
+        s.ui_layout_ns + s.gpu_encode_ns + s.gpu_complete_ns
+}
+
+// The offscreen transfer can finish while the UI is still waiting for
+// the composite callback. This suffix of wall time includes wake-up and
+// host work. It is neither another GPU pass nor an estimate of CPU time.
+pub fn FrameSample.after_readback(s: FrameSample) -> u64 {
+    if s.readback_start_ns < s.start_ns || s.readback_device_ns == 0 { return 0 }
+    let before = s.readback_start_ns - s.start_ns
+    let wall = s.wall_ns()
+    if before >= wall || wall - before <= s.readback_device_ns { return 0 }
+    wall - before - s.readback_device_ns
 }
 
 /// Fixed-size, zero-alloc hitch snapshot (no heap strings, strictly PII-free).
@@ -189,13 +514,7 @@ pub struct HitchSnapshot {
     pub view_mode: u8 = VIEW_OTHER
     pub is_seek: bool = false
     pub frame_ns: u64 = 0
-    pub tick_resolve_ns: u64 = 0
-    pub fog_of_war_ns: u64 = 0
-    pub smoke_sim_ns: u64 = 0
-    pub ui_layout_ns: u64 = 0
-    pub gpu_encode_ns: u64 = 0
-    pub gpu_complete_ns: u64 = 0
-    pub rss_mib: u32 = 0
+    pub sample: FrameSample = FrameSample {}
 }
 
 pub fn HitchSnapshot.map_str(h: HitchSnapshot) -> str {
@@ -205,6 +524,13 @@ pub fn HitchSnapshot.map_str(h: HitchSnapshot) -> str {
 }
 
 priv fn pack_map_name(map: str) -> ([u8; 32], u8) {
+    // A demo may contain arbitrary strings even in the map field.
+    match map {
+        "de_ancient" | "de_anubis" | "de_cache" | "de_dust2" | "de_inferno"
+        | "de_mirage" | "de_nuke" | "de_overpass" | "de_train" | "de_vertigo"
+        | "cs_office" | "cs_italy" => {}
+        _ => return ([0; 32], 0)
+    }
     let buf: [u8; 32] = [0; 32]
     let n = std.num.min(map.len(), 32u64)
     for i in 0..n {
@@ -215,7 +541,13 @@ priv fn pack_map_name(map: str) -> ([u8; 32], u8) {
 
 /// Zero-alloc 512-frame ring buffer + 32-slot auto-hitch snapshotter.
 pub struct FrameRing {
+    pub seek_heap: HeapSummary = HeapSummary {}
+    pub playback_heap: HeapSummary = HeapSummary {}
     pub samples: [FrameSample; 512]
+    // Opt-in measurements keep evicted frames in the space reserved before
+    // the first draw. Ordinary HUD sessions always use the fixed ring alone.
+    priv earlier: Vec<FrameSample> = []
+    priv earlier_limit: u64 = 0
     pub head: u64 = 0
     pub count: u64 = 0
     pub total_recorded: u64 = 0
@@ -224,6 +556,7 @@ pub struct FrameRing {
     pub hitch_head: u64 = 0
     pub hitch_count: u64 = 0
     pub total_hitches: u64 = 0
+    pub seek_hitches: u64 = 0
 }
 
 pub fn FrameRing.new() -> FrameRing {
@@ -231,6 +564,20 @@ pub fn FrameRing.new() -> FrameRing {
         samples: [FrameSample {}; 512],
         hitches: [HitchSnapshot {}; 32],
     }
+}
+
+pub fn FrameRing.reserve_frames(mut r: FrameRing, frames: u64) {
+    if frames <= FRAME_RING_CAP || r.total_recorded > 0 { return }
+    r.earlier_limit = frames - FRAME_RING_CAP
+    r.earlier = Vec.with_capacity(r.earlier_limit)
+}
+
+pub fn FrameRing.retained(r: FrameRing) -> u64 { r.earlier.len() + r.count }
+
+fn FrameRing.retained_frame(r: FrameRing, i: u64) -> FrameSample {
+    if i < r.earlier.len() { return r.earlier[i] }
+    let start = if r.count < FRAME_RING_CAP { 0 } else { r.head }
+    r.samples[(start + i - r.earlier.len()) & (FRAME_RING_CAP - 1)]
 }
 
 priv fn FrameRing.push_hitch(mut r: FrameRing, h: HitchSnapshot) {
@@ -251,12 +598,16 @@ pub fn FrameRing.record_frame(
     active_layers: u32,
     view_mode: u8,
 ) {
+    r.playback_heap.record(sample.heap)
+    if r.count == FRAME_RING_CAP && r.earlier.len() < r.earlier_limit {
+        r.earlier.push(r.samples[r.head])
+    }
     r.samples[r.head] = sample
     r.head = (r.head + 1) & (FRAME_RING_CAP - 1)
     if r.count < FRAME_RING_CAP { r.count += 1 }
     r.total_recorded += 1
     r.total_dropped += sample.dropped_frames.to_u64()
-    let work = sample.work_ns()
+    let work = sample.wall_ns()
     let observed = if sample.frame_interval_ns > work { sample.frame_interval_ns } else { work }
     if observed > FRAME_HITCH_NS {
         let (map_name, map_len) = pack_map_name(map)
@@ -268,13 +619,7 @@ pub fn FrameRing.record_frame(
             view_mode,
             is_seek: false,
             frame_ns: observed,
-            tick_resolve_ns: sample.tick_resolve_ns,
-            fog_of_war_ns: sample.fog_of_war_ns,
-            smoke_sim_ns: sample.smoke_sim_ns,
-            ui_layout_ns: sample.ui_layout_ns,
-            gpu_encode_ns: sample.gpu_encode_ns,
-            gpu_complete_ns: sample.gpu_complete_ns,
-            rss_mib: sample.rss_mib,
+            sample,
         })
     }
 }
@@ -290,7 +635,9 @@ pub fn FrameRing.record_seek(
     active_layers: u32,
     view_mode: u8,
 ) {
+    r.seek_heap.record(sample.heap)
     if elapsed_ns > SEEK_HITCH_NS {
+        r.seek_hitches += 1
         let (map_name, map_len) = pack_map_name(map)
         r.push_hitch(HitchSnapshot {
             map_name,
@@ -300,13 +647,7 @@ pub fn FrameRing.record_seek(
             view_mode,
             is_seek: true,
             frame_ns: elapsed_ns,
-            tick_resolve_ns: sample.tick_resolve_ns,
-            fog_of_war_ns: sample.fog_of_war_ns,
-            smoke_sim_ns: sample.smoke_sim_ns,
-            ui_layout_ns: sample.ui_layout_ns,
-            gpu_encode_ns: sample.gpu_encode_ns,
-            gpu_complete_ns: sample.gpu_complete_ns,
-            rss_mib: sample.rss_mib,
+            sample,
         })
     }
 }
@@ -339,12 +680,29 @@ pub fn percentiles_ns(samples: [u64]) -> LatencyStats {
 
 @derive(Eq, std.Json)
 pub struct HitchJson {
+    pub heap_allocs: u64 = 0
+    pub heap_bytes: u64 = 0
+    pub thread_cpu_ns: u64 = 0
+    pub world_encode_ns: u64 = 0
+    pub scene_prepare_ns: u64 = 0
+    pub world_wait_ns: u64 = 0
+    pub gpu_device_ns: u64 = 0
+    pub ui_device_ns: u64 = 0
+    pub readback_device_ns: u64 = 0
+    pub after_readback_ns: u64 = 0
+    pub vram_mib: u32 = 0
+    pub hiz_tested: u32 = 0
+    pub hiz_culled: u32 = 0
+    pub hiz_culled_pct: u8 = 0
+    pub frame_interval_ns: u64 = 0
+    pub dropped_frames: u32 = 0
     pub map_name: str = ""
     pub tick_delta: i32 = 0
     pub active_layers: u32 = 0
     pub view_mode: str = "other"
     pub is_seek: bool = false
     pub frame_ns: u64 = 0
+    pub event_pump_ns: u64 = 0
     pub tick_resolve_ns: u64 = 0
     pub fog_of_war_ns: u64 = 0
     pub smoke_sim_ns: u64 = 0
@@ -375,13 +733,30 @@ pub fn FrameRing.hitches_json(r: FrameRing) -> Vec<HitchJson> {
             view_mode: view_mode_label(h.view_mode),
             is_seek: h.is_seek,
             frame_ns: h.frame_ns,
-            tick_resolve_ns: h.tick_resolve_ns,
-            fog_of_war_ns: h.fog_of_war_ns,
-            smoke_sim_ns: h.smoke_sim_ns,
-            ui_layout_ns: h.ui_layout_ns,
-            gpu_encode_ns: h.gpu_encode_ns,
-            gpu_complete_ns: h.gpu_complete_ns,
-            rss_mib: h.rss_mib,
+            heap_allocs: h.sample.heap.allocs,
+            heap_bytes: h.sample.heap.bytes,
+            thread_cpu_ns: h.sample.thread_cpu_ns,
+            world_encode_ns: h.sample.world_encode_ns,
+            scene_prepare_ns: h.sample.scene_prepare_ns,
+            world_wait_ns: h.sample.world_wait_ns,
+            gpu_device_ns: h.sample.gpu_device_ns,
+            ui_device_ns: h.sample.ui_device_ns,
+            readback_device_ns: h.sample.readback_device_ns,
+            after_readback_ns: h.sample.after_readback(),
+            vram_mib: h.sample.vram_mib,
+            hiz_tested: h.sample.hiz_tested,
+            hiz_culled: h.sample.hiz_culled,
+            hiz_culled_pct: h.sample.hiz_culled_pct,
+            frame_interval_ns: h.sample.frame_interval_ns,
+            dropped_frames: h.sample.dropped_frames,
+            event_pump_ns: h.sample.event_pump_ns,
+            tick_resolve_ns: h.sample.tick_resolve_ns,
+            fog_of_war_ns: h.sample.fog_of_war_ns,
+            smoke_sim_ns: h.sample.smoke_sim_ns,
+            ui_layout_ns: h.sample.ui_layout_ns,
+            gpu_encode_ns: h.sample.gpu_encode_ns,
+            gpu_complete_ns: h.sample.gpu_complete_ns,
+            rss_mib: h.sample.rss_mib,
         })
     }
     out
@@ -391,13 +766,37 @@ pub fn FrameRing.hitches_json(r: FrameRing) -> Vec<HitchJson> {
 pub struct ImportSummary {
     pub demo_count: u64 = 0
     pub cached_count: u64 = 0
+    // The union counts each demo once, including when both occurred.
     pub fallback_sequential_count: u64 = 0
+    pub sequential_scan_count: u64 = 0
+    pub round_retry_count: u64 = 0
+    pub total_discarded_parse_ns: u64 = 0
+    // Queue wall preserves the historical batch boundary. Startup includes
+    // opening the library. Entry to ready excludes serialization and exit.
     pub wall_ns: u64 = 0
+    pub startup_ns: u64 = 0
+    pub library_open_ns: u64 = 0
+    pub entry_to_ready_ns: u64 = 0
     pub total_input_bytes: u64 = 0
     pub total_decompressed_bytes: u64 = 0
     pub total_bhc_bytes: u64 = 0
     pub total_stage_bytes: u64 = 0
+    pub worker_restarts: u64 = 0
+    pub max_mapped_rss_bytes: u64 = 0
+    pub max_parse_peak_rss_bytes: u64 = 0
+    pub max_parse_rss_bytes: u64 = 0
+    pub max_encode_peak_rss_bytes: u64 = 0
+    pub total_parse_allocs: u64 = 0
+    pub worker_segment_count: u64 = 0
+    pub zero_duration_segment_count: u64 = 0
+    pub total_segment_heap_allocs: u64 = 0
+    pub total_segment_heap_bytes: u64 = 0
+    pub total_encode_allocs: u64 = 0
     pub max_child_peak_rss_bytes: u64 = 0
+    pub active_lanes: u64 = 0
+    pub max_child_threads: u64 = 0
+    pub total_child_cpu_ns: u64 = 0
+    pub child_cpu_ns: LatencyStats = LatencyStats {}
     pub wall_throughput_gb_s: f64 = 0.0
     pub per_demo_import_gb_s: f64 = 0.0
     pub bh_parse_gb_s: f64 = 0.0
@@ -406,9 +805,18 @@ pub struct ImportSummary {
     pub straggler_ratio_max: f64 = 0.0
     pub schema_cache_hits: u64 = 0
     pub schema_cache_misses: u64 = 0
+    pub max_worker_count: u64 = 0
+    pub total_entity_updates: u64 = 0
+    pub total_fast_skips_limit0: u64 = 0
+    pub peak_scratch_bytes: u64 = 0
+    pub schema_compile_ns: LatencyStats = LatencyStats {}
+    pub cache_restore_ns: LatencyStats = LatencyStats {}
     pub total_import_ns: LatencyStats = LatencyStats {}
     pub child_spawn_ns: LatencyStats = LatencyStats {}
     pub mmap_ns: LatencyStats = LatencyStats {}
+    pub unmap_ns: LatencyStats = LatencyStats {}
+    pub match_summary_ns: LatencyStats = LatencyStats {}
+    pub read_ahead_ns: LatencyStats = LatencyStats {}
     pub fingerprint_ns: LatencyStats = LatencyStats {}
     pub bh_prep_ns: LatencyStats = LatencyStats {}
     pub bh_keyframe_scan_ns: LatencyStats = LatencyStats {}
@@ -426,9 +834,14 @@ pub struct ImportSummary {
 pub fn summarize_imports(profiles: [ImportProfile], wall_ns: u64) -> ImportSummary {
     let n = profiles.len()
     if n == 0 { return ImportSummary { wall_ns } }
+    let schema: Vec<u64> = Vec.with_capacity(n)
+    let cache_restore: Vec<u64> = Vec.with_capacity(n)
     let s_total: Vec<u64> = Vec.with_capacity(n)
     let s_spawn: Vec<u64> = Vec.with_capacity(n)
     let s_mmap: Vec<u64> = Vec.with_capacity(n)
+    let s_summary: Vec<u64> = Vec.with_capacity(n)
+    let s_unmap: Vec<u64> = Vec.with_capacity(n)
+    let read_ahead: Vec<u64> = Vec.with_capacity(n)
     let s_fp: Vec<u64> = Vec.with_capacity(n)
     let s_prep: Vec<u64> = Vec.with_capacity(n)
     let s_scan: Vec<u64> = Vec.with_capacity(n)
@@ -444,11 +857,17 @@ pub fn summarize_imports(profiles: [ImportProfile], wall_ns: u64) -> ImportSumma
 
     let cached_count: u64 = 0
     let fallback_count: u64 = 0
+    let scans: u64 = 0
+    let retries: u64 = 0
+    let discarded_ns: u64 = 0
     let total_input: u64 = 0
     let total_decomp: u64 = 0
     let total_bhc: u64 = 0
     let total_stage: u64 = 0
     let max_rss: u64 = 0
+    let resources = ImportProfile {}
+    let lanes: Set<u32> = Set.new()
+    let child_cpu: Vec<u64> = Vec.with_capacity(n)
     let sum_total_ns: u64 = 0
     let sum_bh_parse_ns: u64 = 0
     let sum_bh_total_ns: u64 = 0
@@ -459,10 +878,38 @@ pub fn summarize_imports(profiles: [ImportProfile], wall_ns: u64) -> ImportSumma
     for p in profiles {
         if p.cached { cached_count += 1 }
         if p.fallback_sequential { fallback_count += 1 }
+        if p.sequential_scan { scans += 1 }
+        if p.retry_start_ns > 0 {
+            retries += 1
+            discarded_ns += p.retry_ns
+        }
         total_input += p.input_bytes
         total_decomp += p.decompressed_bytes
         total_bhc += p.bhc_bytes
         total_stage += p.stage_bytes
+        let _ = lanes.insert(p.lane)
+        resources.task_threads = std.num.max(resources.task_threads, p.task_threads)
+        if p.child_cpu_ns > 0 {
+            resources.child_cpu_ns += p.child_cpu_ns
+            child_cpu.push(p.child_cpu_ns)
+        }
+        resources.worker_restarts += p.worker_restarts
+        resources.worker_count = std.num.max(resources.worker_count, p.worker_count)
+        resources.peak_scratch_bytes = std.num.max(resources.peak_scratch_bytes, p.peak_scratch_bytes)
+        resources.entity_updates += p.entity_updates
+        resources.fast_skips_limit0 += p.fast_skips_limit0
+        schema.push(p.schema_compile_ns)
+        if p.cached { cache_restore.push(p.cache_restore_ns) }
+        resources.parse_allocs += p.parse_allocs
+        resources.worker_segment_count += p.worker_segment_count
+        resources.zero_duration_segment_count += p.zero_duration_segment_count
+        resources.segment_heap_allocs += p.segment_heap_allocs
+        resources.segment_heap_bytes += p.segment_heap_bytes
+        resources.encode_allocs += p.encode_allocs
+        resources.mapped_rss_bytes = std.num.max(resources.mapped_rss_bytes, p.mapped_rss_bytes)
+        resources.parse_peak_rss_bytes = std.num.max(resources.parse_peak_rss_bytes, p.parse_peak_rss_bytes)
+        resources.parse_rss_bytes = std.num.max(resources.parse_rss_bytes, p.parse_rss_bytes)
+        resources.encode_peak_rss_bytes = std.num.max(resources.encode_peak_rss_bytes, p.encode_peak_rss_bytes)
         if p.child_peak_rss_bytes > max_rss { max_rss = p.child_peak_rss_bytes }
         sum_total_ns += p.total_import_ns
         sum_bh_parse_ns += p.bh_parse_ns
@@ -475,6 +922,9 @@ pub fn summarize_imports(profiles: [ImportProfile], wall_ns: u64) -> ImportSumma
         s_total.push(p.total_import_ns)
         s_spawn.push(p.child_spawn_ns)
         s_mmap.push(p.mmap_ns)
+        s_summary.push(p.match_summary_ns)
+        s_unmap.push(p.unmap_ns)
+        read_ahead.push(p.read_ahead_ns)
         s_fp.push(p.fingerprint_ns)
         s_prep.push(p.bh_prep_ns)
         s_scan.push(p.bh_keyframe_scan_ns)
@@ -501,12 +951,36 @@ pub fn summarize_imports(profiles: [ImportProfile], wall_ns: u64) -> ImportSumma
         demo_count: n,
         cached_count,
         fallback_sequential_count: fallback_count,
+        sequential_scan_count: scans,
+        round_retry_count: retries,
+        total_discarded_parse_ns: discarded_ns,
         wall_ns,
         total_input_bytes: total_input,
         total_decompressed_bytes: total_decomp,
         total_bhc_bytes: total_bhc,
         total_stage_bytes: total_stage,
         max_child_peak_rss_bytes: max_rss,
+        active_lanes: lanes.len(),
+        max_child_threads: resources.task_threads,
+        total_child_cpu_ns: resources.child_cpu_ns,
+        child_cpu_ns: percentiles_ns(child_cpu.view_of()),
+        worker_restarts: resources.worker_restarts,
+        max_worker_count: resources.worker_count,
+        peak_scratch_bytes: resources.peak_scratch_bytes,
+        total_entity_updates: resources.entity_updates,
+        total_fast_skips_limit0: resources.fast_skips_limit0,
+        schema_compile_ns: percentiles_ns(schema.view_of()),
+        cache_restore_ns: percentiles_ns(cache_restore.view_of()),
+        total_parse_allocs: resources.parse_allocs,
+        worker_segment_count: resources.worker_segment_count,
+        zero_duration_segment_count: resources.zero_duration_segment_count,
+        total_segment_heap_allocs: resources.segment_heap_allocs,
+        total_segment_heap_bytes: resources.segment_heap_bytes,
+        total_encode_allocs: resources.encode_allocs,
+        max_mapped_rss_bytes: resources.mapped_rss_bytes,
+        max_parse_peak_rss_bytes: resources.parse_peak_rss_bytes,
+        max_parse_rss_bytes: resources.parse_rss_bytes,
+        max_encode_peak_rss_bytes: resources.encode_peak_rss_bytes,
         wall_throughput_gb_s: if wall_ns == 0 { 0.0 } else { total_input.to_f64() / wall_ns.to_f64() },
         per_demo_import_gb_s: agg.import_gb_s(),
         bh_parse_gb_s: agg.parse_gb_s(),
@@ -518,6 +992,9 @@ pub fn summarize_imports(profiles: [ImportProfile], wall_ns: u64) -> ImportSumma
         total_import_ns: percentiles_ns(s_total.view_of()),
         child_spawn_ns: percentiles_ns(s_spawn.view_of()),
         mmap_ns: percentiles_ns(s_mmap.view_of()),
+        match_summary_ns: percentiles_ns(s_summary.view_of()),
+        unmap_ns: percentiles_ns(s_unmap.view_of()),
+        read_ahead_ns: percentiles_ns(read_ahead.view_of()),
         fingerprint_ns: percentiles_ns(s_fp.view_of()),
         bh_prep_ns: percentiles_ns(s_prep.view_of()),
         bh_keyframe_scan_ns: percentiles_ns(s_scan.view_of()),
@@ -535,11 +1012,34 @@ pub fn summarize_imports(profiles: [ImportProfile], wall_ns: u64) -> ImportSumma
 
 @derive(std.Json)
 pub struct FrameSummary {
+    pub seek_heap: HeapSummary = HeapSummary {}
+    pub playback_heap: HeapSummary = HeapSummary {}
+    pub peak_vram_mib: u32 = 0
+    pub hiz_tested: u64 = 0
+    pub hiz_culled: u64 = 0
+    pub hiz_culled_pct: u8 = 0
+    pub seek_hitches: u64 = 0
+    pub wall_ns: LatencyStats = LatencyStats {}
+    pub work_ns: LatencyStats = LatencyStats {}
+    pub world_encode_ns: LatencyStats = LatencyStats {}
+    pub scene_prepare_ns: LatencyStats = LatencyStats {}
+    pub world_wait_ns: LatencyStats = LatencyStats {}
+    pub gpu_device_ns: LatencyStats = LatencyStats {}
+    pub ui_device_ns: LatencyStats = LatencyStats {}
+    pub readback_device_ns: LatencyStats = LatencyStats {}
+    pub after_readback_ns: LatencyStats = LatencyStats {}
+    pub fog_of_war_ns: LatencyStats = LatencyStats {}
+    pub smoke_sim_ns: LatencyStats = LatencyStats {}
     pub frames_recorded: u64 = 0
     pub dropped_frames: u64 = 0
     pub hitch_count: u64 = 0
     pub first_frame_ns: u64 = 0
+    pub playback_ready_ns: u64 = 0
+    pub tick_advances: u64 = 0
+    pub excluded_seeks: u64 = 0
+    pub camera_subject_changes: u64 = 0
     pub frame_interval_ns: LatencyStats = LatencyStats {}
+    pub event_pump_ns: LatencyStats = LatencyStats {}
     pub tick_resolve_ns: LatencyStats = LatencyStats {}
     pub ui_layout_ns: LatencyStats = LatencyStats {}
     pub gpu_encode_ns: LatencyStats = LatencyStats {}
@@ -559,28 +1059,75 @@ pub fn summarize_frames(
     playback_submit: [u64],
     playback_complete: [u64],
 ) -> FrameSummary {
-    let n = ring.count
+    let n = ring.retained()
+    let peak_vram_mib: u32 = 0
+    let hiz_tested: u64 = 0
+    let hiz_culled: u64 = 0
+    let wall_ns: Vec<u64> = Vec.with_capacity(n)
+    let work_ns: Vec<u64> = Vec.with_capacity(n)
+    let world_encode_ns: Vec<u64> = Vec.with_capacity(n)
+    let scene_prepare_ns: Vec<u64> = Vec.with_capacity(n)
+    let world_wait_ns: Vec<u64> = Vec.with_capacity(n)
+    let gpu_device_ns: Vec<u64> = Vec.with_capacity(n)
+    let ui_device_ns: Vec<u64> = Vec.with_capacity(n)
+    let readback_device_ns: Vec<u64> = Vec.with_capacity(n)
+    let after_readback_ns: Vec<u64> = Vec.with_capacity(n)
+    let fog_of_war_ns: Vec<u64> = Vec.with_capacity(n)
+    let smoke_sim_ns: Vec<u64> = Vec.with_capacity(n)
     let intervals: Vec<u64> = Vec.with_capacity(n)
+    let pumps: Vec<u64> = Vec.with_capacity(n)
     let ticks: Vec<u64> = Vec.with_capacity(n)
     let layouts: Vec<u64> = Vec.with_capacity(n)
     let encs: Vec<u64> = Vec.with_capacity(n)
     let comps: Vec<u64> = Vec.with_capacity(n)
-    let start = if n < FRAME_RING_CAP { 0 } else { ring.head }
     for i in 0..n {
-        let idx = (start + i) & (FRAME_RING_CAP - 1)
-        let s = ring.samples[idx]
+        let s = ring.retained_frame(i)
         if s.frame_interval_ns > 0 { intervals.push(s.frame_interval_ns) }
+        pumps.push(s.event_pump_ns)
         ticks.push(s.tick_resolve_ns)
+        peak_vram_mib = std.num.max(peak_vram_mib, s.vram_mib)
+        hiz_tested += s.hiz_tested.to_u64()
+        hiz_culled += s.hiz_culled.to_u64()
+        wall_ns.push(s.wall_ns())
+        if s.thread_cpu_ns > 0 { work_ns.push(s.thread_cpu_ns) }
+        if s.gpu_device_ns > 0 { gpu_device_ns.push(s.gpu_device_ns) }
+        if s.ui_device_ns > 0 { ui_device_ns.push(s.ui_device_ns) }
+        if s.readback_device_ns > 0 {
+            readback_device_ns.push(s.readback_device_ns)
+            after_readback_ns.push(s.after_readback())
+        }
+        world_encode_ns.push(s.world_encode_ns)
+        scene_prepare_ns.push(s.scene_prepare_ns)
+        world_wait_ns.push(s.world_wait_ns)
+        fog_of_war_ns.push(s.fog_of_war_ns)
+        smoke_sim_ns.push(s.smoke_sim_ns)
         layouts.push(s.ui_layout_ns)
         encs.push(s.gpu_encode_ns)
         comps.push(s.gpu_complete_ns)
     }
     FrameSummary {
+        playback_heap: ring.playback_heap,
+        seek_heap: ring.seek_heap,
         frames_recorded: ring.total_recorded,
+        peak_vram_mib, hiz_tested, hiz_culled,
+        hiz_culled_pct: if hiz_tested > 0 { (100 * hiz_culled / hiz_tested).to_u8() } else { 0 },
+        seek_hitches: ring.seek_hitches,
+        wall_ns: percentiles_ns(wall_ns.view_of()),
+        work_ns: percentiles_ns(work_ns.view_of()),
+        world_encode_ns: percentiles_ns(world_encode_ns.view_of()),
+        scene_prepare_ns: percentiles_ns(scene_prepare_ns.view_of()),
+        world_wait_ns: percentiles_ns(world_wait_ns.view_of()),
+        gpu_device_ns: percentiles_ns(gpu_device_ns.view_of()),
+        ui_device_ns: percentiles_ns(ui_device_ns.view_of()),
+        readback_device_ns: percentiles_ns(readback_device_ns.view_of()),
+        after_readback_ns: percentiles_ns(after_readback_ns.view_of()),
+        fog_of_war_ns: percentiles_ns(fog_of_war_ns.view_of()),
+        smoke_sim_ns: percentiles_ns(smoke_sim_ns.view_of()),
         dropped_frames: ring.total_dropped,
         hitch_count: ring.total_hitches,
         first_frame_ns,
         frame_interval_ns: percentiles_ns(intervals.view_of()),
+        event_pump_ns: percentiles_ns(pumps.view_of()),
         tick_resolve_ns: percentiles_ns(ticks.view_of()),
         ui_layout_ns: percentiles_ns(layouts.view_of()),
         gpu_encode_ns: percentiles_ns(encs.view_of()),
@@ -593,160 +1140,285 @@ pub fn summarize_frames(
     }
 }
 
+// Describe the work, never the identity of a recording, account or path.
+// Distinguish a collision-mesh fallback from the full map renderer.
+@derive(Eq, std.Json)
+pub struct ReplayWorkload {
+    pub view: str = ""
+    pub renderer: str = ""
+    pub camera: str = ""
+    pub quality: str = ""
+    pub width_px: u32 = 0
+    pub height_px: u32 = 0
+    pub recording_bytes: u64 = 0
+    pub samples: u64 = 0
+    pub layers: u32 = 0
+    pub xray: bool = false
+    pub hud: bool = false
+    pub during_import: bool = false
+}
+
+/// A CPU brand can contain arbitrary firmware text. Export a closed set
+/// of common chip families, never a host name or an unrecognized suffix.
+pub fn cpu_model(brand: str) -> str {
+    if brand.len() >= 8 && brand.starts_with("Apple M") && brand.byte(7) >= '1' && brand.byte(7) <= '9' {
+        match brand[8..brand.len()] {
+            "" | " Max" | " Pro" | " Ultra" => return brand.clone()
+            _ => {}
+        }
+    }
+    "unknown"
+}
+
 /// Top-level PII-free `--profile-json` report (safe to paste into `$bloodhound-feedback`).
 @derive(std.Json)
 pub struct ProfileReport {
-    pub schema_version: u32 = 1
+    pub schema_version: u32 = 2
+    pub replay: ReplayWorkload = ReplayWorkload {}
     pub bloodhound_rev: str = BLOODHOUND_REV
     pub mode: str = ""
+    pub cpu_model: str = "unknown"
     pub cpu_cores: u64 = 0
+    pub task_threads: u64 = 0
     pub peak_rss_bytes: u64 = 0
+    pub cpu_service: CpuServiceSummary = CpuServiceSummary {}
+    pub process_resources: ResourceDelta = ResourceDelta {}
+    pub counter_scopes: Vec<CounterScope> = []
+    pub missing_counters: Vec<str> = []
+    pub caveat: str = CONTENTION_CAVEAT
     pub import_summary: ImportSummary = ImportSummary {}
     pub sqlite: SqliteProfile = SqliteProfile {}
     pub duckdb_queries: Vec<QueryProfile> = []
     pub frame_summary: FrameSummary = FrameSummary {}
 }
 
+pub fn ProfileReport.with_contention_metadata(mut r: ProfileReport, move delta: ResourceDelta) {
+    r.cpu_service = CpuServiceSummary.from_interval(
+        delta.scope,
+        "CLOCK_PROCESS_CPUTIME_ID",
+        delta.wall_ns,
+        delta.cpu_time_ns,
+        delta.has(RES_PROCESS_CPU),
+    )
+    r.process_resources = move delta
+    r.counter_scopes = default_counter_scopes(r.process_resources)
+    r.missing_counters = default_missing_counters(r.process_resources)
+    r.caveat = CONTENTION_CAVEAT
+}
+
 /// Stored per-demo trace bundle for Chrome Trace / Perfetto export (strictly PII-free).
 pub struct ImportTraceItem {
     pub profile: ImportProfile
     pub spans: Vec<WorkerSpanRecord>
+    pub stages: Vec<StageSpan> = []
+    // The same catalog update is charged to each receipt in a drain.
+    pub publish_ns: u64 = 0
+}
+
+priv fn add_event(mut events: Vec<bloodhound.profile.TraceEvent>, name: str, cat: str,
+    tid: u32, start_ns: u64, dur_ns: u64) {
+    if dur_ns == 0 { return }
+    events.push(bloodhound.profile.TraceEvent {
+        name: name.clone(), cat: cat.clone(), tid, start_ns, dur_ns,
+    })
+}
+
+priv fn add_stage(mut events: Vec<bloodhound.profile.TraceEvent>, name: str, cat: str, tid: u32, span: StageSpan) {
+    add_event(mut events, name, cat, tid, span.start_ns, span.dur_ns)
+}
+
+priv fn trace_open(mut events: Vec<bloodhound.profile.TraceEvent>, mut lanes: Vec<(u32, str)>,
+    replay: ReplayOpen, start: u64, first_frame_ns: u64) {
+    if first_frame_ns == 0 { return }
+    lanes.push((210u32, "deadeye.startup"))
+    lanes.push((211u32, "deadeye.review"))
+    lanes.push((212u32, "deadeye.radar"))
+    lanes.push((213u32, "deadeye.spatial"))
+    add_event(mut events, "first_frame", "playback", 210u32, start, first_frame_ns)
+    add_stage(mut events, "window_open", "ui", 210u32, replay.window)
+    add_stage(mut events, "artwork_upload", "ui", 210u32, replay.art)
+    lanes.push((214u32, "deadeye.logo"))
+    lanes.push((215u32, "deadeye.badges"))
+    lanes.push((216u32, "deadeye.banners"))
+    add_stage(mut events, "logo_load", "ui", 214u32, replay.logo)
+    add_stage(mut events, "badges_load", "ui", 215u32, replay.badges)
+    add_stage(mut events, "banners_load", "ui", 216u32, replay.banners)
+    add_stage(mut events, "review_install", "ui", 210u32, replay.install)
+    add_stage(mut events, "world_prepare", "gpu", 210u32, replay.world)
+    add_stage(mut events, "review_load", "host", 211u32, replay.load.total)
+    add_stage(mut events, "bhc_verify", "storage", 211u32, replay.load.verify)
+    add_stage(mut events, "bhc_decode", "bloodhound", 211u32, replay.load.decode)
+    add_stage(mut events, "review_index", "host", 211u32, replay.load.index)
+    add_stage(mut events, "map_validate", "host", 211u32, replay.load.validate)
+    add_stage(mut events, "radar_load", "host", 212u32, replay.load.radar)
+    add_stage(mut events, "spatial_load", "host", 213u32, replay.load.spatial)
+}
+
+priv fn push_trace_counter(mut counters: bloodhound.profile.TraceCounters, key: str, value: u64) -> bool {
+    let ok = try counters.push(key, value)
+    ok.is_ok()
+}
+
+priv fn frame_trace_counters(sample: FrameSample) -> bloodhound.profile.TraceCounters {
+    let counters = bloodhound.profile.TraceCounters.empty()
+    if sample.thread_cpu_ns > 0 {
+        let _ = push_trace_counter(mut counters, "thread_cpu_ns", sample.thread_cpu_ns)
+    }
+    let _ = push_trace_counter(mut counters, "fog_of_war_ns", sample.fog_of_war_ns)
+    let _ = push_trace_counter(mut counters, "smoke_sim_ns", sample.smoke_sim_ns)
+    if sample.rss_mib > 0 {
+        let _ = push_trace_counter(mut counters, "rss_mib", sample.rss_mib.to_u64())
+    }
+    if sample.vram_mib > 0 {
+        let _ = push_trace_counter(mut counters, "vram_mib", sample.vram_mib.to_u64())
+    }
+    if sample.hiz_tested > 0 {
+        let _ = push_trace_counter(mut counters, "hiz_tested", sample.hiz_tested.to_u64())
+    }
+    if sample.hiz_tested > 0 || sample.hiz_culled > 0 {
+        let _ = push_trace_counter(mut counters, "hiz_culled", sample.hiz_culled.to_u64())
+    }
+    let _ = push_trace_counter(mut counters, "dropped_frames", sample.dropped_frames.to_u64())
+    counters
+}
+
+// Each offset comes from adjacent monotonic stamps. Do not synthesize
+// the first frame at process start or collapse gaps between submissions.
+priv fn trace_frame(mut events: Vec<bloodhound.profile.TraceEvent>, sample: FrameSample, tid: u32, name: str) {
+    let at = sample.start_ns
+    let duration = sample.wall_ns()
+    if duration > 0 {
+        events.push(bloodhound.profile.TraceEvent {
+            name: name.clone(), cat: "playback", tid, start_ns: at, dur_ns: duration,
+            heap: .Some(bloodhound.profile.TraceHeap {
+                heap_allocs: sample.heap.allocs, heap_bytes: sample.heap.bytes,
+            }),
+            counters: frame_trace_counters(sample),
+        })
+    }
+    add_event(mut events, "event_pump", "ui", tid, at, sample.event_pump_ns)
+    at += sample.event_pump_ns
+    add_event(mut events, "tick_resolve", "playback", tid, at, sample.tick_resolve_ns)
+    at += sample.tick_resolve_ns
+    add_event(mut events, "world_encode", "gpu", tid, at, sample.world_encode_ns)
+    at += sample.world_encode_ns
+    add_event(mut events, "scene_prepare", "ui", tid, at, sample.scene_prepare_ns)
+    at += sample.scene_prepare_ns
+    add_event(mut events, "world_wait", "gpu", tid, at, sample.world_wait_ns)
+    at += sample.world_wait_ns
+    add_event(mut events, "ui_layout", "ui", tid, at, sample.ui_layout_ns)
+    at += sample.ui_layout_ns
+    add_event(mut events, "gpu_encode", "gpu", tid, at, sample.gpu_encode_ns)
+    at += sample.gpu_encode_ns
+    add_event(mut events, "gpu_complete", "gpu", tid, at, sample.gpu_complete_ns)
+    // Hardware timestamps are independent of CPU submit and completion.
+    // The world and UI commands can overlap. Keep their lanes separate.
+    if sample.gpu_start_ns > 0 {
+        add_event(mut events, "world_device", "gpu", 202, sample.gpu_start_ns, sample.gpu_device_ns)
+    }
+    if sample.ui_start_ns > 0 {
+        add_event(mut events, "ui_device", "gpu", 203, sample.ui_start_ns, sample.ui_device_ns)
+    }
+    if sample.readback_start_ns > 0 {
+        add_event(mut events, "readback_device", "gpu", 203, sample.readback_start_ns, sample.readback_device_ns)
+    }
 }
 
 /// Build a Perfetto / Chrome Trace JSON document combining Deadeye host import
 /// phases, Bloodhound per-worker parse lanes, and replay/GPU frame spans.
 pub fn encode_chrome_trace(
     imports: [ImportTraceItem],
+    seeks: [FrameSample],
     ring: FrameRing,
     t0_ns: u64,
+    opening: StageSpan = StageSpan {},
+    replay: ReplayOpen = ReplayOpen {},
+    first_frame_ns: u64 = 0,
 ) -> str {
     let events: Vec<bloodhound.profile.TraceEvent> = []
     let lanes: Vec<(u32, str)> = []
-    lanes.push((1u32, "deadeye.import.host"))
     lanes.push((2u32, "deadeye.storage"))
-
-    let max_worker_tid: u32 = 0
-    for idx in 0..imports.len() {
-        let item = imports[idx]
+    add_stage(mut events, "library_open", "storage", 2u32, opening)
+    trace_open(mut events, mut lanes, replay, t0_ns, first_frame_ns)
+    let seen: Set<u32> = Set.new()
+    // The monotonic clock is shared by these processes. Keep real starts:
+    // keyframe scanning is inside prep, and hashing can overlap parsing.
+    for item in imports {
         let p = item.profile
-        let base = if p.start_ns >= t0_ns { p.start_ns } else { t0_ns }
-        let cur = base
-        if p.child_spawn_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "child_spawn", cat: "host", tid: 1u32, start_ns: cur, dur_ns: p.child_spawn_ns,
-            })
-            cur += p.child_spawn_ns
+        let host = 1u32 + 2u32 * p.lane
+        let hash = 10u32 + p.lane
+        let io = 20u32 + p.lane
+        let summary = 30u32 + p.lane
+        if seen.insert(host) {
+            let name = if p.lane == 0 { "deadeye.import.host" } else { "deadeye.import.host.${p.lane}" }
+            lanes.push((host, move name))
+            lanes.push((hash, "deadeye.hash.${p.lane}"))
+            lanes.push((io, "deadeye.io.${p.lane}"))
+            lanes.push((summary, "deadeye.summary.${p.lane}"))
         }
-        if p.mmap_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "mmap", cat: "host", tid: 1u32, start_ns: cur, dur_ns: p.mmap_ns,
-            })
-            cur += p.mmap_ns
+        // The request and the catalog update need not be contiguous. Preserve
+        // the actual gap while accounting for both in total_import_ns. A
+        // catalog_update precedes its receipts in export order, once per drain.
+        if p.sqlite_start_ns > 0 {
+            add_event(mut events, "catalog_update", "storage", 2u32, p.sqlite_start_ns, item.publish_ns)
         }
-        if p.fingerprint_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "fingerprint", cat: "host", tid: 1u32, start_ns: cur, dur_ns: p.fingerprint_ns,
-            })
-            cur += p.fingerprint_ns
+        if p.total_import_ns > item.publish_ns {
+            add_event(mut events, "worker_request", "host", host, p.start_ns, p.total_import_ns - item.publish_ns)
         }
-        if p.bh_prep_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "bh_prep", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bh_prep_ns,
-            })
-            cur += p.bh_prep_ns
+        add_event(mut events, "child_spawn", "host", host, p.spawn_start_ns, p.child_spawn_ns)
+        add_event(mut events, "mmap", "host", host, p.mmap_start_ns, p.mmap_ns)
+        add_event(mut events, "unmap", "host", host, p.unmap_start_ns, p.unmap_ns)
+        add_event(mut events, "read_ahead", "storage", io, p.read_ahead_start_ns, p.read_ahead_ns)
+        add_event(mut events, "fingerprint", "host", hash, p.fingerprint_start_ns, p.fingerprint_ns)
+        add_event(mut events, "cache_restore", "storage", host, p.decode_start_ns, p.cache_restore_ns)
+        add_event(mut events, "bh_discarded_parse", "bloodhound", host, p.retry_start_ns, p.retry_ns)
+        add_event(mut events, "bh_prep", "bloodhound", host, p.prep_start_ns, p.bh_prep_ns)
+        add_event(mut events, "bh_keyframe_scan", "bloodhound", host, p.scan_start_ns, p.bh_keyframe_scan_ns)
+        add_event(mut events, "bh_parse", "bloodhound", host, p.parse_start_ns, p.bh_parse_ns)
+        add_event(mut events, "bh_merge", "bloodhound", host, p.merge_start_ns, p.bh_merge_ns)
+        add_event(mut events, "match_summary", "host", summary, p.summary_start_ns, p.match_summary_ns)
+        add_event(mut events, "bh_stats", "bloodhound", summary, p.stats_start_ns, p.bh_stats_ns)
+        add_event(mut events, "bhc_encode", "bloodhound", host, p.encode_start_ns, p.bhc_encode_ns)
+        add_event(mut events, "bhc_write", "storage", io, p.write_start_ns, p.bhc_write_ns)
+        for stage in item.stages {
+            add_event(mut events, "stage_write", "storage", io, stage.start_ns, stage.dur_ns)
         }
-        if p.bh_parse_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "bh_parse", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bh_parse_ns,
-            })
-            cur += p.bh_parse_ns
-        }
-        if p.bh_merge_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "bh_merge", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bh_merge_ns,
-            })
-            cur += p.bh_merge_ns
-        }
-        if p.bh_stats_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "bh_stats", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bh_stats_ns,
-            })
-            cur += p.bh_stats_ns
-        }
-        if p.bhc_encode_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "bhc_encode", cat: "bloodhound", tid: 1u32, start_ns: cur, dur_ns: p.bhc_encode_ns,
-            })
-            cur += p.bhc_encode_ns
-        }
-        if p.bhc_write_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "bhc_write", cat: "storage", tid: 2u32, start_ns: cur, dur_ns: p.bhc_write_ns,
-            })
-            cur += p.bhc_write_ns
-        }
-        if p.duckdb_append_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "duckdb_append", cat: "storage", tid: 2u32, start_ns: cur, dur_ns: p.duckdb_append_ns,
-            })
-            cur += p.duckdb_append_ns
-        }
-        if p.sqlite_commit_ns > 0 {
-            events.push(bloodhound.profile.TraceEvent {
-                name: "sqlite_commit", cat: "storage", tid: 2u32, start_ns: cur, dur_ns: p.sqlite_commit_ns,
-            })
+        add_event(mut events, "duckdb_append", "storage", 2u32, p.duckdb_start_ns, p.duckdb_append_ns)
+        if p.sqlite_start_ns > 0 {
+            // The trace includes the full transaction with its nested read.
+            // The summary keeps exclusive database and catalog times separate.
+            add_event(mut events, "sqlite_commit", "storage", 2u32, p.sqlite_start_ns, p.sqlite_commit_ns + p.catalog_load_ns)
+            add_event(mut events, "catalog_load", "storage", 2u32, p.catalog_start_ns, p.catalog_load_ns)
         }
         for sp in item.spans {
-            let tid = 100u32 + sp.worker_id
-            if tid > max_worker_tid { max_worker_tid = tid }
+            let tid = 1000u32 + 1024u32 * p.lane + sp.worker_id
+            if seen.insert(tid) {
+                let label = if p.lane == 0 { "bloodhound.worker.${sp.worker_id}" }
+                    else { "bloodhound.${p.lane}.worker.${sp.worker_id}" }
+                lanes.push((tid, move label))
+            }
             events.push(bloodhound.profile.TraceEvent {
-                name: "bh_worker_seg",
-                cat: "bloodhound.worker",
-                tid,
-                start_ns: sp.start_ns,
-                dur_ns: sp.dur_ns,
+                name: "bh_worker_seg", cat: "bloodhound.worker", tid,
+                start_ns: sp.start_ns, dur_ns: sp.dur_ns,
+                heap: .Some(bloodhound.profile.TraceHeap {
+                    heap_allocs: sp.heap_allocs, heap_bytes: sp.heap_bytes,
+                }),
             })
         }
     }
-    if max_worker_tid >= 100u32 {
-        for tid in 100u32..=max_worker_tid {
-            lanes.push((tid, "bloodhound.worker.${tid - 100u32}"))
-        }
-    }
 
+    if !seeks.is_empty() || ring.count > 0 {
+        lanes.push((202u32, "deadeye.gpu"))
+        lanes.push((203u32, "deadeye.composite"))
+    }
+    if !seeks.is_empty() {
+        lanes.push((201u32, "deadeye.seek"))
+        for s in seeks { trace_frame(mut events, s, 201u32, "seek") }
+    }
     if ring.count > 0 {
         lanes.push((200u32, "deadeye.frame"))
-        let start = if ring.count < FRAME_RING_CAP { 0 } else { ring.head }
-        let cursor = t0_ns
-        for i in 0..ring.count {
-            let idx = (start + i) & (FRAME_RING_CAP - 1)
-            let s = ring.samples[idx]
-            let f_cur = cursor
-            if s.tick_resolve_ns > 0 {
-                events.push(bloodhound.profile.TraceEvent {
-                    name: "tick_resolve", cat: "playback", tid: 200u32, start_ns: f_cur, dur_ns: s.tick_resolve_ns,
-                })
-                f_cur += s.tick_resolve_ns
-            }
-            if s.ui_layout_ns > 0 {
-                events.push(bloodhound.profile.TraceEvent {
-                    name: "ui_layout", cat: "ui", tid: 200u32, start_ns: f_cur, dur_ns: s.ui_layout_ns,
-                })
-                f_cur += s.ui_layout_ns
-            }
-            if s.gpu_encode_ns > 0 {
-                events.push(bloodhound.profile.TraceEvent {
-                    name: "gpu_encode", cat: "gpu", tid: 200u32, start_ns: f_cur, dur_ns: s.gpu_encode_ns,
-                })
-                f_cur += s.gpu_encode_ns
-            }
-            if s.gpu_complete_ns > 0 {
-                events.push(bloodhound.profile.TraceEvent {
-                    name: "gpu_complete", cat: "gpu", tid: 200u32, start_ns: f_cur, dur_ns: s.gpu_complete_ns,
-                })
-            }
-            let step = if s.frame_interval_ns > 0 { s.frame_interval_ns } else { std.num.max(s.work_ns(), 1u64) }
-            cursor += step
+        for i in 0..ring.retained() {
+            trace_frame(mut events, ring.retained_frame(i), 200u32, "frame")
         }
     }
 
@@ -760,40 +1432,113 @@ pub struct BaselineResult {
     pub failures: Vec<str> = []
 }
 
-priv fn check_latency(mut res: BaselineResult, label: str, cur_ns: u64, base_ns: u64) {
-    if base_ns == 0 || cur_ns == 0 { return }
-    // Fail on > 10% regression: cur > base * 1.10 -> cur * 100 > base * 110
-    if cur_ns * 100 > base_ns * 110 {
-        let pct = ((cur_ns - base_ns).to_f64() * 100.0) / base_ns.to_f64()
-        res.passed = false
-        res.failures.push("$label p95 regressed by +${std.f64.round(pct).to_u64()}% (${base_ns / 1000} us -> ${cur_ns / 1000} us, limit +10%)")
+priv fn BaselineResult.fail(mut res: BaselineResult, move reason: str) {
+    res.passed = false
+    res.failures.push(move reason)
+}
+
+// Compare the excess, avoiding multiplication overflow and floating-point
+// rounding even for an untrusted baseline at the u64 boundary.
+priv fn BaselineResult.check(mut res: BaselineResult, label: str, cur: u64, base: u64, rss: bool = false) {
+    if cur == 0 || base == 0 {
+        res.fail("$label missing measurement")
+        return
+    }
+    let divisor: u64 = if rss { 20 } else { 10 }
+    if cur > base && cur - base > base / divisor {
+        let limit = if rss { "5% RSS" } else { "10% latency" }
+        res.fail("$label regressed from $base to $cur (limit +$limit)")
     }
 }
 
-priv fn check_rss(mut res: BaselineResult, label: str, cur_bytes: u64, base_bytes: u64) {
-    if base_bytes == 0 || cur_bytes == 0 { return }
-    // Fail on > 5% RSS growth: cur * 100 > base * 105
-    if cur_bytes * 100 > base_bytes * 105 {
-        let pct = ((cur_bytes - base_bytes).to_f64() * 100.0) / base_bytes.to_f64()
-        res.passed = false
-        res.failures.push("$label regressed by +${std.f64.round(pct).to_u64()}% (${base_bytes / 1_048_576} MiB -> ${cur_bytes / 1_048_576} MiB, limit +5%)")
+priv fn HeapSummary.complete(h: HeapSummary, samples: u64) -> bool {
+    if h.samples != samples || h.allocating_samples > samples { return false }
+    if h.allocating_samples == 0 {
+        return h.total_allocs == 0 && h.max_allocs == 0 && h.total_bytes == 0 && h.max_bytes == 0
     }
+    h.allocating_samples <= h.total_allocs && h.max_allocs > 0 && h.max_allocs <= h.total_allocs &&
+        h.max_bytes <= h.total_bytes && (h.total_bytes == 0 || h.max_bytes > 0)
 }
 
-/// Compare current `ProfileReport` against a saved baseline JSON report.
-/// Fails on >10% p95 latency regression, >5% RSS growth, or `fallback_sequential`.
+priv fn comparable(r: ProfileReport) -> bool {
+    if r.schema_version != 2 { return false }
+    let a = r.import_summary
+    if r.mode == "import" {
+        return a.demo_count > 0 && a.total_input_bytes > 0 && a.cached_count <= a.demo_count &&
+            a.total_import_ns.count == a.demo_count && a.bh_parse_ns.count == a.demo_count
+    }
+    let w = r.replay
+    let f = r.frame_summary
+    if w.during_import && (a.demo_count == 0 || a.wall_ns == 0 || a.total_input_bytes == 0) { return false }
+    if w.samples == 0 || w.width_px == 0 || w.height_px == 0 || w.recording_bytes == 0 ||
+        f.frames_recorded == 0 || f.seek_hitches > f.hitch_count ||
+        f.wall_ns.count != f.frames_recorded || f.work_ns.count != f.frames_recorded ||
+        !f.playback_heap.complete(f.frames_recorded) ||
+        !f.seek_heap.complete(if r.mode == "benchmark" { w.samples } else { 0 }) { return false }
+    if w.view == "radar" {
+        if w.renderer != "radar" { return false }
+    } else if w.view == "world" {
+        if w.renderer != "pack" && w.renderer != "mesh" { return false }
+        if w.camera.is_empty() || w.quality.is_empty() { return false }
+    } else { return false }
+    if r.mode == "pace" {
+        return f.tick_advances == w.samples && f.frames_recorded >= w.samples &&
+            f.frame_interval_ns.count == f.frames_recorded &&
+            f.playback_ready_ns >= f.first_frame_ns
+    }
+    r.mode == "benchmark" && f.frames_recorded == w.samples &&
+        f.seek_submit_ns.count == w.samples && f.playback_submit_ns.count == w.samples &&
+        f.seek_complete_ns.count == w.samples && f.playback_complete_ns.count == w.samples
+}
+
 pub fn compare_baseline(current: ProfileReport, baseline: ProfileReport) -> BaselineResult {
     let res = BaselineResult {}
-    if current.import_summary.fallback_sequential_count > 0 {
-        res.passed = false
-        res.failures.push("fallback_sequential triggered on ${current.import_summary.fallback_sequential_count} demo(s)")
+    if current.mode != baseline.mode || !comparable(current) || !comparable(baseline) {
+        res.fail("Incompatible or incomplete profiles. Record a matching schema 2 baseline.")
+        return res
     }
-    check_latency(mut res, "import.total_import_ns", current.import_summary.total_import_ns.p95_ns, baseline.import_summary.total_import_ns.p95_ns)
-    check_latency(mut res, "import.bh_parse_ns", current.import_summary.bh_parse_ns.p95_ns, baseline.import_summary.bh_parse_ns.p95_ns)
-    check_latency(mut res, "frame.frame_interval_ns", current.frame_summary.frame_interval_ns.p95_ns, baseline.frame_summary.frame_interval_ns.p95_ns)
-    check_latency(mut res, "frame.seek_submit_ns", current.frame_summary.seek_submit_ns.p95_ns, baseline.frame_summary.seek_submit_ns.p95_ns)
-    check_latency(mut res, "frame.playback_submit_ns", current.frame_summary.playback_submit_ns.p95_ns, baseline.frame_summary.playback_submit_ns.p95_ns)
-    check_rss(mut res, "peak_rss_bytes", current.peak_rss_bytes, baseline.peak_rss_bytes)
-    check_rss(mut res, "import.max_child_peak_rss_bytes", current.import_summary.max_child_peak_rss_bytes, baseline.import_summary.max_child_peak_rss_bytes)
+    let a = current.import_summary
+    let b = baseline.import_summary
+    if a.demo_count != b.demo_count || a.total_input_bytes != b.total_input_bytes || a.cached_count != b.cached_count ||
+        current.replay != baseline.replay {
+        res.fail("Workload mismatch. Match the input size, cache hits, view, pixels and sample count.")
+        return res
+    }
+    if a.fallback_sequential_count > 0 { res.fail("fallback_sequential triggered on ${a.fallback_sequential_count} demo(s)") }
+    if a.worker_restarts > b.worker_restarts { res.fail("import.worker_restarts increased") }
+    res.check("peak_rss_bytes", current.peak_rss_bytes, baseline.peak_rss_bytes, true)
+    if current.mode == "import" {
+        res.check("import.wall_ns", a.wall_ns, b.wall_ns)
+        res.check("import.entry_to_ready_ns", a.entry_to_ready_ns, b.entry_to_ready_ns)
+        res.check("import.total_import_ns", a.total_import_ns.p95_ns, b.total_import_ns.p95_ns)
+        if a.cached_count != a.demo_count {
+            res.check("import.bh_parse_ns", a.bh_parse_ns.p95_ns, b.bh_parse_ns.p95_ns)
+        }
+        res.check("import.max_child_peak_rss_bytes", a.max_child_peak_rss_bytes, b.max_child_peak_rss_bytes, true)
+        return res
+    }
+    let f = current.frame_summary
+    let g = baseline.frame_summary
+    res.check("frame.first_frame_ns", f.first_frame_ns, g.first_frame_ns)
+    // Compare the same number of requested ticks or seeks. Dividing by
+    // display frames could hide allocations when a display refreshes faster.
+    if f.playback_heap.total_allocs > g.playback_heap.total_allocs { res.fail("frame.playback_allocs increased") }
+    if f.playback_heap.total_bytes > g.playback_heap.total_bytes { res.fail("frame.playback_bytes increased") }
+    if f.seek_heap.total_allocs > g.seek_heap.total_allocs { res.fail("frame.seek_allocs increased") }
+    if f.seek_heap.total_bytes > g.seek_heap.total_bytes { res.fail("frame.seek_bytes increased") }
+    if f.dropped_frames > 0 { res.fail("frame.dropped_frames nonzero") }
+    if f.seek_hitches > g.seek_hitches { res.fail("frame.seek_hitches increased") }
+    if f.hitch_count - f.seek_hitches > g.hitch_count - g.seek_hitches { res.fail("frame.playback_hitches increased") }
+    if f.excluded_seeks != g.excluded_seeks { res.fail("frame.excluded_seeks changed") }
+    if current.mode == "pace" {
+        res.check("frame.playback_ready_ns", f.playback_ready_ns, g.playback_ready_ns)
+        res.check("frame.frame_interval_ns", f.frame_interval_ns.p95_ns, g.frame_interval_ns.p95_ns)
+        res.check("frame.work_ns", f.work_ns.p95_ns, g.work_ns.p95_ns)
+    } else {
+        res.check("frame.seek_submit_ns", f.seek_submit_ns.p95_ns, g.seek_submit_ns.p95_ns)
+        res.check("frame.seek_complete_ns", f.seek_complete_ns.p95_ns, g.seek_complete_ns.p95_ns)
+        res.check("frame.playback_submit_ns", f.playback_submit_ns.p95_ns, g.playback_submit_ns.p95_ns)
+        res.check("frame.playback_complete_ns", f.playback_complete_ns.p95_ns, g.playback_complete_ns.p95_ns)
+    }
     res
 }

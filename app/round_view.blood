@@ -1,7 +1,7 @@
 namespace deadeye
 
 fn elapsed(r: Review, round: u64, tick: i32) -> str {
-    if round >= r.summary.rounds.len() { return "—" }
+    if round >= r.summary.rounds.len() || r.summary.rounds[round].freeze_surrender { return "—" }
     let dt = (tick.to_f64() - r.summary.rounds[round].live.to_f64()) / r.summary.rate
     if dt < 0.0 { "−${timestamp(std.f64.ceil(-dt).to_i32())}" } else { timestamp(dt.to_i32()) }
 }
@@ -66,7 +66,6 @@ fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
     let n = r.summary.rounds.len()
     if n == 0 { return }
     let on_radar = s.page == .Radar
-    let bg = if on_radar { LENS_BAR } else { RAIL }
 
     let total_swaps: u64 = 0
     for i in 1..n {
@@ -104,7 +103,7 @@ fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
     )
 
     v.row("rounds", ui.Box { h: px(height), gap: 3.0, align: .Center, justify: .Center,
-        pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, bg) }) { mut v =>
+        pad: ui.Insets.xy(16.0, 0.0), style: s.replay_bar(mut v) }) { mut v =>
         if on_radar {
             badge(mut v, s, r.summary.map, 22.0)
             v.space()
@@ -112,33 +111,39 @@ fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
         if needs_nav {
             icon_button(mut v, "prev", "chevron.left", "Previous round", .Quiet, .ChangeRound(-1))
         }
-        for i in first..(first + shown) {
-            let rnd = r.summary.rounds[i]
-            let active = i == r.round
-            let winner: u8 = if rnd.confirmed { rnd.winner } else { 0 }
-            if i > first && rnd.ct != r.summary.rounds[i - 1].ct {
-                v.spacer("swap$i", px(16.0), px(1.0))
-            }
-            let active_bg: u32 = if winner == 3 { LENS_CT_BAR } else if winner == 2 { LENS_T_BAR } else { SOFT }
-            let active_hover: u32 = if winner == 3 { 0x3A7491 } else if winner == 2 { 0x947339 } else { 0x353A46 }
-            let pip_col: u32 = if winner == 3 { LENS_CT_PIN } else if winner == 2 { LENS_T_PIN } else { DIM }
-            let style = v.style(ui.Style {
-                bg: .Some(if active { rgb(active_bg) } else { ui.Color.clear() })
-                hover_bg: .Some(rgb(if active { active_hover } else { 0x262A30 }))
-                pressed_bg: .Some(rgb(if active { active_bg } else { STROKE }))
-                radius: 4.0
-            })
-            v.col_at("round", i, ui.Box { w: px(width), h: px(30.0), style, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
-                v.on_click(.Round(i))
-                let team = if winner == 3 { r.summary.teams[rnd.ct] } else if winner == 2 { r.summary.teams[1 - rnd.ct] } else { "Unknown" }
-                v.describe(0, "Round ${rnd.number}, $team   ${rnd.reason}")
-                text(mut v, "n", pad_round(rnd.number), 12.0, if active { INK } else { DIM },
-                    if active { ui.FACE_BOLD } else { ui.FACE_TABULAR_MONO })
-                if active {
-                    v.spacer("side", px(10.0), px(2.0))
-                } else {
-                    v.rect("side", ui.Box { w: px(10.0), h: px(2.0),
-                        style: v.style(ui.Style { bg: .Some(rgba(pip_col, 0.72)), radius: 1.0 }) })
+        // Only the selected round changes during playback of one recording.
+        // The UI also invalidates memo regions on window or size changes.
+        let stamp = ui.key(r.key).index(s.order).index(r.round).index(n)
+            .index(first).index(shown).index(width.to_bits().to_u64()).hash()
+        v.memo("round-buttons", stamp) { mut v =>
+            for i in first..(first + shown) {
+                let rnd = r.summary.rounds[i]
+                let active = i == r.round
+                let winner: u8 = if rnd.confirmed { rnd.winner } else { 0 }
+                if i > first && rnd.ct != r.summary.rounds[i - 1].ct {
+                    v.spacer("swap$i", px(16.0), px(1.0))
+                }
+                let active_bg: u32 = if winner == 3 { LENS_CT_BAR } else if winner == 2 { LENS_T_BAR } else { SOFT }
+                let active_hover: u32 = if winner == 3 { 0x3A7491 } else if winner == 2 { 0x947339 } else { 0x353A46 }
+                let pip_col: u32 = if winner == 3 { LENS_CT_PIN } else if winner == 2 { LENS_T_PIN } else { DIM }
+                let style = v.style(ui.Style {
+                    bg: .Some(if active { rgb(active_bg) } else { ui.Color.clear() })
+                    hover_bg: .Some(rgb(if active { active_hover } else { 0x262A30 }))
+                    pressed_bg: .Some(rgb(if active { active_bg } else { STROKE }))
+                    radius: 4.0
+                })
+                v.col_at("round", i, ui.Box { w: px(width), h: px(30.0), style, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+                    v.on_click(.Round(i))
+                    let team = if winner == 3 { r.summary.teams[rnd.ct] } else if winner == 2 { r.summary.teams[1 - rnd.ct] } else { "Unknown" }
+                    describe_parts(mut v, "Round ${rnd.number}, ", team, "   ", rnd.reason)
+                    text(mut v, "n", pad_round(rnd.number), 12.0, if active { INK } else { DIM },
+                        if active { ui.FACE_BOLD } else { ui.FACE_TABULAR_MONO })
+                    if active {
+                        v.spacer("side", px(10.0), px(2.0))
+                    } else {
+                        v.rect("side", ui.Box { w: px(10.0), h: px(2.0),
+                            style: v.style(ui.Style { bg: .Some(rgba(pip_col, 0.72)), radius: 1.0 }) })
+                    }
                 }
             }
         }

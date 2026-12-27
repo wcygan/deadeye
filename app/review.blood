@@ -22,6 +22,7 @@ struct Review {
     data: bloodhound.datasets.MatchData = bloodhound.datasets.MatchData.empty()
     summary: deadeye.game.Summary = deadeye.game.Summary {}
     index: deadeye.playback.Index = deadeye.playback.Index {}
+    trade_pairs: Option<Vec<(u64, u64)>> = .None
     frame: deadeye.playback.Frame = deadeye.playback.Frame {}
     round_seconds: i32 = 0
     bomb_seconds: i32 = 0
@@ -53,10 +54,11 @@ fn Review.actor(r: Review, id: u64) -> Option<view deadeye.playback.Actor> {
     r.frame.players.get_view(i)
 }
 
-fn Review.name(r: Review, id: u64) -> str {
-    if r.summary.player_index(id) is .Some(i) { return r.summary.players[i].name.clone() }
-    "Unknown"
+fn Review.display_name(r: Review, id: u64) -> view str {
+    if r.summary.player_index(id) is .Some(i) { r.summary.players[i].name } else { "Unknown" }
 }
+
+fn Review.name(r: Review, id: u64) -> str { r.display_name(id).clone() }
 
 fn Review.first(r: Review, freeze: bool) -> i32 {
     if !r.ready() { return 0 }
@@ -64,10 +66,12 @@ fn Review.first(r: Review, freeze: bool) -> i32 {
     if freeze { rnd.start } else { rnd.live }
 }
 
-fn Review.clock_at(r: Review, tick: i32) -> i32 {
-    if !r.ready() { return 0 }
+fn Review.clock_label(r: Review, padded: bool) -> str {
+    if !r.ready() { return "—" }
     let rnd = r.summary.rounds[r.round]
-    deadeye.playback.clock(r.frame.bomb, tick, rnd.live, rnd.end, r.summary.rate, r.round_seconds, r.bomb_seconds)
+    if rnd.freeze_surrender { return "—" }
+    let seconds = deadeye.playback.clock(r.frame.bomb, r.tick, rnd.live, rnd.end, r.summary.rate, r.round_seconds, r.bomb_seconds)
+    if padded { timestamp_padded(seconds) } else { timestamp(seconds) }
 }
 
 fn Review.collect(r: Review, feed: Feed) -> Vec<Moment> {
@@ -96,9 +100,8 @@ fn Review.collect(r: Review, feed: Feed) -> Vec<Moment> {
     if feed == .Bomb || feed == .Round {
         for i in 0..r.data.bomb.len() {
             let b = r.data.bomb[i]
-            let .Some(round) = r.summary.round_at(b.tick) else { continue }
+            let .Some(round) = r.summary.live_at(b.tick) else { continue }
             if feed == .Round && round != r.round { continue }
-            if b.tick < r.summary.rounds[round].live { continue }
             if feed == .Round && (b.event.contains("drop") || b.event.contains("pickup")) { continue }
             let site = b.bombsite.clone() ?? ""
             events.push(Moment {
@@ -144,6 +147,13 @@ fn Review.collect(r: Review, feed: Feed) -> Vec<Moment> {
     events
 }
 
+// Moment rows own formatted names and details. Invalidate them on a
+// timeline jump, but only materialize the list when a consumer needs it.
+priv fn Review.invalidate_events(mut r: Review) {
+    r.events.clear()
+    r.event_page = 0
+}
+
 fn Review.rebuild_events(mut r: Review) {
     r.events = r.collect(r.feed)
     r.event_page = 0
@@ -152,23 +162,27 @@ fn Review.rebuild_events(mut r: Review) {
 fn Review.refresh(mut r: Review) {
     if !r.ready() { return }
     let rnd = r.summary.rounds[r.round]
-    r.frame = if r.running {
+    if r.running {
         r.last_visual_frac = r.fraction
-        deadeye.playback.smooth(r.data, r.index, rnd.start, r.tick, rnd.last, r.fraction.to_f32())
+        deadeye.playback.smooth_into(mut r.frame, r.data, r.index, rnd.start, r.tick, rnd.last, r.fraction.to_f32())
     } else {
         r.last_visual_frac = -1.0
-        deadeye.playback.frame(r.data, r.index, rnd.start, r.tick)
+        deadeye.playback.frame_into(mut r.frame, r.data, r.index, rnd.start, r.tick)
     }
     r.mark_dirty = true
     r.changed = true
 }
 
+priv fn Review.focus_player(mut r: Review, id: u64) {
+    if id != r.selected { r.invalidate_events() }
+    r.selected = id
+    r.changed = true
+}
+
 fn Review.select(mut r: Review, id: u64) {
     if r.summary.player_index(id).is_none() { return }
-    r.selected = id
-    r.rebuild_events()
+    r.focus_player(id)
     r.mark_dirty = true
-    r.changed = true
 }
 
 fn Review.pause(mut r: Review) {
@@ -187,7 +201,7 @@ fn Review.seek(mut r: Review, round: u64, tick: i32) {
     r.last_ns = 0
     r.fraction = 0.0
     r.last_visual_frac = -1.0
-    if moved && (r.feed == .Round || r.feed == .RoundUtility) { r.rebuild_events() }
+    if moved && (r.feed == .Round || r.feed == .RoundUtility) { r.invalidate_events() }
     r.refresh()
 }
 
@@ -213,8 +227,7 @@ fn Review.ensure_pose(mut r: Review, prefer_alive: bool) -> bool {
     // 1. Prefer a living player with a recorded pose at the current tick.
     for a in r.frame.players {
         if a.alive && deadeye.perspective.has_pose(r.frame, a.id) {
-            r.selected = a.id
-            r.changed = true
+            r.focus_player(a.id)
             return true
         }
     }
@@ -222,8 +235,7 @@ fn Review.ensure_pose(mut r: Review, prefer_alive: bool) -> bool {
     if !prefer_alive {
         for a in r.frame.players {
             if deadeye.perspective.has_pose(r.frame, a.id) {
-                r.selected = a.id
-                r.changed = true
+                r.focus_player(a.id)
                 return true
             }
         }
@@ -252,8 +264,7 @@ fn Review.ensure_pose(mut r: Review, prefer_alive: bool) -> bool {
     if target_tick >= 0 {
         r.seek(r.round, target_tick)
         if !deadeye.perspective.has_pose(r.frame, r.selected) && target_player != 0 {
-            r.selected = target_player
-            r.changed = true
+            r.focus_player(target_player)
         }
         return deadeye.perspective.has_pose(r.frame, r.selected)
     }
@@ -267,8 +278,7 @@ fn Review.ensure_pose(mut r: Review, prefer_alive: bool) -> bool {
         if r.summary.round_at(tk) is .Some(ri) {
             r.seek(ri, tk)
             if !deadeye.perspective.has_pose(r.frame, r.selected) {
-                r.selected = id
-                r.changed = true
+                r.focus_player(id)
             }
             return deadeye.perspective.has_pose(r.frame, r.selected)
         }
@@ -289,15 +299,12 @@ fn Review.watch(mut r: Review, round: u64, tick: i32, id: u64, exact: bool) {
     r.cue = .Point
     for i in 0..r.data.kills.len() {
         let k = r.data.kills[i]
-        if k.tick == tick && (k.victim_steamid == .Some(id) || k.attacker_steamid == .Some(id)) {
+        if k.tick == tick && r.summary.rounds[round].includes_live_tick(tick) && (k.victim_steamid == .Some(id) || k.attacker_steamid == .Some(id)) {
             r.cue = .Kill(i)
             break
         }
     }
-    if id != 0 && id != r.selected && r.summary.player_index(id).is_some() {
-        r.selected = id
-        if r.feed != .Bomb && r.feed != .Round { r.rebuild_events() }
-    }
+    if id != 0 && id != r.selected { r.select(id) }
     r.seek(round, if exact { tick } else { r.lead })
 }
 
@@ -332,14 +339,14 @@ fn Review.advance_visual(mut r: Review, now: u64, freeze: bool) -> (bool, bool) 
     if r.last_ns == 0 || now <= r.last_ns { r.last_ns = now; return (false, false) }
     let dt = now - r.last_ns
     r.last_ns = now
-    if dt > 1_000_000_000 { r.pause(); return (true, true) }
+    if dt > 1_000_000_000 { r.pause(); return (false, true) }
     let total = dt.to_f64() * r.speed * r.summary.rate / 1_000_000_000.0 + r.fraction
     let ticks = total.to_i64()
     r.fraction = total - ticks.to_f64()
     if ticks <= 0 {
         if r.last_visual_frac < 0.0 || r.fraction - r.last_visual_frac >= 0.005 {
             let rnd = r.summary.rounds[r.round]
-            r.frame = deadeye.playback.smooth(r.data, r.index, rnd.start, r.tick, rnd.last, r.fraction.to_f32())
+            deadeye.playback.smooth_into(mut r.frame, r.data, r.index, rnd.start, r.tick, rnd.last, r.fraction.to_f32())
             r.last_visual_frac = r.fraction
             r.changed = true
             return (false, true)
@@ -356,11 +363,13 @@ fn Review.advance_visual(mut r: Review, now: u64, freeze: bool) -> (bool, bool) 
         let spill = target - r.summary.rounds[r.round].last.to_i64() - 1
         r.round += 1
         target = r.first(freeze).to_i64() + spill
-        if r.feed == .Round || r.feed == .RoundUtility { r.rebuild_events() }
+        if r.feed == .Round || r.feed == .RoundUtility { r.invalidate_events() }
     }
+    // Reaching the end can stop playback on the tick already on screen.
+    let moved = target != r.tick.to_i64()
     r.tick = target.to_i32()
     r.refresh()
-    (true, true)
+    (moved, true)
 }
 
 fn Review.advance(mut r: Review, now: u64, freeze: bool) -> bool {

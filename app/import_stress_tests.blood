@@ -1,0 +1,321 @@
+namespace deadeye
+
+// scripts/test-workers.sh supplies the exact release executable and a
+// private copy of a complete recording. Always check the initial cancellation
+// state and how repeated requests release a slot before starting a real child.
+test "import workers honor repeated Cancel and CancelAll then accept the next job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        assert !is_job_canceled(1, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+        for _ in 0..8 { j.cancel_job(1) }
+        assert j.cancel0.load(.Acquire) == 1 && j.cancel1.load(.Acquire) == 0
+        j.retire_job(1)
+        assert !is_job_canceled(1, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+        let .Some(program) = std.sys.Env.var("DEADEYE_TEST_WORKER_EXE") else { return }
+        let .Some(source) = std.sys.Env.var("DEADEYE_TEST_DEMO") else { assert false; return }
+        let dir = std.r#test.TempDir.with_prefix("deadeye-cancel")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        j.workers = 1
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let s = App { root: root.clone(), resources: root.clone(), page: .Imports }
+        let connection = deadeye.library.Connection.open(root)?
+        defer deadeye.library.Connection.close(move connection)
+        s.refresh_catalog()?
+        s.enqueue([source.clone(), source.clone(), source.clone()], false)
+        let imports = j.imports
+        let receipts = j.receipts
+        let cancel: view std.sync.Atomic<u64> = j.cancel
+        let c0: view std.sync.Atomic<u64> = j.cancel0
+        let c1: view std.sync.Atomic<u64> = j.cancel1
+        let c2: view std.sync.Atomic<u64> = j.cancel2
+        let c3: view std.sync.Atomic<u64> = j.cancel3
+        let launch = worker_launch(program, 2)
+        scope {
+            let child = fork { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 0u32) }
+            // Wait for progress from the actual child, not a fixed delay.
+            while s.queue.pending() {
+                let _ = s.pump_imports(j, true, mut connection)
+                if s.queue.rows[0].status == .Importing && s.queue.rows[0].progress > 0 {
+                    let _ = try s.do_request(j, .Cancel(1), mut sh)
+                }
+                if s.queue.rows[1].status == .Importing && s.queue.rows[1].progress > 0 {
+                    let _ = try s.do_request(j, .CancelAll, mut sh)
+                }
+            }
+            let clean = s.catalog.entries.is_empty() && s.import_profiles.is_empty()
+            // Direct enqueues have unknown lengths. Two lanes can start
+            // concurrently. Cancel the first without touching the sibling.
+            let sibling = fork { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 1u32) }
+            j.workers = 2
+            s.enqueue([source.clone(), source.clone()], false)
+            let concurrent = false
+            while s.queue.pending() {
+                let _ = s.pump_imports(j, true, mut connection)
+                if s.queue.active.len() == 2 { concurrent = true }
+                if s.queue.rows[3].status == .Importing && s.queue.rows[3].progress > 0 {
+                    let _ = try s.do_request(j, .Cancel(4), mut sh)
+                }
+            }
+            j.finish()
+            std.tasks.Task.join_ok(move child)
+            std.tasks.Task.join_ok(move sibling)
+            assert concurrent
+            assert clean
+        }
+        for i in 0..4 { assert s.queue.rows[i].status == .Canceled }
+        assert s.queue.rows[4].status == .Ready
+        assert s.catalog.entries.len() == 1 && s.import_profiles.len() == 1
+        assert std.sys.Fs.list(std.path.join(root, "jobs"))?.is_empty()
+    }
+}
+
+test "active replay throttles worker concurrency without starvation and restores immediately" {
+    let j = Lanes.new()
+    defer Lanes.release(move j)
+
+    j.configure_workers(4)
+    assert j.workers == 4 && j.base_workers == 4 && !j.throttled
+    assert j.foreground_active.load(.Acquire) == 0
+
+    // Entering active replay caps concurrent worker dispatch to 1 (never 0).
+    assert j.sync_foreground(true) == 1
+    assert j.workers == 1 && j.base_workers == 4 && j.throttled
+    assert j.foreground_active.load(.Acquire) == 1
+
+    // Repeated ticks while active preserve base_workers and keep >= 1 worker.
+    assert j.sync_foreground(true) == 1
+    assert j.workers == 1 && j.base_workers == 4
+
+    // Returning to idle/paused restores full concurrency immediately.
+    assert j.sync_foreground(false) == 4
+    assert j.workers == 4 && !j.throttled
+    assert j.foreground_active.load(.Acquire) == 0
+
+    // A single-worker configuration never drops to zero.
+    j.configure_workers(1)
+    assert j.sync_foreground(true) == 1 && j.workers == 1
+    assert j.sync_foreground(false) == 1 && j.workers == 1
+
+    // Legacy direct assignment to j.workers while idle is captured as base_workers.
+    j.workers = 2
+    assert j.sync_foreground(true) == 1 && j.workers == 1 && j.base_workers == 2
+    assert j.sync_foreground(false) == 2 && j.workers == 2 && j.base_workers == 2
+}
+
+test "replay_interactive tracks active playback and scrubbing without sticking after release" {
+    let s = App { root: "", resources: "", page: .Library, review: test_review() }
+    s.review.running = true
+    assert !s.replay_interactive(false, false)
+
+    for pg in [Page.Imports, Page.Overview, Page.Saved, Page.Settings] {
+        s.page = pg
+        assert !s.replay_interactive(true, true)
+    }
+
+    s.page = .Radar
+    s.review.running = false
+    assert !s.replay_interactive(false, false)
+
+    s.review.running = true
+    assert s.replay_interactive(false, false)
+    s.review.running = false
+
+    // Active drag, frame animation, key steering, or pending seek all count as interactive.
+    assert s.replay_interactive(false, true)
+    assert s.replay_interactive(true, false)
+    s.keys.down = 1
+    assert s.replay_interactive(false, false)
+    s.keys.down = 0
+    s.scrub_start_ns = 1234
+    assert s.replay_interactive(false, false)
+    s.scrub_start_ns = 0
+    s.review.scrub_resume = true
+    assert s.replay_interactive(false, false)
+    s.review.scrub_resume = false
+
+    // Leftover scrub_moved flag after mouse release must not pin throttling on.
+    s.review.scrub_moved = true
+    assert !s.replay_interactive(false, false)
+}
+
+test "replay throttling caps dispatch_imports to one worker and restores full lanes on pause" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-throttle")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        j.configure_workers(4)
+        let s = App { root: dir.path().clone(), resources: "", page: .Radar, review: test_review() }
+        s.review.running = true
+        s.enqueue(["a.dem", "b.dem", "c.dem", "d.dem", "e.dem", "f.dem"], false)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let connection = deadeye.library.Connection.open(s.root)?
+        defer deadeye.library.Connection.close(move connection)
+
+        // While replay is active, only 1 worker is dispatched so imports progress without saturating CPU.
+        assert s.replay_interactive(false, false)
+        assert j.sync_foreground(true) == 1
+        let _ = s.pump(j, mut sh, mut connection)
+        assert s.queue.active.len() == 1
+
+        // Once playback pauses, full 4-worker dispatch resumes immediately.
+        s.review.running = false
+        assert !s.replay_interactive(false, false)
+        assert j.sync_foreground(false) == 4
+        let _ = s.pump(j, mut sh, mut connection)
+        assert s.queue.active.len() == 4
+    }
+}
+
+test "bounded per-frame draining prevents receipt bursts from stalling replay and keeps FIFO order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-drain-cap")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let s = App { root: dir.path().clone(), resources: "", page: .Radar, review: test_review() }
+        s.review.running = true
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let connection = deadeye.library.Connection.open(s.root)?
+        defer deadeye.library.Connection.close(move connection)
+
+        s.enqueue(["one.dem", "two.dem", "three.dem"], false)
+        for i in 0..3 {
+            s.queue.active.push(i)
+            s.queue.rows[i].status = .Importing
+        }
+        s.queue.busy = true
+
+        let key1 = "111111111111111111111111111111111111111111111111"
+        let key2 = "222222222222222222222222222222222222222222222222"
+        let key3 = "333333333333333333333333333333333333333333333333"
+
+        // Mixed burst: 3 progress + complete(1), 2 progress + complete(2), 1 progress + complete(3).
+        for p in [10u64, 25u64, 50u64] {
+            assert j.staged_receipts.try_send(Receipt { id: 1, report: deadeye.ingest.Report { progress: p } }).is_ok()
+        }
+        assert j.staged_receipts.try_send(Receipt {
+            id: 1, complete: true,
+            report: deadeye.ingest.Report { complete: true, progress: 100, success: true, key: key1, path: "one.dem", rounds: 2, map: "de_nuke" },
+        }).is_ok()
+        for p in [20u64, 60u64] {
+            assert j.staged_receipts.try_send(Receipt { id: 2, report: deadeye.ingest.Report { progress: p } }).is_ok()
+        }
+        assert j.staged_receipts.try_send(Receipt {
+            id: 2, complete: true,
+            report: deadeye.ingest.Report { complete: true, progress: 100, success: true, key: key2, path: "two.dem", rounds: 2, map: "de_mirage" },
+        }).is_ok()
+        assert j.staged_receipts.try_send(Receipt { id: 3, report: deadeye.ingest.Report { progress: 40 } }).is_ok()
+        assert j.staged_receipts.try_send(Receipt {
+            id: 3, complete: true,
+            report: deadeye.ingest.Report { complete: true, progress: 100, success: true, key: key3, path: "three.dem", rounds: 2, map: "de_inferno" },
+        }).is_ok()
+
+        // Frame 1: 3 progress + 1 complete -> exactly 1 SQLite commit.
+        let (n1, cap1) = j.forward_receipts(true)
+        assert n1 == 4 && cap1
+        assert s.pump(j, mut sh, mut connection)
+        assert s.sqlite_tracker.snapshot().commit_count == 1
+        assert s.queue.rows[0].status == .Ready
+        assert s.queue.rows[1].status == .Importing && s.queue.rows[2].status == .Importing
+
+        // Frame 2: 2 progress + 1 complete -> exactly 1 more SQLite commit.
+        let (n2, cap2) = j.forward_receipts(true)
+        assert n2 == 3 && cap2
+        assert s.pump(j, mut sh, mut connection)
+        assert s.sqlite_tracker.snapshot().commit_count == 2
+        assert s.queue.rows[1].status == .Ready && s.queue.rows[2].status == .Importing
+
+        // Frame 3: 1 progress + 1 complete -> final SQLite commit.
+        let (n3, cap3) = j.forward_receipts(true)
+        assert n3 == 2 && cap3
+        assert s.pump(j, mut sh, mut connection)
+        assert s.sqlite_tracker.snapshot().commit_count == 3
+        assert s.queue.rows[2].status == .Ready && !s.queue.pending()
+        assert s.catalog.entries.len() == 3
+
+        // Frame 4: queue empty.
+        let (n4, cap4) = j.forward_receipts(true)
+        assert n4 == 0 && !cap4
+    }
+}
+
+test "idle draining preserves single-transaction batch commits and bounds side lanes while playing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-idle-batch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let s = App { root: dir.path().clone(), resources: "", page: .Imports }
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let connection = deadeye.library.Connection.open(s.root)?
+        defer deadeye.library.Connection.close(move connection)
+
+        s.enqueue(["b1.dem", "b2.dem", "b3.dem", "b4.dem"], false)
+        for i in 0..4 {
+            s.queue.active.push(i)
+            s.queue.rows[i].status = .Importing
+        }
+        s.queue.busy = true
+        for i in 0..4u64 {
+            let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$i"
+            assert j.staged_receipts.try_send(Receipt {
+                id: i + 1, complete: true,
+                report: deadeye.ingest.Report { complete: true, progress: 100, success: true, key, path: s.queue.rows[i].path.clone(), rounds: 2, map: "de_dust2" },
+            }).is_ok()
+        }
+
+        // Unthrottled idle drain forwards all 4 receipts and commits in ONE transaction.
+        let (nf, capf) = j.forward_receipts(false)
+        assert nf == 4 && !capf
+        assert s.pump(j, mut sh, mut connection)
+        assert !s.queue.pending() && s.sqlite_tracker.snapshot().commit_count == 1
+        assert s.catalog.entries.len() == 4
+
+        // Side lanes (scan lists, avatars, pack updates) are capped during active replay and fully drained when idle.
+        for i in 0..3u64 {
+            assert j.staged_lists.try_send(ScanResult.Storage(Usage {})).is_ok()
+        }
+        for i in 0..4u64 {
+            assert j.staged_avatar_done.try_send(AvatarResult { steam_id: i + 1, path: "" }).is_ok()
+        }
+        assert j.staged_pack_updates.try_send(PackProgress { map: "de_nuke", percent: 25 }).is_ok()
+        assert j.staged_pack_updates.try_send(PackProgress { map: "de_nuke", done: true, ok: false }).is_ok()
+        assert j.staged_pack_updates.try_send(PackProgress { map: "de_mirage", percent: 50 }).is_ok()
+        assert j.staged_pack_updates.try_send(PackProgress { map: "de_mirage", done: true, ok: false }).is_ok()
+
+        assert j.forward_staged(true)
+        let lists1: u64 = 0
+        while j.lists.try_recv().is_ok() { lists1 += 1 }
+        let av1: u64 = 0
+        while j.avatar_done.try_recv().is_ok() { av1 += 1 }
+        let pk1: u64 = 0
+        while j.pack_updates.try_recv().is_ok() { pk1 += 1 }
+        assert lists1 == REPLAY_MAX_LISTS_PER_FRAME
+        assert av1 == REPLAY_MAX_AVATARS_PER_FRAME
+        assert pk1 == 2
+
+        assert !j.forward_staged(false)
+        let lists2: u64 = 0
+        while j.lists.try_recv().is_ok() { lists2 += 1 }
+        let av2: u64 = 0
+        while j.avatar_done.try_recv().is_ok() { av2 += 1 }
+        let pk2: u64 = 0
+        while j.pack_updates.try_recv().is_ok() { pk2 += 1 }
+        assert lists2 == 2 && av2 == 3 && pk2 == 2
+    }
+}
+
+test "Lanes.finish closes staged pack and avatar channels alongside unstaged ones" {
+    let j = Lanes.new()
+    defer Lanes.release(move j)
+    j.finish()
+    assert j.pack_updates.is_closed() && j.staged_pack_updates.is_closed()
+    assert j.avatar_done.is_closed() && j.staged_avatar_done.is_closed()
+}

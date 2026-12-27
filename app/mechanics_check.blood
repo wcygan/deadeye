@@ -1,0 +1,500 @@
+namespace deadeye.mechanics_check
+
+// Consumer-boundary verification and extraction layer over `bloodhound.mechanics.analyze_shots`
+// for opt-in `DS_SHOT_CONTEXT | DS_SUBTICK` data (Deadeye issue #35).
+//
+// Invariants enforced here:
+// - Raw weapon strings (e.g. `"weapon_m4a1_silencer"`) are preserved verbatim; prefix stripping
+//   is used only when verifying lookup equivalence against `accurate_speed_threshold`.
+// - Fire-tick fallback deltas (`timing_to_fire`), observed click-referenced intervals
+//   (`observed_click_timing`), and speed-based deceleration estimates (`deceleration_estimate`)
+//   stay strictly separate. A speed flag never implies a recorded key press.
+// - Prior snapshot ticks (`t-3..t-1`) are explicitly distinguished from the fire tick (`t`).
+// - Real zero-millisecond observations are preserved; zero qualifying intervals yield `.None`
+//   for `mean_ms`, never `0.0`.
+
+pub const REQUIRED_DATASETS: u32 = bloodhound.datasets.DS_SHOT_CONTEXT | bloodhound.datasets.DS_SUBTICK
+pub const M4_ACCURATE_SPEED_THRESHOLD: f32 = 76.5
+priv const THRESHOLD_EPS: f32 = 0.0001
+
+/// Return the opt-in dataset mask required for shot-context and subtick mechanics review.
+pub fn required_dataset_mask() -> bloodhound.datasets.DatasetMask {
+    bloodhound.datasets.DatasetMask.of(REQUIRED_DATASETS)
+}
+
+/// True when `bits` enables both `DS_SHOT_CONTEXT` and `DS_SUBTICK`.
+pub fn has_required_datasets_bits(bits: u32) -> bool {
+    (bits & REQUIRED_DATASETS) == REQUIRED_DATASETS
+}
+
+/// True when `mask` enables both `DS_SHOT_CONTEXT` and `DS_SUBTICK`.
+pub fn has_required_datasets(mask: bloodhound.datasets.DatasetMask) -> bool {
+    mask.has(bloodhound.datasets.DS_SHOT_CONTEXT) && mask.has(bloodhound.datasets.DS_SUBTICK)
+}
+
+/// True when a raw `weapon_fire` name carries the single leading `"weapon_"` event prefix.
+pub fn weapon_has_event_prefix(raw_weapon: str) -> bool {
+    raw_weapon.starts_with("weapon_")
+}
+
+/// Strip a single leading `"weapon_"` event prefix for lookup comparison only.
+/// Callers must continue to store and display `raw_weapon` verbatim.
+pub fn canonical_weapon_name(raw_weapon: str) -> str {
+    if raw_weapon.starts_with("weapon_") {
+        raw_weapon[7..raw_weapon.len()].clone()
+    } else {
+        raw_weapon.clone()
+    }
+}
+
+/// Expected standing/scoped accurate speed threshold (units/sec) for `raw_weapon` and `stance_bits`.
+pub fn expected_speed_threshold(raw_weapon: str, stance_bits: u8) -> f32 {
+    let crouched = (stance_bits & bloodhound.datasets.STANCE_CROUCHED) != 0
+    let scoped = (stance_bits & bloodhound.datasets.STANCE_SCOPED) != 0
+    bloodhound.mechanics.accurate_speed_threshold(raw_weapon, crouched, scoped)
+}
+
+/// Verify that `raw_weapon` and its single-prefix-stripped form resolve to the same threshold.
+pub fn thresholds_match_prefix_variants(raw_weapon: str, stance_bits: u8) -> bool {
+    let crouched = (stance_bits & bloodhound.datasets.STANCE_CROUCHED) != 0
+    let scoped = (stance_bits & bloodhound.datasets.STANCE_SCOPED) != 0
+    let raw_t = bloodhound.mechanics.accurate_speed_threshold(raw_weapon, crouched, scoped)
+    let stripped = canonical_weapon_name(raw_weapon)
+    let stripped_t = bloodhound.mechanics.accurate_speed_threshold(stripped, crouched, scoped)
+    std.f32.abs(raw_t - stripped_t) <= THRESHOLD_EPS
+}
+
+/// True when `speed_xy` is finite and within the weapon's accurate threshold (inclusive boundary).
+pub fn is_accurate_speed(speed_xy: f32, threshold: f32) -> bool {
+    std.f32.is_finite(speed_xy) && std.f32.is_finite(threshold) && threshold > 0.0 && speed_xy <= threshold
+}
+
+/// True only for an exact opposite directional pair (A/D or W/S).
+pub fn is_opposing_move_pair(release_btn: u64, press_btn: u64) -> bool {
+    (release_btn == bloodhound.subtick.IN_MOVELEFT && press_btn == bloodhound.subtick.IN_MOVERIGHT)
+        || (release_btn == bloodhound.subtick.IN_MOVERIGHT && press_btn == bloodhound.subtick.IN_MOVELEFT)
+        || (release_btn == bloodhound.subtick.IN_FORWARD && press_btn == bloodhound.subtick.IN_BACK)
+        || (release_btn == bloodhound.subtick.IN_BACK && press_btn == bloodhound.subtick.IN_FORWARD)
+}
+
+/// True when `click_when` is a valid observed subtick fraction in `[0.0, 1.0]`.
+/// A fraction of `0.0` is a valid click observation and must NOT be treated as absent.
+pub fn has_qualifying_click_hint(click_when: Option<f32>) -> bool {
+    match click_when {
+        .Some(w) => std.f32.is_finite(w) && w >= 0.0 && w <= 1.0
+        .None => false
+    }
+}
+
+priv fn valid_release_dt(dt: Option<f32>) -> Option<f32> {
+    match dt {
+        .Some(v) => {
+            if std.f32.is_finite(v) && v >= 0.0 {
+                .Some(if v == 0.0 { 0.0 } else { v })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn valid_press_dt(dt: Option<f32>) -> Option<f32> {
+    match dt {
+        .Some(v) => {
+            if std.f32.is_finite(v) {
+                .Some(if v == 0.0 { 0.0 } else { v })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Explicit tick provenance for the 6-sample `speed_curve_xy` window `[t-3, t-2, t-1, t, t+1, t+2]`.
+@derive(Copy, Eq)
+pub struct SampleTickWindow {
+    pub prior_t3: i32
+    pub prior_t2: i32
+    pub prior_t1: i32
+    pub fire_tick: i32
+    pub post_t1: i32
+    pub post_t2: i32
+}
+
+pub fn SampleTickWindow.for_fire_tick(fire_tick: i32) -> SampleTickWindow {
+    SampleTickWindow {
+        prior_t3: fire_tick - 3,
+        prior_t2: fire_tick - 2,
+        prior_t1: fire_tick - 1,
+        fire_tick,
+        post_t1: fire_tick + 1,
+        post_t2: fire_tick + 2,
+    }
+}
+
+/// True only when `sample_tick` is the exact fire tick.
+pub fn is_fire_tick_sample(sample_tick: i32, fire_tick: i32) -> bool {
+    sample_tick == fire_tick
+}
+
+/// True when `sample_tick` came from an earlier cached/snapshot tick before `fire_tick`.
+pub fn is_prior_snapshot(sample_tick: i32, fire_tick: i32) -> bool {
+    sample_tick < fire_tick
+}
+
+/// Reason a shot's release-to-click interval was accepted or excluded at the consumer boundary.
+@derive(Copy, Eq)
+pub enum ClickIntervalStatus {
+    Qualified
+    NoSubtick
+    MissingClickHint
+    MissingRelease
+    MissingPress
+    NotOpposingPair
+    InvalidDelta
+}
+
+/// Observed button timing referenced to a verified subtick `IN_ATTACK` press.
+/// Exists ONLY when `click_when` is valid AND a complete opposing movement pair is recorded.
+@derive(Copy)
+pub struct ObservedClickTiming {
+    pub source_tick: i32
+    pub click_when: f32
+    pub release_btn: u64
+    pub press_btn: u64
+    pub release_to_click_ms: f32
+    pub press_to_click_ms: f32
+    pub ad_overlap_ms: f32
+}
+
+/// Movement deltas referenced to the `weapon_fire` tick because no click hint was observed.
+/// Never promoted to `ObservedClickTiming`.
+@derive(Copy)
+pub struct FireTickTiming {
+    pub source_tick: i32
+    pub release_btn: Option<u64>
+    pub release_to_fire_ms: Option<f32>
+    pub press_btn: Option<u64>
+    pub press_to_fire_ms: Option<f32>
+    pub is_opposing_pair: bool
+}
+
+/// Speed-curve-derived deceleration estimate, strictly independent of recorded button events.
+pub struct DecelerationEstimate {
+    pub sample_ticks: SampleTickWindow
+    pub speed_curve_xy: [f32; 6]
+    pub speed_at_fire_xy: f32
+    pub accurate_speed_threshold: f32
+    pub speed_ratio: f32
+    pub is_accurate_at_fire: bool
+    pub counter_strafed_estimate: bool
+    pub decel_efficiency: f32
+    pub stop_to_shot_ticks: i32
+}
+
+/// Per-shot verified mechanics record preserving raw weapon identity, source ticks,
+/// button identities, and strict separation of timing/deceleration evidence.
+pub struct VerifiedShotMechanics {
+    pub source_tick: i32
+    pub round_num: i32
+    pub steamid: Option<u64>
+    pub side: Option<str>
+    pub raw_weapon: str
+    pub stance_bits: u8
+    pub accurate_speed_threshold: f32
+    pub threshold_matches_expected: bool
+    pub has_subtick: bool
+    pub movement_reference: Option<bloodhound.subtick.MovementReference>
+    pub click_interval_status: ClickIntervalStatus
+    pub timing_to_fire: Option<FireTickTiming>
+    pub observed_click_timing: Option<ObservedClickTiming>
+    pub deceleration_estimate: DecelerationEstimate
+    pub burst_id: u32
+    pub burst_index: u32
+}
+
+/// Raw sum, qualifying count, and nullable mean preserving genuine zero-ms observations.
+/// When `qualifying_count == 0`, `mean_ms` is strictly `.None`, never `0.0`.
+@derive(Copy)
+pub struct ClickIntervalStats {
+    pub raw_sum_ms: f64
+    pub qualifying_count: u64
+    pub mean_ms: Option<f64>
+}
+
+pub fn ClickIntervalStats.empty() -> ClickIntervalStats {
+    ClickIntervalStats {
+        raw_sum_ms: 0.0,
+        qualifying_count: 0,
+        mean_ms: .None,
+    }
+}
+
+pub fn ClickIntervalStats.record(mut stats: ClickIntervalStats, value_ms: f32) {
+    if !std.f32.is_finite(value_ms) || value_ms < 0.0 { return }
+    let v = if value_ms == 0.0 { 0.0f64 } else { value_ms.to_f64() }
+    stats.raw_sum_ms += v
+    stats.qualifying_count += 1
+    stats.mean_ms = .Some(stats.raw_sum_ms / stats.qualifying_count.to_f64())
+}
+
+/// Per-raw-weapon rollup keeping numerator (`raw_sum_ms`), denominator (`qualifying_count`),
+/// threshold check counts, and exclusion reasons visible without collapsing weapon names.
+pub struct WeaponMechanicsSummary {
+    pub raw_weapon: str
+    pub shot_count: u64
+    pub accurate_count: u64
+    pub decel_estimate_count: u64
+    pub subtick_shot_count: u64
+    pub threshold_mismatch_count: u64
+    pub fire_tick_fallback_count: u64
+    pub missing_click_hint_count: u64
+    pub incomplete_opposing_pair_count: u64
+    pub invalid_delta_count: u64
+    pub click_intervals: ClickIntervalStats
+}
+
+priv fn WeaponMechanicsSummary.empty(raw_weapon: str) -> WeaponMechanicsSummary {
+    WeaponMechanicsSummary {
+        raw_weapon: raw_weapon.clone(),
+        shot_count: 0,
+        accurate_count: 0,
+        decel_estimate_count: 0,
+        subtick_shot_count: 0,
+        threshold_mismatch_count: 0,
+        fire_tick_fallback_count: 0,
+        missing_click_hint_count: 0,
+        incomplete_opposing_pair_count: 0,
+        invalid_delta_count: 0,
+        click_intervals: ClickIntervalStats.empty(),
+    }
+}
+
+/// Complete consumer-boundary mechanics report built over `bloodhound.mechanics.analyze_shots`.
+pub struct MechanicsAuditReport {
+    pub shots: Vec<VerifiedShotMechanics>
+    pub per_weapon: Vec<WeaponMechanicsSummary>
+    pub total_shots: u64
+    pub subtick_shot_count: u64
+    pub decel_estimate_count: u64
+    pub threshold_mismatch_count: u64
+    pub fire_tick_fallback_count: u64
+    pub missing_click_hint_count: u64
+    pub incomplete_opposing_pair_count: u64
+    pub invalid_delta_count: u64
+    pub click_intervals: ClickIntervalStats
+}
+
+/// Look up a per-weapon summary by exact raw weapon name (does not merge prefixed/unprefixed keys).
+pub fn find_weapon_summary(report: MechanicsAuditReport, raw_weapon: str) -> Option<WeaponMechanicsSummary> {
+    for i in 0..report.per_weapon.len() {
+        let w = report.per_weapon[i]
+        if w.raw_weapon == raw_weapon {
+            return .Some(WeaponMechanicsSummary {
+                raw_weapon: w.raw_weapon.clone(),
+                shot_count: w.shot_count,
+                accurate_count: w.accurate_count,
+                decel_estimate_count: w.decel_estimate_count,
+                subtick_shot_count: w.subtick_shot_count,
+                threshold_mismatch_count: w.threshold_mismatch_count,
+                fire_tick_fallback_count: w.fire_tick_fallback_count,
+                missing_click_hint_count: w.missing_click_hint_count,
+                incomplete_opposing_pair_count: w.incomplete_opposing_pair_count,
+                invalid_delta_count: w.invalid_delta_count,
+                click_intervals: w.click_intervals,
+            })
+        }
+    }
+    .None
+}
+
+/// Extract and verify shot mechanics from raw `ShotContext` rows via Bloodhound's `analyze_shots`.
+pub fn extract_verified_mechanics(shots: [bloodhound.datasets.ShotContext]) -> MechanicsAuditReport {
+    let analyzed = bloodhound.mechanics.analyze_shots(shots)
+    let n = shots.len()
+    let out_shots: Vec<VerifiedShotMechanics> = Vec.with_capacity(n)
+    let per_weapon: Vec<WeaponMechanicsSummary> = []
+    let weapon_index: Map<str, u64> = Map.new()
+
+    let subtick_shot_count: u64 = 0
+    let decel_estimate_count: u64 = 0
+    let threshold_mismatch_count: u64 = 0
+    let fire_tick_fallback_count: u64 = 0
+    let missing_click_hint_count: u64 = 0
+    let incomplete_opposing_pair_count: u64 = 0
+    let invalid_delta_count: u64 = 0
+    let click_intervals = ClickIntervalStats.empty()
+
+    for i in 0..n {
+        let s = shots[i]
+        let m = analyzed[i]
+        let expected_thresh = expected_speed_threshold(s.weapon, s.stance_bits)
+        let threshold_matches = std.f32.abs(m.accurate_speed_threshold - expected_thresh) <= THRESHOLD_EPS
+            && thresholds_match_prefix_variants(s.weapon, s.stance_bits)
+        let accurate = is_accurate_speed(m.speed_at_shot_xy, m.accurate_speed_threshold)
+        let mov_ref = s.movement_reference()
+
+        let decel = DecelerationEstimate {
+            sample_ticks: SampleTickWindow.for_fire_tick(s.tick),
+            speed_curve_xy: s.speed_curve_xy,
+            speed_at_fire_xy: m.speed_at_shot_xy,
+            accurate_speed_threshold: m.accurate_speed_threshold,
+            speed_ratio: m.speed_ratio,
+            is_accurate_at_fire: accurate,
+            counter_strafed_estimate: m.counter_strafed,
+            decel_efficiency: m.decel_efficiency,
+            stop_to_shot_ticks: m.stop_to_shot_ticks,
+        }
+
+        let status: ClickIntervalStatus = .NoSubtick
+        let timing_to_fire: Option<FireTickTiming> = .None
+        let observed_click: Option<ObservedClickTiming> = .None
+
+        if s.has_subtick {
+            let has_click = has_qualifying_click_hint(s.click_when)
+            let is_fire_ref = mov_ref == .Some(bloodhound.subtick.MovementReference.FireTick)
+            let is_click_ref = mov_ref == .Some(bloodhound.subtick.MovementReference.Click)
+
+            if is_fire_ref {
+                let opp = match (s.last_move_release_btn, s.last_move_press_btn) {
+                    (.Some(rbtn), .Some(pbtn)) => is_opposing_move_pair(rbtn, pbtn)
+                    _ => false
+                }
+                timing_to_fire = .Some(FireTickTiming {
+                    source_tick: s.tick,
+                    release_btn: s.last_move_release_btn,
+                    release_to_fire_ms: s.last_move_release_dt_ms,
+                    press_btn: s.last_move_press_btn,
+                    press_to_fire_ms: s.last_move_press_dt_ms,
+                    is_opposing_pair: opp,
+                })
+                status = .MissingClickHint
+            } else if !has_click || !is_click_ref {
+                status = .MissingClickHint
+            } else {
+                let .Some(click_w) = s.click_when else { status = .MissingClickHint; continue }
+                match (s.last_move_release_btn, s.last_move_press_btn) {
+                    (.None, _) => status = .MissingRelease
+                    (_, .None) => status = .MissingPress
+                    (.Some(rbtn), .Some(pbtn)) => {
+                        if !is_opposing_move_pair(rbtn, pbtn) {
+                            status = .NotOpposingPair
+                        } else {
+                            match (s.last_move_release_dt_ms, s.last_move_press_dt_ms) {
+                                (.None, _) => status = .MissingRelease
+                                (_, .None) => status = .MissingPress
+                                (rel_opt, press_opt) => {
+                                    match (valid_release_dt(rel_opt), valid_press_dt(press_opt)) {
+                                        (.Some(rdt), .Some(pdt)) => {
+                                            observed_click = .Some(ObservedClickTiming {
+                                                source_tick: s.tick,
+                                                click_when: click_w,
+                                                release_btn: rbtn,
+                                                press_btn: pbtn,
+                                                release_to_click_ms: rdt,
+                                                press_to_click_ms: pdt,
+                                                ad_overlap_ms: pdt - rdt,
+                                            })
+                                            status = .Qualified
+                                        }
+                                        _ => status = .InvalidDelta
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let widx: u64 = match weapon_index.lookup(s.weapon) {
+            .Some(idx) => idx
+            .None => {
+                let idx = per_weapon.len()
+                weapon_index.insert(s.weapon.clone(), idx)
+                per_weapon.push(WeaponMechanicsSummary.empty(s.weapon))
+                idx
+            }
+        }
+
+        per_weapon[widx].shot_count += 1
+        if accurate { per_weapon[widx].accurate_count += 1 }
+        if s.has_subtick {
+            subtick_shot_count += 1
+            per_weapon[widx].subtick_shot_count += 1
+        }
+        if decel.counter_strafed_estimate {
+            decel_estimate_count += 1
+            per_weapon[widx].decel_estimate_count += 1
+        }
+        if !threshold_matches {
+            threshold_mismatch_count += 1
+            per_weapon[widx].threshold_mismatch_count += 1
+        }
+        if timing_to_fire.is_some() {
+            fire_tick_fallback_count += 1
+            per_weapon[widx].fire_tick_fallback_count += 1
+        }
+        match status {
+            .Qualified => {
+                if observed_click is .Some(obs) {
+                    click_intervals.record(obs.release_to_click_ms)
+                    per_weapon[widx].click_intervals.record(obs.release_to_click_ms)
+                }
+            }
+            .NoSubtick => {}
+            .MissingClickHint => {
+                missing_click_hint_count += 1
+                per_weapon[widx].missing_click_hint_count += 1
+            }
+            .MissingRelease | .MissingPress | .NotOpposingPair => {
+                incomplete_opposing_pair_count += 1
+                per_weapon[widx].incomplete_opposing_pair_count += 1
+            }
+            .InvalidDelta => {
+                invalid_delta_count += 1
+                per_weapon[widx].invalid_delta_count += 1
+            }
+        }
+
+        out_shots.push(VerifiedShotMechanics {
+            source_tick: s.tick,
+            round_num: s.round_num,
+            steamid: s.steamid,
+            side: s.side.clone(),
+            raw_weapon: s.weapon.clone(),
+            stance_bits: s.stance_bits,
+            accurate_speed_threshold: m.accurate_speed_threshold,
+            threshold_matches_expected: threshold_matches,
+            has_subtick: s.has_subtick,
+            movement_reference: mov_ref,
+            click_interval_status: status,
+            timing_to_fire,
+            observed_click_timing: observed_click,
+            deceleration_estimate: decel,
+            burst_id: m.burst_id,
+            burst_index: m.burst_index,
+        })
+    }
+
+    MechanicsAuditReport {
+        shots: out_shots,
+        per_weapon,
+        total_shots: n,
+        subtick_shot_count,
+        decel_estimate_count,
+        threshold_mismatch_count,
+        fire_tick_fallback_count,
+        missing_click_hint_count,
+        incomplete_opposing_pair_count,
+        invalid_delta_count,
+        click_intervals,
+    }
+}
+
+/// Extract and verify shot mechanics directly from a decoded or restored `MatchData`.
+pub fn extract_verified_mechanics_from_match(data: bloodhound.datasets.MatchData) -> MechanicsAuditReport {
+    extract_verified_mechanics(data.shot_contexts.view_of())
+}

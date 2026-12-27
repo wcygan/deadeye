@@ -2,7 +2,13 @@
 
 Run from the repository root on an Apple Silicon Mac with a Metal device, Xcode Command Line Tools and Blood 0.0.19. The native tests need a graphical session even in headless mode. The initial dependency fetch needs network access unless the packages are cached. Tests of actual recordings use local files you have permission to review.
 
-## Local verification for 0.1.0
+## Verification of the performance changes
+
+Both `blood test --all-reaching` and `blood test --release --all-reaching` passed 274 of 274 tests on the 18-core Apple M5 Max. The release run used a local recording and an isolated catalog of 11 matches. `blood check` and `blood lint` passed with zero warnings. Lint still reports advisory items. The C23 and Objective-C sources passed `-Wall -Wextra -Werror` syntax checks. The replay measurements used Metal. Vulkan was compile-checked only.
+
+The [performance report](docs/performance.md#release-checks) covers the worker, interruption and real offline review checks. The app was built directly from the checkout. The package and installation checks below describe an earlier build.
+
+## Earlier local verification for 0.1.0
 
 On an Apple Silicon Mac with macOS 26.5.2 and Blood 0.0.19, all **191 tests** passed (`blood test --release`), including the `app/pack`, `worker/s2` (bootstrap, audio/radar extractors, streaming depot fetcher, shared dependency walker), `app/onboarding_tests`, `app/smoke_sim`, `app/audio`, and `app/render3d` suites. Check, lint and the optimized build succeeded with **0 Deadeye lint findings**, and strict `-Wall -Wextra -Werror -std=c23` checks passed with 0 warnings across `native/metal/`, `native/audio.m`, and `native/vulkan/`.
 
@@ -27,7 +33,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 blood pkg fetch --frozen
 blood check
-BLOOD_NO_VERDICT_CACHE=1 blood test
+BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching
 blood lint
 blood build --opt 3 --lto thin -o ./deadeye
 scripts/package.sh --no-build
@@ -79,7 +85,41 @@ The default suite uses generated fixtures. The opt-in tests exercise the actual 
 
 [The offline script](scripts/verify-offline.sh) uses macOS `sandbox-exec` to deny networking to the app and its subprocesses. It imports a nested folder, a duplicate and malformed inputs, tests a wrong rebuild, moves the temporary originals, renders without assets, refuses overwrites and invalid moments, damages only a disposable cache and compares the repaired overview pixel file with the first one. It checks SQLite integrity and source checksums.
 
-[The interruption check](scripts/test-interruption.sh) stops its own batch writer before the catalog insert, tests writer exclusion, allows its parser to finish, kills that test writer and verifies reuse on restart. It checks both a closed database and a populated write-ahead log. It cannot simulate a power failure.
+[The interruption check](scripts/test-interruption.sh) stops its own batch writer before the catalog insert, tests writer exclusion, allows its parser to finish, kills that test writer and verifies reuse on restart. It runs once during first use and once with an existing setting. It checks for a complete or uninitialized schema at interruption, verifies the setting across both the crash and retry, and checks integrity and foreign keys after restart. It cannot simulate a power failure.
+
+## Import failures and offline review
+
+Point `DEADEYE_EXE` at the release executable. The scripts create disposable libraries under the temporary directory. For the review, set `DEADEYE_MAPS` and `DEADEYE_PACKS_DIR` to matching local assets and use a complete 64 Hz recording. Pick a death with five seconds of recorded lead-in and both Follow and Eyes poses. The graphical checks need an active desktop.
+
+```sh
+scripts/test-workers.sh "$demo"
+scripts/verify-review.py "$demo" --width 1080 --player 1 --death 1
+scripts/verify-review.py "$demo" --width 1440 --player 1 --death 1
+```
+
+The worker test checks cancellation and recovery, a blocked cache destination, corrupt and truncated inputs, a killed child and two copies with one catalog entry. It damages the cache tag and body separately, verifies that the same child reproduces the original bytes and checks reuse after repair. It also tries invalid fields against the telemetry validator. The review denies network access, selects the player and death through the displayed controls, plays the lead-in, switches perspectives and saves a note. It checks SQLite integrity and the exact player, round and tick across two restarts, including one with session restore disabled. Intermediate screenshots stay private.
+
+## Performance regression checks
+
+Use a source folder and one complete replay from that folder. Run under the same display and power conditions with other benchmarks stopped. Each invocation builds with `--opt 3 --lto thin` and uses a fresh home for every batch import. Use a new directory for each output. Keep raw captures and profiles outside the checkout.
+
+```sh
+run_dir="$(mktemp -d)"
+scripts/perf-gate.sh --record "$run_dir/baseline" "$folder" "$demo"
+scripts/perf-gate.sh --compare "$run_dir/baseline" --output "$run_dir/comparison" "$folder" "$demo"
+```
+
+Each workload uses one warmup and three timed passes with `--profile-json` and `--trace`. The default measures 60 seeks, 60 playback steps and 120 live tick advances per view. Pass `--soak` on both invocations to measure 600 of each and exercise capture beyond the HUD ring. Use a recording with at least ten seconds of review remaining and valid camera poses.
+
+A pause, a window close or a gap over one second can interrupt `--pace`. After at least one measured presentation, the CLI returns 7 and retains the profile and trace when requested. The gate checks their privacy, writes `*.interrupted.json` and `*.interrupted.trace.json` when an output directory was requested, then fails the run. Compare `frame_summary.tick_advances` with `replay.samples` for the completed and requested counts. The comparator rejects a partial profile on either side.
+
+The comparison adds `--compare-baseline` on timed passes. The script accepts only known profile and trace fields. It checks the fresh catalog against a separate listing of visible recordings and the cache filenames and sizes against the catalog and profile. Input paths stay in memory. The gate computes the rates and wrapper tax again from byte counts and trace durations. It matches worker segments to their parent parses, rejects overlapping work on one thread and checks the thread budget and allocation totals. It also checks the keyframe scan inside preparation and each catalog read inside its SQLite transaction. The worker test exercises these checks by changing real import traces.
+
+The gate keeps isolated replay and concurrent import measurements separate. For replay, it checks that cache verification precedes decoding and that map alignment waits for the recording, radar and spatial assets. It matches the first frame to its trace, verifies that playback starts after the window is ready, checks foreground job processing and GPU and CPU intervals, and reconstructs the timing distributions and latest 32 hitches. Time to first frame and time to live playback use the same 10% regression limit as frame latency.
+
+The gate sums the UI thread’s Blood heap requests and requested bytes from every `seek` and `frame` event. Both totals must match the profile, and each hitch must match its event. For identical workloads, any increase in either total for seeks or playback counts as a regression. Record a new baseline if an older profile lacks those counters.
+
+Missing measurements, failed integrity checks, dropped frames, worker restarts, sequential fallbacks and incompatible workloads fail the run. A metric beyond the comparison limit in two of three runs fails the comparison. Add `--require-targets` to require the [absolute targets](docs/performance.md#replay-timing), including zero hitches and peak child RSS below 500 MiB in every timed pass. The radar limits include readback. The 3D playback limit applies to submission. The script still reports absolute misses without this flag.
 
 ## Rendering and timing
 
@@ -115,7 +155,7 @@ scripts/measure.sh --world --death 1 --during-import "$HOME/Downloads/OtherDemos
 scripts/verify-collection.sh --first-death --states "$HOME/Downloads/CompleteDemos"
 ```
 
-The collection script imports the folder into a temporary library and opens every recording in a fresh process with networking disabled. Omit `--first-death` to open at round one instead of the lead-in to player one’s first death. `--states` runs an additional Blood test on that library before cleanup. It needs the source checkout, compiler and complete competitive matches with deaths between samples. It reconciles the scoreboard with live kills, checks each player sample in the round and seeks to exact deaths, damage, bomb and utility events. See [method and results](docs/performance.md).
+The collection script imports the folder into a temporary library and opens every recording in a fresh process with networking disabled. Omit `--first-death` to open at round one instead of the lead-in to player one’s first death. `--states` runs an additional Blood test on that library before cleanup. It needs the source checkout, compiler and competitive matches with deaths between samples. The checker requires confirmed points and complete rounds. It also accepts a final surrender during the buy when the result and side agree and both the freeze end and official end are absent. In that case it checks the partial flag and verifies that the round contributes a point and no live deaths. It reconciles the scoreboard with live kills, checks each player sample in the round and seeks to exact deaths, damage, bomb and utility events. See [method and results](docs/performance.md).
 
 ## Manual release checklist
 

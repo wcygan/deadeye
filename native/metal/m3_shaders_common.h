@@ -198,7 +198,7 @@ static const char * const kM3ShaderCommonChunks[] = {
 "    float2 lightmap_uv;\n"
 "    half4 color;\n"
 "    half4 paint;\n"
-"    uint4 draw_meta [[flat]];\n"
+"    uint2 draw_meta [[flat]];\n"
 "    uint4 vol_ranges [[flat]];\n"
 "};\n"
 "\n"

@@ -6,7 +6,9 @@ The release test is a real, offline review. Find a player, open a death five sec
 
 - [x] Study the Deadeye interface prototype, the pinned Bloodhound API and the installed Blood packages.
 - [x] Launch a native Metal window with the original mark, render a calibrated radar and route keyboard and pointer input.
-- [x] Import demos in a 4-worker parallel child pool (`1,888 MB/s` across 10 pro demos), recover incomplete work and deduplicate by content. The offline folder test imported 188 recordings.
+- [x] Import through bounded persistent workers, reuse parsed schemas, isolate crashes and upsert each ready group in one SQLite transaction. The [worker checks](scripts/test-workers.sh) cover corrupt files, cancellation, worker loss and relocated copies.
+- [x] Open a player’s death, replay the lead-in, switch perspective and restore a saved bookmark after restart in the [offline review](scripts/verify-review.py).
+- [x] Measure import, seek, playback and live frame costs with the [performance gate](scripts/perf-gate.sh). Expose the replay HUD with **P** and `--perf-hud`. Track measured results and remaining targets in [performance checks](docs/performance.md).
 - [x] Persist the library, filters, favorites, resume position and timestamped notes. The packaged app reopened a saved player and exact tick after restart.
 - [x] Verify player statistics, round boundaries, economy and team identities through side changes. Independent checks covered 4,084 rounds.
 - [x] Connect the scoreboard and event list to deterministic playback with exact marker selection, time controls, utility, floor and camera controls.

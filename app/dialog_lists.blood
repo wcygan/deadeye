@@ -1,21 +1,5 @@
 namespace deadeye
 
-priv fn active_duty_maps(extra: [str]) -> Vec<str> {
-    let maps: Vec<str> = [
-        "de_dust2",
-        "de_mirage",
-        "de_inferno",
-        "de_nuke",
-        "de_ancient",
-        "de_anubis",
-        "de_cache",
-    ]
-    for m in extra {
-        if !maps.contains(m) { maps.push(m.clone()) }
-    }
-    maps
-}
-
 priv fn count_matches_for_map(s: App, map: str) -> u64 {
     if map.is_empty() { return s.catalog.entries.len() }
     let n: u64 = 0
@@ -106,9 +90,11 @@ priv fn App.map_picker_dialog(s: App, mut v: ui.View<Msg>) {
 fn App.dialog_view(s: App, mut v: ui.View<Msg>) {
     let width: f32 = match s.dialog {
         .Sort => 260.0
-        .Storage => 400.0
+        .Storage => MATCH_ACTIONS_WIDTH
         .Maps => 436.0
         .Shortcuts => 580.0
+        .Moments => 620.0
+        .Note | .DeleteNote => 520.0
         _ => 460.0
     }
     let style = v.style(ui.Style { bg: .Some(rgb(SURFACE)), radius: 12.0, border_w: 1.0,
@@ -128,6 +114,8 @@ fn App.dialog_view(s: App, mut v: ui.View<Msg>) {
                 }
             }
             .Shortcuts => help_dialog(mut v)
+            .Note | .DeleteNote => s.bookmark_dialog(mut v)
+            .Moments => s.moments_dialog(mut v)
             _ => { dialog_header(mut v, "Notice") }
         }
     }

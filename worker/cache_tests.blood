@@ -1,0 +1,182 @@
+namespace deadeye.ingest
+
+priv fn resign_cache(mut bytes: Vec<u8>) {
+    let end = bytes.len() - 8
+    bytes.truncate(end)
+    let sum = std.hash.xxh64(bytes, 0)
+    bytes.push_u64_le(sum)
+}
+
+priv fn expect_open_err(root: str, key: str, datasets: u32 = DEFAULT_DATASETS)
+    needs { std.sys.Fs, std.r#test.Asserts }
+{
+    match (try open_cache(root, key, datasets)) {
+        .Err(_) => {}
+        .Ok(cache) => {
+            let TaggedCache { mapping, body: _ } = move cache
+            let _ = try unmap(move mapping)
+            assert false
+        }
+    }
+}
+
+priv fn fixture_match() -> bloodhound.datasets.MatchData {
+    let game = bloodhound.datasets.MatchData.empty()
+    game.map_name = "de_mirage"
+    game.rounds.push(sample_round(1))
+    game.rounds.push(sample_round(2))
+    move game
+}
+
+test "cache dataset mask uses u32 DS_ALL default and rejects mask mismatch" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/de29_mask"
+        std.sys.Fs.make_dir_all("$root/cache")?
+        let key = fingerprint(b"mask-check")
+        let timers = Clocks { round_seconds: 115, bomb_seconds: 40 }
+        let game = fixture_match()
+
+        assert DEFAULT_DATASETS == bloodhound.datasets.DS_ALL
+        let default_bytes = encode(game, key, timers)
+        let explicit_bytes = encode(game, key, timers, bloodhound.datasets.DS_ALL)
+        assert std.bytes.eq(default_bytes, explicit_bytes)
+
+        let path = cache_path(root, key)
+        publish(path, default_bytes, true)?
+
+        // Default mask hits.
+        let (loaded, _) = load_profiled(root, key)?
+        assert loaded.map_name == "de_mirage"
+        assert loaded.rounds.len() == 2
+
+        // Opt-in masks must NOT be served from a DS_ALL cache.
+        let flash_mask: u32 = bloodhound.datasets.DS_ALL | bloodhound.datasets.DS_FLASH_EVIDENCE
+        let c4_mask: u32 = bloodhound.datasets.DS_ALL | bloodhound.datasets.DS_C4_ARMING
+        let pawn_mask: u32 = bloodhound.datasets.DS_ALL | bloodhound.datasets.DS_PAWN_OBSERVATIONS
+
+        expect_open_err(root, key, flash_mask)
+        assert (try load_profiled(root, key, flash_mask)).is_err()
+        assert (try load_profiled(root, key, c4_mask)).is_err()
+        assert (try load_profiled(root, key, pawn_mask)).is_err()
+        assert (try tagged_body(default_bytes, key, flash_mask)).is_err()
+    }
+}
+
+test "cache rejects stale stamp, bad checksum and truncated trailer safely" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/de29_corrupt"
+        std.sys.Fs.make_dir_all("$root/cache")?
+        let key = fingerprint(b"corrupt-check")
+        let timers = Clocks { round_seconds: 115, bomb_seconds: 40 }
+        let base = encode(fixture_match(), key, timers)
+        let path = cache_path(root, key)
+
+        // Truncated payloads at critical boundaries must fail without underflow.
+        let empty: [u8; 0] = []
+        assert (try tagged_body(empty, key)).is_err()
+        assert (try tagged_body(base.view_of()[0..16], key)).is_err()
+        assert (try tagged_body(base.view_of()[0..base.len() - 1], key)).is_err()
+        assert (try tagged_body(base.view_of()[0..base.len() - 17], key)).is_err()
+        // Trailer-only (zero-byte BHND body) must be rejected.
+        let tag_only = base.view_of()[base.len() - stamp(key).len() - 16..base.len()]
+        assert (try tagged_body(tag_only, key)).is_err()
+
+        // Invalid key rejected cleanly.
+        assert (try tagged_body(base, "../escape")).is_err()
+
+        // Stale schema version with a valid recomputed checksum.
+        let stale_ver = encode(fixture_match(), key, timers)
+        let tag_at = stale_ver.len() - stamp(key).len() - 16
+        stale_ver[tag_at + 8] = '1'
+        resign_cache(mut stale_ver)
+        publish(path, stale_ver, true)?
+        expect_open_err(root, key)
+        assert (try load_profiled(root, key)).is_err()
+
+        // Stale Bloodhound revision with a valid recomputed checksum.
+        let stale_rev = encode(fixture_match(), key, timers)
+        let rev_at = stale_rev.len() - stamp(key).len() - 16 + 10
+        stale_rev[rev_at] = if stale_rev[rev_at] == 'a' { 'b' } else { 'a' }
+        resign_cache(mut stale_rev)
+        publish(path, stale_rev, true)?
+        expect_open_err(root, key)
+
+        // Bad checksum on clocks trailer byte.
+        let bad_sum = encode(fixture_match(), key, timers)
+        let clock_pos = bad_sum.len() - 16
+        bad_sum[clock_pos] ^= 1
+        publish(path, bad_sum, true)?
+        assert (try read_record(root, key)).is_err()
+
+        // Bad checksum on payload byte.
+        let bad_body = encode(fixture_match(), key, timers)
+        bad_body[8] ^= 1
+        publish(path, bad_body, true)?
+        assert (try load_profiled(root, key)).is_err()
+    }
+}
+
+test "cache rejects BHND section offset pointing into host trailer even with valid checksum" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/de29_offset"
+        std.sys.Fs.make_dir_all("$root/cache")?
+        let key = fingerprint(b"offset-check")
+        let timers = Clocks { round_seconds: 115, bomb_seconds: 40 }
+        let bytes = encode(fixture_match(), key, timers)
+        let body = tagged_body(bytes, key)?
+
+        // BHND v3 map_name_off sits at bytes 16..24 (u64 LE) in the header;
+        // point it directly into the Deadeye trailer past `body`.
+        let evil_off = body + 4
+        for i in 0..8 {
+            bytes[16 + i] = ((evil_off >> (i * 8)) & 255).to_u8()
+        }
+        resign_cache(mut bytes)
+        let path = cache_path(root, key)
+        publish(path, bytes, true)?
+
+        // Outer stamp and checksum pass, but decoding only the verified prefix [0..body] must fail.
+        let cache = open_cache(root, key)?
+        let (mapping, verified_body, _) = verify_record(move cache)?
+        assert verified_body == body
+        match (try bloodhound.cache.CacheView.from_mapping(move mapping, verified_body)) {
+            .Ok(view) => {
+                close_view(move view)?
+                assert false
+            }
+            .Err(_) => {}
+        }
+        assert (try load_profiled(root, key)).is_err()
+    }
+}
+
+test "cache rejects missing opt-in stream even when stamp matches" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/de29_streams"
+        std.sys.Fs.make_dir_all("$root/cache")?
+        let key = fingerprint(b"stream-check")
+        let timers = Clocks { round_seconds: 115, bomb_seconds: 40 }
+        let path = cache_path(root, key)
+
+        // Stamp claims DS_C4_ARMING, but MatchData has c4_arming_status == .NotDecoded.
+        let c4_mask: u32 = bloodhound.datasets.DS_ALL | bloodhound.datasets.DS_C4_ARMING
+        let c4_bytes = encode(fixture_match(), key, timers, c4_mask)
+        publish(path, c4_bytes, true)?
+        let c4_res = try load_profiled(root, key, c4_mask)
+        assert c4_res.is_err()
+
+        // Stamp claims DS_PAWN_OBSERVATIONS, but MatchData has pawn_observations == .None.
+        let pawn_mask: u32 = bloodhound.datasets.DS_ALL | bloodhound.datasets.DS_PAWN_OBSERVATIONS
+        let pawn_bytes = encode(fixture_match(), key, timers, pawn_mask)
+        publish(path, pawn_bytes, true)?
+        let pawn_res = try load_profiled(root, key, pawn_mask)
+        assert pawn_res.is_err()
+
+        // WorkerState switches stamp prefix cleanly when mask changes.
+        let worker = WorkerState {}
+        assert worker.prefix_mask == DEFAULT_DATASETS
+        let _ = encode_body(mut worker, fixture_match(), key, timers, c4_mask)
+        assert worker.prefix_mask == c4_mask
+        assert worker.prefix == stamp("", c4_mask)
+    }
+}

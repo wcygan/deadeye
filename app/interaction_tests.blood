@@ -67,6 +67,41 @@ priv fn test_review() -> Review {
     r
 }
 
+@budget(max_heap_allocs: 0)
+priv fn refresh_trails(mut s: App) {
+    s.update_analysis()
+    s.prepare_world3d_overlay()
+}
+
+test "warm radar and world trails clear across backward seeks and scope changes" {
+    let s = App { root: "", resources: "", page: .World, review: test_review(), layer: .Trails }
+    s.review.seek(0, 600)
+    s.update_analysis()
+    s.prepare_world3d_overlay()
+    // First recycle grows the stack of spare point buffers.
+    s.update_analysis()
+    assert s.analysis.world_trails(s.layer).len() == 10 && s.analysis.paths[0].points.len() == 81
+    s.scope = .Player
+    s.review.seek(0, 240)
+    refresh_trails(mut s)
+    assert s.analysis.paths.len() == 1 && s.analysis.paths[0].id == 2
+    assert s.analysis.paths[0].points.len() == 11 && s.analysis.paths[0].points[0].tick == 200
+    s.review.seek(0, 199)
+    refresh_trails(mut s)
+    assert s.analysis.paths.is_empty() && s.overlay.rays.is_empty()
+    s.scope = .All
+    s.review.seek(0, 632)
+    refresh_trails(mut s)
+    assert s.analysis.paths.len() == 10
+    for path in s.analysis.paths {
+        let n: u64 = if path.id == 3 { 79 } else { 81 }
+        assert path.points.len() == n
+    }
+    s.layer = .Plain
+    refresh_trails(mut s)
+    assert s.analysis.world_trails(s.layer).is_empty() && s.analysis.paths.is_empty()
+}
+
 test "scoreboard selection, open replay, single-step and keyboard shortcuts use the active scene" {
     provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
         let s = App { root: "", resources: "", page: .Overview, review: test_review() }
@@ -79,11 +114,11 @@ test "scoreboard selection, open replay, single-step and keyboard shortcuts use 
         let team = s.review.summary.players[idx].team
         let board = content_id().child("overview").child("stats").child("boards").child("team").index(team)
         click_and_show(mut w, mut s, mut sh, board.child("player").index(idx).child("select"))
-        assert s.review.selected == 3 && s.page == .Overview
-        click_and_show(mut w, mut s, mut sh, board.child("player").index(idx).child("watch"))
-        assert s.page == .Radar && s.review.running && s.review.selected == 3
-        s.watch(0, 627, 3, false)
-        show_scene(mut w, mut s, mut sh)
+        assert s.review.selected == 3 && s.page == .Overview && s.dialog == .Moments
+        let dialog = ui.key("root").child("overlay").child("dialog")
+        click_and_show(mut w, mut s, mut sh, dialog.child("Deaths").child("event-0"))
+        assert s.page == .Radar && !s.review.running && s.review.selected == 3
+        assert s.review.reference == 627 && s.review.cue == .Kill(0)
         assert s.review.lead == 307 && s.review.tick == 307
         let .Some(before) = s.review.actor(3) else { assert false; return }
         assert before.alive && before.sample.x == 304.0
@@ -93,6 +128,48 @@ test "scoreboard selection, open replay, single-step and keyboard shortcuts use 
         w.input(mut s, .Key { key: .Escape })
         show_scene(mut w, mut s, mut sh)
         assert s.page == .Overview && s.review.selected == 3
+        s.choose(2)
+        show_scene(mut w, mut s, mut sh)
+        click_and_show(mut w, mut s, mut sh, board.child("player").index(idx).child("watch"))
+        assert s.page == .Radar && s.review.running && s.review.selected == 3
+    }
+}
+
+test "switching views at a death preserves the exact tick and selected player in the bookmark" {
+    provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+        let s = App { root: "", resources: "", page: .Radar, review: test_review() }
+        s.watch(0, 627, 3, false)
+        s.world.mode = .Eyes
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        show_scene(mut w, mut s, mut sh)
+        let keys: Vec<u32> = ['g', 'v', 'b']
+        for ch in keys {
+            w.input(mut s, .Key { key: .Char { ch } })
+            show_scene(mut w, mut s, mut sh)
+            assert s.review.tick == 627 && s.review.selected == 3 && !s.review.running
+        }
+        assert s.page == .World && s.note_tick == 627 && s.note_player == 3
+        w.input(mut s, .Key { key: .Escape })
+        show_scene(mut w, mut s, mut sh)
+        w.input(mut s, .Key { key: .Char { ch: 'r' } })
+        assert s.review.tick == 307 && s.review.selected == 3
+    }
+}
+
+test "an unavailable Eyes pose clears the previous 3D frame instead of measuring stale pixels" {
+    provide { std.sys.Host, ui.WindowHost, deadeye.render3d.Metal3 } {
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let s = App { root: "", resources: "", page: .World, review: test_review(), world_ok: true, world3d_active: true }
+        s.watch(0, 627, 3, true)
+        s.world.mode = .Eyes
+        s.world3d.host = sh.host_handle()
+        s.world3d.ready = true
+        assert !s.stage_world3d(sh, ui.Size { w: 1080.0, h: 700.0 })
+        assert !s.world3d_active && !s.world_ok && !s.can_measure()
     }
 }
 
@@ -171,6 +248,50 @@ test "the visible timeline captures a drag and round and view clicks preserve th
         w.input(mut s, .Key { key: .Up })
         assert s.review.round == 0 && s.review.tick == 200
     }
+}
+
+test "benchmark uses both presented scrubbers and keeps Eyes on a live pose at the same tick" {
+    provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+        let s = App { root: "", resources: "", page: .Radar, review: test_review(), world_ok: true }
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        for page in [Page.Radar, Page.World] {
+            let opt = Start { page, benchmark: 60, camera: .Eyes }
+            assert s.apply_start(opt).is_empty()
+            w.invalidate()
+            show_scene(mut w, mut s, mut sh)
+            let id = scrubber_id(page)
+            let .Some(track) = w.rect_of(id) else { assert false; return }
+            let x = track.x + track.w * 0.5
+            let y = track.y + track.h * 0.5
+            w.input(mut s, .Down { x, y })
+            assert w.is_dragging() && w.drag_id() == id
+            w.input(mut s, .Up { x, y })
+            assert !w.is_dragging() && s.review.tick == 500
+            s.choose(3)
+            s.review.seek(0, 627)
+            assert s.measure_pose() && s.review.tick == 627
+            assert (s.review.selected == 3) == (page == .Radar)
+        }
+    }
+}
+
+test "paced Eyes follows a living player at the death tick without resetting the clock" {
+    let s = App { root: "", resources: "", page: .World, review: test_review() }
+    s.world.mode = .Eyes
+    s.choose(3)
+    s.review.seek(0, 626)
+    s.review.running = true
+    s.review.last_ns = 1_000_000_000
+    assert s.measure_pose() && s.camera_subject_changes == 0 && s.review.selected == 3
+    assert s.review.advance(1_015_625_000, false)
+    assert s.measure_pose() && s.camera_subject_changes == 1 && s.review.selected != 3
+    assert s.review.tick == 627 && s.review.running && s.review.last_ns == 1_015_625_000
+    assert s.measure_pose() && s.camera_subject_changes == 1 && s.world.mode == .Eyes
+    for i in 0..s.review.frame.players.len() { s.review.frame.players[i].alive = false }
+    assert !s.measure_pose() && s.camera_subject_changes == 1 && s.review.tick == 627
 }
 
 test "resizing preserves the tick and lets the timeline and kill feed reach the same fight" {
@@ -284,7 +405,14 @@ priv fn dispatch_scene(mut w: ui.Scene<Msg>, mut s: App, j: Lanes, mut sh: ui.Wi
         assert loaded.error.is_empty()
         let queued = j.loaded.try_send(move loaded)
         assert queued.is_ok()
-        let processed = s.pump(j, mut sh)
+        let processed = match (try deadeye.library.Connection.open(s.root)) {
+            .Ok(connection) => {
+                let changed = s.pump(j, mut sh, mut connection)
+                deadeye.library.Connection.close(move connection)
+                changed
+            }
+            .Err(_) => false
+        }
         assert processed
     }
     assert s.loading.is_empty() && !s.error
@@ -293,7 +421,7 @@ priv fn dispatch_scene(mut w: ui.Scene<Msg>, mut s: App, j: Lanes, mut sh: ui.Wi
 }
 
 test "library click opens overview, review state persists across restarts" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadeye.ingest.WorkerHost, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
         let dir = std.r#test.TempDir.with_prefix("deadeye-input")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -309,7 +437,7 @@ test "library click opens overview, review state persists across restarts" {
             deadeye.library.Entry { key: fixture.key.clone(), map: fixture.summary.map.clone(),
                 path: "scene.dem", size: 1024, mtime: 1672531200, rounds: 2, left: "Blue", right: "Orange" }
         }
-        deadeye.library.upsert(root, entry)?
+        let _ = deadeye.library.upsert_batch(root, [entry.clone()])?
         let j = Lanes.new()
         defer Lanes.release(move j)
         let sh = ui.Window.headless(.Dark)
@@ -352,13 +480,15 @@ test "timeline clicks select exact events while drags preserve the review anchor
     assert s.review.tick == 630
     d.kind = .End
     s.scrub(d)
-    assert s.review.tick == 627 && s.review.cue == .Kill(0) && s.review.offset() == "Now"
+    assert s.review.tick == 627 && s.review.cue == .Kill(0) && s.review.reference == 627
     assert s.review.subject == 3 && s.review.selected == 3 && !s.review.running
-    let text = s.cue_label(true)
+    let mark = s.find_mark(0, x - track.x, 10.0, track.w)
+    assert mark.tick == s.review.reference && mark.cue == s.review.cue && mark.player == s.review.subject
+    let text = s.describe_cue(mark)
     s.choose(6)
-    assert s.review.subject == 3 && s.review.selected == 6 && s.cue_label(true) == text
+    assert s.review.subject == 3 && s.review.selected == 6 && s.describe_cue(mark) == text
     s.review.seek(0, 626)
-    assert s.review.offset() == "−1 tick"
+    assert s.review.tick - s.review.reference == -1
     s.skip_mark(-1)
     assert s.review.tick == 603 && s.review.cue == .Smoke(0)
     s.skip_mark(1)
@@ -373,7 +503,7 @@ test "timeline clicks select exact events while drags preserve the review anchor
     d.dx = 200.0
     s.scrub(d)
     assert s.review.tick == 630 && s.review.reference == 627
-    assert s.review.offset() == "+3 ticks"
+    assert s.review.tick - s.review.reference == 3
     let marker = s.find_mark(0, 503.0, 27.0, 799.0)
     assert marker.cue == .Smoke(0)
     assert s.find_mark(0, 503.0, 8.0, 799.0).tick == -1
@@ -443,9 +573,15 @@ test "Deadeye v2 layout remains clean across all screens, dialogs, 3D dock and t
     provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
         let s = App { root: "", resources: "", page: .Radar, review: test_review(), world_ok: true }
         s.catalog.entries = [
-            deadeye.library.Entry { key: s.review.key.clone(), map: "de_dust2", left: "The One", right: "MOUZ", score_left: 13, score_right: 11, rounds: 24, size: 342_000_000, mtime: 1796947200 },
+            deadeye.library.Entry { key: s.review.key.clone(), map: "de_dust2", left: "Western International", right: "星星 Worldwide Academy", score_left: 13, score_right: 11, rounds: 24, build: 10955, size: 342_000_000, mtime: 1796947200 },
             deadeye.library.Entry { key: "m2", map: "de_cache", left: "FURIA Esports", right: "Team Liquid", score_left: 13, score_right: 8, rounds: 21, size: 281_500_000, mtime: 1796000000 },
         ]
+        s.catalog.notes = [deadeye.library.Note { id: 1, key: s.review.key.clone(), round: 1,
+            player: 3, player_name: "星星 Worldwide Academy International Extraordinary Player",
+            tick: 627, text: "Look at the timing of this smoke and the rotation through the site before peeking the same angle again — 星星 Worldwide Academy International." }]
+        s.use_note(1, false)
+        s.dialog = .None
+        s.choose(3)
         s.library.selected = s.review.key.clone()
         s.filters()
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
@@ -454,11 +590,22 @@ test "Deadeye v2 layout remains clean across all screens, dialogs, 3D dock and t
         let sh = ui.Window.headless(.Dark)
         for (width, height) in [(1080.0f32, 700.0f32), (1440.0, 900.0), (1920.0, 1080.0)] {
             w.input(mut s, .Resize { width, height })
-            for (page, name) in [(Page.Library, "library"), (.Settings, "settings"), (.Overview, "overview"), (.Radar, "radar-2d"), (.World, "world-3d-clean")] {
+            for (page, name) in [(Page.Library, "library"), (.Saved, "bookmarks"), (.Settings, "settings"), (.Overview, "overview"), (.Radar, "radar-2d"), (.World, "world-3d-clean")] {
                 s.world_dock_shown = false
                 s.navigate(page)
                 expect_usable(mut w, mut s, mut sh, "$name-${width}")
             }
+            w.input(mut s, .Key { key: .Char { ch: 'p' } })
+            assert s.hud.enabled
+            s.frame_ring.record_frame(deadeye.telemetry.FrameSample { frame_interval_ns: 23_000_000,
+                event_pump_ns: 8_543_000, ui_layout_ns: 3_500_000, smoke_sim_ns: 800_000, tick_resolve_ns: 13_200,
+                world_encode_ns: 321_000, thread_cpu_ns: 12_300_000, gpu_device_ns: 15_500_000,
+                world_wait_ns: 4_000_000, fog_of_war_ns: 320 }, "", 0, 0, deadeye.telemetry.VIEW_WORLD_3D)
+            s.hud.update(s.frame_ring, std.perf.now_ns(), 1250)
+            expect_usable(mut w, mut s, mut sh, "world-perf-hud-${width}")
+            assert w.rect_of(ui.key("root").child("perf-hud").child("stats").child("hitch")).is_some()
+            w.input(mut s, .Key { key: .Char { ch: 'p' } })
+            assert !s.hud.enabled
             // Fullscreen 3D with floating playback dock revealed
             s.world_dock_shown = true
             s.world_dock_until_ns = 0
@@ -467,7 +614,13 @@ test "Deadeye v2 layout remains clean across all screens, dialogs, 3D dock and t
 
             // v2 dialogs: Visual Map Picker, Sort, Match Actions, Keyboard Shortcuts
             s.navigate(.Library)
-            for (dialog, name) in [(Dialog.Maps, "maps"), (.Sort, "sort"), (.Storage, "match-actions"), (.Shortcuts, "shortcuts")] {
+            for (dialog, name) in [(Dialog.Maps, "maps"), (.Sort, "sort"), (.Storage, "match-actions"), (.Shortcuts, "shortcuts"),
+                    (.Remove, "remove"), (.Clear, "clear"), (.Moments, "deaths"), (.Note, "note"), (.DeleteNote, "delete-note")] {
+                if dialog == .Moments {
+                    s.review.select(3)
+                    s.review.rebuild_events()
+                    assert s.review.events.len() == 2
+                }
                 s.dialog = dialog
                 expect_usable(mut w, mut s, mut sh, "$name-${width}")
             }
@@ -552,7 +705,7 @@ test "storage reports genuine caches and clearing from a library row preserves n
         assert report.complete && report.count == 1 && report.bytes == length && length > 0
         let entry = deadeye.library.Entry { key: key.clone(), map: fixture.summary.map.clone(),
             path: path.clone(), size: 9, mtime: 1672531200, rounds: 2, left: "Blue", right: "Orange" }
-        deadeye.library.upsert(root, entry)?
+        let _ = deadeye.library.upsert_batch(root, [move entry])?
         let j = Lanes.new()
         defer Lanes.release(move j)
         let sh = ui.Window.headless(.Dark)
@@ -778,6 +931,8 @@ test "scripted review rejects missing moments and keeps exact event ticks" {
 test "launch options distinguish the library, review and measurement modes" {
     provide { Desktop } {
         assert start_options([]).page == .Library
+        assert !start_options([]).perf_hud
+        assert start_options(["--perf-hud"]).perf_hud
         assert start_options(["--match", "abc"]).page == .Overview
         assert start_options(["--tick", "100"]).page == .Radar
         assert start_options(["--camera", "free"]).page == .World
@@ -786,6 +941,11 @@ test "launch options distinguish the library, review and measurement modes" {
         assert !start_options(["--pace", "30", "--benchmark", "30"]).problem.is_empty()
         assert !start_options(["--death", "0"]).problem.is_empty()
         assert !start_options(["--import"]).problem.is_empty()
+        for flag in ["--profile-json", "--trace", "--compare-baseline"] {
+            let invalid = start_options(["--camera", "private-value", flag.clone()])
+            assert !invalid.problem.is_empty() && !invalid.problem.contains("private-value")
+        }
+        assert start_options(["--camera", "private-value"]).problem.contains("private-value")
         assert !start_options(["--round", "-3"]).problem.is_empty()
         assert !start_options(["--tick", "2147483648"]).problem.is_empty()
     }
@@ -822,6 +982,40 @@ test "inline library import strip summarizes queue outcomes and allows canceling
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn update_trade_analysis(mut s: App) {
+    s.update_analysis()
+}
+
+test "trade pairs retain original row keys and ignore resets across reverse seeks" {
+    let s = App { root: "", resources: "", page: .Radar, review: test_review() }
+    let reply = deadeye.game.elimination(240)
+    reply.attacker_steamid = .Some(6)
+    reply.attacker_side = .Some("terrorist")
+    reply.victim_steamid = .Some(2)
+    reply.victim_side = .Some("counter-terrorist")
+    // The earlier kill at 199 is in freeze time. The rows are out of order.
+    s.review.data.kills = [deadeye.game.elimination(199), move reply,
+        deadeye.game.elimination(220), deadeye.game.elimination(1007)]
+    s.review.index = deadeye.playback.index(s.review.data)
+    assert s.review.trade_pairs.is_none()
+    s.watch(0, 220, 3, false)
+    s.review.cue = .Kill(2)
+    s.set_layer(.Trades)
+    s.update_analysis()
+    assert s.analysis.loss == .Some(2) && s.analysis.revenge == .Some(1)
+    assert revenge_index(s.review, 0).is_none()
+    s.review.seek(1, 1110)
+    update_trade_analysis(mut s)
+    assert s.analysis.loss == .Some(3) && s.analysis.revenge.is_none()
+    s.review.seek(0, 219)
+    update_trade_analysis(mut s)
+    assert s.analysis.loss == .Some(2) && s.analysis.revenge == .Some(1)
+    s.review = test_review()
+    s.update_analysis()
+    assert s.analysis.loss == .Some(0) && s.analysis.revenge.is_none()
+}
+
 test "trade evidence stays with an exact elimination when inspecting a second victim" {
     let s = App { root: "", resources: "", page: .Radar, review: test_review() }
     let other = deadeye.game.elimination(627)
@@ -846,6 +1040,79 @@ test "trade evidence stays with an exact elimination when inspecting a second vi
     s.watch(0, 627, 7, false)
     s.update_analysis()
     assert s.analysis.loss == .Some(0)
+}
+
+test "cancel signals survive out of order completion and reuse the retired slot" {
+    let j = Lanes.new()
+    defer Lanes.release(move j)
+    for id in [1u64, 5u64, 9u64, 13u64] { j.cancel_job(id) }
+    for id in [1u64, 5u64, 9u64, 13u64] {
+        assert is_job_canceled(id, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+    }
+    j.retire_job(5)
+    j.cancel_job(17)
+    assert !is_job_canceled(5, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+    for id in [1u64, 9u64, 13u64, 17u64] {
+        assert is_job_canceled(id, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+    }
+}
+
+test "small batches balance child loads without losing paths or moving the two largest files" {
+    let batch = Discovered {}
+    for size in [11u64, 10u64, 9u64, 7u64, 6u64, 5u64, 4u64] {
+        batch.files.push(ImportSource { path: "$size.dem", size })
+    }
+    batch.balance(2)
+    assert batch.files[3].size == 7
+    batch.balance(3)
+    // Greedy loads 11+5+4, 10+6 and 9+7 become 11+7, 10+6 and 9+5+4.
+    let want = [11u64, 10u64, 9u64, 5u64, 6u64, 7u64, 4u64]
+    for i in 0..want.len() {
+        assert batch.files[i].size == want[i]
+        assert batch.files[i].path == "${want[i]}.dem"
+    }
+}
+
+test "queue estimates leave missing sizes, ties and overflowing sums alone" {
+    for sizes in [
+        [11u64, 10u64, 9u64, 7u64, 6u64, 5u64, 0u64],
+        [11u64, 10u64, 9u64, 7u64, 6u64, 5u64, 5u64],
+        [std.u64.MAX, 10u64, 9u64, 7u64, 6u64, 5u64, 4u64],
+    ] {
+        let batch = Discovered {}
+        for x in sizes { batch.files.push(ImportSource { path: "$x.dem", size: x }) }
+        batch.balance(3)
+        for i in 0..sizes.len() { assert batch.files[i].size == sizes[i] }
+    }
+}
+
+test "potential copies wait for a cache without blocking a different size or trusting length" {
+    let s = App { root: "", resources: "", page: .Imports }
+    let batch = Discovered { files: [
+        ImportSource { path: "large.dem", size: 987 },
+        ImportSource { path: "copy.dem", size: 987 },
+        ImportSource { path: "other.dem", size: 760 },
+    ] }
+    assert batch.concurrency(4) == 2 && batch.concurrency(1) == 1
+    assert Discovered {}.concurrency(4) == 1
+    s.enqueue_files(batch.files.view_of(), false)
+    assert s.queue.next_waiting() == .Some(0)
+    s.queue.rows[0].status = .Importing
+    s.queue.active.push(0)
+    assert s.queue.next_waiting() == .Some(2)
+    s.queue.rows[2].status = .Importing
+    s.queue.active.push(2)
+    assert s.queue.next_waiting().is_none()
+    s.queue.rows[0].status = .Failed
+    s.queue.remove_active(0)
+    s.queue.advance_cursor()
+    assert s.queue.next_waiting() == .Some(1)
+    assert s.queue.rows[1].key.is_empty()
+    s.enqueue(["unknown.dem", "unknown2.dem"], false)
+    s.queue.rows[3].status = .Importing
+    s.queue.active.push(3)
+    s.queue.rows[1].status = .Canceled
+    assert s.queue.next_waiting() == .Some(4)
 }
 
 test "parallel import queue tracks up to 4 active jobs with independent per-job and batch cancellation" {
@@ -1071,6 +1338,424 @@ test "entering 3D before first player connect automatically seeks to the first r
     assert s.review.tick == 340
     assert s.review.selected == 7
     assert deadeye.perspective.has_pose(s.review.frame, s.review.selected)
+}
+
+test "one pump commits ready receipts together and ignores progress, canceled and failed jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-drain")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let s = App { root: dir.path().clone(), resources: "", page: .Imports }
+        let sh = ui.Window.headless(.Dark)
+        s.enqueue(["a.dem", "b.dem", "moved.dem", "bad.dem"], false)
+        for i in 0..4 {
+            s.queue.active.push(i)
+            s.queue.rows[i].status = .Importing
+        }
+        s.cancel_one(j, 2)
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef"
+        assert j.receipts.try_send(Receipt { id: 1, report: deadeye.ingest.Report { progress: 50 } }).is_ok()
+        for id in 1..=4u64 {
+            let report = deadeye.ingest.Report {
+                complete: true, progress: 100, success: id != 4, key: key.clone(),
+                path: s.queue.rows[id - 1].path.clone(), rounds: 2, map: "de_nuke"
+            }
+            assert j.receipts.try_send(Receipt { id, complete: true, report: move report }).is_ok()
+        }
+        let connection = deadeye.library.Connection.open(s.root)?
+        defer deadeye.library.Connection.close(move connection)
+        assert s.pump(j, mut sh, mut connection)
+        assert !s.queue.pending() && s.sqlite_tracker.snapshot().commit_count == 1
+        assert s.catalog.entries.len() == 1 && s.catalog.entries[0].path == "moved.dem"
+        assert s.queue.rows[0].status == .Ready && s.queue.rows[2].status == .Duplicate
+        assert s.queue.rows[1].status == .Canceled && s.queue.rows[3].status == .Failed
+        assert s.import_profiles.len() == 2 && s.import_profiles[0].sqlite_start_ns > 0
+        assert s.import_profiles[1].sqlite_start_ns == 0
+        assert s.import_ready_ns >= s.import_profiles[0].sqlite_start_ns
+        assert s.import_duration(false, std.perf.now_ns()) == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_visual_ticks(mut review: Review) {
+    for i in 1..=64u64 {
+        let (_, changed) = review.advance_visual(1_000_000_000 + i * 7_812_500, false)
+        assert changed
+    }
+}
+
+test "warmed review advances on ticks and subticks without allocating across a death" {
+    let r = test_review()
+    r.seek(0, 630)
+    r.seek(0, 600)
+    r.running = true
+    r.last_ns = 1_000_000_000
+    run_visual_ticks(mut r)
+    assert r.tick == 632 && r.frame.kills.len() == 1
+    assert r.frame.utility.len() == 1
+}
+
+test "a display stall or a pause on the final tick cannot finish a pace measurement" {
+    let r = test_review()
+    r.seek(0, 600)
+    r.running = true
+    r.last_ns = 1_000_000_000
+    let p = Pace { previous: r.last_ns, advanced: 119 }
+    let (advanced, changed) = r.advance_visual(2_000_000_001, false)
+    assert changed && !advanced && !r.running && r.tick == 600
+    assert p.record(2_000_000_001, 2_001_000_000, advanced, true, false) == 1_001_000_000
+    assert p.advanced == 119 && p.presented == 1
+    let last = r.summary.rounds.len() - 1
+    r.seek(last, r.summary.rounds[last].last)
+    r.running = true
+    r.last_ns = 1_000_000_000
+    let (moved, paused) = r.advance_visual(1_020_000_000, false)
+    assert !moved && paused && !r.running
+}
+
+test "pace records subtick presentations and retains the last presented time across a drop" {
+    let p = Pace { previous: 1_000_000 }
+    assert p.record(2_000_000, 9_000_000, false, true, false) == 8_000_000
+    assert p.record(10_000_000, 17_000_000, true, false, false) == 8_000_000
+    assert p.record(18_000_000, 25_000_000, false, true, true) == 16_000_000
+    assert p.presented == 2 && p.advanced == 1
+    assert p.intervals.len() == 2 && p.steps.len() == 3
+    assert p.import_intervals.len() == 1 && p.import_intervals[0] == 16_000_000
+    assert p.total == 24_000_000
+}
+
+test "the benchmark copies a fresh byte-identical Retina composite on every presentation" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Desktop, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3 } {
+        let s = App { root: "", resources: "", page: .Radar, review: test_review() }
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.Window.open(1080.0, 700.0, "Readback", .Dark, .Headless { scale: .Retina2x })
+        defer sh.close()
+        assert sh.is_open()
+        let token = Desktop.readback_open(sh.host_handle(), 0)
+        assert token != 0
+        defer Desktop.readback_close(token)
+        let size = sh.pixel_size()
+        let n = size.w.to_u64() * size.h.to_u64() * 4
+        let current: Vec<u8> = Vec.filled(n, 0)
+        let reference: Vec<u8> = Vec.filled(n, 0)
+        assert read_frame(sh, mut current.items.slice_mut(0, n), token, n).is_none()
+        for i in 0..2u64 {
+            if i == 1 { s.enable_hud() }
+            w.invalidate()
+            s.prepare_scene(mut w, mut sh)
+            let kind = w.step_host(s, mut sh)
+            let begin = std.perf.now_ns()
+            assert sh.present_offscreen(mut w, kind, false) != 0
+            let sample = read_frame(sh, mut current.items.slice_mut(0, n), token, n)
+            assert sample.is_some()
+            let t = sample ?? ReadbackTimings {}
+            assert std.mem.size_of<ReadbackTimings>() == 32
+            assert t.ui_device_ns > 0 && t.readback_device_ns > 0
+            assert t.ui_start_ns >= begin && t.ui_start_ns + t.ui_device_ns <= t.readback_start_ns
+            assert t.readback_start_ns + t.readback_device_ns <= std.perf.now_ns()
+            assert deadeye.render3d.device_mib() > 0
+            if i == 1 { assert current != reference }
+            assert sh.read_pixels(mut reference.items.slice_mut(0, n)) == n
+            assert current == reference
+            assert read_frame(sh, mut current.items.slice_mut(0, n), token, n).is_none()
+        }
+    }
+}
+
+test "offscreen 3D orders the first and next composite and restores synchronous drawing" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, Desktop, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3 } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-composite")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = "${dir.path()}/de_synth.pack"
+        deadeye.render3d.make_synthetic_pack(path)?
+        let sh = ui.Window.open(1080.0, 700.0, "Composite", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+        assert sh.is_open()
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let s = App { root: "", resources: "", page: .World, review: test_review() }
+        let cache = deadeye.render3d.WorldCache.empty()
+        s.world3d = deadeye.render3d.prepare_cached(sh.host_handle(), deadeye.render3d.PackSources {
+            pack_path: path, cache_dir: "${dir.path()}/shaders",
+        }, mut cache)
+        assert s.world3d.ready
+        defer deadeye.render3d.close(mut sh, mut s.world3d)
+        let size = sh.pixel_size()
+        let n = size.w.to_u64() * size.h.to_u64() * 4
+        let current = Vec.filled<u8>(n, 0)
+        let reference = Vec.filled<u8>(n, 0)
+        for i in 0..2u64 {
+            let token = Desktop.readback_open(sh.host_handle(), 1)
+            assert token != 0
+            defer Desktop.readback_close(token)
+            let setup = if i == 0 { ui.engine.FrameKind.Paint } else {
+                w.invalidate()
+                w.step_host(s, mut sh)
+            }
+            assert sh.present_offscreen(mut w, setup, false) != 0
+            assert read_frame(sh, mut current.items.slice_mut(0, n), token, n).is_none()
+            for tick in [220i32, 324i32] {
+                s.review.seek(0, tick)
+                let start = std.perf.now_ns()
+                assert s.stage_world3d(sh, w.vp())
+                s.prepare_scene(mut w, mut sh)
+                s.finish_world3d(mut sh, mut w, true, token)
+                assert s.world_ok && s.world3d_active
+                // A synchronous fallback would already expose this draw's timing.
+                let previous = deadeye.render3d.last_timings(sh.host_handle())
+                assert previous is .Some(old) && old.gpu_start_ns < start
+                let kind = w.step_host(s, mut sh)
+                assert sh.present_offscreen(mut w, kind, false) != 0
+                let sample = read_frame(sh, mut current.items.slice_mut(0, n), token, n)
+                assert sample.is_some()
+                let tm = deadeye.render3d.last_timings(sh.host_handle())
+                assert tm is .Some(t) && t.gpu_start_ns >= start && t.gpu_ms > 0.0
+                assert sh.read_pixels(mut reference.items.slice_mut(0, n)) == n
+                assert current == reference
+            }
+            // Close once before presentation and once with the transfer in flight.
+            s.review.seek(0, 400)
+            assert s.stage_world3d(sh, w.vp())
+            s.finish_world3d(mut sh, mut w, true, token)
+            if i == 1 {
+                let kind = w.step_host(s, mut sh)
+                assert sh.present_offscreen(mut w, kind, false) != 0
+            }
+        }
+        s.review.seek(0, 324)
+        s.review.changed = true
+        assert s.stage_world3d(sh, w.vp())
+        s.prepare_scene(mut w, mut sh)
+        s.finish_world3d(mut sh, mut w, true)
+        assert s.world_ok
+        let kind = w.step_host(s, mut sh)
+        assert sh.present_offscreen(mut w, kind, false) != 0
+        assert sh.read_pixels(mut reference.items.slice_mut(0, n)) == n
+        assert current == reference
+    }
+}
+
+test "bookmark keyboard entry, restart, exact paused reopen, edit and delete use the visible controls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadeye.ingest.WorkerHost, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-notes")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let fixture = test_review()
+        deadeye.ingest.scene_fixture(root, fixture.key, fixture.data)?
+        let _ = deadeye.library.upsert_batch(root, [deadeye.library.Entry { key: fixture.key.clone(), map: fixture.summary.map.clone(),
+            path: "scene.dem", size: 1024, mtime: 1672531200, rounds: 2, left: "Blue", right: "Orange" }])?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let s = App { root: root.clone(), resources: root.clone(), page: .Radar, review: move fixture }
+        s.refresh_catalog()?
+        s.review.watch(0, 627, 3, true)
+        s.review.running = true
+        show_scene(mut w, mut s, mut sh)
+        w.input(mut s, .Key { key: .Char { ch: 'b' } })
+        dispatch_scene(mut w, mut s, j, mut sh)
+        assert s.dialog == .Note && !s.review.running && w.focused() == note_id()
+        w.input(mut s, .Commit { text: "  Watch this angle — 左  ", composed: true })
+        show_scene(mut w, mut s, mut sh)
+        w.input(mut s, .Key { key: .Enter })
+        dispatch_scene(mut w, mut s, j, mut sh)
+        assert s.dialog == .None && s.catalog.notes.len() == 1
+        let id = s.catalog.notes[0].id
+        let row = content_id().child("bookmarks").child("list0").child("note-$id")
+        let next = App { root: root.clone(), resources: root.clone() }
+        next.refresh_catalog()?
+        w.invalidate()
+        show_scene(mut w, mut next, mut sh)
+        assert next.catalog.notes.len() == 1 && next.catalog.notes[0].text == "Watch this angle — 左"
+        click_and_show(mut w, mut next, mut sh, content_id().child("library").child("heading").child("saved"))
+        assert next.page == .Saved && !next.review.ready()
+        for pass in 0..2 {
+            click_scene(mut w, mut next, row.child("open"))
+            dispatch_scene(mut w, mut next, j, mut sh)
+            assert next.page == .Radar && !next.review.running && next.review.tick == 627
+            assert next.review.selected == 3 && next.review.cue == .Note(id)
+            next.review.seek(1, 1007)
+            next.choose(2)
+            if pass == 0 { w.input(mut next, .Key { key: .Escape }) }
+            else { w.input(mut next, .Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } }) }
+            dispatch_scene(mut w, mut next, j, mut sh)
+            assert next.page == .Saved
+        }
+        click_and_show(mut w, mut next, mut sh, row.child("edit"))
+        assert next.dialog == .Note && w.focused() == note_id()
+        w.input(mut next, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+        w.input(mut next, .Commit { text: "Updated" })
+        show_scene(mut w, mut next, mut sh)
+        let actions = ui.key("root").child("overlay").child("dialog").child("actions")
+        click_scene(mut w, mut next, actions.child("confirm"))
+        dispatch_scene(mut w, mut next, j, mut sh)
+        assert next.catalog.notes.len() == 1 && next.catalog.notes[0].text == "Updated"
+        assert next.catalog.notes[0].tick == 627 && next.catalog.notes[0].player == 3
+        click_and_show(mut w, mut next, mut sh, row.child("delete"))
+        click_and_show(mut w, mut next, mut sh, actions.child("cancel"))
+        assert next.dialog == .None && next.catalog.notes.len() == 1
+        click_and_show(mut w, mut next, mut sh, row.child("delete"))
+        click_scene(mut w, mut next, actions.child("confirm"))
+        dispatch_scene(mut w, mut next, j, mut sh)
+        assert next.catalog.notes.is_empty() && next.catalog.entries.len() == 1
+        j.finish()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_marker_layout(mut layout: MarkerLayout) {
+    for i in 0..32u64 {
+        let rect = ui.Rect.new(i.to_f32(), 2.0, 3.0, 4.0)
+        if i % 2 == 0 { layout.add(rect) } else { layout.add(rect, i) }
+        assert layout.entries().len() == i + 1
+    }
+}
+
+test "radar keeps every obstacle and clickable label when crowded" {
+    let layout = MarkerLayout {}
+    fill_marker_layout(mut layout)
+    assert layout.overflow.is_empty()
+    for i in 32..75u64 {
+        layout.add(ui.Rect.new(i.to_f32(), 2.0, 3.0, 4.0), if i % 2 == 0 { 0 } else { i })
+    }
+    let entries = layout.entries()
+    assert entries.len() == 75
+    for i in 0..entries.len() {
+        assert entries[i].rect.x == i.to_f32()
+        assert entries[i].id == (if i % 2 == 0 { 0 } else { i })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn redraw_playback(mut w: ui.Scene<Msg>, mut s: App, mut sh: ui.Window)
+    needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+    for _ in 0..8 {
+        w.invalidate()
+        show_scene(mut w, mut s, mut sh)
+    }
+}
+
+test "warmed radar and 3D layouts redraw player tags and the kill feed without allocating" {
+    provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+        let s = App { root: "", resources: "", page: .Radar, review: test_review() }
+        s.radar.images = MapPixels { transform: Transform { left: -312.0, top: 512.0, span: 1024.0 },
+            upper: image.Image { w: 256, h: 256, pixels: Vec.filled(256 * 256 * 4, 255) } }
+        s.prefs.names = true
+        s.review.data.kills[0].attacker_name = .Some("Player with a long name 🟠")
+        s.review.data.kills[0].victim_name = .Some("Player with a long name 🔵")
+        s.review.seek(0, 630)
+        assert s.review.frame.kills.len() == 1
+        for i in 0..s.review.summary.players.len() {
+            let id = s.review.summary.players[i].id
+            s.review.summary.players[i].name = "Player with a long name $i 🔵"
+            s.world3d.last_tags.push(deadeye.render3d.PlayerTag { id, side: 3, health: 54, selected: id == 2,
+                x_norm: 0.2 + 0.02 * i.to_f32(), y_norm: 0.5, dist: i.to_f32() })
+        }
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.Window.open(1080.0, 700.0, "Replay", .Dark, .Headless { scale: .Retina2x })
+        defer sh.close()
+        assert sh.is_open()
+        for i in 0..3 {
+            if i != 0 {
+                s.page = .World
+                s.world_ok = true
+                s.world3d_active = true
+                s.world.mode = if i == 1 { .Follow } else { .Eyes }
+            }
+            for _ in 0..3 {
+                w.invalidate()
+                show_scene(mut w, mut s, mut sh)
+            }
+            redraw_playback(mut w, mut s, mut sh)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn switch_timeline_actors(mut s: App) {
+    for _ in 0..32 {
+        s.choose(2)
+        s.review.seek(0, 626)
+        let target = s.find_mark(1, 0.0, 0.0, 0.0)
+        assert target.tick == 627 && target.player == 3
+        s.jump_mark(target)
+        assert s.review.selected == 3 && s.review.tick == 627
+        assert s.review.cue == .Kill(0) && s.review.reference == 627
+    }
+}
+
+test "changing actor on a timeline marker keeps the hidden event list off the frame path" {
+    let s = App { root: "", resources: "", page: .Radar, review: test_review() }
+    s.review.seek(0, 630)
+    s.review.seek(0, 626)
+    switch_timeline_actors(mut s)
+    let cmds = ui.Cmds.new<Msg>()
+    s.navigate(.Overview)
+    s.handle(.PlayerEvents(3), mut cmds)
+    assert s.dialog == .Moments && s.review.feed == .Deaths && s.review.events.len() == 2
+    assert s.review.events[0].tick == 627 && s.review.events[1].tick == 1007
+    s.handle(.Feed(.Kills), mut cmds)
+    assert s.review.events.is_empty()
+}
+
+test "review keeps a surrender point and bookmarks without a fabricated death or clock" {
+    let r = test_review()
+    r.data.rounds[1].freeze_end_tick = .None
+    r.data.rounds[1].official_end_tick = .None
+    r.data.rounds[1].end_tick = 980
+    r.data.rounds[1].reason = 17
+    r.data.rounds[1].reason_name = "terrorists_surrender"
+    r.data.kills[1].attacker_steamid = r.data.kills[1].victim_steamid
+    r.summary = deadeye.game.describe(r.data)
+    r.index = deadeye.playback.index(r.data)
+    r.goto_round(1, false)
+    r.select(3)
+    assert r.tick == 900 && r.summary.partial && r.summary.scores == [2, 0]
+    assert live_phase(r) == "FREEZE" && r.clock_label(true) == "—" && elapsed(r, 1, 970) == "—"
+    let deaths = r.collect(.Deaths)
+    assert deaths.len() == 1 && deaths[0].tick == 627
+    assert deadeye.study.routes(r.data, r.index, r.summary, 1, 1.0, deadeye.study.Filter {}).is_empty()
+    let points: Vec<deadeye.study.Point> = []
+    deadeye.study.trail_into(mut points, r.data, r.index, r.summary, 1, 940, 3, 1.0, deadeye.study.Filter {})
+    assert points.is_empty()
+    let s = App { root: "", resources: "", page: .Radar, review: move r }
+    assert s.find_mark(1, 0.0, 0.0, 0.0).tick == -1
+    s.catalog.notes.push(deadeye.library.Note { id: 2, key: s.review.key.clone(), round: 2, tick: 1007, player: 3 })
+    assert s.find_mark(1, 0.0, 0.0, 0.0).cue == .Note(2)
+    s.review.watch(1, 1007, 3, true)
+    assert s.review.tick == 1007 && s.review.cue == .Point && s.review.frame.kills.is_empty()
+    assert s.review.data.kills[1].tick == 1007 && s.review.data.rounds[1].freeze_end_tick.is_none()
+}
+
+test "replay excludes idle time before and after a complete import batch" {
+    let s = App { root: "", resources: "" }
+    assert s.import_duration(false, 900) == 0
+    s.import_wall_start_ns = 100
+    s.import_ready_ns = 225
+    s.queue.rows.push(Row { id: 1, path: "", file: "", status: .Ready })
+    s.import_profiles.push(deadeye.telemetry.ImportProfile {})
+    assert s.import_duration(false, 900) == 0
+    s.queue.cursor = 1
+    assert s.import_duration(false, 900) == 125
+    assert s.import_duration(false, 1500) == 125
+    assert s.import_duration(true, 900) == 800
+    s.queue.scans = 1
+    assert s.import_duration(false, 1500) == 0
+    s.queue.scans = 0
+    s.queue.diagnostics.push("incomplete")
+    assert s.import_duration(false, 1500) == 0
 }
 
 namespace deadeye.ingest

@@ -16,7 +16,7 @@ Deadeye remembers the search text, selected map, Favorites filter and sort order
 
 ## Database design
 
-[The catalog](../app/library.blood) uses Blood's `bsqlite` package. Only the desktop process writes the database. It reads the match list, notes and settings in one transaction, prepares searchable text once per snapshot and sorts indices into that snapshot. Browsing the list does not read any replay files.
+[The catalog](../app/library.blood) uses Blood's `bsqlite` package. Only the desktop process writes the database. It opens the library under the writer lock, reads matches, notes and settings in one transaction and builds searchable text. After an import commits, the app replaces only the affected rows and their search text, then sorts the visible indices once. Relinking a match preserves its favorite, review cursor, note count and position in insertion order. Browsing the list does not read any replay files.
 
 | Table | Contents |
 | --- | --- |
@@ -43,13 +43,13 @@ Deadeye identifies its SQLite files with application ID `0x44455945` and tracks 
 
 ## Planned analytical store (`analytics.duckdb`)
 
-To support cross-match analytics, opponent scouting, and multi-demo rollups without bloating `library.sqlite3` or putting SQL in the 2D/3D playback loop, Deadeye pairs `library.sqlite3` with a sibling DuckDB file (`analytics.duckdb`) inside the same library directory (tracked in `wcygan/deadeye#12`):
+The [planned analytics work](https://github.com/wcygan/deadeye/issues/12) would add `analytics.duckdb` beside `library.sqlite3`. The current app only writes SQLite, job records and file caches. Empty DuckDB timing fields mean the feature is unavailable.
 
-- **Strict ownership boundary:** `library.sqlite3` remains the sole durable store for user-authored state (`matches`, `notes`, `settings`, and planned `saved_lineups` / `playbook_labels`). `analytics.duckdb` holds **only** derived, rebuildable Bloodhound Layer-2 columnar tables (`shot_outcomes`, `kill_credits`, `death_responses`, `round_buys`, `drop_edges`, `utility_effects`, `pairwise_matrix`, `spatial_role_features`, `utility_sequences`, `site_timings`).
-- **Zero-lock worker handoff:** `--ingest` child processes never open `analytics.duckdb` or `library.sqlite3`. Each child writes immutable `cache/<fingerprint>.bhc` (BHND v3) and staged per-match columnar output under `staging/<fingerprint>/`. The main process bulk-appends staged data into `analytics.duckdb`, removes the staged files, and records `analytics_schema_ver` in `library.sqlite3`.
-- **Native cross-store joins:** Analytical queries run in DuckDB with `ATTACH 'library.sqlite3' AS catalog (TYPE SQLITE, READ_ONLY)` so user notes, favorites, and playbook labels join directly against derived match tables without app-layer join code.
-- **Backup & recovery:** Backup rules stay unchanged — `library.sqlite3` (with its `-wal`/`-shm` files) is the only database that must be backed up. Like `cache/`, `analytics.duckdb` and `staging/` are disposable and can be deleted or rebuilt from `.bhc` caches / original demos whenever `analytics_schema_ver` advances.
-- **No SQL in the frame loop:** 2D/3D replay scrubbing, fog-of-war playback, and map-sandbox simulations read BHND v3 `CacheView` (`cache/`) and persistent Bloodhound spatial handles directly.
+- **Durable state stays in SQLite.** This includes `matches`, `notes`, `settings` and future `saved_lineups` and `playbook_labels`. DuckDB would contain derived Bloodhound tables such as `shot_outcomes`, `kill_credits`, `death_responses`, `round_buys`, `drop_edges`, `utility_effects`, `pairwise_matrix`, `spatial_role_features`, `utility_sequences` and `site_timings`.
+- **The main process owns both database connections.** Import workers would publish immutable columnar files under `staging/<fingerprint>/` alongside their existing BHND v3 cache output. The main process would append staged data to DuckDB, remove the staged files and record `analytics_schema_ver` in SQLite.
+- **Analytical joins use read-only catalog access.** DuckDB would run `ATTACH 'library.sqlite3' AS catalog (TYPE SQLITE, READ_ONLY)` for joins with favorites, notes and playbook labels.
+- **Only SQLite needs a database backup.** Follow the procedure above. Derived tables and staging files must be rebuildable from the original demos or compatible replay caches.
+- **The frame loop stays independent of SQL.** A duplicate import uses a bounded BHND `CacheView` for catalog recovery. Opening a replay decodes the full match once. Scrubbing, visibility and map queries use the active match and persistent spatial handles.
 
 ## Verification
 

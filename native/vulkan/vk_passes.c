@@ -1743,13 +1743,21 @@ uint64_t deye_m3_draw_staged(uint64_t host, const DeyeM3FrameConfig *cfg) {
     return deye_m3_finish(host);
 }
 
+// The Vulkan backend does not expose a per-process allocation counter.
+uint64_t deye_m3_device_bytes(void) { return 0; }
+
 uint64_t deye_m3_last_timings(uint64_t host, DeyeM3Timings *out_timings) {
     DeyeVkContext *ctx = deye_vk_lookup(host);
     if (!ctx || !out_timings) return 0;
     out_timings->cpu_encode_ms  = ctx->last_cpu_encode_ms;
     out_timings->gpu_ms         = ctx->last_gpu_ms;
+    // Vulkan timestamps are device-relative until calibrated to host uptime.
+    out_timings->gpu_start_ns   = 0;
     out_timings->archive_hit    = ctx->dev->archive_hit ? 1u : 0u;
     out_timings->pipeline_count = ctx->dev->pipeline_count;
+    // The current Vulkan path has no Hi-Z pass.
+    out_timings->hiz_culled = 0;
+    out_timings->hiz_tested = 0;
     return 1u;
 }
 

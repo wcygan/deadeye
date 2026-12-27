@@ -28,12 +28,35 @@ pub struct SmokeVolume {
     pub rgba: Vec<u8>
 }
 
+/// One reusable voxel workspace per loaded world. Only the
+/// current output survives until it is uploaded to the renderer.
+pub struct SmokeScratch {
+    dist: Vec<u8> = []
+    filled: Vec<u8> = []
+    solid: Vec<u8> = []
+    pub volume: SmokeVolume = SmokeVolume {
+        origin: [0.0; 3], box_min: [0.0; 3], box_max: [0.0; 3], filled_cells: 0, rgba: []
+    }
+}
+
+pub fn SmokeScratch.reserved() -> SmokeScratch {
+    let scratch = SmokeScratch {
+        dist: Vec.with_capacity(VOXELS),
+        filled: Vec.with_capacity(VOXELS),
+        solid: Vec.with_capacity(VOXELS),
+    }
+    scratch.volume.rgba = Vec.with_capacity(VOXELS * 4)
+    move scratch
+}
+
 @derive(Copy, Eq)
 pub struct BlastKey {
     pub tick: i32
-    pub qx: i32
-    pub qy: i32
-    pub qz: i32
+    pub position: [u32; 3]
+}
+
+pub fn position_key(pos: [f32; 3]) -> [u32; 3] {
+    [std.f32.to_bits(pos[0]), std.f32.to_bits(pos[1]), std.f32.to_bits(pos[2])]
 }
 
 @derive(Copy)
@@ -91,11 +114,10 @@ priv fn find_seed(origin: [f32; 3], pos: [f32; 3], collider: bloodhound.geometry
 
 /// Runs a deterministic CS2-style cost-ordered 32^3 voxel flood-fill around `detonation_pos`.
 /// Smoke stops at solid walls, wraps around corners, fills doorways, and spills downward off ledges/stairs.
-pub fn simulate_smoke(
-    detonation_pos: [f32; 3],
-    collider: bloodhound.geometry.VisibilityMesh,
-    sun_dir: [f32; 3],
-) -> SmokeVolume {
+pub fn simulate_smoke_into(
+    mut scratch: SmokeScratch, detonation_pos: [f32; 3],
+    collider: bloodhound.geometry.VisibilityMesh, sun_dir: [f32; 3],
+) {
     // Center the 640 HU grid around `detonation_pos + (0, 0, 40)` so smoke has room to rise ~160 HU and spill down ~240 HU.
     let anchor: [f32; 3] = [detonation_pos[0], detonation_pos[1], detonation_pos[2] + 40.0]
     let origin: [f32; 3] = [anchor[0] - HALF_SPAN_HU, anchor[1] - HALF_SPAN_HU, anchor[2] - HALF_SPAN_HU]
@@ -106,35 +128,49 @@ pub fn simulate_smoke(
     // Fixed-bucket Dijkstra queue: cost quantized in units of 0.125 (8 steps per horizontal cell).
     // Costs: horizontal = 8, downward (-Z) = 6 (spills down stairs), upward (+Z) = 12 (caps vertical rise).
     let num_buckets: u64 = 128
-    let unvisited: u16 = 0xFFFF
-    let dist = Vec.filled<u16>(VOXELS, unvisited)
-    let filled = Vec.filled<u8>(VOXELS, 0)
-    let solid_cache = Vec.filled<u8>(VOXELS, 0) // 0 = unknown, 1 = open, 2 = solid
-    let buckets: Vec<Vec<u32>> = []
-    for _ in 0..num_buckets { buckets.push([]) }
+    let unvisited: u8 = 255
+    let dist = std.mem.take(mut scratch.dist)
+    let filled = std.mem.take(mut scratch.filled)
+    let solid_cache = std.mem.take(mut scratch.solid)
+    dist.clear()
+    dist.resize_u8(VOXELS, unvisited)
+    filled.clear()
+    filled.resize_u8(VOXELS, 0)
+    solid_cache.clear()
+    solid_cache.resize_u8(VOXELS, 0) // unknown, open, solid
 
+    // A cost bucket is a LIFO list, preserving the original tie order.
+    // The seed and at most six pushes per settled cell bound the pool.
+    // All costs are below 128 and all voxel indices fit in 15 bits.
+    let heads: [u16; 128] = [0; 128]
+    let cells: [u16; 1441] = [0; 1441]
+    let links: [u16; 1441] = [0; 1441]
+    let used: u64 = 1
     let start_idx = cell_idx(sx, sy, sz)
     dist[start_idx] = 0
-    buckets[0].push(start_idx.to_u32())
+    cells[0] = start_idx.to_u16()
+    heads[0] = 1
 
     let dirs: [[i64; 3]; 6] = [
         [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, -1], [0, 0, 1],
     ]
-    let step_costs: [u16; 6] = [8, 8, 8, 8, 6, 12]
+    let step_costs: [u8; 6] = [8, 8, 8, 8, 6, 12]
 
     let count: u64 = 0
-    let max_cost: u16 = 0
+    let max_cost: u8 = 0
     let b_cur: u64 = 0
     let min_x: u64 = sx; let max_x: u64 = sx
     let min_y: u64 = sy; let max_y: u64 = sy
     let min_z: u64 = sz; let max_z: u64 = sz
 
     while b_cur < num_buckets && count < MAX_EMITTERS {
-        if buckets[b_cur].is_empty() {
+        if heads[b_cur] == 0 {
             b_cur += 1
             continue
         }
-        let u = (buckets[b_cur].pop() ?? 0u32).to_u64()
+        let node = heads[b_cur].to_u64() - 1
+        heads[b_cur] = links[node]
+        let u = cells[node].to_u64()
         if filled[u] != 0 || dist[u].to_u64() != b_cur { continue }
 
         let ux = u % DIM
@@ -174,7 +210,7 @@ pub fn simulate_smoke(
             if ellip > 1.25 { continue }
 
             // Extra gentle radial bias keeps open-air clouds rounder instead of diamond-shaped.
-            let radial_pen: u16 = if ellip > 0.65 { 3 } else if ellip > 0.35 { 1 } else { 0 }
+            let radial_pen: u8 = if ellip > 0.65 { 3 } else if ellip > 0.35 { 1 } else { 0 }
             let nc = dist[u] + step_costs[di] + radial_pen
             if nc.to_u64() >= num_buckets || nc >= dist[v] { continue }
 
@@ -187,20 +223,29 @@ pub fn simulate_smoke(
                 if collider.is_occluded(cu, cv) { continue }
             }
             dist[v] = nc
-            buckets[nc.to_u64()].push(v.to_u32())
+            cells[used] = v.to_u16()
+            links[used] = heads[nc.to_u64()]
+            used += 1
+            heads[nc.to_u64()] = used.to_u16()
         }
     }
 
     // Build smooth 32^3 RGBA8 density + arrival + sky/sun lighting volume.
     // Core cells get high density (0.85..1.0); 1-cell non-occluded outer skirt feathers smoothly (0.28..0.62)
     // so raymarching produces fluffy CS2 billowing edges while staying strictly behind walls.
-    let rgba = Vec.filled<u8>(VOXELS * 4, 0)
+    let rgba = std.mem.take(mut scratch.volume.rgba)
+    rgba.clear()
+    rgba.resize_u8(VOXELS * 4, 0)
     let cost_norm = std.f32.max(max_cost.to_f32(), 16.0)
     let sun_len = std.f32.sqrt(sun_dir[0] * sun_dir[0] + sun_dir[1] * sun_dir[1] + sun_dir[2] * sun_dir[2])
     let sun_u: [f32; 3] = if sun_len > 1e-4 {
         [sun_dir[0] / sun_len, sun_dir[1] / sun_len, std.f32.max(sun_dir[2] / sun_len, 0.25)]
     } else { [0.45, 0.30, 0.84] }
 
+    // Neighboring voxels often hit the same roof. Both hints are
+    // rechecked against the complete segment by VisibilityMesh.
+    let sky_cache = bloodhound.geometry.ShadowCache.empty()
+    let sun_cache = bloodhound.geometry.ShadowCache.empty()
     let z_lo = if min_z > 0 { min_z - 1 } else { 0 }
     let z_hi = std.num.min(DIM - 1, max_z + 1)
     let y_lo = if min_y > 0 { min_y - 1 } else { 0 }
@@ -222,7 +267,7 @@ pub fn simulate_smoke(
                 } else {
                     // Check open 6-neighbors to form a wall-respecting soft outer shell.
                     let nb_count: u64 = 0
-                    let best_d: u16 = unvisited
+                    let best_d: u8 = unvisited
                     for di in 0..6 {
                         let nx_i = x.to_i64() + dirs[di][0]
                         let ny_i = y.to_i64() + dirs[di][1]
@@ -248,9 +293,9 @@ pub fn simulate_smoke(
                 let sun_v: f32 = 0.45 + 0.55 * h_norm
                 if has_col {
                     let sky_end: [f32; 3] = [c[0], c[1], c[2] + 240.0]
-                    if collider.is_occluded(c, sky_end) { sky_v *= 0.42 }
+                    if collider.is_occluded_cached(c, sky_end, mut sky_cache) { sky_v *= 0.42 }
                     let sun_end: [f32; 3] = [c[0] + sun_u[0] * 320.0, c[1] + sun_u[1] * 320.0, c[2] + sun_u[2] * 320.0]
-                    if collider.is_occluded(c, sun_end) { sun_v *= 0.25 }
+                    if collider.is_occluded_cached(c, sun_end, mut sun_cache) { sun_v *= 0.25 }
                 }
 
                 let off = idx * 4
@@ -274,7 +319,10 @@ pub fn simulate_smoke(
         origin[1] + (max_y + 1).to_f32() * VOXEL_HU + pad,
         origin[2] + (max_z + 1).to_f32() * VOXEL_HU + pad,
     ]
-    SmokeVolume { origin, box_min, box_max, filled_cells: count, rgba: move rgba }
+    scratch.dist = move dist
+    scratch.solid = move solid_cache
+    scratch.filled = move filled
+    scratch.volume = SmokeVolume { origin, box_min, box_max, filled_cells: count, rgba: move rgba }
 }
 
 /// Pre-extracted HE detonation sorted by detonation tick for O(log N) smoke blast queries.
@@ -286,39 +334,11 @@ pub struct HeDetonation {
     pub z: f32
 }
 
-/// Extracts the final detonation sample of every unique HE grenade flight in `grenades`, sorted by tick.
-pub fn extract_he_detonations(grenades: [bloodhound.datasets.Grenade]) -> Vec<HeDetonation> {
-    let out: Vec<HeDetonation> = []
-    if grenades.is_empty() { return out }
-    let last_by_flight = Map.new<(i32, u32, i32), u64>()
-    for i in 0..grenades.len() {
-        let g = grenades[i]
-        if g.grenade_type != "he" && g.grenade_type != "hegrenade" { continue }
-        let key = (g.entity_id, g.entity_serial, g.start_tick)
-        last_by_flight.insert(key, i)
-    }
-    for key in last_by_flight.keys_view() {
-        let .Some(idx) = last_by_flight.lookup(key) else { continue }
-        let g = grenades[idx]
-        if !std.f32.is_finite(g.x) || !std.f32.is_finite(g.y) || !std.f32.is_finite(g.z) { continue }
-        let det_tick = if g.end_tick > g.tick { g.end_tick } else { g.tick }
-        out.push(HeDetonation { tick: det_tick, x: g.x, y: g.y, z: g.z })
-    }
-    out.sort_by { a, b => a.tick.cmp(b.tick) }
-    out
-}
-
 /// O(log N) lookup of up to 4 active HE grenade detonations overlapping a smoke cloud at `tick`.
-pub fn find_smoke_blasts_indexed(
-    dets: [HeDetonation],
-    smoke_start: i32,
-    smoke_box_min: [f32; 3],
-    smoke_box_max: [f32; 3],
-    tick: i32,
-    hz: f32,
-) -> Vec<SmokeBlast> {
-    let out: Vec<SmokeBlast> = []
-    if dets.is_empty() || hz <= 0.0 { return out }
+pub fn find_blasts_into(mut out: Vec<SmokeBlast>, dets: [HeDetonation], smoke_start: i32,
+    smoke_box_min: [f32; 3], smoke_box_max: [f32; 3], tick: i32, hz: f32) {
+    out.clear()
+    if dets.is_empty() || hz <= 0.0 { return }
     let max_age_ticks = std.f32.ceil(HE_BLAST_DURATION * hz).to_i32()
     let min_tick = std.num.max(smoke_start, tick - max_age_ticks)
     let lo: u64 = 0
@@ -340,9 +360,7 @@ pub fn find_smoke_blasts_indexed(
         if dt_s >= HE_BLAST_DURATION { continue }
         let bkey = BlastKey {
             tick: d.tick,
-            qx: std.f32.round(d.x).to_i32(),
-            qy: std.f32.round(d.y).to_i32(),
-            qz: std.f32.round(d.z).to_i32(),
+            position: position_key([d.x, d.y, d.z]),
         }
         out.push(SmokeBlast {
             key: bkey,
@@ -353,34 +371,17 @@ pub fn find_smoke_blasts_indexed(
             duration: HE_BLAST_DURATION,
         })
     }
-    out
-}
-
-/// Finds up to 4 active HE grenade detonations overlapping a smoke cloud at `tick`.
-/// Reads recorded HE flights from `MatchData.grenades` (last recorded position/tick = detonation).
-priv fn find_smoke_blasts(
-    grenades: [bloodhound.datasets.Grenade],
-    smoke_start: i32,
-    smoke_box_min: [f32; 3],
-    smoke_box_max: [f32; 3],
-    tick: i32,
-    hz: f32,
-) -> Vec<SmokeBlast> {
-    let dets = extract_he_detonations(grenades)
-    find_smoke_blasts_indexed(dets.view_of(), smoke_start, smoke_box_min, smoke_box_max, tick, hz)
 }
 
 /// Builds a 32^3 RGBA8 wall-occluded HE blast exposure mask for up to 4 active blasts.
 /// Each channel `i` (`R,G,B,A`) is 255 when voxel has clear line-of-sight from `blasts[i].pos`
 /// and 0 when blocked by solid map geometry (so HE grenades cannot carve smoke through walls).
-pub fn build_blast_mask_32(
-    origin: [f32; 3],
-    blasts: [SmokeBlast],
-    collider: bloodhound.geometry.VisibilityMesh,
-) -> Vec<u8> {
-    let out = Vec.filled<u8>(VOXELS * 4, 255)
+pub fn build_mask_into(mut out: Vec<u8>, origin: [f32; 3], blasts: [SmokeBlast],
+    collider: bloodhound.geometry.VisibilityMesh) {
+    out.clear()
+    out.resize_u8(VOXELS * 4, 255)
     let n = std.num.min(blasts.len(), MAX_BLASTS)
-    if n == 0 || collider.tri_count == 0 { return out }
+    if n == 0 || collider.tri_count == 0 { return }
 
     for bi in 0..n {
         let b = blasts[bi]
@@ -407,7 +408,6 @@ pub fn build_blast_mask_32(
             }
         }
     }
-    out
 }
 
 // ============================================================================
@@ -426,6 +426,40 @@ priv fn wall_mesh(x_plane: f32) -> bloodhound.geometry.VisibilityMesh {
         triangles: [[0, 1, 2], [0, 2, 3]],
     }
     bloodhound.geometry.VisibilityMesh.build(mesh)
+}
+
+// Independent reference buffers for comparison with reused scratch.
+priv fn simulate_smoke(
+    detonation_pos: [f32; 3],
+    collider: bloodhound.geometry.VisibilityMesh,
+    sun_dir: [f32; 3],
+) -> SmokeVolume {
+    let scratch = SmokeScratch {}
+    simulate_smoke_into(mut scratch, detonation_pos, collider, sun_dir)
+    move scratch.volume
+}
+
+priv fn find_smoke_blasts_indexed(
+    dets: [HeDetonation],
+    smoke_start: i32,
+    smoke_box_min: [f32; 3],
+    smoke_box_max: [f32; 3],
+    tick: i32,
+    hz: f32,
+) -> Vec<SmokeBlast> {
+    let out: Vec<SmokeBlast> = []
+    find_blasts_into(mut out, dets, smoke_start, smoke_box_min, smoke_box_max, tick, hz)
+    move out
+}
+
+priv fn build_blast_mask_32(
+    origin: [f32; 3],
+    blasts: [SmokeBlast],
+    collider: bloodhound.geometry.VisibilityMesh,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    build_mask_into(mut out, origin, blasts, collider)
+    move out
 }
 
 test "smoke_sim flood-fill respects solid walls and produces valid 32^3 volume" {
@@ -452,7 +486,8 @@ test "smoke_sim flood-fill respects solid walls and produces valid 32^3 volume" 
 }
 
 test "smoke_sim detects overlapping HE detonations and blocks blast cavities behind walls" {
-    let grenades: Vec<bloodhound.datasets.Grenade> = [
+    let m = bloodhound.datasets.MatchData.empty()
+    m.grenades = [
         bloodhound.datasets.Grenade {
             tick: 700, thrower_name: .None, thrower_steamid: .Some(101), thrower_side: .Some("counter-terrorist"),
             grenade_type: "hegrenade", entity_id: 42, entity_serial: 7,
@@ -465,7 +500,10 @@ test "smoke_sim detects overlapping HE detonations and blocks blast cavities beh
             x: 0.0, y: 0.0, z: 0.0, start_tick: 620, end_tick: 680,
         },
     ]
-    let blasts = find_smoke_blasts(grenades.view_of(), 600, [-160.0, -160.0, -40.0], [160.0, 160.0, 160.0], 732, 64.0)
+    let idx = deadeye.playback.index(m)
+    let dets = idx.he_dets.view_of()
+    assert dets.len() == 1 && dets[0].tick == 700
+    let blasts = find_smoke_blasts_indexed(dets, 600, [-160.0, -160.0, -40.0], [160.0, 160.0, 160.0], 732, 64.0)
     assert blasts.len() == 1
     assert std.f32.abs(blasts[0].dt_s - 0.5) < 0.01
 
@@ -479,14 +517,36 @@ test "smoke_sim detects overlapping HE detonations and blocks blast cavities beh
     assert mask[cell_idx(14, 16, 15) * 4] == 0
 
     // Expired blast (> 3.2s later) disappears cleanly.
-    let expired = find_smoke_blasts(grenades.view_of(), 600, [-160.0, -160.0, -40.0], [160.0, 160.0, 160.0], 950, 64.0)
+    let expired = find_smoke_blasts_indexed(dets, 600, [-160.0, -160.0, -40.0], [160.0, 160.0, 160.0], 950, 64.0)
     assert expired.is_empty()
 
-    // Indexed lookup matches full extraction identically and skips out-of-range blasts.
-    let dets = extract_he_detonations(grenades.view_of())
-    assert dets.len() == 1 && dets[0].tick == 700
-    let indexed = find_smoke_blasts_indexed(dets.view_of(), 600, [-160.0, -160.0, -40.0], [160.0, 160.0, 160.0], 732, 64.0)
-    assert indexed.len() == 1 && indexed[0].key == blasts[0].key
-    let far = find_smoke_blasts_indexed(dets.view_of(), 600, [800.0, 800.0, -40.0], [960.0, 960.0, 160.0], 732, 64.0)
+    let far = find_smoke_blasts_indexed(dets, 600, [800.0, 800.0, -40.0], [960.0, 960.0, 160.0], 732, 64.0)
     assert far.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smoke_step(mut scratch: SmokeScratch, mut blasts: Vec<SmokeBlast>, mut mask: Vec<u8>,
+    wall: bloodhound.geometry.VisibilityMesh, dets: [HeDetonation]) {
+    simulate_smoke_into(mut scratch, [0.0, 0.0, 0.0], wall, [0.4, 0.3, 0.85])
+    find_blasts_into(mut blasts, dets, 600, scratch.volume.box_min, scratch.volume.box_max, 732, 64.0)
+    build_mask_into(mut mask, scratch.volume.origin, blasts.view_of(), wall)
+}
+
+test "smoke volume, blast lookup and mask allocate nothing on first use or reuse" {
+    let wall = wall_mesh(30.0)
+    let empty = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let dets = [HeDetonation { tick: 700, x: 0.0, y: 0.0, z: 0.0 }]
+    let scratch = SmokeScratch.reserved()
+    let mask = Vec.with_capacity<u8>(VOXELS * 4)
+    let blasts = Vec.with_capacity<SmokeBlast>(MAX_BLASTS)
+    smoke_step(mut scratch, mut blasts, mut mask, empty, dets)
+    smoke_step(mut scratch, mut blasts, mut mask, wall, dets)
+    let fresh = simulate_smoke([0.0, 0.0, 0.0], wall, [0.4, 0.3, 0.85])
+    assert std.bytes.eq(fresh.rgba, scratch.volume.rgba)
+    assert blasts.len() == 1
+    let expected = build_blast_mask_32(fresh.origin, blasts.view_of(), wall)
+    assert std.bytes.eq(mask, expected)
+    smoke_step(mut scratch, mut blasts, mut mask, wall, [])
+    assert blasts.is_empty()
+    for v in mask { assert v == 255 }
 }

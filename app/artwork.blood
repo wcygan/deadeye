@@ -135,36 +135,38 @@ fn read_image(path: str) -> image.Image needs { std.sys.Fs } {
     pic
 }
 
-fn artwork(mut sh: ui.Window, path: str, width: u32) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+fn thumbnail(path: str, width: u32, max_height: u32 = 0) -> image.Image needs { std.sys.Fs } {
     let pic = read_image(path)
-    if pic.w == 0 { return ui.ImageId.none() }
-    if pic.w > width {
-        let height = std.num.max(1, (pic.h.to_u64() * width.to_u64() / pic.w.to_u64()).to_u32())
-        if (try image.resample(pic, width, height, .Lanczos)) is .Ok(thumb) {
-            return sh.upload_image(thumb.pixels.view_of(), thumb.w.to_u64(), thumb.h.to_u64())
-        }
+    if pic.w == 0 || pic.h == 0 { return move pic }
+    let w = std.num.min(pic.w, width)
+    let h = std.num.max(1u32, (pic.h.to_u64() * w.to_u64() / pic.w.to_u64()).to_u32())
+    if max_height > 0 && h > max_height {
+        h = max_height
+        w = std.num.max(1u32, (pic.w.to_u64() * h.to_u64() / pic.h.to_u64()).to_u32())
     }
+    if w != pic.w || h != pic.h {
+        if (try image.resample(pic, w, h, .Lanczos)) is .Ok(thumb) { return move thumb }
+        if max_height > 0 { return empty_image() }
+    }
+    move pic
+}
+
+fn upload_artwork(mut sh: ui.Window, pic: image.Image) -> ui.ImageId needs { ui.WindowHost } {
+    if pic.w == 0 || pic.h == 0 { return ui.ImageId.none() }
     sh.upload_image(pic.pixels.view_of(), pic.w.to_u64(), pic.h.to_u64())
 }
 
-priv fn upload_banner_crop(mut sh: ui.Window, pic: image.Image) -> ui.ImageId needs { ui.WindowHost } {
+fn artwork(mut sh: ui.Window, path: str, width: u32) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+    upload_artwork(mut sh, thumbnail(path, width))
+}
+
+fn upload_banner_crop(mut sh: ui.Window, pic: image.Image) -> ui.ImageId needs { ui.WindowHost } {
+    if pic.w == 0 || pic.h == 0 { return ui.ImageId.none() }
     let w = pic.w.to_u64()
     let h = std.num.max(1u64, std.num.min(pic.h.to_u64(), std.num.max(1u64, w / 4)))
     let stride = w * 4
     let start = ((pic.h.to_u64() - h) / 2) * stride
     sh.upload_image(pic.pixels.view_of()[start..(start + stride * h)], w, h)
-}
-
-fn banner_thumb(mut sh: ui.Window, path: str, width: u32) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
-    let pic = read_image(path)
-    if pic.w == 0 || pic.h == 0 { return ui.ImageId.none() }
-    if width > 0 && pic.w > width {
-        let height = std.num.max(1u32, (pic.h.to_u64() * width.to_u64() / pic.w.to_u64()).to_u32())
-        if (try image.resample(pic, width, height, .Lanczos)) is .Ok(thumb) {
-            return upload_banner_crop(mut sh, thumb)
-        }
-    }
-    upload_banner_crop(mut sh, pic)
 }
 
 fn desaturate_rgba(src: [u8], mut out: std.bytes.Bytes) {
@@ -217,8 +219,25 @@ struct Radar {
     view: MapView = MapView {}
     id: ui.ImageId = ui.ImageId.none()
     mono_id: ui.ImageId = ui.ImageId.none()
+    bars: ui.ImageId = ui.ImageId.none()
+    backdrop: ui.ImageId = ui.ImageId.none()
     temp: std.bytes.Bytes = std.bytes.Bytes.new()
     mono_temp: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Radar.release(mut a: Radar, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !a.id.is_none() { sh.release_image(a.id) }
+    if !a.mono_id.is_none() { sh.release_image(a.mono_id) }
+    if !a.bars.is_none() { sh.release_image(a.bars) }
+    if !a.backdrop.is_none() { sh.release_image(a.backdrop) }
+    a = Radar {}
+}
+
+// An opaque flat fill needs only the image shader. Share one texel
+// for both bars and a second for the area behind the map and rosters.
+priv fn solid_texel(mut sh: ui.Window, color: u32) -> ui.ImageId needs { ui.WindowHost } {
+    let pixel = [(color >> 16).to_u8(), ((color >> 8) & 255).to_u8(), (color & 255).to_u8(), 255u8]
+    sh.replace_image(ui.ImageId.none(), pixel, 1, 1)
 }
 
 fn Radar.update(mut a: Radar, mut sh: ui.Window, camera: Camera2D) needs { ui.WindowHost } {
@@ -232,6 +251,8 @@ fn Radar.update(mut a: Radar, mut sh: ui.Window, camera: Camera2D) needs { ui.Wi
         if !a.mono_id.is_none() { sh.release_image(a.mono_id); a.mono_id = ui.ImageId.none() }
         return
     }
+    if a.backdrop.is_none() { a.backdrop = solid_texel(mut sh, LENS_BG) }
+    if a.bars.is_none() { a.bars = solid_texel(mut sh, LENS_BAR) }
     if crop.size == size && crop.height == size {
         let pixels = pic.pixels.view_of()
         a.id = sh.replace_image(a.id, pixels, size, size)

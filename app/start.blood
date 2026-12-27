@@ -33,6 +33,7 @@ struct Start {
     dev: bool = false
     no_restore: bool = false
     page_set: bool = false
+    perf_hud: bool = false
     profile_json: bool = false
     trace_path: str = ""
     compare_baseline: str = ""
@@ -46,13 +47,39 @@ fn Start.has_explicit_target(opt: Start) -> bool {
         || !opt.compare.is_empty() || opt.other != 0
 }
 
+fn Start.telemetry(opt: Start) -> bool {
+    opt.profile_json || !opt.trace_path.is_empty() || !opt.compare_baseline.is_empty()
+}
+
+// Startup notices and parser errors can contain a private path, a key or
+// an option value. Keep them in normal interactive diagnostics only.
+fn Start.diagnostic(opt: Start, message: str, safe: str) needs { std.sys.Stdio } {
+    if opt.telemetry() { std.sys.Stdio.eprintln(safe) }
+    else { std.sys.Stdio.eprintln(message) }
+}
+
 fn Start.failed(opt: Start, message: str) -> u8 needs { Desktop, std.sys.Stdio } {
-    std.sys.Stdio.eprintln(message)
+    opt.diagnostic(message, "Deadeye could not open the library or display.")
     if !opt.offscreen() && opt.pace == 0 { Desktop.start_error(ui.engine.shell_bytes(message).view_of()) }
     1
 }
 
 fn start_options(args: [str]) -> Start needs { Desktop } {
+    let opt = parse_start(args)
+    // Parsing can stop before the first profiling flag.
+    if !opt.problem.is_empty() {
+        for arg in args {
+            if arg == "--" { break }
+            if arg == "--profile-json" || arg == "--trace" || arg == "--compare-baseline" {
+                opt.problem = "Invalid profiling arguments. See usage."
+                break
+            }
+        }
+    }
+    move opt
+}
+
+priv fn parse_start(args: [str]) -> Start needs { Desktop } {
     let opt = Start {}
     let i: u64 = 0
     while i < args.len() {
@@ -70,6 +97,7 @@ fn start_options(args: [str]) -> Start needs { Desktop } {
         if arg == "--no-external-packs" { opt.no_external_packs = true; continue }
         if arg == "--dev" { opt.dev = true; continue }
         if arg == "--no-restore" { opt.no_restore = true; continue }
+        if arg == "--perf-hud" { opt.perf_hud = true; continue }
         if arg == "--profile-json" { opt.profile_json = true; continue }
         if arg.starts_with("-psn_") { continue }
         if !arg.starts_with("--") {
@@ -205,7 +233,8 @@ fn App.apply_start(mut s: App, opt: Start) -> str {
             s.choose(id)
         }
         if opt.death > 0 {
-            if s.review.feed != .Deaths { s.review.feed = .Deaths; s.review.rebuild_events() }
+            s.review.feed = .Deaths
+            s.review.rebuild_events()
             if opt.death > s.review.events.len() { return "The selected player has no such death in this recording." }
             let e = s.review.events[opt.death - 1].clone()
             if opt.round > 0 && e.round + 1 != opt.round { return "The requested death is outside the selected round." }
@@ -222,6 +251,10 @@ fn App.apply_start(mut s: App, opt: Start) -> str {
     }
     s.navigate(opt.page)
     if opt.offscreen() { s.review.pause() }
+    if opt.benchmark > 0 && opt.page == .World {
+        s.world_dock_shown = true
+        s.world_dock_until_ns = 0
+    }
     if opt.dialog == .Note { s.mark() } else { s.dialog = opt.dialog }
     ""
 }
@@ -232,7 +265,7 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  deadeye --import FILE...           Import and print local match keys")
     std.sys.Stdio.eprintln("  deadeye --capture NEW.png          Render a native offscreen frame")
     std.sys.Stdio.eprintln("  deadeye --benchmark N              Measure N timeline clicks and playback steps")
-    std.sys.Stdio.eprintln("  deadeye --pace N [--during-import FILE]   Time N changed frames in a window")
+    std.sys.Stdio.eprintln("  deadeye --pace N [--during-import FILE]   Time N tick advances and intervening frames in a window")
     std.sys.Stdio.eprintln("  deadeye --install-depot-downloader [--progress-json]               Install verified DepotDownloader")
     std.sys.Stdio.eprintln("  deadeye --fetch-map MAP [--out DIR] [--maps-dir DIR] [--depot-dir DIR] [--compact] [--no-external-packs] [--progress-json]")
     std.sys.Stdio.eprintln("  deadeye --pack-map MAP --vpk-dir DIR [--out DIR] [--compact]       Pack a local CS2 map")
@@ -243,6 +276,7 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --layer sight|trades|vision|reach|trails|opening|deaths|duels|smokes")
     std.sys.Stdio.eprintln("  --compare KEY   --other-round N   --camera follow|eyes|free   --xray")
     std.sys.Stdio.eprintln("  --packs DIR   --no-external-packs   --quality low|medium|high|ultra")
+    std.sys.Stdio.eprintln("  --perf-hud      Show playback performance (P to toggle)")
     std.sys.Stdio.eprintln("  --profile-json   --trace FILE.json   --compare-baseline BASELINE.json")
     std.sys.Stdio.eprintln("  --dev (enable live dev control bridge)   --no-restore (skip session.json restore)")
     std.sys.Stdio.eprintln("  --dialog note|help|assets|metrics|economy|log|compare")

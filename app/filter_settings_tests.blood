@@ -14,10 +14,10 @@ priv fn filter_app(root: str) -> App needs { std.sys.Fs } fails { deadeye.librar
 
 priv fn seed_filters(root: str) needs { std.sys.Fs } fails { deadeye.library.Error } {
     for (key, map, starred) in [(FILTER_A, "de_nuke", true), (FILTER_B, "de_nuke", false), (FILTER_C, "de_mirage", true)] {
-        deadeye.library.upsert(root, deadeye.library.Entry {
+        let _ = deadeye.library.upsert_batch(root, [deadeye.library.Entry {
             key: key.clone(), map: map.clone(), path: "$key.dem",
             players: "Tähti 群 \"B\" 🟠", favorite: starred,
-        })?
+        }])?
     }
 }
 
@@ -75,7 +75,7 @@ test "library filters drop a missing map and cannot hide a first import" {
         assert empty.library.map.is_empty() && !empty.library.favorites && empty.library.query.is_empty()
         after.refresh_catalog()?
         after.save_filters()?
-        deadeye.library.upsert(root, deadeye.library.Entry { key: FILTER_B, map: "de_ancient", path: "new.dem" })?
+        let _ = deadeye.library.upsert_batch(root, [deadeye.library.Entry { key: FILTER_B, map: "de_ancient", path: "new.dem" }])?
         let first = filter_app(root)?
         assert first.library.rows.len() == 1 && first.library.sort == .Oldest
     }

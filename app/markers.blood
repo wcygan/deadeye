@@ -32,26 +32,7 @@ fn Review.highlights(r: Review, e: Moment) -> bool {
     r.reference == e.tick && r.cue == e.cue()
 }
 
-fn Review.offset(r: Review) -> str {
-    if r.reference < 0 { return "" }
-    let dt = r.tick.to_i64() - r.reference.to_i64()
-    if dt == 0 { return "Now" }
-    let sign = if dt < 0 { "−" } else { "+" }
-    let seconds = std.f32.abs(dt.to_f32() / r.summary.rate.to_f32())
-    if seconds < 0.1 {
-        let n = std.i64.abs(dt)
-        if n == 1 { return "${sign}1 tick" }
-        return "$sign$n ticks"
-    }
-    "$sign${decimal(seconds)} s"
-}
-
-fn App.cue_label(s: App, compact: bool) -> (str, str) {
-    let r = s.review
-    s.describe_cue(Mark { cue: r.cue, player: r.subject, tick: r.reference }, compact)
-}
-
-fn App.describe_cue(s: App, mark: Mark, compact: bool) -> (str, str) {
+fn App.describe_cue(s: App, mark: Mark) -> (str, str) {
     let r = s.review
     match mark.cue {
         .Kill(i) => if i < r.data.kills.len() {
@@ -59,7 +40,6 @@ fn App.describe_cue(s: App, mark: Mark, compact: bool) -> (str, str) {
             let attacker = k.attacker_name ?? "World"
             let victim = k.victim_name ?? "Unknown"
             let kind = if k.victim_steamid == .Some(mark.player) { "Death" } else { "Kill" }
-            if compact { return (kind, "$attacker  →  $victim") }
             return (kind, "$attacker  →  $victim   ·   ${deadeye.playback.label(k.weapon)}")
         }
         .Bomb(i) => if i < r.data.bomb.len() {
@@ -83,20 +63,6 @@ fn App.describe_cue(s: App, mark: Mark, compact: bool) -> (str, str) {
         .Point => {}
     }
     ("Moment", "Tick ${mark.tick}")
-}
-
-fn App.cue_view(s: App, mut v: ui.View<Msg>) {
-    let r = s.review
-    let .Some(round) = r.summary.round_at(r.reference) else { v.space(); return }
-    let (kind, label) = s.cue_label(v.width() < 1250.0)
-    let title = "R${r.summary.rounds[round].number}   ·   $kind   ·   ${elapsed(r, round, r.reference)}"
-    let style = v.style(ui.Style { hover_bg: .Some(rgb(SURFACE)), radius: 5.0 })
-    v.col("cue", ui.Box { h: px(42.0), justify: .Center, gap: 1.0, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
-        v.on_click(.Reference(false))
-        v.describe(0, "Replay lead-in to $title, $label")
-        cell(mut v, "where", title, .Fill, 11.0, ACTION, ui.FACE_SEMIBOLD, .Center)
-        cell(mut v, "what", label, .Fill, 13.0, INK, ui.FACE_MEDIUM, .Center)
-    }
 }
 
 @derive(Copy)
@@ -147,7 +113,7 @@ fn App.find_mark(s: App, direction: i32, x: f32, y: f32, width: f32) -> Mark {
     }
     for i in 0..r.data.kills.len() {
         let k = r.data.kills[i]
-        if k.tick >= rnd.live {
+        if rnd.includes_live_tick(k.tick) {
             q.consider(rnd, Mark { cue: .Kill(i), tick: k.tick, player: k.victim_steamid ?? 0 }, 11.0)
         }
     }

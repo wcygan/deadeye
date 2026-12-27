@@ -8,11 +8,10 @@ fn world_pixel_dims(sh: ui.Window, size: ui.Size) -> (u32, u32) needs { ui.Windo
     (width, height)
 }
 
-fn App.world3d_overlay(s: App) -> deadeye.render3d.RenderOverlay {
-    let ov = deadeye.render3d.RenderOverlay {
-        xray: s.prefs.xray,
-        subtick: if s.review.running { s.review.fraction.to_f32() } else { 0.0 },
-    }
+fn App.prepare_world3d_overlay(mut s: App) {
+    s.overlay.rays.clear()
+    s.overlay.xray = s.prefs.xray
+    s.overlay.subtick = if s.review.running { s.review.fraction.to_f32() } else { 0.0 }
     if s.layer == .Sight {
         let scene = s.analysis.scene
         if scene.find(s.review.selected) is .Some(si) {
@@ -22,14 +21,14 @@ fn App.world3d_overlay(s: App) -> deadeye.render3d.RenderOverlay {
                     let to = deadeye.spatial.eye(scene.observers[oi])
                     let clear = seg.clear == .Some(true)
                     let col: [f32; 4] = if clear { [0.28, 0.92, 0.56, 0.86] } else { [0.95, 0.30, 0.25, 0.45] }
-                    ov.rays.push(deadeye.render3d.AnalysisRay { a: from, b: to, color: col, radius: if clear { 1.1 } else { 0.65 } })
+                    s.overlay.rays.push(deadeye.render3d.AnalysisRay { a: from, b: to, color: col, radius: if clear { 1.1 } else { 0.65 } })
                 }
             }
         }
-        for i in 1..s.analysis.route.len() {
-            let pa = s.analysis.route[i - 1]
-            let pb = s.analysis.route[i]
-            ov.rays.push(deadeye.render3d.AnalysisRay {
+        for i in 1..s.analysis.route.points.len() {
+            let pa = s.analysis.route.points[i - 1]
+            let pb = s.analysis.route.points[i]
+            s.overlay.rays.push(deadeye.render3d.AnalysisRay {
                 a: [pa[0], pa[1], pa[2] + 12.0],
                 b: [pb[0], pb[1], pb[2] + 12.0],
                 color: [1.0, 0.51, 0.30, 0.82],
@@ -47,28 +46,24 @@ fn App.world3d_overlay(s: App) -> deadeye.render3d.RenderOverlay {
                         let peer = deadeye.spatial.eye(scene.observers[pi])
                         let clear = seg.clear == .Some(true)
                         let col: [f32; 4] = if clear { [0.35, 0.88, 1.0, 0.88] } else { [0.85, 0.52, 0.22, 0.42] }
-                        ov.rays.push(deadeye.render3d.AnalysisRay { a: peer, b: shooter, color: col, radius: if clear { 1.15 } else { 0.65 } })
+                        s.overlay.rays.push(deadeye.render3d.AnalysisRay { a: peer, b: shooter, color: col, radius: if clear { 1.15 } else { 0.65 } })
                     }
                 }
             }
         }
-    } else if s.layer == .Trails {
-        for p in s.analysis.paths {
-            let cur: Vec<[f32; 3]> = []
-            for pt in p.points {
-                if pt.start && !cur.is_empty() {
-                    if cur.len() >= 2 { ov.paths.push(deadeye.render3d.AnalysisPath { side: p.side, points: std.mem.take(mut cur) }) }
-                    else { cur.clear() }
-                }
-                cur.push([pt.x, pt.y, pt.z])
-            }
-            if cur.len() >= 2 { ov.paths.push(deadeye.render3d.AnalysisPath { side: p.side, points: move cur }) }
-        }
     }
-    ov
 }
 
-priv fn App.ensure_world3d_ready_sync(mut s: App, mut sh: ui.Window) -> bool
+fn Analysis.world_trails(a: Analysis, layer: Layer) -> [deadeye.study.Route] {
+    if layer == .Trails { a.paths.view_of() } else { a.paths[0..0] }
+}
+
+priv fn App.weapon_plan(s: App) -> deadeye.render3d.WeaponPlan {
+    let round = s.review.summary.rounds[s.review.round]
+    deadeye.render3d.recorded_weapons(s.review.data, round.start, round.last, s.world.mode == .Eyes)
+}
+
+fn App.ensure_world3d_ready_sync(mut s: App, mut sh: ui.Window) -> bool
     needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, deadeye.render3d.Metal3 } {
     if s.world3d_loading {
         s.world3d_active = false
@@ -101,8 +96,11 @@ priv fn App.ensure_world3d_ready_sync(mut s: App, mut sh: ui.Window) -> bool
             game_dir,
             home_dir,
             progressive: false,
+            weapons: s.weapon_plan(),
         }
+        let world = std.perf.now_ns()
         s.world3d = deadeye.render3d.prepare_cached(sh.host_handle(), src, mut s.world3d_cache)
+        s.replay_open.world = deadeye.telemetry.StageSpan.since(world)
         s.world3d_attempted = true
     }
     if !s.world3d.ready {
@@ -135,6 +133,7 @@ priv fn App.start_world3d_async(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
         game_dir,
         home_dir,
         progressive: false,
+        weapons: s.weapon_plan(),
     }
     s.world3d_order += 1
     let old_world = std.mem.replace(mut s.world3d, deadeye.render3d.World.empty())
@@ -190,6 +189,11 @@ priv fn App.ensure_world3d_ready(mut s: App, j: Lanes, mut sh: ui.Window, async_
 priv fn App.begin_world3d(mut s: App, j: Lanes, mut sh: ui.Window, size: ui.Size, async_load: bool) -> bool
     needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, deadeye.render3d.Metal3 } {
     if !s.ensure_world3d_ready(j, mut sh, async_load) { return false }
+    s.stage_world3d(sh, size)
+}
+
+fn App.stage_world3d(mut s: App, sh: ui.Window, size: ui.Size) -> bool
+    needs { std.sys.Fs, ui.WindowHost, deadeye.render3d.Metal3 } {
     if s.world3d.has_pending_upgrades() {
         if deadeye.render3d.step_streaming(sh.host_handle(), mut s.world3d, 4) {
             s.review.changed = true
@@ -200,19 +204,24 @@ priv fn App.begin_world3d(mut s: App, j: Lanes, mut sh: ui.Window, size: ui.Size
         s.world_w = width
         s.world_h = height
         s.world3d_quality = s.prefs.quality
-        let ov = s.world3d_overlay()
-        return deadeye.render3d.begin_render(
+        s.prepare_world3d_overlay()
+        let queued = deadeye.render3d.begin_render(
             sh, mut s.world3d, width, height, s.prefs.quality,
-            s.world, s.spatial, s.review.data, s.review.frame, s.review.selected, s.review.tick, s.review.summary.rate, ov,
+            s.world, s.spatial, s.review.data, s.review.index.he_dets.view_of(), s.review.frame,
+            s.review.selected, s.review.tick, s.review.summary.rate, s.overlay, s.analysis.world_trails(s.layer),
         )
+        // Missing poses (including Eyes after a death) invalidate the previous
+        // image. Never keep drawing the last successful frame under a new tick.
+        if !queued { s.world_ok = false; s.world3d_active = false }
+        return queued
     }
     false
 }
 
-fn App.finish_world3d(mut s: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, in_flight: bool)
+fn App.finish_world3d(mut s: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, in_flight: bool, readback: u64 = 0)
     needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.render3d.Metal3 } {
     if !in_flight { return }
-    let ok = deadeye.render3d.finish_render(mut sh)
+    let ok = deadeye.render3d.finish_render(mut sh, readback)
     s.world_ok = ok
     s.world3d_active = ok
     w.invalidate()
@@ -226,12 +235,13 @@ fn App.sync_world3d(mut s: App, mut sh: ui.Window, size: ui.Size)
         s.world_w = width
         s.world_h = height
         s.world3d_quality = s.prefs.quality
-        let ov = s.world3d_overlay()
+        s.prepare_world3d_overlay()
         s.world_ok = deadeye.render3d.render(
             mut sh, mut s.world3d, width, height, s.prefs.quality,
-            s.world, s.spatial, s.review.data, s.review.frame, s.review.selected, s.review.tick, s.review.summary.rate, ov,
+            s.world, s.spatial, s.review.data, s.review.index.he_dets.view_of(), s.review.frame,
+            s.review.selected, s.review.tick, s.review.summary.rate, s.overlay, s.analysis.world_trails(s.layer),
         )
-        s.world3d_active = true
+        s.world3d_active = s.world_ok
     }
 }
 
@@ -323,9 +333,21 @@ fn DisplayLoop.submit(mut display: DisplayLoop, mut sh: ui.Window, mut w: ui.Sce
     presented
 }
 
-fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u8
-    needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, Desktop, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
-    s.queue.batch = opt.batch || (opt.offscreen() && !opt.page.match_view())
+fn App.replay_interactive(s: App, wants_frame: bool = false, dragging: bool = false) -> bool {
+    s.page.playback() && s.review.ready() && (
+        s.review.running
+        || s.review.scrub_resume
+        || s.scrub_start_ns > 0
+        || s.keys.down != 0
+        || s.drag_world.is_some()
+        || dragging
+        || wants_frame
+    )
+}
+
+fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.library.Connection, opt: Start, start: u64, opening: bool) -> u8
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, Desktop, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
+    s.queue.batch = opt.offscreen() && !opt.page.match_view()
     let headless = opt.offscreen()
     let scripted = headless || opt.pace > 0
     let w = ui.Scene.open<Msg>(1024, opt.w, opt.h)
@@ -339,21 +361,46 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
         }
         deadeye.render3d.warmup(if !s.root.is_empty() { std.path.join(s.root, "shaders") } else { "" })
         s.drop_supported = Desktop.setup(sh.host_handle()) != 0
+        if opening {
+            // Deliver window activation and resize events before a cache hit
+            // can enter the playing state in the very first turn.
+            let into = std.buf.slice_mut(mut events, 0, capacity)
+            if !s.poll(mut sh, mut w, 0, mut into) { return if scripted { 7 } else { 0 } }
+        }
     }
     if !opt.paths.is_empty() { s.scan(j, opt.paths.clone()) }
+    let fallback_shared = if !s.root.is_empty() { std.path.join(std.path.join(s.root, "maps-v1"), "shared") } else { "" }
     let pending = opt.page.match_view()
-    let loaded = false
+    let loaded = opening
     let comparing = false
+    let prev_wants_frame = false
+    let prev_dragging = false
     let display = DisplayLoop {}
-    let meter = Pace {}
+    // One tick can span several display refreshes. Reserve up front, with
+    // room for eight presents per tick (512 Hz for a 64 Hz recording).
+    let pace_frames = opt.pace * 8
+    if opt.telemetry() { s.frame_ring.reserve_frames(std.num.max(opt.benchmark, pace_frames)) }
+    let meter = Pace {
+        steps: Vec.with_capacity(pace_frames),
+        intervals: Vec.with_capacity(pace_frames),
+        import_intervals: Vec.with_capacity(pace_frames),
+    }
     if !pending { s.navigate(opt.page); s.dialog = opt.dialog }
     let result: u8 = 0
-    let last_session_sig = ""
-    let last_session_ns: u64 = 0
+    let session = SessionWriter {}
     loop {
+        // Include foreground work on incoming jobs, even when the last
+        // import finishes before we advance the clock for this frame.
+        let time_jobs = !headless && (opt.pace > 0 || s.hud.enabled)
+        let heap_start = if time_jobs { deadeye.telemetry.ThreadHeap.now() } else { deadeye.telemetry.ThreadHeap {} }
+        let cpu_start = if time_jobs { Desktop.thread_cpu_ns() } else { 0 }
+        let pump_start = if time_jobs { std.perf.now_ns() } else { 0 }
         let changed = if !headless { s.drops(j) } else { false }
         if s.requested(j, mut sh, false) { changed = true }
-        if s.pump(j, mut sh) { changed = true }
+        let foreground_active = !headless && s.replay_interactive(prev_wants_frame, prev_dragging)
+        let _ = j.sync_foreground(foreground_active)
+        let _ = j.forward_staged(foreground_active)
+        if s.pump(j, mut sh, mut connection) { changed = true }
         if pending && !s.queue.pending() && s.loading.is_empty() {
             if s.review.ready() && (opt.key.is_empty() || s.review.key == opt.key) {
                 if !opt.compare.is_empty() && opt.compare != s.review.key && !comparing {
@@ -362,30 +409,34 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
                     continue
                 }
                 if comparing && !s.comparison.ready() && scripted {
-                    std.sys.Stdio.eprintln(s.notice)
+                    opt.diagnostic(s.notice, "The requested recording is unavailable.")
                     return 3
                 }
                 pending = false
                 let problem = s.apply_start(opt)
                 if !problem.is_empty() {
-                    if scripted { std.sys.Stdio.eprintln(problem); return 3 }
+                    if scripted { opt.diagnostic(problem, "The requested review position is unavailable."); return 3 }
                     s.post(problem, true)
                 }
                 s.apply_restored_session()
-                if opt.pace > 0 {
-                    if !opt.during.is_empty() { s.scan(j, [opt.during.clone()]) }
-                    s.review.running = true
-                }
+                // Prepare the first playing image, audio cues and display link
+                // together. Set the playback epoch once it reaches the window.
+                if opt.pace > 0 { s.review.running = true; s.review.last_ns = 0 }
             } else if !loaded && !s.catalog.entries.is_empty() && (opt.paths.is_empty() || !opt.key.is_empty()) {
                 s.open_initial(j, opt)
                 loaded = true
             } else {
                 pending = false
                 if s.notice.is_empty() { s.post("Choose an imported recording first.", true) }
-                if scripted { std.sys.Stdio.eprintln(s.notice); return 3 }
+                if scripted { opt.diagnostic(s.notice, "The requested recording is unavailable."); return 3 }
             }
             changed = true
         }
+        let paced = opt.pace > 0 && !pending && s.review.ready()
+        let profiling = paced || (!headless && s.hud.enabled && s.page.playback() && s.review.ready() && s.loading.is_empty())
+        if !profiling { meter.previous = 0; s.scrub_start_ns = 0 }
+        let prev_tick = s.review.tick
+        s.analysis_visibility_ns = 0
         let now = std.perf.now_ns()
         if !s.notice.is_empty() && (!s.error || s.dialog == .None) && now > s.notice_since && now - s.notice_since > (if s.error { 9_000_000_000u64 } else { 3_200_000_000u64 }) {
             s.notice = ""; changed = true
@@ -396,7 +447,12 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
         if s.steer(now) { changed = true }
         let (advanced, visual_changed) = s.review.advance_visual(now, s.prefs.freeze)
         if advanced || visual_changed { changed = true }
-        if !headless && now - s.last_save_ns > 5_000_000_000 && s.review.mark_dirty && !s.review.running {
+        if paced && (advanced || meter.previous == 0) && !s.measure_pose() {
+            std.sys.Stdio.eprintln("No recorded camera pose at the current playback tick.")
+            result = s.finish_pace(mut meter, opt, start)
+            break
+        }
+        if !scripted && now - s.last_save_ns > 5_000_000_000 && s.review.mark_dirty && !s.review.running {
             if (try s.persist()) is .Err(e) { s.post(e.message, true); changed = true }
             s.last_save_ns = now
         }
@@ -404,7 +460,10 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
             if s.dev_mode {
                 if poll_dev_command(s.root) is .Some(cmd) {
                     let t0 = std.perf.now_ns()
-                    let out = s.execute_dev_command(j, cmd)
+                    let out = if cmd.action == "review" { s.dev_review(mut w, cmd) } else { s.execute_dev_command(j, cmd) }
+                    if cmd.action == "review" && out.ok && s.requested(j, mut sh, false) {
+                        if s.error { out.ok = false; out.message = "Review action failed" }
+                    }
                     if !out.screenshot.is_empty() {
                         s.sync_world3d(mut sh, w.vp())
                         s.prepare_scene(mut w, mut sh)
@@ -417,12 +476,14 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
                     }
                     let snap = s.snapshot_session(w.vp().w, w.vp().h, now)
                     if !pending && s.loading.is_empty() {
-                        let _ = write_session_atomic(s.root, snap)
-                        last_session_sig = session_signature(snap)
-                        last_session_ns = now
+                        if !session.save(s.root, snap.clone()) {
+                            out.ok = false
+                            out.message = "Could not save the current session."
+                        }
                     }
                     let ack = DevAck {
                         id: cmd.id,
+                        view_ready: s.can_measure(),
                         ok: out.ok,
                         message: out.message,
                         elapsed_us: (std.perf.now_ns() - t0) / 1000,
@@ -433,34 +494,14 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
                     if out.quit { w.quit = true }
                 }
             }
-            if !pending && s.loading.is_empty() {
-                let snap = s.snapshot_session(w.vp().w, w.vp().h, now)
-                let sig = session_signature(snap)
-                if sig != last_session_sig && (!s.review.running || now - last_session_ns >= 250_000_000) {
-                    let _ = write_session_atomic(s.root, snap)
-                    last_session_sig = sig
-                    last_session_ns = now
-                }
+            if !pending && s.loading.is_empty() && session.due(s, w.vp().w, w.vp().h, now, w.is_dragging()) {
+                let _ = session.save(s.root, s.snapshot_session(w.vp().w, w.vp().h, now))
             }
         }
         if changed { w.invalidate() }
         if headless && (s.queue.pending() || s.measuring || !s.loading.is_empty() || pending) {
             std.time.sleep(std.time.millis(4))
             continue
-        }
-        if opt.batch {
-            for message in s.queue.diagnostics { std.sys.Stdio.eprintln(message); result = 2 }
-            for row in s.queue.rows {
-                let label = match row.status { .Ready => "ready", .Duplicate => "duplicate", _ => "failed" }
-                if row.status == .Failed { result = 2 }
-                std.sys.Stdio.eprintln("$label  ${row.key}  ${row.details}")
-            }
-            if s.queue.rows.is_empty() { std.sys.Stdio.eprintln("No demos were imported."); result = 2 }
-            if result == 0 {
-                let tel = s.emit_telemetry(opt, "import", start)
-                if tel != 0 { result = tel }
-            }
-            break
         }
         if !headless {
             if !scripted && !s.queue.pending() && s.review.ready() && !s.pack_path.is_empty()
@@ -470,66 +511,107 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
             }
             let t_frame_start = std.perf.now_ns()
             let staged3d = s.begin_world3d(j, mut sh, w.vp(), !scripted)
-            let t_after_3d = std.perf.now_ns()
+            let t_after_3d = if staged3d { std.perf.now_ns() } else { t_frame_start }
             s.audio.apply_controls(s.prefs.audio_muted, s.prefs.audio_volume)
+            let opening_audio = s.page.playback() && s.review.ready() && s.review.running && !s.audio.muted && !s.audio.attempted
             if s.page.playback() && s.review.ready() {
-                let fallback_shared = if !s.root.is_empty() { std.path.join(std.path.join(s.root, "maps-v1"), "shared") } else { "" }
                 let listener = deadeye.audio.listener_from_view(s.world.mode, s.world, s.review.frame, s.review.selected, s.page == .World)
                 s.audio.step(
                     s.review.running, s.review.speed, s.review.round, s.review.tick, s.review.summary.rate,
-                    s.review.data, s.review.frame, listener, s.shared_dir, fallback_shared,
+                    s.review.data, s.review.index, s.review.frame, listener, s.shared_dir, fallback_shared,
                 )
             } else {
                 s.audio.silence()
             }
             s.prepare_scene(mut w, mut sh)
+            let t_prepared = std.perf.now_ns()
             s.finish_world3d(mut sh, mut w, staged3d)
-            let t_before_layout = std.perf.now_ns()
+            let t_before_layout = if staged3d { std.perf.now_ns() } else { t_prepared }
             let kind = w.step_host(s, mut sh)
             let t_before_submit = std.perf.now_ns()
-            let active = s.review.running || s.keys.down != 0 || w.wants_frame() || s.world3d.has_pending_upgrades()
+            prev_wants_frame = w.wants_frame()
+            prev_dragging = w.is_dragging()
+            let active = s.review.running || s.keys.down != 0 || prev_wants_frame || s.world3d.has_pending_upgrades()
             let presented = display.submit(mut sh, mut w, kind, active)
             let t_after_submit = std.perf.now_ns()
-            if opt.pace > 0 && !pending && s.review.ready() {
-                if !s.can_measure() { std.sys.Stdio.eprintln("Cannot measure playback without a usable view."); return 7 }
-                if presented { meter.presented += 1 }
-                if advanced {
-                    let prev_ns = meter.previous
-                    meter.record(now, s.queue.pending())
-                    let interval_ns = if prev_ns != 0 && t_after_submit >= prev_ns { t_after_submit - prev_ns } else { 0 }
-                    let fs = deadeye.telemetry.FrameSample {
-                        tick_resolve_ns: if t_frame_start >= now { t_frame_start - now } else { 0 },
-                        ui_layout_ns: t_before_submit - t_before_layout,
-                        gpu_encode_ns: (t_after_3d - t_frame_start) + (t_after_submit - t_before_submit),
-                        frame_interval_ns: interval_ns,
-                        dropped_frames: if presented { 0u32 } else { 1u32 },
-                        rss_mib: ((std.perf.rss_bytes() ?? 0) / 1_048_576).to_u32(),
-                    }
-                    s.frame_ring.record_frame(fs, s.review.summary.map, 1, layer_bitmask(s.layer), view_mode_code(s.page))
-                    if meter.intervals.len() >= opt.pace {
-                        meter.report()
-                        if meter.presented == 0 {
-                            std.sys.Stdio.eprintln("No frames were presented during playback measurement.")
-                            return 7
+            if opening_audio && s.audio.attempted { s.review.last_ns = t_after_submit }
+            let starting = paced && meter.previous == 0
+            if profiling {
+                let cpu_end = Desktop.thread_cpu_ns()
+                let heap = if time_jobs { heap_start.elapsed() } else { deadeye.telemetry.ThreadHeap {} }
+                if paced && !s.can_measure() { std.sys.Stdio.eprintln("Cannot measure playback without a usable view."); return 7 }
+                if starting {
+                    if !presented { std.sys.Stdio.eprintln("Initial playback frame was not presented."); return 7 }
+                    s.first_frame_ns = t_after_submit - start
+                    let pixels = sh.pixel_size()
+                    s.measured_width = pixels.w
+                    s.measured_height = pixels.h
+                } else if advanced || visual_changed || (s.scrub_start_ns > 0 && s.scrub_start_ns <= t_frame_start) {
+                    // A drag dispatched during layout belongs to the next rendered view.
+                    let seek = !paced && s.scrub_start_ns > 0 && s.scrub_start_ns <= t_frame_start
+                    let frame_start = if seek { s.scrub_start_ns } else if pump_start > 0 { pump_start } else { now }
+                    let ticks_start = if seek { frame_start } else { now }
+                    let fs = s.frame_sample(frame_start, ticks_start, t_frame_start, t_after_3d, t_prepared, t_before_layout,
+                        t_before_submit, t_after_submit, t_after_submit, cpu_start, cpu_end, staged3d)
+                    fs.heap = heap
+                    fs.dropped_frames = if presented { 0u32 } else { 1u32 }
+                    if seek {
+                        s.frame_ring.record_seek(t_after_submit - frame_start, fs, s.review.summary.map,
+                            s.review.tick - s.scrub_start_tick, layer_bitmask(s.layer), view_mode_code(s.page))
+                        s.scrub_start_ns = 0
+                        meter.previous = 0
+                        w.invalidate()
+                    } else {
+                        if paced { fs.frame_interval_ns = meter.record(frame_start, t_after_submit, advanced, presented, s.queue.pending()) }
+                        else {
+                            if meter.previous != 0 { fs.frame_interval_ns = t_after_submit - meter.previous }
+                            if presented { meter.previous = t_after_submit }
                         }
-                        let tel = s.emit_telemetry(opt, "pace", start)
-                        if tel != 0 { result = tel }
-                        break
+                        s.frame_ring.record_frame(fs, s.review.summary.map, s.review.tick - prev_tick, layer_bitmask(s.layer), view_mode_code(s.page))
                     }
+                    s.hud.update(s.frame_ring, t_after_submit, fs.rss_mib)
+                } else if !s.review.running { meter.previous = 0 }
+                if paced && (meter.advanced >= opt.pace || !s.review.running) {
+                    result = s.finish_pace(mut meter, opt, start)
+                    break
                 }
-                if !s.review.running { std.sys.Stdio.eprintln("Playback measurement interrupted."); return 7 }
             }
             let into = std.buf.slice_mut(mut events, 0, capacity)
-            let delay: u64 = if active { 1 } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading || s.pack_state.active { 8 } else if s.dev_mode { 16 } else { 80 }
-            if w.quit || !s.poll(mut sh, mut w, delay, mut into) { break }
+            let delay: u64 = if active || foreground_active { 1 } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading || s.pack_state.active { 8 } else if s.dev_mode { 16 } else { 80 }
+            if w.quit || !s.poll(mut sh, mut w, delay, mut into) {
+                if opt.pace > 0 { result = s.finish_pace(mut meter, opt, start) }
+                break
+            }
+            if starting {
+                // Start from the selected tick only once the initial window
+                // is interactive. AppKit activation belongs to startup.
+                let ready = std.perf.now_ns()
+                s.playback_ready_ns = ready - start
+                meter.previous = ready
+                s.review.last_ns = ready
+                if !opt.during.is_empty() { s.scan(j, [opt.during.clone()]) }
+            }
             continue
         }
-        s.sync_world3d(mut sh, w.vp())
+        let world_ready = s.ensure_world3d_ready_sync(mut sh)
+        let readback = if opt.benchmark > 0 && std.os.target() is .MacOs {
+            Desktop.readback_open(sh.host_handle(), if world_ready { 1 } else { 0 })
+        } else { 0 }
+        defer { if readback != 0 { Desktop.readback_close(readback) } }
+        // An empty offscreen pass exposes the UI command queue before the first
+        // world draw. Its cost is included in first_frame_ns. No replay advances.
+        if readback != 0 && world_ready && sh.present_offscreen(mut w, .Paint, false) == 0 {
+            std.sys.Stdio.eprintln("Could not initialize the offscreen renderer.")
+            result = 7
+            break
+        }
+        let staged = world_ready && s.stage_world3d(sh, w.vp())
         s.prepare_scene(mut w, mut sh)
+        s.finish_world3d(mut sh, mut w, staged, readback)
         let kind = w.step_host(s, mut sh)
-        let _ = sh.present_offscreen(mut w, kind, false)
+        let submitted = sh.present_offscreen(mut w, kind, false)
         if opt.benchmark > 0 {
-            if !s.measure(mut w, mut sh, opt.benchmark, start) { result = 7 }
+            if submitted == 0 || !s.measure(mut w, mut sh, opt.benchmark, start, readback) { result = 7 }
             else {
                 let tel = s.emit_telemetry(opt, "benchmark", start)
                 if tel != 0 { result = tel }
@@ -549,18 +631,99 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
     }
     if !headless && opt.pace == 0 {
         let _ = s.requested(j, mut sh, true)
-        if (try s.persist()) is .Err(e) { std.sys.Stdio.eprintln(e.message); result = 1 }
-        if (try s.save_filters()) is .Err(e) { std.sys.Stdio.eprintln(e.message); result = 1 }
+        if (try s.persist()) is .Err(e) { opt.diagnostic(e.message, "Could not save local state."); result = 1 }
+        if (try s.save_filters()) is .Err(e) { opt.diagnostic(e.message, "Could not save local state."); result = 1 }
         if !pending && s.loading.is_empty() {
-            let _ = write_session_atomic(s.root, s.snapshot_session(w.vp().w, w.vp().h, std.perf.now_ns()))
+            if !write_session_atomic(s.root, s.snapshot_session(w.vp().w, w.vp().h, std.perf.now_ns())) {
+                std.sys.Stdio.eprintln("Could not save the current session.")
+                result = 1
+            }
         }
     }
     result
 }
 
-fn window(root: str, opt: Start, j: Lanes, start: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host,
+// A CLI import needs the same isolated workers and SQLite owner as the
+// desktop. It can complete without creating a Metal surface or loading art.
+priv fn App.run_import(mut s: App, j: Lanes, opt: Start, batch: Discovered, start: u64) -> u8
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, Desktop } {
+    if (try s.import_queue(j, batch)) is .Err(e) {
+        opt.diagnostic(e.message, "Could not open the import library.")
+        return 2
+    }
+    let telemetry = opt.telemetry()
+    let failed = !batch.problems.is_empty() || s.queue.rows.is_empty()
+    if !telemetry {
+        for message in batch.problems { std.sys.Stdio.eprintln(message) }
+    }
+    for row in s.queue.rows {
+        if row.status != .Ready && row.status != .Duplicate { failed = true }
+        if !telemetry {
+            let label = match row.status { .Ready => "ready", .Duplicate => "duplicate", _ => "failed" }
+            std.sys.Stdio.eprintln("$label  ${row.key}  ${row.details}")
+        }
+    }
+    if !telemetry && s.queue.rows.len() > 1 { std.sys.Stdio.eprintln(s.queue.summary()) }
+    if failed {
+        std.sys.Stdio.eprintln("One or more recordings could not be imported.")
+        return 2
+    }
+    s.emit_telemetry(opt, "import", start)
+}
+
+// Keep AppKit and image uploads on the main thread. While the window
+// opens, workers decode independent files. Temporary pixels are released
+// before the event loop starts.
+fn App.open_window(mut s: App, opt: Start) -> ui.Window
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, Desktop } {
+    let prefs: view Preferences = s.prefs
+    let known: view Map<str, ui.ImageId> = s.library.badges
+    let covers: view Map<str, ui.ImageId> = s.library.map_banners
+    let logo_path = "${s.resources}/deadeye.png"
+    let maps = active_duty_maps(s.library.maps.view_of())
+    let (sh, window_span, logo, badges, banners) = scope {
+        let mark = fork {
+            let start = std.perf.now_ns()
+            let img = thumbnail(logo_path, 432)
+            (move img, deadeye.telemetry.StageSpan.since(start))
+        }
+        let icons = fork {
+            let start = std.perf.now_ns()
+            let art = map_art(prefs.maps, maps.view_of(), known, false)
+            (move art, deadeye.telemetry.StageSpan.since(start))
+        }
+        let images = fork {
+            let start = std.perf.now_ns()
+            let art = map_art(prefs.maps, maps.view_of(), covers, true)
+            (move art, deadeye.telemetry.StageSpan.since(start))
+        }
+        let window_start = std.perf.now_ns()
+        if !opt.offscreen() { Desktop.documents() }
+        let mode: ui.SurfaceMode = if opt.offscreen() {
+            .Headless { scale: if opt.retina { .Retina2x } else { .Scale1x } }
+        } else { .Standard { min_w_pt: 1080.0, min_h_pt: 700.0 } }
+        let window = ui.Window.open(opt.w, opt.h, "Deadeye", .Dark, mode)
+        (move window, deadeye.telemetry.StageSpan.since(window_start),
+            std.tasks.Task.join_ok(move mark),
+            std.tasks.Task.join_ok(move icons), std.tasks.Task.join_ok(move images))
+    }
+    if !sh.is_open() { return move sh }
+    let (mark, decoded) = move logo
+    let (icons, badge_time) = move badges
+    let (images, banner_time) = move banners
+    s.replay_open.window = window_span
+    s.replay_open.logo = decoded
+    s.replay_open.badges = badge_time
+    s.replay_open.banners = banner_time
+    let art = std.perf.now_ns()
+    s.logo = upload_artwork(mut sh, mark)
+    s.install_badges(mut sh, move icons, move images)
+    s.replay_open.art = deadeye.telemetry.StageSpan.since(art)
+    move sh
+}
+
+fn window(root: str, opt: Start, mut j: Lanes, batch: Discovered, start: u64) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host,
         Desktop, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
-    deadeye.ingest.recover(root)
     let dev_env = (std.sys.Env.var("DEADEYE_DEV") ?? "") == "1"
     let s = App {
         root: root.clone(),
@@ -571,11 +734,28 @@ fn window(root: str, opt: Start, j: Lanes, start: u64) -> u8 needs { std.sys.Hos
         cli_no_external_packs: opt.no_external_packs,
         dev_mode: opt.dev || dev_env,
     }
-    if (try s.refresh_catalog()) is .Err(e) { return opt.failed(e.message) }
-    s.read_config()
+    for file in batch.files { s.queue.cache_scan.expect(file.size) }
+    s.queue.cache_scan.recover(root)
+    if opt.batch { return s.run_import(j, opt, batch, start) }
+    let catalog = std.perf.now_ns()
+    // Keep the window's checked connection on the main thread. Each drain
+    // still has its own transaction and releases its snapshot before drawing.
+    let connection = match (try deadeye.library.Connection.open(s.root)) {
+        .Ok(c) => move c
+        .Err(e) => return opt.failed(e.message)
+    }
+    defer deadeye.library.Connection.close(move connection)
+    match (try connection.load()) {
+        .Ok(snapshot) => s.install_catalog(move snapshot, std.perf.now_ns() - catalog)
+        .Err(e) => return opt.failed(e.message)
+    }
+    s.library_open = deadeye.telemetry.StageSpan.since(catalog)
+    if opt.perf_hud { s.enable_hud() }
+    s.read_preferences()
+    s.assets.locate_tools(s.root)
     s.restore_filters()
     let launch_opt = opt
-    if !launch_opt.offscreen() && !launch_opt.no_restore && !launch_opt.has_explicit_target() {
+    if !launch_opt.offscreen() && launch_opt.pace == 0 && !launch_opt.no_restore && !launch_opt.has_explicit_target() {
         if read_session(root) is .Some(st) {
             launch_opt.w = std.num.clamp(st.window_w, 1080.0, 4096.0)
             launch_opt.h = std.num.clamp(st.window_h, 700.0, 2304.0)
@@ -585,23 +765,22 @@ fn window(root: str, opt: Start, j: Lanes, start: u64) -> u8 needs { std.sys.Hos
                     launch_opt.page = pg
                     s.restore_session = .Some(move st)
                 }
+            } else if st.page == "saved" {
+                launch_opt.page = .Saved
             } else if st.page == "settings" {
                 launch_opt.page = .Settings
             }
         }
     }
-    if !launch_opt.offscreen() { Desktop.documents() }
-    let mode: ui.SurfaceMode = if launch_opt.offscreen() {
-        .Headless { scale: if launch_opt.retina { .Retina2x } else { .Scale1x } }
-    } else { .Standard { min_w_pt: 1080.0, min_h_pt: 700.0 } }
-    let sh = ui.Window.open(launch_opt.w, launch_opt.h, "Deadeye", .Dark, mode)
+    // The recording lane only needs catalog and preferences. Let it validate
+    // the cache and build the index while the main thread opens the window.
+    // Explicit input files still go through discovery and import first.
+    let opening = launch_opt.page.match_view() && launch_opt.paths.is_empty() && !s.catalog.entries.is_empty()
+    if opening { s.open_initial(j, launch_opt) }
+    let sh = s.open_window(launch_opt)
     if !sh.is_open() { return launch_opt.failed("Deadeye could not open a Metal window.") }
     defer sh.close()
-    if !launch_opt.batch {
-        s.logo = artwork(mut sh, "${s.resources}/deadeye.png", 432)
-        s.load_badges(mut sh)
-    }
-    let code = s.run(j, mut sh, launch_opt, start)
+    let code = s.run(mut j, mut sh, mut connection, launch_opt, start, opening)
     s.audio.shutdown()
     s.world3d_cache.clear()
     if s.world3d.ready || s.world3d.host != 0 { deadeye.render3d.close(mut sh, mut s.world3d) }
@@ -884,7 +1063,7 @@ fn cli_dedup_textures(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, Desktop } {
+    provide { std.tasks.PoolTasks, std.os.Libc, Desktop, deadeye.ingest.WorkerHost } {
         let start = std.perf.now_ns()
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--icon" { return app_icon(args[1]) }
@@ -915,11 +1094,20 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return opt.failed("This library is already open or unavailable. Close the other Deadeye window and try again.")
         }
         defer Desktop.unlock(fd)
+        let width = std.num.max(std.tasks.Tasks.width(), 1u64)
+        let requested = std.num.parse_u64(std.sys.Env.var("DEADEYE_WORKERS") ?? "") ?? (width / 4)
         let j = Lanes.new()
+        let batch = if opt.batch { discover(opt.paths.view_of(), 1, j.stop) } else { Discovered {} }
+        let limit = std.num.clamp(requested, 1u64, std.num.min(width, IMPORT_WORKERS))
+        let workers = if opt.batch { batch.concurrency(limit) } else { limit }
+        if opt.batch { batch.balance(workers) }
+        let launch = worker_launch(std.sys.Process.self_path() ?? "", width / workers)
+        j.configure_workers(workers)
         let scans = j.scans
-        let lists = j.lists
+        let staged_lists = j.staged_lists
         let imports = j.imports
         let receipts = j.receipts
+        let staged_receipts = j.staged_receipts
         let cancel: view std.sync.Atomic<u64> = j.cancel
         let c0: view std.sync.Atomic<u64> = j.cancel0
         let c1: view std.sync.Atomic<u64> = j.cancel1
@@ -928,24 +1116,42 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let opens = j.opens
         let loaded = j.loaded
         let pack_reqs = j.pack_reqs
-        let pack_updates = j.pack_updates
+        let staged_pack_updates = j.staged_pack_updates
         let w3d_reqs = j.world3d_reqs
         let w3d_ready = j.world3d_ready
         let avatar_reqs = j.avatar_reqs
-        let avatar_done = j.avatar_done
+        let staged_avatar_done = j.staged_avatar_done
         let pack_cancel: view std.sync.Atomic<u64> = j.pack_cancel
         let stop: view std.sync.Atomic<u64> = j.stop
         let code = provide { deadeye.render3d.Metal3 } { scope {
-            let scan = fork { scan_work(scans, lists, stop) }
-            let parse0 = fork { parse_work(root, imports, receipts, cancel, c0, c1, c2, c3) }
-            let parse1 = fork { parse_work(root, imports, receipts, cancel, c0, c1, c2, c3) }
-            let parse2 = fork { parse_work(root, imports, receipts, cancel, c0, c1, c2, c3) }
-            let parse3 = fork { parse_work(root, imports, receipts, cancel, c0, c1, c2, c3) }
-            let open = fork { open_work(root, home, opens, loaded) }
-            let pack = fork { pack_work(root, pack_reqs, pack_updates, pack_cancel) }
-            let w3d = fork { world3d_work(w3d_reqs, w3d_ready) }
-            let avatar = fork { avatar_work(avatar_reqs, avatar_done) }
-            let ret = provide { ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, deadeye.perspective.Metal, deadeye.audio.Audio } { window(root, opt, j, start) }
+            let scan = fork { if !opt.batch { scan_work(scans, staged_lists, stop) } }
+            let parse0 = fork {
+                if opt.batch { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 0u32) }
+                else { parse_work(root, launch, imports, staged_receipts, cancel, c0, c1, c2, c3, 0u32) }
+            }
+            let parse1 = fork {
+                if workers > 1 {
+                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 1u32) }
+                    else { parse_work(root, launch, imports, staged_receipts, cancel, c0, c1, c2, c3, 1u32) }
+                }
+            }
+            let parse2 = fork {
+                if workers > 2 {
+                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 2u32) }
+                    else { parse_work(root, launch, imports, staged_receipts, cancel, c0, c1, c2, c3, 2u32) }
+                }
+            }
+            let parse3 = fork {
+                if workers > 3 {
+                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 3u32) }
+                    else { parse_work(root, launch, imports, staged_receipts, cancel, c0, c1, c2, c3, 3u32) }
+                }
+            }
+            let open = fork { if !opt.batch { open_work(root, home, opens, loaded) } }
+            let pack = fork { if !opt.batch { pack_work(root, pack_reqs, staged_pack_updates, pack_cancel) } }
+            let w3d = fork { if !opt.batch { world3d_work(w3d_reqs, w3d_ready) } }
+            let avatar = fork { if !opt.batch { avatar_work(avatar_reqs, staged_avatar_done) } }
+            let ret = provide { ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, deadeye.perspective.Metal, deadeye.audio.Audio } { window(root, opt, mut j, batch, start) }
             j.finish()
             std.tasks.Task.join_ok(move scan)
             std.tasks.Task.join_ok(move parse0)

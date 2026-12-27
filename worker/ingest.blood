@@ -1,10 +1,27 @@
 namespace deadeye.ingest
 
+pub shareable extern service WorkerHost {
+    fn cpu_ns() -> u64 = "deye_process_cpu_ns"
+    // Both calls borrow one read-only mapping and descriptor. The worker
+    // joins the last advisory request before the mapping or descriptor closes.
+    fn begin_hint(fd: i32, data: [u8]) -> u64 = "deye_mmap_begin"
+    fn finish_hint(fd: i32, data: [u8], offset: u64) = "deye_mmap_finish"
+}
+
 @derive(std.Json)
 pub struct WorkerRequest {
     pub job: str = ""
     pub path: str = ""
     pub rebuild: str = ""
+    // None asks the child to check. Zero requires a lookup by full key.
+    // Only an unchanged, positive length can permit immediate parsing.
+    pub absent_bytes: Option<u64> = .None
+    // Bitmask of bloodhound.datasets.DS_* flags. Omitted or 0 uses DS_ALL.
+    pub datasets: u32 = bloodhound.datasets.DS_ALL
+}
+
+priv fn effective_datasets(mask: u32) -> u32 {
+    if mask == 0 { bloodhound.datasets.DS_ALL } else { mask }
 }
 
 /// Wire format shared by the worker and the desktop. Progress identifies a
@@ -35,6 +52,12 @@ pub struct Report {
     pub partial: bool = false
     pub profile: deadeye.telemetry.ImportProfile = deadeye.telemetry.ImportProfile {}
     pub worker_spans: Vec<deadeye.telemetry.WorkerSpanRecord> = []
+    pub stages: Vec<deadeye.telemetry.StageSpan> = []
+}
+
+priv fn Report.record_write(mut r: Report, start_ns: u64, dur_ns: u64) {
+    r.profile.stage_write_ns += dur_ns
+    r.stages.push(deadeye.telemetry.StageSpan { start_ns, dur_ns })
 }
 
 priv fn report_path(root: str, job: str) -> str {
@@ -60,19 +83,47 @@ pub fn read_job(root: str, job: str) -> Option<Report> needs { std.sys.Fs } {
     .Some(move r)
 }
 
+// Keep persistent workers' recovery records bounded even for recordings
+// with thousands of spans. The complete catalog row and telemetry travel
+// over the pipe. Standalone --ingest still writes the full final report.
+@derive(std.Json)
+priv struct Progress {
+    path: str
+    pid: i32
+    key: str
+    message: str
+    progress: u64
+    complete: bool
+    success: bool
+    cached: bool
+    rounds: u64
+}
+
+priv fn worker_status(r: Report) -> str {
+    std.json.encode(Progress {
+        path: r.path.clone(), pid: r.pid, key: r.key.clone(), message: r.message.clone(),
+        progress: r.progress, complete: r.complete, success: r.success, cached: r.cached, rounds: r.rounds,
+    })
+}
+
 priv fn stage(mut r: Report, out: str, progress: u64, message: str, mut last_stage_ns: u64) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    if out.is_empty() { return }
     r.progress = progress
     r.message = message.clone()
     let now = std.perf.now_ns()
-    if last_stage_ns != 0 && now >= last_stage_ns && now - last_stage_ns < 25_000_000 {
+    // Publish the key before opening the temporary cache file, even on
+    // a short import. Cleanup then knows exactly which worker owns it.
+    if progress != 80 && last_stage_ns != 0 && now >= last_stage_ns && now - last_stage_ns < 25_000_000 {
         return
     }
     let started = now
-    if (try publish(out, std.json.encode(r), false)) is .Err(_) {
+    let body = worker_status(r)
+    if (try publish(out, body, false)) is .Err(_) {
         fail .Io { detail: "Cannot write import progress. Check free space and permissions." }
     }
     let ended = std.perf.now_ns()
-    r.profile.stage_write_ns += ended - started
+    r.profile.stage_bytes += body.len()
+    r.record_write(started, ended - started)
     last_stage_ns = ended
 }
 
@@ -116,20 +167,19 @@ priv fn clocks(data: [u8], map: str) -> Clocks {
     }
 }
 
-// A full packet can land exactly on a round transition. At the pinned
-// revision the parallel merge occasionally drops that boundary. Retry the
-// whole parse as one segment so economy, trades and snapshots stay aligned.
+// Retry only for inconsistent round boundaries. A terminal surrender
+// during freeze time can legitimately omit both remaining phase ticks.
 priv fn continuous(rounds: [bloodhound.datasets.Round]) -> bool {
     if rounds.is_empty() { return false }
     for i in 0..rounds.len() {
         let r = rounds[i]
         if r.round_num != (i + 1).to_i32() { return false }
         let .Some(start) = r.start_tick else { return false }
-        let .Some(live) = r.freeze_end_tick else { return false }
-        if start < 0 || start > live || live > r.end_tick || (r.official_end_tick ?? r.end_tick) < r.end_tick {
-            return false
-        }
+        if start < 0 || start > r.end_tick || (r.official_end_tick ?? r.end_tick) < r.end_tick { return false }
         if i > 0 && start <= rounds[i - 1].end_tick { return false }
+        if r.freeze_end_tick is .Some(live) {
+            if start > live || live > r.end_tick { return false }
+        } else if !bloodhound.datasets.is_terminal_freeze_surrender(rounds, i) { return false }
     }
     true
 }
@@ -166,61 +216,50 @@ priv fn describe(mut r: Report, s: deadeye.game.Summary) fails { bloodhound.erro
     r.players = move entries
 }
 
+priv struct MatchSummary {
+    value: deadeye.game.Summary
+    start_ns: u64
+    elapsed_ns: u64
+    stats_start_ns: u64
+    stats_ns: u64
+}
+
+priv fn timed_summary(m: bloodhound.datasets.MatchData) -> MatchSummary {
+    let start_ns = std.perf.now_ns()
+    let (value, stats_start_ns, stats_ns) = deadeye.game.describe_profiled(m)
+    MatchSummary {
+        value: move value, start_ns, elapsed_ns: std.perf.now_ns() - start_ns,
+        stats_start_ns, stats_ns,
+    }
+}
+
+priv fn apply_summary(mut r: Report, summary: MatchSummary) fails { bloodhound.error.Error } {
+    r.profile.summary_start_ns = summary.start_ns
+    r.profile.match_summary_ns = summary.elapsed_ns
+    r.profile.stats_start_ns = summary.stats_start_ns
+    r.profile.bh_stats_ns += summary.stats_ns
+    describe(mut r, summary.value)?
+}
+
 // Restoring an orphaned cache or adding a relocated copy also needs a complete
 // library row. Reuse exactly the same scoreboard calculation on both paths.
-priv fn restore(root: str, mut r: Report) needs { std.sys.Fs } fails { bloodhound.error.Error } {
-    let (m, timers) = read_record(root, r.key)?
-    describe(mut r, deadeye.game.describe(m))?
+priv fn restore(move snapshot: TaggedCache, mut r: Report) fails { bloodhound.error.Error } {
+    r.profile.decode_start_ns = std.perf.now_ns()
+    let (mapping, body, timers) = verify_record(move snapshot)?
+    let source = bloodhound.cache.CacheView.from_mapping(move mapping, body)?
+    defer close_view(move source)?
+    let events = source.decode_events()?
+    let start_ns = std.perf.now_ns()
+    r.profile.cache_restore_ns = start_ns - r.profile.decode_start_ns
+    let (value, stats_start_ns, stats_ns) = deadeye.game.describe_cached(events, source)?
+    apply_summary(mut r, MatchSummary {
+        value: move value, start_ns, elapsed_ns: std.perf.now_ns() - start_ns,
+        stats_start_ns, stats_ns,
+    })?
     r.cached = true
     r.profile.cached = true
     r.round_seconds = timers.round_seconds
     r.bomb_seconds = timers.bomb_seconds
-}
-
-priv fn parse(mut r: Report, out: str, data: [u8], header_map: str, mut last_stage_ns: u64)
-    -> (Vec<u8>, Vec<deadeye.telemetry.WorkerSpanRecord>)
-    needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error }
-{
-    stage(mut r, out, 30, "Indexing demo ticks", mut last_stage_ns)?
-    let timers = clocks(data[0..signon_end(data)?], header_map)
-    r.round_seconds = timers.round_seconds
-    r.bomb_seconds = timers.bomb_seconds
-    stage(mut r, out, 45, "Reading rounds, events and player positions", mut last_stage_ns)?
-    let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
-    let trace = bloodhound.demo.parse_match_profiled_traced(
-        data, mask, .Some(SAMPLE_TICKS), Set.new(), 0, std.i32.MAX, std.tasks.Tasks.width())?
-    let final = if !continuous(trace.data.rounds) && std.tasks.Tasks.width() > 1 {
-        r.profile.fallback_sequential = true
-        bloodhound.demo.parse_match_profiled_traced(
-            data, mask, .Some(SAMPLE_TICKS), Set.new(), 0, std.i32.MAX, 1)?
-    } else {
-        move trace
-    }
-    r.profile.bh_prep_ns = final.profile.prep_ns
-    r.profile.bh_keyframe_scan_ns = final.profile.keyframe_scan_ns
-    r.profile.bh_parse_ns = final.profile.parse_ns
-    r.profile.bh_merge_ns = final.profile.merge_ns
-    r.profile.bh_stats_ns = final.profile.stats_ns
-    r.profile.bh_l2_ns = final.profile.l2_ns
-    r.profile.worker_count = final.profile.worker_count
-    r.profile.worker_min_ns = final.profile.worker_min_ns
-    r.profile.worker_p50_ns = final.profile.worker_p50_ns
-    r.profile.worker_max_ns = final.profile.worker_max_ns
-    r.profile.decompressed_bytes = final.profile.decompressed_bytes
-    r.profile.entity_updates = final.profile.entity_updates
-    r.profile.fast_skips_limit0 = final.profile.fast_skips_limit0
-    r.profile.peak_scratch_bytes = final.profile.peak_scratch_bytes
-    r.profile.fallback_sequential = r.profile.fallback_sequential || final.profile.fallback_sequential
-    let spans: Vec<deadeye.telemetry.WorkerSpanRecord> = Vec.with_capacity(final.spans.len())
-    for i in 0..final.spans.len() {
-        spans.push(deadeye.telemetry.WorkerSpanRecord.from_bh(final.spans[i]))
-    }
-    describe(mut r, deadeye.game.describe(final.data))?
-    stage(mut r, out, 80, "Building replay cache", mut last_stage_ns)?
-    let (bytes, cp) = encode_profiled(final.data, r.key, timers)
-    r.profile.bhc_encode_ns = cp.encode_ns
-    r.profile.bhc_bytes = bytes.len()
-    (bytes, move spans)
 }
 
 priv fn unchanged(r: Report, before: std.sys.Stat) needs { std.sys.Fs } fails { bloodhound.error.Error } {
@@ -229,6 +268,19 @@ priv fn unchanged(r: Report, before: std.sys.Stat) needs { std.sys.Fs } fails { 
     }
     if after != before {
         fail .Io { detail: "The recording changed during import. Wait for the copy to finish, then retry." }
+    }
+}
+
+// The full disk write can outlive a move or replacement of the source.
+// Keep the existing replay until we have rechecked the same file identity.
+priv fn commit_replay(move file: std.sys.AtomicFile, r: Report, before: std.sys.Stat)
+    needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    if (try unchanged(r, before)) is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    if (try std.sys.AtomicFile.commit(move file)) is .Err(_) {
+        fail .Io { detail: "Cannot save the replay cache. Check free space and permissions." }
     }
 }
 
@@ -242,88 +294,6 @@ priv fn aliases(a: str, b: str) -> bool needs { std.sys.Fs } {
 }
 
 pub enum Mode { Import, Rebuild(str) }
-
-priv fn process(root: str, out: str, mut r: Report, mode: Mode)
-    -> Vec<deadeye.telemetry.WorkerSpanRecord>
-    needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error }
-{
-    let start_ns = std.perf.now_ns()
-    r.profile.start_ns = start_ns
-    let last_stage_ns: u64 = 0
-    stage(mut r, out, 1, "Checking recording", mut last_stage_ns)?
-    // Opening a FIFO must not block the queue. All demo access is read-only.
-    let fd = try { std.sys.Fs.open(r.path, .ReadNonBlock)? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => fail .Io { detail: "Demo not found. Select its new location." }
-        std.sys.IoError { kind: .Denied, .. } => fail .Io { detail: "Permission denied. Choose a readable copy." }
-        std.sys.IoError { .. } => fail .Io { detail: "Cannot open this demo. Check its location and permissions." }
-    }
-    defer std.sys.Fs.close_quiet(move fd)
-    let stat = try { std.sys.Fs.stat_fd(fd)? } catch {
-        std.sys.IoError { .. } => fail .Io { detail: "Cannot inspect this file." }
-    }
-    if stat.kind != .File { fail .Io { detail: "Select an uncompressed .dem file." } }
-    r.size = stat.len
-    r.profile.input_bytes = stat.len
-    r.mtime = stat.modified.ns / 1_000_000_000
-    if stat.len < bloodhound.demo.HEADER_SIZE {
-        fail bloodhound.error.parse_err("The demo is too short. Choose a complete recording.")
-    }
-    let mmap_started = std.perf.now_ns()
-    let mapping = try { std.sys.Fs.mmap_ro_fd(fd)? } catch {
-        std.sys.IoError { .. } => fail .Io { detail: "Cannot read the demo. Check access and try again." }
-    }
-    r.profile.mmap_ns = std.perf.now_ns() - mmap_started
-    defer unmap(move mapping)?
-    let data = mapping.view_of()
-    bloodhound.demo.verify_magic(data)?
-    // Bloodhound can salvage a partial stream even without a footer. Do not
-    // silently publish a half-copied file as a complete match.
-    let .Ok(info) = try bloodhound.demo.read_file_info(data) else {
-        fail bloodhound.error.parse_err("Missing or invalid end of demo. Wait for the copy to finish and retry.")
-    }
-    if !info.has_ticks || !info.has_time || info.playback_ticks <= 0 ||
-        !std.f32.is_finite(info.playback_time) || info.playback_time <= 0.0 {
-        fail bloodhound.error.parse_err("The demo has no valid playback duration.")
-    }
-    // The pinned parallel scanner reserves 100,000 ticks past the reported
-    // count. Refuse metadata that cannot be represented in its i32 range.
-    let rate = info.playback_ticks.to_f32() / info.playback_time
-    if info.playback_ticks > std.i32.MAX - 100_000 || !std.f32.is_finite(rate) || rate < 1.0 || rate > 1024.0 {
-        fail bloodhound.error.parse_err("The demo has an unsupported tick count or tick rate.")
-    }
-    let header = bloodhound.demo.read_file_header(data)?
-    r.build = std.num.max(header.build_num, 0)
-    stage(mut r, out, 8, "Checking for a duplicate", mut last_stage_ns)?
-    let fp_started = std.perf.now_ns()
-    r.key = fingerprint(data)
-    r.profile.fingerprint_ns = std.perf.now_ns() - fp_started
-    // A replacement must match the row the user chose. Reject a wrong
-    // location before either parsing or publishing a cache for another demo.
-    if mode is .Rebuild(expected) && expected != r.key {
-        fail .Io { detail: "This is a different recording. Locate the original demo or import this file separately." }
-    }
-    if aliases(r.path, cache_path(root, r.key)) {
-        fail .Io { detail: "Choose a recording outside the replay cache." }
-    }
-    if mode is .Import && (try restore(root, mut r)).is_ok() {
-        unchanged(r, stat)?
-        return []
-    }
-    let (bytes, spans) = parse(mut r, out, data, header.map_name, mut last_stage_ns)?
-    unchanged(r, stat)?
-    stage(mut r, out, 92, "Saving replay", mut last_stage_ns)?
-    try {
-        provision(std.path.join(root, "cache"))?
-        let write_started = std.perf.now_ns()
-        // Replay caches are disposable and rebuildable (docs/storage.md); atomic
-        // temp+rename guarantees crash consistency without per-file F_FULLFSYNC.
-        publish(cache_path(root, r.key), bytes, false)?
-        r.profile.bhc_write_ns = std.perf.now_ns() - write_started
-    } catch {
-        std.sys.IoError { .. } => fail .Io { detail: "Cannot save the replay cache. Check free space and permissions." }
-    }
-    move spans
-}
 
 priv fn describe_error(e: bloodhound.error.Error) -> str {
     match e {
@@ -342,14 +312,15 @@ priv fn parse_cached(
     header_map: str,
     mut cache: bloodhound.batch.SchemaCache,
     mut last_stage_ns: u64,
-) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
+    datasets: u32 = bloodhound.datasets.DS_ALL,
+) -> bloodhound.datasets.MatchData needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
     stage(mut r, out, 30, "Indexing demo ticks", mut last_stage_ns)?
     let timers = clocks(data[0..signon_end(data)?], header_map)
     r.round_seconds = timers.round_seconds
     r.bomb_seconds = timers.bomb_seconds
     stage(mut r, out, 45, "Reading rounds, events and player positions", mut last_stage_ns)?
-    let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
-    let sc_before = cache.profile()
+    let mask = bloodhound.datasets.DatasetMask.of(effective_datasets(datasets))
+    let parse_alloc0 = std.perf.heap_allocs()
     let t_parse0 = std.perf.now_ns()
     let opts = bloodhound.batch.BatchOptions {
         mask,
@@ -362,50 +333,132 @@ priv fn parse_cached(
         selective: false,
         fail_fast: false,
     }
-    let m = bloodhound.batch.parse_match_cached(data, mut cache, opts)?
-    let final_m = if !continuous(m.rounds) && std.tasks.Tasks.width() > 1 {
-        r.profile.fallback_sequential = true
-        let seq_opts = bloodhound.batch.BatchOptions {
-            mask,
-            snap_every: .Some(SAMPLE_TICKS),
-            snap_ticks: Set.new(),
-            snap_start: 0,
-            snap_end: std.i32.MAX,
-            window_size: 1,
-            max_workers: 1,
-            selective: false,
-            fail_fast: false,
-        }
-        bloodhound.batch.parse_match_cached(data, mut cache, seq_opts)?
+    let (first, schema) = bloodhound.batch.parse_match_cached_profiled_traced(data, mut cache, opts)?
+    r.profile.schema_cache_hits = schema.schema_cache_hits
+    r.profile.schema_cache_misses = schema.schema_cache_misses
+    r.profile.schema_compile_ns = schema.schema_compile_ns
+    r.profile.sequential_scan = first.profile.fallback_sequential
+    let final = if !continuous(first.data.rounds) && opts.max_workers > 1 {
+        r.profile.retry_start_ns = t_parse0
+        r.profile.retry_ns = std.perf.now_ns() - t_parse0
+        opts.max_workers = 1
+        let (second, more) = bloodhound.batch.parse_match_cached_profiled_traced(data, mut cache, opts)?
+        r.profile.schema_cache_hits += more.schema_cache_hits
+        r.profile.schema_cache_misses += more.schema_cache_misses
+        r.profile.schema_compile_ns += more.schema_compile_ns
+        move second
     } else {
-        move m
+        move first
     }
-    let parse_ns = std.perf.now_ns() - t_parse0
-    let sc_after = cache.profile()
-    r.profile.bh_parse_ns = parse_ns
-    r.profile.worker_count = if r.profile.fallback_sequential { 1 } else { std.tasks.Tasks.width() }
-    r.profile.schema_cache_hits = sc_after.schema_cache_hits - sc_before.schema_cache_hits
-    r.profile.schema_cache_misses = sc_after.schema_cache_misses - sc_before.schema_cache_misses
-    r.profile.schema_compile_ns = sc_after.schema_compile_ns - sc_before.schema_compile_ns
-    describe(mut r, deadeye.game.describe(final_m))?
-    stage(mut r, out, 80, "Building replay cache", mut last_stage_ns)?
-    let (bytes, cp) = encode_profiled(final_m, r.key, timers)
-    r.profile.bhc_encode_ns = cp.encode_ns
-    r.profile.bhc_bytes = bytes.len()
-    bytes
+    r.profile.parse_allocs = std.perf.heap_allocs() - parse_alloc0
+    r.profile.segment_heap_allocs = final.profile.segment_heap_allocs
+    r.profile.segment_heap_bytes = final.profile.segment_heap_bytes
+    r.profile.parse_peak_rss_bytes = std.perf.peak_rss_bytes() ?? 0
+    r.profile.parse_rss_bytes = std.perf.rss_bytes() ?? 0
+    r.profile.prep_start_ns = final.prep_start_ns
+    r.profile.scan_start_ns = final.scan_start_ns
+    r.profile.parse_start_ns = final.parse_start_ns
+    r.profile.merge_start_ns = final.merge_start_ns
+    r.profile.bh_prep_ns = final.profile.prep_ns
+    r.profile.bh_keyframe_scan_ns = final.profile.keyframe_scan_ns
+    r.profile.bh_parse_ns = final.profile.parse_ns
+    r.profile.bh_merge_ns = final.profile.merge_ns
+    r.profile.bh_stats_ns = final.profile.stats_ns
+    r.profile.bh_l2_ns = final.profile.l2_ns
+    r.profile.worker_count = final.profile.worker_count
+    r.profile.worker_min_ns = final.profile.worker_min_ns
+    r.profile.worker_p50_ns = final.profile.worker_p50_ns
+    r.profile.worker_max_ns = final.profile.worker_max_ns
+    r.profile.decompressed_bytes = final.profile.decompressed_bytes
+    r.profile.entity_updates = final.profile.entity_updates
+    r.profile.fast_skips_limit0 = final.profile.fast_skips_limit0
+    r.profile.peak_scratch_bytes = final.profile.peak_scratch_bytes
+    r.profile.sequential_scan = r.profile.sequential_scan || final.profile.fallback_sequential
+    r.profile.fallback_sequential = r.profile.sequential_scan || r.profile.retry_start_ns > 0
+    r.worker_spans = Vec.with_capacity(final.spans.len())
+    r.profile.worker_segment_count = final.spans.len()
+    for span in final.spans {
+        if span.dur_ns == 0 { r.profile.zero_duration_segment_count += 1 }
+        r.worker_spans.push(deadeye.telemetry.WorkerSpanRecord.from_bh(span))
+    }
+    move final.data
 }
 
-priv fn process_cached(
+// A match key starts with the exact source length. Check the cache
+// directory itself so orphaned caches also take the reuse path. Any
+// uncertainty preserves the fingerprint-first ordering.
+priv fn possible_cache(root: str, size: u64) -> bool needs { std.sys.Fs } {
+    let dir = std.path.join(root, "cache")
+    let files = match (try std.sys.Fs.list(dir)) {
+        .Err(e) => return e.kind != .NotFound
+        .Ok(entries) => move entries
+    }
+    let prefix = std.text.fmt_hex_u64(size, 16)
+    for f in files {
+        if f.name.starts_with(prefix) && f.name.ends_with(".bhc") { return true }
+    }
+    false
+}
+
+priv struct Fingerprint {
+    key: str
+    start_ns: u64
+    elapsed_ns: u64
+    hint_end_ns: u64 = 0
+}
+
+priv fn timed_fingerprint(data: [u8]) -> Fingerprint needs { std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let key = fingerprint(data)
+    Fingerprint { key: move key, start_ns: start, elapsed_ns: std.perf.now_ns() - start }
+}
+
+priv fn fingerprint_with_hint(data: [u8], raw_fd: i32, offset: u64) -> Fingerprint
+    needs { std.tasks.Tasks, WorkerHost } {
+    if offset == 0 { return timed_fingerprint(data) }
+    // A cold file has a head start. Submit the remaining reads alongside
+    // the two hashes. A resident file needs no additional task.
+    scope {
+        let task = fork { timed_fingerprint(data) }
+        WorkerHost.finish_hint(raw_fd, data, offset)
+        let stop = std.perf.now_ns()
+        let fp = std.tasks.Task.join_ok(move task)
+        fp.hint_end_ns = stop
+        move fp
+    }
+}
+
+// A parsed match owns its columns. End the mapping's lifetime before
+// allocating the (potentially large) BHND output buffer.
+priv fn release_input(move mapping: std.ReadMap, mut r: Report) fails { bloodhound.error.Error } {
+    r.profile.unmap_start_ns = std.perf.now_ns()
+    unmap(move mapping)?
+    r.profile.unmap_ns = std.perf.now_ns() - r.profile.unmap_start_ns
+}
+
+priv fn map_source(fd: std.os.Fd) -> std.ReadMap needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    try { std.sys.Fs.mmap_ro_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "Cannot read the demo. Check access and try again." }
+    }
+}
+
+priv linear enum SourceResult {
+    Parsed(bloodhound.datasets.MatchData)
+    Candidate(str, TaggedCache)
+}
+
+priv fn read_cached_source(
     root: str,
     out: str,
     mut r: Report,
     mode: Mode,
     mut cache: bloodhound.batch.SchemaCache,
-) needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
-    let start_ns = std.perf.now_ns()
-    r.profile.start_ns = start_ns
-    let last_stage_ns: u64 = 0
-    if !out.is_empty() { stage(mut r, out, 1, "Checking recording", mut last_stage_ns)? }
+    mut last_stage_ns: u64,
+    absent_bytes: Option<u64>,
+    datasets: u32 = bloodhound.datasets.DS_ALL,
+) -> Option<(bloodhound.datasets.MatchData, std.sys.Stat)> needs { std.sys.Fs, std.tasks.Tasks, WorkerHost } fails { bloodhound.error.Error } {
+    r.profile.start_ns = std.perf.now_ns()
+    stage(mut r, out, 1, "Checking recording", mut last_stage_ns)?
     let fd = try { std.sys.Fs.open(r.path, .ReadNonBlock)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => fail .Io { detail: "Demo not found. Select its new location." }
         std.sys.IoError { kind: .Denied, .. } => fail .Io { detail: "Permission denied. Choose a readable copy." }
@@ -423,12 +476,44 @@ priv fn process_cached(
         fail bloodhound.error.parse_err("The demo is too short. Choose a complete recording.")
     }
     let mmap_started = std.perf.now_ns()
-    let mapping = try { std.sys.Fs.mmap_ro_fd(fd)? } catch {
-        std.sys.IoError { .. } => fail .Io { detail: "Cannot read the demo. Check access and try again." }
-    }
-    r.profile.mmap_ns = std.perf.now_ns() - mmap_started
-    defer unmap(move mapping)?
+    r.profile.mmap_start_ns = mmap_started
+    let mapping = map_source(fd)?
     let data = mapping.view_of()
+    r.profile.mmap_ns = std.perf.now_ns() - mmap_started
+    let selected = try read_mapped_source(fd, data, root, out, mut r, mode, mut cache, mut last_stage_ns, absent_bytes, datasets)
+    let released = try release_input(move mapping, mut r)
+    let input = selected?
+    let (header_map, snapshot) = match move input {
+        .Parsed(m) => {
+            released?
+            return .Some((move m, stat))
+        }
+        .Candidate(name, saved) => (move name, move saved)
+    }
+    // Unmap the demo before touching the BHND body. The same descriptor
+    // is still available if the checksum or payload is invalid.
+    let restored = try restore(move snapshot, mut r)
+    released?
+    unchanged(r, stat)?
+    if restored.is_ok() { return .None }
+    let mapping = map_source(fd)?
+    defer unmap(move mapping)?
+    let parsed = parse_cached(mut r, out, mapping.view_of(), header_map, mut cache, mut last_stage_ns, datasets)?
+    .Some((move parsed, stat))
+}
+
+priv fn read_mapped_source(
+    fd: std.os.Fd,
+    data: [u8],
+    root: str,
+    out: str,
+    mut r: Report,
+    mode: Mode,
+    mut cache: bloodhound.batch.SchemaCache,
+    mut last_stage_ns: u64,
+    absent_bytes: Option<u64>,
+    datasets: u32 = bloodhound.datasets.DS_ALL,
+) -> SourceResult needs { std.sys.Fs, std.tasks.Tasks, WorkerHost } fails { bloodhound.error.Error } {
     bloodhound.demo.verify_magic(data)?
     let .Ok(info) = try bloodhound.demo.read_file_info(data) else {
         fail bloodhound.error.parse_err("Missing or invalid end of demo. Wait for the copy to finish and retry.")
@@ -443,47 +528,118 @@ priv fn process_cached(
     }
     let header = bloodhound.demo.read_file_header(data)?
     r.build = std.num.max(header.build_num, 0)
-    if !out.is_empty() { stage(mut r, out, 8, "Checking for a duplicate", mut last_stage_ns)? }
-    let fp_started = std.perf.now_ns()
-    r.key = fingerprint(data)
-    r.profile.fingerprint_ns = std.perf.now_ns() - fp_started
+    stage(mut r, out, 8, "Checking for a duplicate", mut last_stage_ns)?
+    let overlap = mode is .Import && std.tasks.Tasks.width() >= 3 && match absent_bytes {
+        .Some(n) => n == data.len()
+        .None => !possible_cache(root, data.len())
+    }
+    let offset = 0u64
+    let raw_fd: i32 = -1
+    if std.os.target() is .MacOs && std.sys.Fs.native_fd(fd).is_some() {
+        r.profile.read_ahead_start_ns = std.perf.now_ns()
+        raw_fd = fd.borrow().raw_fd()
+        offset = WorkerHost.begin_hint(raw_fd, data)
+        r.profile.read_ahead_ns = std.perf.now_ns() - r.profile.read_ahead_start_ns
+    }
+    let (prepared, fp): (Option<Result<bloodhound.datasets.MatchData, bloodhound.error.Error>>, Fingerprint) = if overlap {
+        // Both consumers borrow one read-only mapping. Always join the two
+        // full-file hashes, including on parser errors, before unmapping.
+        let (parsed, fp) = scope {
+            let hash = fork { fingerprint_with_hint(data, raw_fd, offset) }
+            let result = try parse_cached(mut r, out, data, header.map_name, mut cache, mut last_stage_ns, datasets)
+            (move result, std.tasks.Task.join_ok(move hash))
+        }
+        (.Some(move parsed), move fp)
+    } else {
+        (.None, fingerprint_with_hint(data, raw_fd, offset))
+    }
+    if fp.hint_end_ns > 0 { r.profile.read_ahead_ns = fp.hint_end_ns - r.profile.read_ahead_start_ns }
+    r.profile.mapped_rss_bytes = std.perf.rss_bytes() ?? 0
+    r.profile.fingerprint_start_ns = fp.start_ns
+    r.profile.fingerprint_ns = fp.elapsed_ns
+    r.key = move fp.key
     if mode is .Rebuild(expected) && expected != r.key {
         fail .Io { detail: "This is a different recording. Locate the original demo or import this file separately." }
     }
     if aliases(r.path, cache_path(root, r.key)) {
         fail .Io { detail: "Choose a recording outside the replay cache." }
     }
-    if mode is .Import && (try restore(root, mut r)).is_ok() {
-        unchanged(r, stat)?
-        return
+    if move prepared is .Some(result) {
+        return .Parsed(result?)
     }
-    let bytes = parse_cached(mut r, out, data, header.map_name, mut cache, mut last_stage_ns)?
-    unchanged(r, stat)?
-    if !out.is_empty() { stage(mut r, out, 92, "Saving replay", mut last_stage_ns)? }
-    try {
+    if mode is .Import {
+        match (try open_cache(root, r.key, effective_datasets(datasets))) {
+            .Ok(saved) => return .Candidate(move header.map_name, move saved)
+            .Err(_) => {}
+        }
+    }
+    .Parsed(parse_cached(mut r, out, data, header.map_name, mut cache, mut last_stage_ns, datasets)?)
+}
+
+priv fn process_cached(
+    root: str,
+    out: str,
+    mut r: Report,
+    mode: Mode,
+    mut worker: WorkerState,
+    absent_bytes: Option<u64> = .None,
+    datasets: u32 = bloodhound.datasets.DS_ALL,
+) needs { std.sys.Fs, std.tasks.Tasks, WorkerHost } fails { bloodhound.error.Error } {
+    // Include all task threads once, even when hashing and parsing overlap.
+    // CPU consumed before dispatch and writing the final receipt is excluded.
+    let cpu = WorkerHost.cpu_ns()
+    r.profile.task_threads = std.tasks.Tasks.width()
+    defer {
+        let end = WorkerHost.cpu_ns()
+        if cpu > 0 && end > cpu { r.profile.child_cpu_ns = end - cpu }
+    }
+    let last_stage_ns: u64 = 0
+    let ds = effective_datasets(datasets)
+    let parsed = read_cached_source(root, out, mut r, mode, mut worker.schema, mut last_stage_ns, absent_bytes, ds)?
+    let .Some((final_m, stat)) = move parsed else { return }
+    stage(mut r, out, 80, "Building replay cache", mut last_stage_ns)?
+    let timers = Clocks { round_seconds: r.round_seconds, bomb_seconds: r.bomb_seconds }
+    // The summary and BHND encoder both borrow the parsed match. Finish
+    // both and validate the catalog fields before opening a replay file.
+    let summary = scope {
+        let stats = fork { timed_summary(final_m) }
+        let encode_alloc0 = std.perf.heap_allocs()
+        r.profile.encode_start_ns = std.perf.now_ns()
+        let cp = encode_body(mut worker, final_m, r.key, timers, ds)
+        r.profile.encode_allocs = std.perf.heap_allocs() - encode_alloc0
+        r.profile.encode_peak_rss_bytes = std.perf.peak_rss_bytes() ?? 0
+        r.profile.bhc_encode_ns = cp.encode_ns
+        r.profile.bhc_bytes = cp.total_bytes
+        std.tasks.Task.join_ok(move stats)
+    }
+    apply_summary(mut r, summary)?
+    stage(mut r, out, 92, "Saving replay", mut last_stage_ns)?
+    let write_started = std.perf.now_ns()
+    r.profile.write_start_ns = write_started
+    let file = try {
         provision(std.path.join(root, "cache"))?
-        let write_started = std.perf.now_ns()
-        publish(cache_path(root, r.key), bytes, false)?
-        r.profile.bhc_write_ns = std.perf.now_ns() - write_started
+        stage_checked(cache_path(root, r.key), worker.bytes.view_of())?
     } catch {
         std.sys.IoError { .. } => fail .Io { detail: "Cannot save the replay cache. Check free space and permissions." }
     }
+    commit_replay(move file, r, stat)?
+    r.profile.bhc_write_ns = std.perf.now_ns() - write_started
 }
 
-priv fn handle_worker_line(root: str, line: str, mut cache: bloodhound.batch.SchemaCache) -> bool
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+priv fn handle_worker_line(root: str, line: str, mut worker: WorkerState) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, WorkerHost }
 {
-    let .Ok(req) = (try std.json.decode<WorkerRequest>(line)) else { return true }
+    let req = std.json.decode<WorkerRequest>(line) ?? WorkerRequest {}
     let out = if !req.job.is_empty() { report_path(root, req.job) } else { "" }
     let r = Report { path: req.path.clone(), pid: std.os.current_pid().to_i32() }
-    if req.path.is_empty() || req.path.contains("\x00") || req.path.len() > 4096 || (!out.is_empty() && aliases(req.path, out)) {
+    if (!req.job.is_empty() && out.is_empty()) || req.path.is_empty() || req.path.contains("\x00") || req.path.len() > 4096 || (!out.is_empty() && aliases(req.path, out)) {
         r.complete = true
         r.success = false
         r.progress = 100
         r.message = "Deadeye could not prepare the import job."
     } else {
         let mode: Mode = if req.rebuild.is_empty() { .Import } else { .Rebuild(req.rebuild.clone()) }
-        let result = try process_cached(root, out, mut r, mode, mut cache)
+        let result = try process_cached(root, out, mut r, mode, mut worker, req.absent_bytes, effective_datasets(req.datasets))
         r.complete = true
         r.success = result.is_ok()
         r.message = match move result {
@@ -492,20 +648,34 @@ priv fn handle_worker_line(root: str, line: str, mut cache: bloodhound.batch.Sch
         }
         r.progress = 100
         r.profile.child_peak_rss_bytes = std.perf.peak_rss_bytes() ?? 0
+        // The parent may be stopped before it reads stdout. Leave a final,
+        // atomically published job receipt for recovery in that case.
+        if !out.is_empty() {
+            let start = std.perf.now_ns()
+            let body = worker_status(r)
+            if (try publish(out, body, false)).is_err() {
+                r.success = false
+                r.message = "Could not save the import result. Check free space and permissions."
+            } else {
+                r.profile.stage_bytes += body.len()
+            }
+            r.record_write(start, std.perf.now_ns() - start)
+        }
     }
-    let reply = "${std.json.encode(r)}\n"
+    let reply = std.json.encode(r)
+    reply.push("\n")
     (try std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of())).is_ok()
 }
 
 /// Persistent isolated import worker. Reads newline-delimited `WorkerRequest`
 /// JSON from stdin, keeps one warm `bloodhound.batch.SchemaCache` across demos,
 /// and writes one `Report` JSON line per job to stdout.
-pub fn run_worker(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_worker(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, WorkerHost } {
     if root.is_empty() || (try provision(std.path.join(root, "jobs"))).is_err() {
         std.sys.Stdio.eprintln("Deadeye could not prepare the persistent import worker.")
         return 2
     }
-    let cache = bloodhound.batch.SchemaCache.new()
+    let worker = WorkerState {}
     let pending = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     loop {
@@ -523,15 +693,20 @@ pub fn run_worker(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.
                 let end = if i > start && data[i - 1] == 13 { i - 1 } else { i }
                 if end > start {
                     let line = std.text.from_utf8_lossy(data[start..end])
-                    if !handle_worker_line(root, line, mut cache) { return 0 }
+                    if !handle_worker_line(root, line, mut worker) { return 0 }
                 }
                 start = i + 1
             }
         }
+        if data.len() - start > 32_768 { return 2 }
         if start > 0 {
-            let rem = std.bytes.Bytes.with_capacity(data.len() - start)
-            if start < data.len() { rem.push_bytes(data[start..data.len()]) }
-            pending = move rem
+            if start >= data.len() {
+                pending.clear()
+            } else {
+                let rem = std.bytes.Bytes.with_capacity(data.len() - start)
+                rem.push_bytes(data[start..data.len()])
+                pending = move rem
+            }
         }
     }
     0
@@ -539,8 +714,8 @@ pub fn run_worker(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.
 
 /// Each import runs in an isolated child. Exit code 0 means the complete
 /// report and cache were published, 1 is an import problem and 2 a job error.
-pub fn run(root: str, job: str, path: str, mode: Mode = .Import)
-    -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+pub fn run(root: str, job: str, path: str, mode: Mode = .Import, datasets: u32 = bloodhound.datasets.DS_ALL)
+    -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, WorkerHost }
 {
     let out = report_path(root, job)
     if out.is_empty() || path.is_empty() || path.contains("\x00") || path.len() > 4096 || aliases(path, out) ||
@@ -549,12 +724,12 @@ pub fn run(root: str, job: str, path: str, mode: Mode = .Import)
         return 2
     }
     let r = Report { path: path.clone(), pid: std.os.current_pid().to_i32() }
-    let result = try process(root, out, mut r, mode)
+    let worker = WorkerState {}
+    let result = try process_cached(root, out, mut r, mode, mut worker, .None, effective_datasets(datasets))
     r.complete = true
     match move result {
-        .Ok(spans) => {
+        .Ok(_) => {
             r.success = true
-            r.worker_spans = move spans
             r.message = if r.cached { "Replay already cached" } else { "Ready to review" }
         }
         .Err(e) => {

@@ -11,6 +11,23 @@ pub fn load(map: str, override_dir: str) -> Assets needs { std.sys.Fs, std.sys.E
     load_at(map, find_root(map, override_dir))
 }
 
+@budget(max_heap_allocs: 0)
+priv fn refresh_field(mut fan: Vec<[f32; 3]>, a: Assets, viewer: bloodhound.map_control.Observer,
+    smokes: [bloodhound.map_control.Occluder]) {
+    field_into(mut fan, a, viewer, smokes, 1024.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn refresh_scene(mut s: Scene, f: deadeye.playback.Frame) {
+    s.refresh(f)
+}
+
+priv fn scene(frame: deadeye.playback.Frame) -> Scene {
+    let s = Scene {}
+    s.refresh(frame)
+    s
+}
+
 // Synthetic data keeps these regressions independent of Steam, AWPy and demos.
 priv fn panel() -> bloodhound.geometry.Mesh {
     bloodhound.geometry.Mesh {
@@ -209,12 +226,15 @@ test "spatial static walls aim and active smokes remain separate evidence" {
     let hit = sample_sight(a, t)
     assert hit.clear == .Some(false)
     assert hit.distance == 500.0 && hit.smoked && hit.in_fov
+    assert hit.smoke_evidence == .EstimatedSphere
     let near = sample_sight(a, player(50.0, false))
     assert near.clear == .Some(true) && !near.smoked
+    assert near.smoke_evidence == .NoneEstimated
     let back = sample_sight(a, player(-500.0, false))
     assert back.clear == .Some(true) && !back.in_fov
     let missing = sample_sight(Assets.empty(), t)
     assert missing.clear.is_none() && missing.smoked
+    assert missing.smoke_evidence == .EstimatedSphere
     ct.crouched = true
     assert eye(ct)[2] == 46.0
     ct.yaw = .None
@@ -225,56 +245,78 @@ test "spatial static walls aim and active smokes remain separate evidence" {
 test "spatial horizontal field stops at the first wall or smoke" {
     let a = corridor()
     let ct = player(0.0, true)
-    let f = field(a, ct, [], 1024.0)
+    let f: Vec<[f32; 3]> = []
+    field_into(mut f, a, ct, [], 1024.0)
     assert f.len() == 49
     assert std.f32.abs(f[24][0] - 200.0) < 0.5
     let clouds: [bloodhound.map_control.Occluder; 1] = [smoke([180.0, 0.0, 12.0])]
-    let smoky = field(a, ct, clouds, 1024.0)
-    assert std.f32.abs(smoky[24][0] - 36.0) < 0.5
+    refresh_field(mut f, a, ct, clouds)
+    assert std.f32.abs(f[24][0] - 36.0) < 0.5
     // A narrower wall should leave rays on both sides unobstructed.
     for i in 0..a.mesh.vertices.len() { a.mesh.vertices[i][1] *= 0.1 }
     a.visibility = bloodhound.geometry.VisibilityMesh.build(a.mesh)
-    let edges = field(a, ct, [], 1024.0)
-    assert edges[0][0] > 720.0 && edges[48][0] > 720.0
-    assert std.f32.abs(edges[24][0] - 200.0) < 0.5
+    refresh_field(mut f, a, ct, [])
+    assert f[0][0] > 720.0 && f[48][0] > 720.0
+    assert std.f32.abs(f[24][0] - 200.0) < 0.5
     ct.blind = true
-    assert field(a, ct, [], 1024.0).is_empty()
-    assert field(Assets.empty(), player(0.0, true), [], 1024.0).is_empty()
+    refresh_field(mut f, a, ct, [])
+    assert f.is_empty()
+    ct.blind = false
+    refresh_field(mut f, a, ct, [])
+    assert f.len() == 49
+    refresh_field(mut f, Assets.empty(), ct, [])
+    assert f.is_empty()
 }
 
 test "spatial routes respect levels and directed links" {
     let a = corridor()
     let origin: [f32; 3] = [0.0, 0.0, 0.0]
     let end: [f32; 3] = [1000.0, 0.0, 0.0]
-    let r = route(a, origin, end)
+    let q = Queries {}
+    let r = Route {}
+    q.route_into(a, origin, end, mut r)
     assert r.points.len() == 3 && r.areas[1] == 12
     assert r.seconds == .Some(4.0)
-    assert route(a, end, origin).seconds.is_none()
-    assert route(a, origin, [500.0, 0.0, -300.0]).seconds.is_none()
-    assert route(a, origin, [2800.0, -800.0, 0.0]).points.is_empty()
-    assert route(a, origin, [25.0, 0.0, 0.0]).seconds == .Some(0.1)
-    assert route(a, origin, [std.f32.NAN, 0.0, 0.0]).seconds.is_none()
+    q.route_into(a, end, origin, mut r)
+    assert r.seconds.is_none() && r.areas.is_empty() && r.points.is_empty()
+    q.route_into(a, origin, [500.0, 0.0, -300.0], mut r)
+    assert r.seconds.is_none()
+    q.route_into(a, origin, [2800.0, -800.0, 0.0], mut r)
+    assert r.points.is_empty()
+    q.route_into(a, origin, [25.0, 0.0, 0.0], mut r)
+    assert r.seconds == .Some(0.1) && r.areas.len() == 1 && r.points.len() == 2
+    q.route_into(a, origin, [std.f32.NAN, 0.0, 0.0], mut r)
+    assert r.seconds.is_none() && r.areas.is_empty() && r.points.is_empty()
+    q.route_into(a, origin, end, mut r)
+    assert r.seconds == .Some(4.0) && r.areas.len() == 3 && r.points.len() == 3
 }
 
 test "spatial control weights the nav areas and responds to fire or blindness" {
     let a = corridor()
     let obs: [bloodhound.map_control.Observer; 2] = [player(0.0, true), player(1000.0, false)]
-    let .Some(reach) = control(a, obs, [], [], true) else { assert false; return }
+    let q = Queries {}
+    let .Some(reach) = q.control(a, obs, [], [], true) else { assert false; return }
     assert reach.ct_fraction == 0.25 && reach.t_fraction == 0.25
     assert reach.areas[1].control == .Contested
     assert reach.areas[3].control == .Neutral
     let fires: [bloodhound.map_control.Occluder; 1] = [fire([500.0, 0.0, 0.0])]
-    let .Some(blocked) = control(a, obs, [], fires, true) else { assert false; return }
+    let .Some(blocked) = q.control(a, obs, [], fires, true) else { assert false; return }
     assert blocked.areas[1].control == .Neutral
-    let .Some(vision) = control(a, obs, [], [], false) else { assert false; return }
+    // A route ignores fires. Neither search may inherit the last set of blocked areas.
+    let r = Route {}
+    q.route_into(a, obs[0].pos, obs[1].pos, mut r)
+    assert r.areas.len() == 3 && r.seconds == .Some(4.0)
+    let .Some(again) = q.control(a, obs, [], [], true) else { assert false; return }
+    assert again.areas[1].control == .Contested
+    let .Some(vision) = q.control(a, obs, [], [], false) else { assert false; return }
     assert vision.areas[1].control == .T
     obs[1].blind = true
-    let .Some(flashed) = control(a, obs, [], [], false) else { assert false; return }
+    let .Some(flashed) = q.control(a, obs, [], [], false) else { assert false; return }
     assert flashed.areas[1].control == .Neutral
     a.visibility = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
-    assert control(a, obs, [], [], false).is_none()
-    assert control(a, obs, [], [], true).is_some()
-    assert control(a, [], [], [], true).is_none()
+    assert q.control(a, obs, [], [], false).is_none()
+    assert q.control(a, obs, [], [], true).is_some()
+    assert q.control(a, [], [], [], true).is_none() && q.reach_count() == 0
 }
 
 test "spatial reachability rejects missing floors and fire-covered origins" {
@@ -282,13 +324,18 @@ test "spatial reachability rejects missing floors and fire-covered origins" {
     let s = Scene { ids: [1, 2], observers: [player(0.0, true), player(1000.0, false)] }
     assert s.find(2) == .Some(1)
     assert s.find(9).is_none()
-    assert s.reach_count(a) == 2
+    let q = Queries {}
+    assert q.control(a, s.observers, s.smokes, s.fires, true).is_some()
+    assert q.reach_count() == 2
     s.observers[0].pos[2] = 300.0
-    assert s.reach_count(a) == 1
-    assert route(a, s.observers[0].pos, s.observers[1].pos).seconds.is_none()
+    let .Some(one) = q.control(a, s.observers, s.smokes, s.fires, true) else { assert false; return }
+    assert q.reach_count() == 1 && one.ct_fraction == 0.0
+    let r = Route {}
+    q.route_into(a, s.observers[0].pos, s.observers[1].pos, mut r)
+    assert r.seconds.is_none()
     s.fires.push(fire([1000.0, 0.0, 0.0]))
-    assert s.reach_count(a) == 0
-    assert control(a, s.observers, s.smokes, s.fires, true).is_none()
+    assert q.control(a, s.observers, s.smokes, s.fires, true).is_none()
+    assert q.reach_count() == 0
 }
 
 test "spatial scene excludes projectiles and considers only active smoke and fire" {
@@ -305,28 +352,38 @@ test "spatial scene excludes projectiles and considers only active smoke and fir
     let s = scene(f)
     assert s.smokes.len() == 1 && s.fires.len() == 1
     assert s.smokes[0].center[2] == 55.0 && s.fires[0].center[2] == 3.0
+    refresh_scene(mut s, deadeye.playback.Frame {})
+    assert s.smokes.is_empty() && s.fires.is_empty()
+    refresh_scene(mut s, f)
+    assert s.smokes.len() == 1 && s.fires.len() == 1
 }
 
 test "spatial scene applies crouch blindness and deaths between samples" {
     let m = positions(1, 20.0)
     m.snapshots.status_bits[0] = (1 << 3) | (1 << 9)
-    let f = deadeye.playback.frame(m, deadeye.playback.index(m), 0, 0)
+    let f = deadeye.playback.Frame {}
+    deadeye.playback.frame_into(mut f, m, deadeye.playback.index(m), 0, 0)
     let s = scene(f)
     assert s.find(1) == .Some(0)
     assert s.observers[0].team == .Ct && s.observers[0].blind
     assert eye(s.observers[0])[2] == 47.0
     f.players[0].sample.status_bits = 0
     f.players[0].flash = 0.25
-    let flashed = scene(f)
-    assert flashed.observers[0].blind && eye(flashed.observers[0])[2] == 65.0
+    refresh_scene(mut s, f)
+    assert s.observers[0].blind && eye(s.observers[0])[2] == 65.0
     f.players[0].alive = false
-    assert scene(f).observers.is_empty()
+    refresh_scene(mut s, f)
+    assert s.observers.is_empty() && s.ids.is_empty()
     f.players[0].alive = true
     f.players[0].sample.has_pos = false
-    assert scene(f).observers.is_empty()
+    refresh_scene(mut s, f)
+    assert s.observers.is_empty() && s.ids.is_empty()
 }
 
 priv struct Timings {
+    queries: Queries = Queries {}
+    path: Route = Route {}
+    fan: Vec<[f32; 3]> = []
     rays: Vec<u64> = []
     fans: Vec<u64> = []
     routes: Vec<u64> = []
@@ -349,38 +406,38 @@ priv fn measure(mut stats: Timings, a: Assets, s: Scene) needs { std.r#test.Asse
     if s.observers.len() < 2 { return }
     let viewer = s.observers[0]
     let target = s.observers[1]
-    let sources = s.reach_count(a)
     stats.positions += s.observers.len()
-    stats.sources += sources
     let t0 = std.perf.now_ns()
     let line = sight(a, viewer, target, s.smokes)
     stats.rays.push(std.perf.now_ns() - t0)
     assert line.clear.is_some() || line.distance == 0.0
     if !viewer.blind && viewer.yaw.is_some() {
         let t1 = std.perf.now_ns()
-        let fan = field(a, viewer, s.smokes, 1536.0)
+        field_into(mut stats.fan, a, viewer, s.smokes, 1536.0)
         stats.fans.push(std.perf.now_ns() - t1)
-        assert fan.len() == 49
+        assert stats.fan.len() == 49
     }
     let t2 = std.perf.now_ns()
-    let path = route(a, viewer.pos, target.pos)
+    stats.queries.route_into(a, viewer.pos, target.pos, mut stats.path)
     let dt = std.perf.now_ns() - t2
-    if path.seconds.is_some() {
+    if stats.path.seconds.is_some() {
         stats.routes.push(dt)
-        assert path.points.len() >= 2
+        assert stats.path.points.len() >= 2
     }
     let t3 = std.perf.now_ns()
-    let v = control(a, s.observers, s.smokes, s.fires, false)
+    let v = stats.queries.control(a, s.observers, s.smokes, s.fires, false)
     stats.vision.push(std.perf.now_ns() - t3)
     let .Some(vdata) = move v else { assert false; return }
     assert vdata.areas.len() == a.nav.area_count()
-    if sources > 0 {
-        let t4 = std.perf.now_ns()
-        let c = control(a, s.observers, s.smokes, s.fires, true)
-        stats.reach.push(std.perf.now_ns() - t4)
-        let .Some(cdata) = move c else { assert false; return }
-        assert cdata.areas.len() == a.nav.area_count()
-    }
+    let t4 = std.perf.now_ns()
+    let c = stats.queries.control(a, s.observers, s.smokes, s.fires, true)
+    let reach_ns = std.perf.now_ns() - t4
+    let sources = stats.queries.reach_count()
+    stats.sources += sources
+    if sources == 0 { assert c.is_none(); return }
+    stats.reach.push(reach_ns)
+    let .Some(cdata) = move c else { assert false; return }
+    assert cdata.areas.len() == a.nav.area_count()
 }
 
 // Compare reconstructed directions with a recorded event and a deliberately
@@ -404,7 +461,9 @@ priv fn contacts(m: bloodhound.datasets.MatchData, idx: deadeye.playback.Index, 
         let .Some(victim) = k.victim_steamid else { continue }
         if attacker == victim { continue }
         events += 1
-        let s = scene(deadeye.playback.frame(m, idx, r.start, k.tick - 1))
+        let f = deadeye.playback.Frame {}
+        deadeye.playback.frame_into(mut f, m, idx, r.start, k.tick - 1)
+        let s = scene(f)
         let .Some(i) = s.find(attacker) else { continue }
         let .Some(j) = s.find(victim) else { continue }
         let v = s.observers[i]
@@ -426,7 +485,7 @@ priv fn contacts(m: bloodhound.datasets.MatchData, idx: deadeye.playback.Index, 
 // Select up to twelve moments per scored round, after freeze time.
 // Keep the parse, frame construction and result checks out of query timing.
 test "spatial benchmark on a local demo" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadeye.ingest.WorkerHost } {
         let stats = Timings {}
         if std.sys.Env.var("DEADEYE_TEST_DEMO") is .Some(path) {
             let root = std.sys.Env.var("DEADEYE_SPATIAL_ROOT") ?? ""
@@ -448,7 +507,10 @@ test "spatial benchmark on a local demo" {
             if !a.has_mesh() || !a.has_nav() {
                 assert !a.message.is_empty()
                 if !a.has_mesh() { assert sample_sight(a, player(50.0, false)).clear.is_none() }
-                if !a.has_nav() { assert route(a, [0.0, 0.0, 0.0], [500.0, 0.0, 0.0]).seconds.is_none() }
+                if !a.has_nav() {
+                    stats.queries.route_into(a, [0.0, 0.0, 0.0], [500.0, 0.0, 0.0], mut stats.path)
+                    assert stats.path.seconds.is_none()
+                }
                 std.sys.Stdio.write_out("Verified missing layers. No benchmark without both navigation and geometry.\n")?
                 return
             }
@@ -458,7 +520,9 @@ test "spatial benchmark on a local demo" {
                 if span <= 0 { continue }
                 for j in 0..12 {
                     let tick = (live + j.to_i64() * span / 12).to_i32()
-                    let s = scene(deadeye.playback.frame(m, idx, r.start, tick))
+                    let f = deadeye.playback.Frame {}
+                    deadeye.playback.frame_into(mut f, m, idx, r.start, tick)
+                    let s = scene(f)
                     measure(mut stats, a, s)
                 }
             }
@@ -476,4 +540,535 @@ test "spatial benchmark on a local demo" {
         report_times("vision", mut stats.vision)?
         report_times("reachability", mut stats.reach)?
     }
+}
+
+// ── DE #32 regression tests: callout provenance & validated smoke occupancy ──
+
+priv fn test_hull(name: str, min: [f32; 3], max: [f32; 3], priority: i32) -> bloodhound.map_space.CalloutHull {
+    bloodhound.map_space.CalloutHull { name: name.clone(), min, max, priority }
+}
+
+priv fn smoke_event(slot: i32, serial: u32, start_tick: i32, end_tick: i32) -> bloodhound.datasets.Smoke {
+    bloodhound.datasets.Smoke {
+        start_tick,
+        end_tick,
+        thrower_name: .None,
+        thrower_steamid: .None,
+        thrower_side: .None,
+        entity_id: slot,
+        entity_serial: serial,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    }
+}
+
+priv fn voxel_frame(slot: i32, serial: u32, tick: i32, det: [f32; 3], move rle: Vec<u8>) -> bloodhound.datasets.SmokeVoxelFrame {
+    bloodhound.datasets.SmokeVoxelFrame {
+        tick,
+        entity_id: slot,
+        entity_serial: serial,
+        voxel_update: 1,
+        random_seed: 0,
+        detonation_pos: det,
+        rle_voxels: move rle,
+    }
+}
+
+priv fn rle_grid_with_one_cell(cell_idx: u64, value: u8) -> Vec<u8> {
+    let raw = Vec.filled(bloodhound.datasets.VOXEL_GRID_SIZE, 0u8)
+    raw[cell_idx] = value
+    bloodhound.datasets.rle_encode_voxels(raw.view_of())
+}
+
+priv fn rle_grid_bytes(len: u64, value: u8) -> Vec<u8> {
+    let raw = Vec.filled(len, value)
+    bloodhound.datasets.rle_encode_voxels(raw.view_of())
+}
+
+priv fn round_marker(num: i32, start_tick: i32, end_tick: i32) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num: num,
+        start_tick: .Some(start_tick),
+        freeze_end_tick: .Some(start_tick),
+        end_tick,
+        official_end_tick: .Some(end_tick),
+        winner: 3,
+        winner_side: "CT",
+        reason: 1,
+        reason_name: "target_bombed",
+        is_knife_round: false,
+    }
+}
+
+test "callout provenance separates fallback calibrated reviewed and recorded sites" {
+    let .Some(ms) = bloodhound.map_space.MapSpace.for_map("de_nuke") else { assert false; return }
+    let empty_nav = bloodhound.nav.Nav.from_areas([])
+    let empty_cal = bloodhound.map_space.CalloutCalibration.empty()
+    let empty_rev = ReviewedCallouts.empty()
+
+    // Upper A Site and lower B Site share the same horizontal position on Nuke.
+    let upper_pos: [f32; 3] = [-200.0, -700.0, 0.0]
+    let lower_pos: [f32; 3] = [-200.0, -700.0, -600.0]
+    let split_pos: [f32; 3] = [-200.0, -700.0, -495.0]
+
+    let fb_upper = resolve_callout_provenance(ms, empty_nav, empty_cal, empty_rev, .None, upper_pos)
+    assert fb_upper.map_name == "de_nuke"
+    assert fb_upper.build_num == ms.manifest.build_num
+    assert fb_upper.nav_sha256_hex == ms.manifest.nav_sha256_hex
+    assert fb_upper.mesh_sha256_hex == ms.manifest.mesh_sha256_hex
+    assert fb_upper.level == "default"
+    assert fb_upper.source == .FallbackEstimated
+    assert fb_upper.label == .Some("A Site")
+    assert fb_upper.is_estimated() && !fb_upper.is_calibrated()
+    assert fb_upper.calibrated_name.is_none()
+    assert fb_upper.nav_area_id.is_none()
+
+    let fb_lower = resolve_callout_provenance(ms, empty_nav, empty_cal, empty_rev, .None, lower_pos)
+    assert fb_lower.level == "lower"
+    assert fb_lower.source == .FallbackEstimated
+    assert fb_lower.label == .Some("B Site")
+
+    let fb_split = resolve_callout_provenance(ms, empty_nav, empty_cal, empty_rev, .None, split_pos)
+    assert fb_split.level == "lower|default"
+
+    // Invalid regions are rejected by ReviewedCallouts.from_regions.
+    assert ReviewedCallouts.from_regions(ms, [test_hull("area_1", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], 1)]).is_none()
+    assert ReviewedCallouts.from_regions(ms, [test_hull("BadBox", [10.0, 0.0, 0.0], [0.0, 10.0, 10.0], 1)]).is_none()
+
+    // Reviewed custom region beats fallback bounds inside its inclusive boundary.
+    let .Some(reviewed) = ReviewedCallouts.from_regions(ms, [
+        test_hull("A Default Box", [-250.0, -750.0, -50.0], [-150.0, -650.0, 50.0], 20),
+    ]) else { assert false; return }
+    let rev_in = resolve_callout_provenance(ms, empty_nav, empty_cal, reviewed, .None, [-150.0, -700.0, 50.0])
+    assert rev_in.source == .ReviewedCustom
+    assert rev_in.label == .Some("A Default Box")
+    assert rev_in.fallback_name == .Some("A Site")
+    assert !rev_in.is_calibrated() && !rev_in.is_estimated()
+
+    let rev_out = resolve_callout_provenance(ms, empty_nav, empty_cal, reviewed, .None, [-149.0, -700.0, 50.0])
+    assert rev_out.source == .FallbackEstimated
+    assert rev_out.label == .Some("A Site")
+
+    // Calibrated region beats reviewed custom and fallback bounds.
+    let .Some(cal) = bloodhound.map_space.CalloutCalibration.from_regions(ms, [
+        test_hull("A Calibrated", [-250.0, -750.0, -50.0], [-150.0, -650.0, 50.0], 5),
+    ]) else { assert false; return }
+    let cal_hit = resolve_callout_provenance(ms, empty_nav, cal, reviewed, .None, upper_pos)
+    assert cal_hit.source == .Calibrated
+    assert cal_hit.label == .Some("A Calibrated")
+    assert cal_hit.is_calibrated() && !cal_hit.is_estimated()
+    assert cal_hit.reviewed_name == .Some("A Default Box")
+    assert cal_hit.fallback_name == .Some("A Site")
+
+    // Revision mismatch invalidates both calibrated and reviewed sets.
+    let .Some(stale_base) = bloodhound.map_space.MapSpace.for_map("de_nuke") else { assert false; return }
+    let stale_manifest = bloodhound.map_space.MapManifest {
+        build_num: stale_base.manifest.build_num + 1,
+        ..stale_base.manifest
+    }
+    let stale_ms = bloodhound.map_space.MapSpace.from_manifest(move stale_manifest)
+    let stale_res = resolve_callout_provenance(stale_ms, empty_nav, cal, reviewed, .None, upper_pos)
+    assert stale_res.source == .FallbackEstimated
+    assert stale_res.calibrated_name.is_none()
+    assert stale_res.reviewed_name.is_none()
+    assert !stale_res.is_calibrated()
+
+    // Fallback naming the opposite site NEVER overrides a recorded BombEvent site.
+    let plant = bloodhound.datasets.BombEvent {
+        tick: 500,
+        event: "bomb_planted",
+        entity_id: .Some(1),
+        entity_serial: .Some(10),
+        steamid: .Some(77),
+        name: .Some("planter"),
+        bombsite: .Some("B"),
+        x: .Some(upper_pos[0]),
+        y: .Some(upper_pos[1]),
+        z: .Some(upper_pos[2]),
+    }
+    let plant_res = resolve_bomb_site_callout(ms, empty_nav, cal, reviewed, plant)
+    assert plant_res.source == .RecordedSite
+    assert plant_res.label == .Some("B")
+    assert plant_res.recorded_site == .Some("B")
+    assert plant_res.fallback_name == .Some("A Site")
+    assert plant_res.calibrated_name == .Some("A Calibrated")
+    assert !plant_res.is_estimated() && !plant_res.is_calibrated()
+
+    // Missing plant coordinates still retain the recorded site and report empty level/nav.
+    let no_pos_plant = bloodhound.datasets.BombEvent {
+        x: .None, y: .None, z: .None, ..plant
+    }
+    let no_pos_res = resolve_bomb_site_callout(ms, empty_nav, cal, reviewed, no_pos_plant)
+    assert no_pos_res.source == .RecordedSite
+    assert no_pos_res.label == .Some("B")
+    assert no_pos_res.level == "" && no_pos_res.nav_area_id.is_none()
+
+    // Outside all hulls and without nav geometry resolves to Unknown.
+    let outside = resolve_callout_provenance(ms, empty_nav, cal, reviewed, .None, [5000.0, 5000.0, 0.0])
+    assert outside.source == .Unknown && outside.label.is_none() && outside.nav_area_id.is_none()
+
+    // Nav area membership is preserved independently when nav exists.
+    let nav = bloodhound.nav.Nav.from_areas([
+        bloodhound.nav.NavArea.new(42, 0, 0, [
+            [-250.0, -750.0, -10.0], [-150.0, -750.0, -10.0],
+            [-150.0, -650.0, -10.0], [-250.0, -650.0, -10.0],
+        ], [], [], []),
+    ])
+    let with_nav = resolve_callout_provenance(ms, nav, empty_cal, empty_rev, .None, upper_pos)
+    assert with_nav.source == .FallbackEstimated
+    assert with_nav.nav_area_id == .Some(42)
+}
+
+test "smoke occupancy enforces lifetime retirement round reset and serial ownership" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(round_marker(1, 0, 400))
+    m.rounds.push(round_marker(2, 500, 900))
+
+    // Single occupied cell (8, 8, 8) in 16x16x16 grid -> center at detonation_pos + [cell_size, cell_size, cell_size].
+    // With det = [0, 0, 0] and cell_size = 20.0, grid spans [-320, 320]^3 and cell (8,8,8) covers [0, 40]^3.
+    let one_cell = 8u64 + 8u64 * 16u64 + 8u64 * 256u64
+    m.smokes.push(smoke_event(42, 100, 100, 200))
+    m.smoke_voxels.push(voxel_frame(42, 100, 110, [0.0, 0.0, 0.0], rle_grid_with_one_cell(one_cell, 255)))
+
+    let through_cell_a: [f32; 3] = [-100.0, 20.0, 20.0]
+    let through_cell_b: [f32; 3] = [100.0, 20.0, 20.0]
+    let miss_cell_a: [f32; 3] = [-100.0, 200.0, 20.0]
+    let miss_cell_b: [f32; 3] = [100.0, 200.0, 20.0]
+
+    // Before bloom -> Inactive.
+    let before = smoke_occupancy_at_tick(m, 42, 99, 20.0, 1)
+    assert before.status == .Inactive && before.volume.is_none()
+    assert smoke_ray_verdict(m, 99, through_cell_a, through_cell_b, 20.0, 1) == .Clear
+
+    // Active tick after voxel frame -> ValidatedOccupied, blocks hitting ray, clears missing ray.
+    let active = smoke_occupancy_at_tick(m, 42, 110, 20.0, 1)
+    assert active.status == .ValidatedOccupied
+    assert active.entity_serial == .Some(100)
+    assert active.start_tick == .Some(100) && active.end_tick == .Some(200)
+    assert active.frame_tick == .Some(110)
+    assert smoke_ray_verdict(m, 110, through_cell_a, through_cell_b, 20.0, 1) == .Blocked { entity_id: 42 }
+    assert smoke_ray_verdict(m, 110, miss_cell_a, miss_cell_b, 20.0, 1) == .Clear
+
+    // Inclusive end tick -> still active and blocking.
+    let at_end = smoke_occupancy_at_tick(m, 42, 200, 20.0, 1)
+    assert at_end.status == .ValidatedOccupied
+    assert at_end.end_tick == .Some(200)
+    assert smoke_ray_verdict(m, 200, through_cell_a, through_cell_b, 20.0, 1) == .Blocked { entity_id: 42 }
+
+    // One tick after expiry and 64 ticks after expiry -> retired cleanly to Inactive.
+    let after_1 = smoke_occupancy_at_tick(m, 42, 201, 20.0, 1)
+    assert after_1.status == .Inactive && after_1.volume.is_none()
+    assert after_1.start_tick == .Some(100) && after_1.end_tick == .Some(200)
+    assert smoke_ray_verdict(m, 201, through_cell_a, through_cell_b, 20.0, 1) == .Clear
+
+    let after_64 = smoke_occupancy_at_tick(m, 42, 264, 20.0, 1)
+    assert after_64.status == .Inactive && after_64.volume.is_none()
+    assert smoke_ray_verdict(m, 264, through_cell_a, through_cell_b, 20.0, 1) == .Clear
+
+    // Reuse same entity slot with a new serial while the old smoke would still have been alive.
+    let reuse = bloodhound.datasets.MatchData.empty()
+    reuse.rounds.push(round_marker(1, 0, 600))
+    reuse.smokes.push(smoke_event(42, 100, 100, 300))
+    reuse.smoke_voxels.push(voxel_frame(42, 100, 110, [0.0, 0.0, 0.0], rle_grid_with_one_cell(one_cell, 255)))
+    reuse.smokes.push(smoke_event(42, 200, 150, 220))
+
+    // Serial 200 owns slot 42 at tick 160 and has no frame yet -> MissingFrame (never uses serial 100).
+    let reused_missing = smoke_occupancy_at_tick(reuse, 42, 160, 20.0, 1)
+    assert reused_missing.status == .MissingFrame
+    assert reused_missing.entity_serial == .Some(200)
+    assert reused_missing.start_tick == .Some(150) && reused_missing.end_tick == .Some(220)
+    assert smoke_ray_verdict(reuse, 160, miss_cell_a, miss_cell_b, 20.0, 1) == .Unknown { reason: .MissingFrame }
+
+    // After serial 200 expires (tick 221), serial 100 (end_tick 300) is NOT resurrected.
+    reuse.smoke_voxels.push(voxel_frame(42, 200, 165, [0.0, 0.0, 0.0], rle_grid_with_one_cell(one_cell, 255)))
+    assert smoke_occupancy_at_tick(reuse, 42, 165, 20.0, 1).status == .ValidatedOccupied
+    let reused_expired = smoke_occupancy_at_tick(reuse, 42, 221, 20.0, 1)
+    assert reused_expired.status == .Inactive && reused_expired.entity_serial == .Some(200)
+    assert smoke_ray_verdict(reuse, 221, through_cell_a, through_cell_b, 20.0, 1) == .Clear
+
+    // Round reset retires an otherwise unexpired smoke at the start of the next round.
+    let reset = bloodhound.datasets.MatchData.empty()
+    reset.rounds.push(round_marker(1, 0, 300))
+    reset.rounds.push(round_marker(2, 300, 700))
+    reset.smokes.push(smoke_event(42, 100, 100, 500))
+    reset.smoke_voxels.push(voxel_frame(42, 100, 110, [0.0, 0.0, 0.0], rle_grid_with_one_cell(one_cell, 255)))
+    assert smoke_occupancy_at_tick(reset, 42, 299, 20.0, 1).status == .ValidatedOccupied
+    let at_round2 = smoke_occupancy_at_tick(reset, 42, 300, 20.0, 1)
+    assert at_round2.status == .Inactive && at_round2.volume.is_none()
+    assert smoke_ray_verdict(reset, 300, through_cell_a, through_cell_b, 20.0, 1) == .Clear
+}
+
+test "unsupported 3072-byte smoke payload returns Unknown rather than clear or blocked" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds.push(round_marker(1, 0, 500))
+
+    // Slot 7: real unsupported 3,072-byte frame.
+    m.smokes.push(smoke_event(7, 11, 100, 200))
+    m.smoke_voxels.push(voxel_frame(7, 11, 105, [0.0, 0.0, 0.0], rle_grid_bytes(3072, 255)))
+
+    // Slot 8: supported 4,096-byte all-zero (valid empty) frame.
+    m.smokes.push(smoke_event(8, 22, 100, 200))
+    m.smoke_voxels.push(voxel_frame(8, 22, 105, [500.0, 0.0, 0.0], rle_grid_bytes(bloodhound.datasets.VOXEL_GRID_SIZE, 0)))
+
+    // Slot 9: frame without any lifetime row -> UnknownLifetime (distinct from unsupported payload).
+    m.smoke_voxels.push(voxel_frame(9, 33, 105, [900.0, 0.0, 0.0], rle_grid_bytes(bloodhound.datasets.VOXEL_GRID_SIZE, 0)))
+
+    let expected_err = bloodhound.dynamic_scene.SmokeVoxelError.UnsupportedLayout { decoded_bytes: 3072 }
+    let s7 = smoke_occupancy_at_tick(m, 7, 120, 20.0, 1)
+    assert s7.status == .UnsupportedPayload { error: expected_err }
+    assert s7.volume.is_none()
+    assert s7.start_tick == .Some(100) && s7.end_tick == .Some(200)
+
+    let s8 = smoke_occupancy_at_tick(m, 8, 120, 20.0, 1)
+    assert s8.status == .ValidatedEmpty && s8.volume.is_some()
+
+    let s9 = smoke_occupancy_at_tick(m, 9, 120, 20.0, 1)
+    assert s9.status == .UnknownLifetime
+
+    let cov = smoke_coverage_at_tick(m, 120, 20.0, 1)
+    assert cov.unsupported_payload == 1
+    assert cov.validated_empty == 1
+    assert cov.unknown_lifetime == 1
+    assert cov.validated_occupied == 0 && cov.missing_frame == 0 && cov.inactive == 0
+
+    let verdict = smoke_ray_verdict(m, 120, [-100.0, 0.0, 20.0], [100.0, 0.0, 20.0], 20.0, 1)
+    assert verdict == .Unknown { reason: .UnsupportedPayload { error: expected_err } }
+
+    // sight_with_recorded_smoke preserves static geometry result while refusing to report clear smoke.
+    let assets = corridor()
+    let sight_u = sight_with_recorded_smoke(assets, player(0.0, true), player(100.0, false), [], m, 120, 20.0, 1)
+    assert sight_u.clear == .Some(true)
+    assert sight_u.smoke_evidence == .UnknownUnsupported
+
+    // Valid empty smoke alone produces ValidatedClear.
+    let clear_only = bloodhound.datasets.MatchData.empty()
+    clear_only.rounds.push(round_marker(1, 0, 500))
+    clear_only.smokes.push(smoke_event(8, 22, 100, 200))
+    clear_only.smoke_voxels.push(voxel_frame(8, 22, 105, [0.0, 0.0, 0.0], rle_grid_bytes(bloodhound.datasets.VOXEL_GRID_SIZE, 0)))
+    let sight_ok = sight_with_recorded_smoke(assets, player(0.0, true), player(100.0, false), [], clear_only, 120, 20.0, 1)
+    assert sight_ok.clear == .Some(true) && !sight_ok.smoked
+    assert sight_ok.smoke_evidence == .ValidatedClear
+
+    // Once the unsupported smoke expires, it retires cleanly to Inactive.
+    let s7_expired = smoke_occupancy_at_tick(m, 7, 201, 20.0, 1)
+    assert s7_expired.status == .Inactive && s7_expired.volume.is_none()
+}
+
+// ── DE #21 regression & zero-alloc tests: area-control buffer reuse ──
+
+priv fn assert_control_eq(got: bloodhound.map_control.MapControl, want: bloodhound.map_control.MapControl)
+    needs { std.r#test.Asserts } {
+    assert got.areas.len() == want.areas.len()
+    for i in 0..got.areas.len() {
+        let g = got.areas[i]
+        let w = want.areas[i]
+        assert g.area_id == w.area_id
+        assert g.ct == w.ct
+        assert g.t == w.t
+        assert g.control == w.control
+    }
+    assert got.ct_fraction == want.ct_fraction
+    assert got.t_fraction == want.t_fraction
+    assert got.contested_fraction == want.contested_fraction
+    assert got.neutral_fraction == want.neutral_fraction
+    assert got.net_control == want.net_control
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_vision_control_into(
+    mut q: Queries,
+    a: Assets,
+    observers: [bloodhound.map_control.Observer],
+    smokes: [bloodhound.map_control.Occluder],
+    fires: [bloodhound.map_control.Occluder],
+    mut out: bloodhound.map_control.MapControl,
+) -> bool {
+    q.control_into(a, observers, smokes, fires, false, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_reach_control_into(
+    mut q: Queries,
+    a: Assets,
+    observers: [bloodhound.map_control.Observer],
+    smokes: [bloodhound.map_control.Occluder],
+    fires: [bloodhound.map_control.Occluder],
+    mut out: bloodhound.map_control.MapControl,
+) -> bool {
+    q.control_into(a, observers, smokes, fires, true, mut out)
+}
+
+priv fn alt_corridor() -> Assets {
+    // Distinct nav mesh with EQUAL area count (4) to `corridor()`, different IDs and coordinates.
+    let a = Assets.empty()
+    a.nav = bloodhound.nav.Nav.from_areas([
+        area(101, 2000.0, 0.0, [102]),
+        area(102, 2300.0, 0.0, [103]),
+        area(103, 2600.0, 0.0, []),
+        area(104, 2300.0, 400.0, []),
+    ])
+    a.mesh = bloodhound.geometry.Mesh {
+        vertices: [
+            [2450.0, -500.0, 0.0], [2450.0, 500.0, 0.0],
+            [2450.0, 500.0, 120.0], [2450.0, -500.0, 120.0],
+        ],
+        triangles: [[0, 1, 2], [2, 3, 0]],
+    }
+    a.visibility = bloodhound.geometry.VisibilityMesh.build(a.mesh)
+    a
+}
+
+test "DE #21 control_into matches reference APIs across changing inputs and equal-sized maps" {
+    let a = corridor()
+    let b = alt_corridor()
+    assert a.nav.area_count() == b.nav.area_count()
+
+    let params = bloodhound.map_control.Params.default()
+    params.fov = FOV
+    let q = Queries {}
+    let out = bloodhound.map_control.MapControl.with_capacity(a.nav.area_count())
+
+    let obs_both: [bloodhound.map_control.Observer; 2] = [player(0.0, true), player(1000.0, false)]
+    let obs_ct: [bloodhound.map_control.Observer; 1] = [player(0.0, true)]
+    let obs_t: [bloodhound.map_control.Observer; 1] = [player(1000.0, false)]
+    let smokes: [bloodhound.map_control.Occluder; 1] = [smoke([400.0, 0.0, 0.0])]
+    let fires: [bloodhound.map_control.Occluder; 1] = [fire([500.0, 0.0, 0.0])]
+    let empty_obs: [bloodhound.map_control.Observer; 0] = []
+    let empty_occ: [bloodhound.map_control.Occluder; 0] = []
+
+    // Warm both query paths on map A.
+    let sc_ct = bloodhound.nav.DijkstraScratch.new(a.nav.area_count())
+    let sc_t = bloodhound.nav.DijkstraScratch.new(a.nav.area_count())
+    assert q.control_into(a, obs_both, empty_occ, empty_occ, false, mut out)
+    let want_v0 = bloodhound.map_control.vision_control(a.nav, a.visibility, obs_both, empty_occ, params)
+    assert_control_eq(out, want_v0)
+
+    assert q.control_into(a, obs_both, empty_occ, empty_occ, true, mut out)
+    let want_r0 = bloodhound.map_control.reachability_control_with(a.nav, obs_both, empty_occ, params, mut sc_ct, mut sc_t)
+    assert_control_eq(out, want_r0)
+
+    // Alternating empty/populated observers, teams, smokes, fires with zero heap allocs.
+    assert !warmed_vision_control_into(mut q, a, empty_obs, empty_occ, empty_occ, mut out)
+    assert out.areas.is_empty() && out.ct_fraction == 0.0 && out.t_fraction == 0.0
+    assert out.contested_fraction == 0.0 && out.neutral_fraction == 0.0 && out.net_control == 0.0
+
+    assert warmed_vision_control_into(mut q, a, obs_both, smokes, empty_occ, mut out)
+    assert_control_eq(out, bloodhound.map_control.vision_control(a.nav, a.visibility, obs_both, smokes, params))
+
+    assert warmed_vision_control_into(mut q, a, obs_ct, empty_occ, empty_occ, mut out)
+    assert_control_eq(out, bloodhound.map_control.vision_control(a.nav, a.visibility, obs_ct, empty_occ, params))
+
+    assert warmed_vision_control_into(mut q, a, obs_t, empty_occ, empty_occ, mut out)
+    assert_control_eq(out, bloodhound.map_control.vision_control(a.nav, a.visibility, obs_t, empty_occ, params))
+
+    assert !warmed_reach_control_into(mut q, a, empty_obs, empty_occ, fires, mut out)
+    assert out.areas.is_empty() && q.reach_count() == 0
+
+    assert warmed_reach_control_into(mut q, a, obs_both, empty_occ, fires, mut out)
+    assert_control_eq(out, bloodhound.map_control.reachability_control_with(a.nav, obs_both, fires, params, mut sc_ct, mut sc_t))
+
+    assert warmed_reach_control_into(mut q, a, obs_both, empty_occ, empty_occ, mut out)
+    assert_control_eq(out, bloodhound.map_control.reachability_control_with(a.nav, obs_both, empty_occ, params, mut sc_ct, mut sc_t))
+
+    // Switch to a DIFFERENT nav of EQUAL area count — no stale area IDs, flags, or aggregates.
+    let obs_b: [bloodhound.map_control.Observer; 2] = [player(2000.0, true), player(2600.0, false)]
+    assert warmed_vision_control_into(mut q, b, obs_b, empty_occ, empty_occ, mut out)
+    assert out.areas[0].area_id == 101 && out.areas[3].area_id == 104
+    assert_control_eq(out, bloodhound.map_control.vision_control(b.nav, b.visibility, obs_b, empty_occ, params))
+
+    assert warmed_reach_control_into(mut q, b, obs_b, empty_occ, empty_occ, mut out)
+    assert out.areas[0].area_id == 101 && out.areas[3].area_id == 104
+    assert_control_eq(out, bloodhound.map_control.reachability_control_with(b.nav, obs_b, empty_occ, params, mut sc_ct, mut sc_t))
+
+    // Switch back to map A and confirm no stale map B state leaks back.
+    assert warmed_vision_control_into(mut q, a, obs_both, empty_occ, empty_occ, mut out)
+    assert out.areas[0].area_id == 11 && out.areas[3].area_id == 14
+    assert_control_eq(out, want_v0)
+
+    // Releasing control clears retained scratch/output state cleanly and still works after re-warm.
+    q.release_control()
+    assert q.reach_count() == 0
+    assert q.control_into(a, obs_both, empty_occ, empty_occ, true, mut out)
+    assert_control_eq(out, want_r0)
+}
+
+// ── DE #22 regression & zero-alloc tests: route output reuse ──
+
+priv fn long_chain_assets(n: u64) -> Assets {
+    let a = Assets.empty()
+    let areas: Vec<bloodhound.nav.NavArea> = []
+    for i in 0..n {
+        let id = (1000 + i).to_u32()
+        let x = i.to_f32() * 250.0
+        let links: Vec<u32> = []
+        if i + 1 < n { links.push(id + 1) }
+        areas.push(area(id, x, 0.0, move links))
+    }
+    // Add one disconnected area at the same z level.
+    areas.push(area(9999, 0.0, 0.0, []))
+    a.nav = bloodhound.nav.Nav.from_areas(move areas)
+    a
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_route_into(mut q: Queries, a: Assets, start: [f32; 3], end: [f32; 3], mut r: Route) {
+    q.route_into(a, start, end, mut r)
+}
+
+test "DE #22 route_into reuses caller-owned path buffer across long short same invalid and disconnected queries" {
+    let n: u64 = 40
+    let a = long_chain_assets(n)
+    let p_start: [f32; 3] = [0.0, 0.0, 0.0]
+    let p_short: [f32; 3] = [250.0, 0.0, 0.0]
+    let p_long: [f32; 3] = [(n - 1).to_f32() * 250.0, 0.0, 0.0]
+    let p_invalid: [f32; 3] = [std.f32.NAN, 0.0, 0.0]
+    let p_off_nav: [f32; 3] = [50000.0, 50000.0, 0.0]
+
+    let q = Queries {}
+    let r = Route {}
+    // Pre-reserve largest path output and warm Dijkstra scratch.
+    r.areas.reserve(n)
+    r.points.reserve(n)
+    q.route_into(a, p_start, p_long, mut r)
+    assert r.areas.len() == n && n > 32
+    assert r.points.len() == n
+
+    // Reference parity with find_path_with for exact directed sequence and travel cost.
+    let sc_ref = bloodhound.nav.DijkstraScratch.new(a.nav.area_count())
+    let ref_long = a.nav.find_path_with(1000, (1000 + n - 1).to_u32(), .TravelTime, mut sc_ref)
+    let .Some(dst_idx) = a.nav.area_idx((1000 + n - 1).to_u32()) else { assert false; return }
+    let ref_cost = sc_ref.dist[dst_idx.to_u64()]
+    assert r.areas.len() == ref_long.len()
+    for i in 0..ref_long.len() { assert r.areas[i] == ref_long[i] }
+    assert r.seconds == .Some(ref_cost)
+
+    // Warmed alternating sequence: short -> long -> same -> invalid -> disconnected -> off-nav -> long.
+    // Every unavailable result MUST clear areas, points, and seconds (never reuse a previous route).
+    warmed_route_into(mut q, a, p_start, p_short, mut r)
+    assert r.areas.len() == 2 && r.areas[0] == 1000 && r.areas[1] == 1001
+    assert r.points.len() == 2 && r.seconds == .Some(1.0)
+
+    warmed_route_into(mut q, a, p_start, p_long, mut r)
+    assert r.areas.len() == n && r.seconds == .Some(ref_cost)
+
+    warmed_route_into(mut q, a, p_start, p_start, mut r)
+    assert r.areas.len() == 1 && r.areas[0] == 1000
+    assert r.points.len() == 2 && r.seconds == .Some(0.0)
+
+    warmed_route_into(mut q, a, p_start, p_invalid, mut r)
+    assert r.areas.is_empty() && r.points.is_empty() && r.seconds.is_none()
+
+    warmed_route_into(mut q, a, p_start, p_long, mut r)
+    assert r.areas.len() == n && r.seconds == .Some(ref_cost)
+
+    // Reverse direction is disconnected in this directed chain.
+    warmed_route_into(mut q, a, p_long, p_start, mut r)
+    assert r.areas.is_empty() && r.points.is_empty() && r.seconds.is_none()
+
+    warmed_route_into(mut q, a, p_start, p_off_nav, mut r)
+    assert r.areas.is_empty() && r.points.is_empty() && r.seconds.is_none()
+
+    warmed_route_into(mut q, a, p_start, p_long, mut r)
+    assert r.areas.len() == n && r.seconds == .Some(ref_cost)
 }

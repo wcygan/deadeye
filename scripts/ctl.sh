@@ -14,7 +14,10 @@ usage() {
   cat >&2 <<'EOF'
 Usage: scripts/ctl.sh <command> [args...]
   state                                      Print live state (falls back to session.json if stopped)
-  go <library|overview|radar|world|settings> [--match KEY]
+  go <library|saved|overview|radar|world|settings> [--match KEY]
+  review player|death|bookmark N             Click a visible 1-based row in the current view
+  review lead|event|switch|mark|save         Use replay shortcuts or Return in a new note
+  review note TEXT                           Type into the focused new bookmark field
   seek [--round N] [--tick T] [--player ID] [--slot 1-10] [--camera eyes|follow|free]
   play | pause
   camera <eyes|follow|free>
@@ -115,6 +118,19 @@ case "$ACTION" in
       done
     fi
     ;;
+  review)
+    (( $# >= 1 )) || usage
+    CONTROL="$1"; shift
+    SLOT=0; TEXT=""
+    case "$CONTROL" in
+      player|death|bookmark) [[ $# == 1 && "$1" =~ ^[1-9][0-9]{0,4}$ ]] || usage; SLOT="$1" ;;
+      lead|event|switch|mark|save) (( $# == 0 )) || usage ;;
+      note) (( $# == 1 )) || usage; TEXT="$1" ;;
+      *) usage ;;
+    esac
+    PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps(dict(id=int(sys.argv[1]), action="review", control=sys.argv[2], slot=int(sys.argv[3]), text=sys.argv[4])))' "$REQ_ID" "$CONTROL" "$SLOT" "$TEXT")
+    send_cmd "$PAYLOAD" "$REQ_ID" 0
+    ;;
   seek)
     ROUND=0; TICK=-1; PLAYER=0; SLOT=0; CAMERA=""
     while (( $# )); do
@@ -147,9 +163,12 @@ case "$ACTION" in
     send_cmd "$PAYLOAD" "$REQ_ID" 0
     ;;
   screenshot)
-    OUT_PATH="${1:-/private/var/folders/p7/kfyyv1w52ysfph38t18dqgd00000gn/T/opencode/deadeye-live.png}"
+    OUT_PATH="${1:-$DEV_DIR/live-$REQ_ID.png}"
     mkdir -p "$(dirname "$OUT_PATH")"
-    rm -f "$OUT_PATH"
+    if [[ -e "$OUT_PATH" || -L "$OUT_PATH" ]]; then
+      echo "Choose an unused screenshot path." >&2
+      exit 1
+    fi
     PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({"id":int(sys.argv[1]),"action":"screenshot","page":"","key":"","round":0,"tick":-1,"player":0,"slot":0,"camera":"","flag":False,"path":sys.argv[2]}))' "$REQ_ID" "$OUT_PATH")
     send_cmd "$PAYLOAD" "$REQ_ID" 0
     ;;

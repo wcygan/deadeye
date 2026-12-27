@@ -17,16 +17,6 @@ fn App.map_controls(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn upper_ascii(src: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for ch in src.chars() {
-        let up: u32 = if ch >= 97u32 && ch <= 122u32 { ch - 32u32 } else { ch }
-        if up < 128u32 { out.push_byte(up.to_u8()) }
-    }
-    if out.is_empty() { return src.clone() }
-    out.to_str() catch { std.Malformed { .. } => src.clone() }
-}
-
 priv fn jt_side_color(side: u8) -> u32 {
     if side == 3 { JT_CT } else if side == 2 { JT_T } else { DIM }
 }
@@ -60,35 +50,49 @@ priv fn eyes_crosshair(mut v: ui.View<Msg>, layout: Stage) {
     }
 }
 
+@derive(Copy)
 priv struct TagBox {
     x: f32
     y: f32
     w: f32
     h: f32
-    tag: deadeye.render3d.PlayerTag
-    short: str
+    index: u64
 }
 
 priv fn world_player_tags(s: App, mut v: ui.View<Msg>, layout: Stage) {
     if !s.prefs.names || s.world.mode == .Eyes || s.world3d.last_tags.is_empty() { return }
+    let empty = TagBox { x: 0.0, y: 0.0, w: 0.0, h: 0.0, index: 0 }
+    let n = s.world3d.last_tags.len()
+    if n <= 16 {
+        let boxes = [empty; 16]
+        place_tags(s, mut v, layout, mut boxes)
+    } else {
+        let boxes = Vec.filled(n, empty)
+        place_tags(s, mut v, layout, mut boxes.items.slice_mut(0, n))
+    }
+}
+
+priv fn place_tags(s: App, mut v: ui.View<Msg>, layout: Stage, mut boxes: [TagBox]) {
     let pill_h: f32 = 19.0
     let bottom_pad: f32 = if s.world_dock_shown { 196.0 } else { 112.0 }
     let max_y = std.f32.max(68.0, layout.height - pill_h - bottom_pad)
-    let boxes = Vec.with_capacity<TagBox>(s.world3d.last_tags.len())
-    for tag in s.world3d.last_tags {
-        let name = s.review.name(tag.id)
-        let short = if name.len() > 14 { name[0..name.floor_char_boundary(14)].clone() } else { move name }
-        let pill_w: f32 = std.f32.clamp(42.0 + short.len().to_f32() * 6.4, 72.0, 142.0)
+    let n = s.world3d.last_tags.len()
+    for i in 0..n {
+        let tag = s.world3d.last_tags[i]
+        let name: view str = s.review.display_name(tag.id)
+        let len = name.floor_char_boundary(std.num.min(name.len(), 14u64))
+        let pill_w: f32 = std.f32.clamp(42.0 + len.to_f32() * 6.4, 72.0, 142.0)
         let px_x = std.f32.clamp(tag.x_norm * layout.center - pill_w * 0.5, 4.0, std.f32.max(4.0, layout.center - pill_w - 4.0))
         let px_y = std.f32.clamp(tag.y_norm * layout.height - pill_h - 4.0, 68.0, max_y)
-        boxes.push(TagBox { x: px_x, y: px_y, w: pill_w, h: pill_h, tag, short: move short })
+        boxes[i] = TagBox { x: px_x, y: px_y, w: pill_w, h: pill_h, index: i }
     }
     // Sort by x ascending so overlap-avoidance nudges nearby teammate tags cleanly without jitter.
-    let n = boxes.len()
     for i in 1..n {
         let j = i
         while j > 0 && boxes[j - 1].x > boxes[j].x {
-            boxes.swap(j - 1, j)
+            let tmp = boxes[j - 1]
+            boxes[j - 1] = boxes[j]
+            boxes[j] = tmp
             j -= 1
         }
     }
@@ -108,8 +112,11 @@ priv fn world_player_tags(s: App, mut v: ui.View<Msg>, layout: Stage) {
         }
     }
     v.col("world-tags", ui.Box.fill()) { mut v =>
-        for b in boxes {
-            let tag = b.tag
+        for i in 0..n {
+            let b = boxes[i]
+            let tag = s.world3d.last_tags[b.index]
+            let name: view str = s.review.display_name(tag.id)
+            let short = name[0..name.floor_char_boundary(std.num.min(name.len(), 14u64))]
             let accent = if tag.selected { ACTION } else { jt_side_color(tag.side) }
             let hp_col = if tag.health < 30 { DANGER } else { jt_side_color(tag.side) }
             let _ = v.paint_rect(ui.PaintRect {
@@ -122,7 +129,7 @@ priv fn world_player_tags(s: App, mut v: ui.View<Msg>, layout: Stage) {
                 fill: rgb(accent),
                 radius: 1.5,
             })
-            let _ = v.paint_text(b.short, ui.PaintText {
+            let _ = v.paint_text(short, ui.PaintText {
                 at: ui.Rect { x: b.x + 6.0, y: b.y + 2.0, w: b.w - 34.0, h: b.h - 4.0 },
                 font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left),
                 color: rgb(if tag.selected { ACTION } else { INK }),
@@ -372,7 +379,7 @@ priv fn App.jt_mini_radar(s: App, mut v: ui.View<Msg>, compact: bool) {
     })
     v.col("jt-radar", ui.Box { h: .Fill, align: .Start, justify: .Start, pad: ui.Insets { left: 14.0, top: 52.0 }, gap: 4.0 }) { mut v =>
         v.row("map-strip", ui.Box { w: px(map_sz), h: px(22.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: bar_style }) { mut v =>
-            cell(mut v, "map", upper_ascii(map_name(r.summary.map)), .Fill, 10.5, INK, ui.FACE_BOLD, .Left)
+            cell(mut v, "map", std.text.ascii_upper_str(map_name(r.summary.map)), .Fill, 10.5, INK, ui.FACE_BOLD, .Left)
             text(mut v, "round", "R${rnd.number}", 10.5, SUB, ui.FACE_TABULAR_MONO)
         }
         v.stack("radar-box", ui.Box { w: px(fit_w), h: px(fit_h), style: box_style }) { mut v =>
@@ -452,7 +459,7 @@ priv fn App.jt_scoreboard(s: App, mut v: ui.View<Msg>, compact: bool) {
             }
             v.col("clock", ui.Box { w: px(106.0), h: .Fill, align: .Center, justify: .Center, gap: 0.0, style: clock_bg }) { mut v =>
                 cell(mut v, "rd", "Round ${rnd.number}/${m.rounds.len()}", px(98.0), 10.0, SUB, ui.FACE_SEMIBOLD, .Center)
-                text(mut v, "time", timestamp(r.clock_at(r.tick)), 20.0, if danger { DANGER } else { INK }, ui.FACE_TABULAR_MONO)
+                text(mut v, "time", r.clock_label(false), 20.0, if danger { DANGER } else { INK }, ui.FACE_TABULAR_MONO)
             }
             v.col("t-score", ui.Box { w: px(46.0), h: .Fill, align: .Center, justify: .Center, gap: 2.0, style: score_bg }) { mut v =>
                 text(mut v, "val", "${scores[t]}", 22.0, JT_T, ui.FACE_BOLD)
@@ -464,27 +471,35 @@ priv fn App.jt_scoreboard(s: App, mut v: ui.View<Msg>, compact: bool) {
         }
         let has_c4 = b.state == "planted" || b.state == "planting" || b.defusing != 0 || b.state == "carried"
         if has_c4 {
-            let c4_text = if b.defusing != 0 { "DEFUSING · ${b.site}" }
-                else if b.state == "planted" { "C4 PLANTED · ${b.site}" }
-                else if b.state == "planting" { "PLANTING · ${b.site}" }
-                else { "C4 CARRIED · ${r.name(b.id)}" }
             let c4_tint = if danger { DANGER } else { JT_T }
-            let c4_w = std.f32.clamp(22.0 + c4_text.len().to_f32() * 6.4, 108.0, 214.0)
             let c4_style = v.style(ui.Style {
                 bg: .Some(rgba(0x0D0E12, 0.88))
                 border: .Some(rgb(c4_tint))
                 border_w: 1.0
                 radius: 5.0
             })
-            v.row("c4-pill", ui.Box { w: px(c4_w), h: px(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 0.0), style: c4_style }) { mut v =>
-                cell(mut v, "label", c4_text, .Fill, 10.5, c4_tint, ui.FACE_BOLD, .Center)
+            if b.defusing == 0 && b.state == "carried" {
+                let carrier: view str = r.name(b.id)
+                let c4_w = std.f32.clamp(22.0 + (14u64 + carrier.len()).to_f32() * 6.4, 108.0, 214.0)
+                v.row("c4-pill", ui.Box { w: px(c4_w), h: px(22.0), align: .Center, justify: .Center, gap: 0.0, pad: ui.Insets.xy(8.0, 0.0), style: c4_style }) { mut v =>
+                    text(mut v, "prefix", "C4 CARRIED · ", 10.5, c4_tint, ui.FACE_BOLD)
+                    cell(mut v, "carrier", carrier, .Fill, 10.5, c4_tint, ui.FACE_BOLD, .Left)
+                }
+            } else {
+                let c4_text = if b.defusing != 0 { "DEFUSING · ${b.site}" }
+                    else if b.state == "planted" { "C4 PLANTED · ${b.site}" }
+                    else { "PLANTING · ${b.site}" }
+                let c4_w = std.f32.clamp(22.0 + c4_text.len().to_f32() * 6.4, 108.0, 214.0)
+                v.row("c4-pill", ui.Box { w: px(c4_w), h: px(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 0.0), style: c4_style }) { mut v =>
+                    cell(mut v, "label", c4_text, .Fill, 10.5, c4_tint, ui.FACE_BOLD, .Center)
+                }
             }
         }
     }
 }
 
 priv fn App.jt_top_right(s: App, mut v: ui.View<Msg>, compact: bool) {
-    let r = s.review
+    let r: view Review = s.review
     let alive_style = v.style(ui.Style {
         bg: .Some(rgba(JT_PANEL, 0.92))
         border: .Some(rgba(0xFFFFFF, 0.12))
@@ -514,9 +529,7 @@ priv fn App.jt_top_right(s: App, mut v: ui.View<Msg>, compact: bool) {
             v.col("killfeed", ui.Box { w: .Hug, align: .End, gap: 5.0 }) { mut v =>
                 for i in 0..shown {
                     let index = r.frame.kills[n - 1 - i]
-                    let k = r.data.kills[index]
-                    let attacker = k.attacker_name ?? "World"
-                    let target = k.victim_name ?? "Unknown"
+                    let k: view bloodhound.datasets.Kill = r.data.kills[index]
                     let gun = deadeye.playback.label(k.weapon)
                     let involved = k.attacker_steamid == .Some(r.selected) || k.victim_steamid == .Some(r.selected)
                     let edge = if involved { ACTION } else { jt_event_color(k.attacker_side) }
@@ -527,6 +540,8 @@ priv fn App.jt_top_right(s: App, mut v: ui.View<Msg>, compact: bool) {
                         radius: 4.0
                     })
                     v.row_at("kf", index, ui.Box { w: px(kf_w), h: px(26.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0), style: row_style }) { mut v =>
+                        let attacker: view str = event_actor_name(k.attacker_name, "World")
+                        let target: view str = event_actor_name(k.victim_name, "Unknown")
                         cell(mut v, "att", attacker, .Fill, 11.5, jt_event_color(k.attacker_side), ui.FACE_SEMIBOLD, .Right)
                         cell(mut v, "wpn", gun, px(54.0), 10.5, SUB, ui.FACE_MEDIUM, .Center)
                         cell(mut v, "vic", target, .Fill, 11.5, jt_event_color(k.victim_side), ui.FACE_SEMIBOLD, .Left)
@@ -558,7 +573,7 @@ priv fn App.jt_player_card(s: App, mut v: ui.View<Msg>, i: u64, slot_num: u64, s
         let cash_str = if a is .Some(person) { cash(.Some(person.sample.money)) } else { "—" }
         v.col_at("jt-card", i, ui.Box { w: px(card_w), h: px(68.0), pad: ui.Insets.xy(5.0, 4.0), gap: 1.0, style: dead_style }) { mut v =>
             v.on_click(.Player(player.id))
-            v.describe(0, "Spectate ${player.name} (Eliminated)")
+            describe_parts(mut v, "Spectate ", player.name, " (Eliminated)")
             v.row("top", ui.Box { h: px(18.0), align: .Center, gap: 3.0 }) { mut v =>
                 text(mut v, "dead", "DEAD", 10.0, DIM, ui.FACE_BOLD)
                 v.space()
@@ -594,7 +609,7 @@ priv fn App.jt_player_card(s: App, mut v: ui.View<Msg>, i: u64, slot_num: u64, s
     })
     v.col_at("jt-card", i, ui.Box { w: px(card_w), h: px(88.0), style: alive_style }) { mut v =>
         v.on_click(.Player(player.id))
-        v.describe(0, "Spectate ${player.name}, $hp HP")
+        describe_parts(mut v, "Spectate ", player.name, ", $hp HP")
         v.row("top", ui.Box { h: px(29.0), pad: ui.Insets.xy(5.0, 0.0), gap: 3.0, align: .Center }) { mut v =>
             text(mut v, "slot", slot_str, 11.0, team_col, ui.FACE_BOLD)
             player_avatar(mut v, s, player.id, player.name, side, av_sz, true)
@@ -622,22 +637,61 @@ priv fn App.jt_player_card(s: App, mut v: ui.View<Msg>, i: u64, slot_num: u64, s
     }
 }
 
+priv fn jt_observed_gear(mut v: ui.View<Msg>, a: Option<view deadeye.playback.Actor>) {
+    let .Some(person) = a else {
+        cell(mut v, "gear", "No live sample", .Fill, 11.0, SUB, ui.FACE_MEDIUM, .Left)
+        return
+    }
+    if !person.alive {
+        cell(mut v, "gear", "Eliminated  ·  Spectating", .Fill, 11.0, SUB, ui.FACE_MEDIUM, .Left)
+        return
+    }
+    let p = person.sample
+    let wpn = deadeye.playback.weapon(p.active_weapon)
+    let has_util = p.smoke_grenades > 0 || p.flashbangs > 0 || p.he_grenades > 0
+        || p.fire_grenades > 0 || p.decoy_grenades > 0
+    if !has_util {
+        cell(mut v, "gear", wpn, .Fill, 11.0, SUB, ui.FACE_MEDIUM, .Left)
+        return
+    }
+    v.row("gear", ui.Box { h: px(18.0), gap: 5.0, align: .Center }) { mut v =>
+        text(mut v, "wpn", wpn, 11.0, SUB, ui.FACE_MEDIUM)
+        if p.smoke_grenades > 0 {
+            text(mut v, "sep-s", "·", 11.0, SUB, ui.FACE_MEDIUM)
+            text(mut v, "s", "Smoke", 11.0, SUB, ui.FACE_MEDIUM)
+        }
+        if p.flashbangs > 0 {
+            text(mut v, "sep-f", "·", 11.0, SUB, ui.FACE_MEDIUM)
+            if p.flashbangs > 1 {
+                text(mut v, "f", "Flash ×${p.flashbangs}", 11.0, SUB, ui.FACE_MEDIUM)
+            } else {
+                text(mut v, "f", "Flash", 11.0, SUB, ui.FACE_MEDIUM)
+            }
+        }
+        if p.he_grenades > 0 {
+            text(mut v, "sep-h", "·", 11.0, SUB, ui.FACE_MEDIUM)
+            text(mut v, "h", "HE", 11.0, SUB, ui.FACE_MEDIUM)
+        }
+        if p.fire_grenades > 0 {
+            text(mut v, "sep-m", "·", 11.0, SUB, ui.FACE_MEDIUM)
+            text(mut v, "m", "Fire", 11.0, SUB, ui.FACE_MEDIUM)
+        }
+        if p.decoy_grenades > 0 {
+            text(mut v, "sep-d", "·", 11.0, SUB, ui.FACE_MEDIUM)
+            text(mut v, "d", "Decoy", 11.0, SUB, ui.FACE_MEDIUM)
+        }
+    }
+}
+
 priv fn App.jt_observed_bar(s: App, mut v: ui.View<Msg>, obs_w: f32) {
     let r = s.review
     let f_id = r.selected
-    let f_name = r.name(f_id)
+    let f_name: view str = r.display_name(f_id)
     let a = r.actor(f_id)
     let f_alive = if a is .Some(person) { person.alive } else { false }
     let f_side: u8 = if a is .Some(person) { person.sample.side } else { 3 }
     let f_hp: i32 = if a is .Some(person) && f_alive { std.num.clamp(person.sample.health, 0, 100) } else { 0 }
     let team_col = if !f_alive { DIM } else { jt_side_color(f_side) }
-    let gear_str = if a is .Some(person) {
-        if f_alive {
-            let wpn = deadeye.playback.weapon(person.sample.active_weapon)
-            let util = loadout(person.sample)
-            if util == "No grenades" { wpn } else { "$wpn  ·  $util" }
-        } else { "Eliminated  ·  Spectating" }
-    } else { "No live sample" }
     let cap_style = v.style(ui.Style {
         bg: .Some(rgba(JT_PANEL, 0.94))
         border: .Some(rgba(0xFFFFFF, 0.14))
@@ -657,7 +711,7 @@ priv fn App.jt_observed_bar(s: App, mut v: ui.View<Msg>, obs_w: f32) {
                     text(mut v, "hp", if f_alive { "$f_hp" } else { "DEAD" }, 14.0,
                         if !f_alive { DIM } else if f_hp < 30 { DANGER } else { team_col }, ui.FACE_TABULAR_MONO)
                 }
-                cell(mut v, "gear", gear_str, .Fill, 11.0, SUB, ui.FACE_MEDIUM, .Left)
+                jt_observed_gear(mut v, a)
             }
         }
         v.stack("hp-track", ui.Box { w: px(obs_w), h: px(4.0), style: bar_bg }) { mut v =>
@@ -740,7 +794,7 @@ fn App.world_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
                 info: "Select another player or seek to a recorded position." }, "Return to radar", .Go(.Radar))
     } else if s.world.mode == .Eyes && s.review.actor(s.review.selected) is .Some(a) && !a.alive {
         empty_state(mut v, EmptyState { icon: "eye.slash", heading: "Player eliminated",
-                info: "Choose a living player or use a free camera." }, "Use free camera", .Camera(.Free))
+                info: "Use Follow to see the death or choose a living player for Eyes." }, "Follow player", .Camera(.Follow))
     } else {
         empty_state(mut v, EmptyState { icon: "cube.transparent", heading: "Could not draw this frame",
                 info: "Try a different tick or continue on the radar." }, "Return to radar", .Go(.Radar))
@@ -754,7 +808,7 @@ fn App.replay(s: App, mut v: ui.View<Msg>) {
         let h = v.height()
         let compact = w < 1260.0
         let full = Stage { side: std.num.min(w, h), rail: 0.0, center: w, height: h, width: w, compact: h < 760.0 }
-        v.stack("world-fullscreen", ui.Box { h: .Fill, style: color_box(mut v, SHADE) }) { mut v =>
+        v.stack("world-fullscreen", ui.Box.fill()) { mut v =>
             s.world_view(mut v, full)
             if s.world_ok {
                 if !s.world_dock_shown {
@@ -781,7 +835,8 @@ fn App.replay(s: App, mut v: ui.View<Msg>) {
         return
     }
     let layout = stage(v.width(), v.height())
-    v.stack("arena", ui.Box { h: .Fill, style: color_box(mut v, LENS_BG) }) { mut v =>
+    let arena = if s.has_radar_field() { ui.Box.fill() } else { ui.Box { h: .Fill, style: color_box(mut v, LENS_BG) } }
+    v.stack("arena", arena) { mut v =>
         v.row("stage", ui.Box { h: .Fill, align: .Center }) { mut v =>
             s.rail(mut v, layout, true)
             v.stack("center", ui.Box { w: px(layout.center), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>

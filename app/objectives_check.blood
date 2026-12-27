@@ -1,0 +1,488 @@
+namespace deadeye.objectives
+
+// Reconcile native and legacy bomb action names across raw MatchData.bomb,
+// Bloodhound moments queries, and spatial key-tick selection, and classify
+// optional CC4.m_bStartedArming runs without inferring completion from duration.
+
+@derive(Copy, Eq)
+pub enum PhaseScope {
+    Live
+    AllPhases
+}
+
+@derive(Copy, Eq)
+pub struct ObjectiveKey {
+    pub round_num: i32
+    pub tick: i32
+    pub action: bloodhound.datasets.BombAction
+}
+
+@derive(Copy, Eq)
+pub struct ObjectiveCounts {
+    pub raw_plants: u64 = 0
+    pub raw_defuses: u64 = 0
+    pub live_plants: u64 = 0
+    pub live_defuses: u64 = 0
+    pub moment_plants: u64 = 0
+    pub moment_defuses: u64 = 0
+    pub spatial_plants: u64 = 0
+    pub spatial_defuses: u64 = 0
+    pub matched_moment_plants: u64 = 0
+    pub matched_moment_defuses: u64 = 0
+    pub matched_spatial_plants: u64 = 0
+    pub matched_spatial_defuses: u64 = 0
+    pub unmatched_raw_plants: u64 = 0
+    pub unmatched_raw_defuses: u64 = 0
+    pub actor_mismatches: u64 = 0
+    pub duplicate_raw_keys: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ArmingOutcome {
+    UnknownPrior
+    RisingEdge
+    ActiveRun
+    StoppedAttempt
+    ConfirmedCompletion
+    NonTransitionOff
+}
+
+@derive(Copy, Eq)
+pub struct ArmingObservation {
+    pub tick: i32
+    pub end_tick: i32
+    pub round_num: Option<i32>
+    pub entity_id: i32
+    pub entity_serial: u32
+    pub outcome: ArmingOutcome
+    pub completion_tick: Option<i32>
+    pub has_previous: bool
+    pub previous_adjacent: bool
+    pub previous_tick: Option<i32>
+    pub previous_started: Option<bool>
+}
+
+@derive(Copy)
+priv struct RawObjective {
+    key: ObjectiveKey
+    steamid: Option<u64>
+    actor_conflict: bool
+    entity_id: Option<i32>
+    entity_serial: Option<u32>
+    is_live: bool
+}
+
+priv struct EntityAttempt {
+    entity_id: i32
+    entity_serial: u32
+    start_tick: i32
+}
+
+priv fn action_rank(a: bloodhound.datasets.BombAction) -> u8 {
+    match a {
+        .Plant => 1
+        .Defuse => 2
+        .Explode => 3
+        .Other => 4
+    }
+}
+
+/// Classify both native and legacy bomb event names without mutating labels.
+@budget(max_heap_allocs: 0)
+pub fn classify_bomb_action(event: str) -> bloodhound.datasets.BombAction {
+    bloodhound.datasets.bomb_action(event)
+}
+
+/// Map a tick to its round number across all phases (`live_start..=end_tick`),
+/// matching Bloodhound's `moments` round span bounds.
+@budget(max_heap_allocs: 0)
+pub fn round_for_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> Option<i32> {
+    if rounds.is_empty() { return .Some(0) }
+    for r in rounds {
+        let start = r.live_start()
+        let end = if r.end_tick < start { start } else { r.end_tick }
+        if tick >= start && tick <= end {
+            return .Some(r.round_num)
+        }
+    }
+    .None
+}
+
+/// Return true only when `tick` falls inside a live, non-knife round phase
+/// (`freeze_end_tick..=end_tick`).
+@budget(max_heap_allocs: 0)
+pub fn is_live_round_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> bool {
+    for r in rounds {
+        if r.is_knife_round { continue }
+        let .Some(freeze_end) = r.freeze_end_tick else { continue }
+        if tick >= freeze_end && tick <= r.end_tick {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_raw_index(rows: [RawObjective], key: ObjectiveKey) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collect_raw_objectives(m: bloodhound.datasets.MatchData) -> (Vec<RawObjective>, u64) {
+    let out: Vec<RawObjective> = []
+    let duplicates: u64 = 0
+    let rounds = m.rounds.view_of()
+    for b in m.bomb {
+        let action = classify_bomb_action(b.event)
+        if action != .Plant && action != .Defuse { continue }
+        let .Some(round_num) = round_for_tick(rounds, b.tick) else { continue }
+        let key = ObjectiveKey { round_num, tick: b.tick, action }
+        if find_raw_index(out.view_of(), key) is .Some(idx) {
+            duplicates += 1
+            if out[idx].steamid != b.steamid {
+                out[idx].actor_conflict = true
+                out[idx].steamid = .None
+            }
+            if out[idx].entity_id.is_none() && b.entity_id.is_some() {
+                out[idx].entity_id = b.entity_id
+                out[idx].entity_serial = b.entity_serial
+            }
+            continue
+        }
+        out.push(RawObjective {
+            key,
+            steamid: b.steamid,
+            actor_conflict: false,
+            entity_id: b.entity_id,
+            entity_serial: b.entity_serial,
+            is_live: is_live_round_tick(rounds, b.tick),
+        })
+    }
+    (move out, duplicates)
+}
+
+priv fn has_moment_match(
+    matches: [bloodhound.moments.MomentMatch],
+    round_num: i32,
+    tick: i32,
+) -> (bool, Option<u64>) {
+    for hit in matches {
+        if hit.round_num == round_num && hit.start_tick == tick {
+            return (true, hit.focus_steamid)
+        }
+    }
+    (false, .None)
+}
+
+priv fn has_spatial_key(
+    keys: [bloodhound.spatial_eval.KeyTick],
+    round_num: i32,
+    tick: i32,
+    trigger: str,
+) -> bool {
+    for k in keys {
+        if k.round_num == round_num && k.tick == tick && k.trigger == trigger {
+            return true
+        }
+    }
+    false
+}
+
+/// Reconcile raw `MatchData.bomb` completions and defuses against Bloodhound
+/// `moments` queries (checking actor) and `spatial_eval.select_key_ticks`
+/// (checking trigger), keeping live and all-phase denominators separate.
+/// Works even when `DS_C4_ARMING` is not decoded.
+pub fn reconcile_objectives(m: bloodhound.datasets.MatchData) -> ObjectiveCounts {
+    let counts = ObjectiveCounts {}
+    let (raw, duplicates) = collect_raw_objectives(m)
+    counts.duplicate_raw_keys = duplicates
+
+    let moment_plants = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .EventMatch(bloodhound.moments.EventFilter.of(.BombPlant)),
+            "de33_plant",
+        ),
+    )
+    let moment_defuses = bloodhound.moments.evaluate_moment_query(
+        m,
+        bloodhound.moments.MomentQuery.new(
+            .EventMatch(bloodhound.moments.EventFilter.of(.BombDefuse)),
+            "de33_defuse",
+        ),
+    )
+    let keys = bloodhound.spatial_eval.select_key_ticks(m, 0)
+
+    counts.moment_plants = moment_plants.len()
+    counts.moment_defuses = moment_defuses.len()
+    for k in keys {
+        if k.trigger == "bomb_planted" { counts.spatial_plants += 1 }
+        else if k.trigger == "bomb_defused" { counts.spatial_defuses += 1 }
+    }
+
+    for r in raw {
+        if r.key.action == .Plant {
+            counts.raw_plants += 1
+            if r.is_live { counts.live_plants += 1 }
+            let (mom_hit, mom_actor) = has_moment_match(moment_plants.view_of(), r.key.round_num, r.key.tick)
+            let sp_hit = has_spatial_key(keys.view_of(), r.key.round_num, r.key.tick, "bomb_planted")
+            if mom_hit {
+                counts.matched_moment_plants += 1
+                if mom_actor != r.steamid { counts.actor_mismatches += 1 }
+            }
+            if sp_hit { counts.matched_spatial_plants += 1 }
+            if !mom_hit || !sp_hit { counts.unmatched_raw_plants += 1 }
+        } else if r.key.action == .Defuse {
+            counts.raw_defuses += 1
+            if r.is_live { counts.live_defuses += 1 }
+            let (mom_hit, mom_actor) = has_moment_match(moment_defuses.view_of(), r.key.round_num, r.key.tick)
+            let sp_hit = has_spatial_key(keys.view_of(), r.key.round_num, r.key.tick, "bomb_defused")
+            if mom_hit {
+                counts.matched_moment_defuses += 1
+                if mom_actor != r.steamid { counts.actor_mismatches += 1 }
+            }
+            if sp_hit { counts.matched_spatial_defuses += 1 }
+            if !mom_hit || !sp_hit { counts.unmatched_raw_defuses += 1 }
+        }
+    }
+    counts
+}
+
+priv fn attempt_index(attempts: [EntityAttempt], entity_id: i32, entity_serial: u32) -> Option<u64> {
+    for i in 0..attempts.len() {
+        if attempts[i].entity_id == entity_id && attempts[i].entity_serial == entity_serial {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn matching_plant_completion(
+    plants: [RawObjective],
+    entity_id: i32,
+    entity_serial: u32,
+    round_num: Option<i32>,
+    start_tick: i32,
+    stop_tick: i32,
+) -> Option<i32> {
+    for p in plants {
+        if p.key.tick < start_tick || p.key.tick > stop_tick { continue }
+        if round_num is .Some(rn) && p.key.round_num != rn { continue }
+        // If the completion carries entity identity, require an exact match so
+        // simultaneous C4s never cross-match.
+        if p.entity_id is .Some(pid) {
+            if pid != entity_id { continue }
+            if p.entity_serial is .Some(pser) {
+                if pser != entity_serial { continue }
+            }
+        }
+        return .Some(p.key.tick)
+    }
+    .None
+}
+
+/// Classify optional C4 arming runs while keeping missing stream, missing field,
+/// unknown prior state, simultaneous C4s, stopped attempts, and confirmed
+/// completions distinct. Never infers completion from run duration.
+pub fn classify_c4_arming(
+    m: bloodhound.datasets.MatchData,
+) -> (bloodhound.datasets.C4ArmingStatus, Vec<ArmingObservation>) {
+    if m.c4_arming_status != .Available {
+        return (m.c4_arming_status, [])
+    }
+    let runs: Vec<bloodhound.datasets.C4ArmingRun> = m.c4_arming.slice(0, m.c4_arming.len())
+    runs.sort_by { a, b =>
+        if a.entity_id < b.entity_id { Ordering.Less }
+        else if a.entity_id > b.entity_id { Ordering.Greater }
+        else if a.entity_serial < b.entity_serial { Ordering.Less }
+        else if a.entity_serial > b.entity_serial { Ordering.Greater }
+        else if a.tick < b.tick { Ordering.Less }
+        else if a.tick > b.tick { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let (raw, _) = collect_raw_objectives(m)
+    let plants: Vec<RawObjective> = []
+    for r in raw {
+        if r.key.action == .Plant {
+            plants.push(r)
+        }
+    }
+
+    let rounds = m.rounds.view_of()
+    let attempts: Vec<EntityAttempt> = []
+    let out: Vec<ArmingObservation> = []
+
+    for run in runs {
+        let has_previous = run.previous.is_some()
+        let (previous_adjacent, previous_tick, previous_started): (bool, Option<i32>, Option<bool>) = match run.previous {
+            .Some(prev) => (
+                prev.tick.to_i64() + 1 == run.tick.to_i64(),
+                .Some(prev.tick),
+                .Some(prev.started_arming),
+            )
+            .None => (false, .None, .None)
+        }
+        let rn = round_for_tick(rounds, run.tick)
+
+        if !previous_adjacent {
+            // Missing predecessor or gap before run: never treat as a rising
+            // edge or stopped attempt, and never infer completion from duration.
+            let outcome: ArmingOutcome = if run.started_arming { .UnknownPrior } else { .NonTransitionOff }
+            out.push(ArmingObservation {
+                tick: run.tick,
+                end_tick: run.end_tick,
+                round_num: rn,
+                entity_id: run.entity_id,
+                entity_serial: run.entity_serial,
+                outcome,
+                completion_tick: .None,
+                has_previous,
+                previous_adjacent,
+                previous_tick,
+                previous_started,
+            })
+            continue
+        }
+
+        if run.is_transition() && run.started_arming {
+            // Measured false -> true rising edge for this exact C4 lifetime.
+            if attempt_index(attempts.view_of(), run.entity_id, run.entity_serial) is .Some(idx) {
+                attempts[idx].start_tick = run.tick
+            } else {
+                attempts.push(EntityAttempt {
+                    entity_id: run.entity_id,
+                    entity_serial: run.entity_serial,
+                    start_tick: run.tick,
+                })
+            }
+            out.push(ArmingObservation {
+                tick: run.tick,
+                end_tick: run.end_tick,
+                round_num: rn,
+                entity_id: run.entity_id,
+                entity_serial: run.entity_serial,
+                outcome: .RisingEdge,
+                completion_tick: .None,
+                has_previous,
+                previous_adjacent,
+                previous_tick,
+                previous_started,
+            })
+            continue
+        }
+
+        if run.is_transition() && !run.started_arming {
+            // Measured true -> false falling edge for this exact C4 lifetime.
+            let start_tick = match attempt_index(attempts.view_of(), run.entity_id, run.entity_serial) {
+                .Some(idx) => attempts[idx].start_tick
+                .None => match previous_tick {
+                    .Some(pt) => pt
+                    .None => run.tick
+                }
+            }
+            let completion = matching_plant_completion(
+                plants.view_of(),
+                run.entity_id,
+                run.entity_serial,
+                rn,
+                start_tick,
+                run.tick,
+            )
+            if completion is .Some(ct) {
+                out.push(ArmingObservation {
+                    tick: ct,
+                    end_tick: run.tick,
+                    round_num: rn,
+                    entity_id: run.entity_id,
+                    entity_serial: run.entity_serial,
+                    outcome: .ConfirmedCompletion,
+                    completion_tick: .Some(ct),
+                    has_previous,
+                    previous_adjacent,
+                    previous_tick,
+                    previous_started,
+                })
+            } else {
+                out.push(ArmingObservation {
+                    tick: run.tick,
+                    end_tick: run.end_tick,
+                    round_num: rn,
+                    entity_id: run.entity_id,
+                    entity_serial: run.entity_serial,
+                    outcome: .StoppedAttempt,
+                    completion_tick: .None,
+                    has_previous,
+                    previous_adjacent,
+                    previous_tick,
+                    previous_started,
+                })
+            }
+            continue
+        }
+
+        let outcome: ArmingOutcome = if run.started_arming { .ActiveRun } else { .NonTransitionOff }
+        out.push(ArmingObservation {
+            tick: run.tick,
+            end_tick: run.end_tick,
+            round_num: rn,
+            entity_id: run.entity_id,
+            entity_serial: run.entity_serial,
+            outcome,
+            completion_tick: .None,
+            has_previous,
+            previous_adjacent,
+            previous_tick,
+            previous_started,
+        })
+    }
+
+    (m.c4_arming_status, move out)
+}
+
+/// Resolve recorded bomb completions and C4 arming observations at their own
+/// exact recording tick. Always returns recorded completions even when
+/// `DS_C4_ARMING` is not decoded.
+pub fn resolve_at_tick(
+    m: bloodhound.datasets.MatchData,
+    tick: i32,
+) -> (Vec<ObjectiveKey>, Vec<ArmingObservation>) {
+    let keys: Vec<ObjectiveKey> = []
+    let rounds = m.rounds.view_of()
+    for b in m.bomb {
+        if b.tick != tick { continue }
+        let action = classify_bomb_action(b.event)
+        if action == .Other { continue }
+        let .Some(round_num) = round_for_tick(rounds, b.tick) else { continue }
+        let key = ObjectiveKey { round_num, tick: b.tick, action }
+        let exists = false
+        for existing in keys {
+            if existing == key {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            keys.push(key)
+        }
+    }
+    keys.sort_by { a, b =>
+        let ra = action_rank(a.action)
+        let rb = action_rank(b.action)
+        if ra < rb { Ordering.Less }
+        else if ra > rb { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let (_, all_obs) = classify_c4_arming(m)
+    let matched_obs: Vec<ArmingObservation> = []
+    for obs in all_obs {
+        if obs.tick == tick {
+            matched_obs.push(obs)
+        }
+    }
+    (move keys, move matched_obs)
+}

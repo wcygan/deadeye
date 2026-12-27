@@ -83,31 +83,14 @@ priv fn duration(rate: f64, seconds: f64) -> i64 {
     std.f64.round(std.num.min(rate * seconds, std.i32.MAX.to_f64())).to_i64()
 }
 
-// A lethal event may occur between two apparently valid frames. Keep the
-// earlier path for review, but lift the pen before any newly alive sample.
-priv fn breaks(m: bloodhound.datasets.MatchData, id: u64, from: i32, until: i32) -> Vec<i32> {
-    let ticks: Vec<i32> = []
-    for k in m.kills {
-        if k.tick >= from && k.tick <= until && k.victim_steamid == .Some(id) { ticks.push(k.tick) }
-    }
-    for d in m.damages {
-        if d.tick >= from && d.tick <= until && d.health_post <= 0 && d.victim_steamid == .Some(id) {
-            ticks.push(d.tick)
-        }
-    }
-    ticks.sort()
-    ticks
-}
-
-priv fn trace(m: bloodhound.datasets.MatchData, id: u64, from: i32, until: i32, f: Filter) -> Vec<Point> {
-    if id == 0 || from < 0 || until < from || (f.id != 0 && id != f.id) { return [] }
+priv fn trace_into(mut points: Vec<Point>, m: bloodhound.datasets.MatchData, idx: deadeye.playback.Index,
+    id: u64, from: i32, until: i32, f: Filter) {
+    if id == 0 || from < 0 || until < from || (f.id != 0 && id != f.id) { return }
     let s = m.snapshots.view_of()
     let first = bloodhound.datasets.partition_point_i32(s.tick, from - 1)
     let limit = bloodhound.datasets.partition_point_i32(s.tick, until)
-    if first >= limit { return [] }
-    let cuts = breaks(m, id, from, until)
-    let cursor: u64 = 0
-    let points: Vec<Point> = []
+    if first >= limit { return }
+    let next_death = idx.first_death(m, id, from, until)
     let previous: i32 = -1
     let frame: i32 = -1
     let last: i32 = -1
@@ -122,10 +105,12 @@ priv fn trace(m: bloodhound.datasets.MatchData, id: u64, from: i32, until: i32, 
         if !s.has_pos[i] || s.health[i] <= 0 || (s.side[i] != 2 && s.side[i] != 3)
             || !f.show(id, s.side[i], s.x[i], s.y[i], s.z[i]) { continue }
         let start = last < 0 || previous != last || frame - last > 4 || side != s.side[i]
-        while cursor < cuts.len() && cuts[cursor] <= frame {
+        // Preserve the earlier path but lift the pen after a death between
+        // samples. Multiple lethal events at one tick describe a single break.
+        while next_death is .Some(t) && t <= frame {
             start = true
-            death = cuts[cursor]
-            cursor += 1
+            death = t
+            next_death = if t < until { idx.first_death(m, id, t + 1, until) } else { .None }
         }
         if death == frame { continue }
         if !start {
@@ -141,29 +126,29 @@ priv fn trace(m: bloodhound.datasets.MatchData, id: u64, from: i32, until: i32, 
         last = frame
         side = s.side[i]
     }
-    points
 }
 
 /// An inclusive lookback from a paused or playing tick. No freeze movement,
 /// earlier round, future sample, or extrapolated position is included.
-pub fn trail(m: bloodhound.datasets.MatchData, s: deadeye.game.Summary, round: u64, tick: i32,
-    id: u64, seconds: f64, f: Filter) -> Vec<Point> {
-    if round >= s.rounds.len() || s.map != m.map_name { return [] }
+pub fn trail_into(mut points: Vec<Point>, m: bloodhound.datasets.MatchData, idx: deadeye.playback.Index,
+    s: deadeye.game.Summary, round: u64, tick: i32, id: u64, seconds: f64, f: Filter) {
+    points.clear()
+    if round >= s.rounds.len() || s.map != m.map_name { return }
     let r = s.rounds[round]
     let ticks = duration(s.rate, seconds)
-    if tick < r.live || tick > r.last || ticks == 0 { return [] }
+    if !r.includes_live_tick(tick) || ticks == 0 { return }
     let from = std.num.max(r.live.to_i64(), tick.to_i64() - ticks).to_i32()
-    trace(m, id, from, tick, f)
+    trace_into(mut points, m, idx, id, from, tick, f)
 }
 
 /// Freeze-end aligned paths, stopped at the round result. Compare different
 /// recordings by their own elapsed seconds, keeping the same map and side.
-pub fn routes(m: bloodhound.datasets.MatchData, s: deadeye.game.Summary, round: u64,
-    seconds: f64, f: Filter) -> Vec<Route> {
+pub fn routes(m: bloodhound.datasets.MatchData, idx: deadeye.playback.Index, s: deadeye.game.Summary,
+    round: u64, seconds: f64, f: Filter) -> Vec<Route> {
     if round >= s.rounds.len() || s.map != m.map_name { return [] }
     let r = s.rounds[round]
     let ticks = duration(s.rate, seconds)
-    if ticks == 0 { return [] }
+    if r.freeze_surrender || ticks == 0 { return [] }
     let until = std.num.min(r.end.to_i64(), r.live.to_i64() + ticks).to_i32()
     let result: Vec<Route> = []
     let sides: [u8; 2] = [3, 2]
@@ -173,7 +158,8 @@ pub fn routes(m: bloodhound.datasets.MatchData, s: deadeye.game.Summary, round: 
         // changes and for players appearing in only part of a match.
         for side in sides {
             if f.side != 0 && f.side != side { continue }
-            let points = trace(m, player.id, r.live, until, Filter { side, ..f })
+            let points: Vec<Point> = []
+            trace_into(mut points, m, idx, player.id, r.live, until, Filter { side, ..f })
             if !points.is_empty() {
                 result.push(Route { round, id: player.id, side, points: move points })
             }
@@ -234,26 +220,6 @@ pub fn heat(m: bloodhound.datasets.MatchData, s: deadeye.game.Summary, attackers
     result
 }
 
-// Entity slots are reused. A launch is known only if exactly one matching
-// smoke projectile in this round spans the recorded bloom.
-priv fn launch(m: bloodhound.datasets.MatchData, indices: [u64], smoke: bloodhound.datasets.Smoke,
-    live: i32) -> Option<u64> {
-    let found: Option<u64> = .None
-    for i in indices {
-        let g = m.grenades[i]
-        if g.start_tick < live || g.start_tick >= smoke.start_tick || g.end_tick < smoke.start_tick { continue }
-        let id = g.thrower_steamid ?? 0
-        let other = smoke.thrower_steamid ?? 0
-        if id != 0 && other != 0 && id != other { continue }
-        let a = side_of(g.thrower_side)
-        let b = side_of(smoke.thrower_side)
-        if a != 0 && b != 0 && a != b { continue }
-        if found.is_some() { return .None }
-        found = .Some(i)
-    }
-    found
-}
-
 // A new placement must fit every member. Testing only the previous point
 // would allow a long chain of adjacent smoke blooms to become one location.
 priv fn distance(group: Group, p: Sample) -> Option<f32> {
@@ -274,28 +240,16 @@ priv fn distance(group: Group, p: Sample) -> Option<f32> {
 /// location, and its examples remain in chronological order for replay.
 pub fn smokes(m: bloodhound.datasets.MatchData, s: deadeye.game.Summary, f: Filter) -> Vec<Group> {
     if s.map != m.map_name || m.smokes.is_empty() { return [] }
-    let starts: Map<(i32, u32), Vec<u64>> = Map.new()
-    for i in 0..m.grenades.len() {
-        let g = m.grenades[i]
-        if g.tick == g.start_tick && g.grenade_type == "smoke" {
-            starts.push_entry((g.entity_id, g.entity_serial), i)
-        }
-    }
+    let ev = reconcile_smokes(m, s)
     let rows: Vec<Sample> = []
-    for i in 0..m.smokes.len() {
-        let smoke = m.smokes[i]
-        let .Some(round) = s.live_at(smoke.start_tick) else { continue }
+    for rec in ev.records {
+        let .Some(round) = rec.round else { continue }
+        if rec.phase != .Live && rec.phase != .PostResult { continue }
         let p = Sample {
-            source: i, round, tick: smoke.start_tick,
-            id: smoke.thrower_steamid ?? 0, side: side_of(smoke.thrower_side),
-            x: smoke.x, y: smoke.y, z: smoke.z
-        }
-        if starts.get_view((smoke.entity_id, smoke.entity_serial)) is .Some(indices)
-            && launch(m, indices.view_of(), smoke, s.rounds[round].live) is .Some(j) {
-            let g = m.grenades[j]
-            p.throw_tick = .Some(g.start_tick)
-            if p.id == 0 { p.id = g.thrower_steamid ?? 0 }
-            if p.side == 0 { p.side = side_of(g.thrower_side) }
+            source: rec.source, round, tick: rec.bloom_tick,
+            id: rec.thrower_steamid, side: rec.thrower_side,
+            x: rec.x, y: rec.y, z: rec.z,
+            throw_tick: rec.throw_tick
         }
         if f.show(p.id, p.side, p.x, p.y, p.z) { rows.push(p) }
     }

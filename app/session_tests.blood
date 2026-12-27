@@ -96,3 +96,60 @@ test "apply_restored_session restores exact player, tick, free camera pose, xray
     assert s.world.yaw == 123.0 && s.world.pitch == -12.0
     assert !s.review.running && s.prefs.xray && s.world_dock_shown
 }
+
+@budget(max_heap_allocs: 0)
+priv fn poll_saved_session(writer: SessionWriter, s: App) {
+    for i in 1..250u64 {
+        assert !writer.due(s, 1080.0, 700.0, writer.saved.updated_ns + i * 1_000_000)
+    }
+}
+
+test "session polling borrows unchanged review data and coalesces playback, drags and free camera motion" {
+    let s = App { root: "", resources: "", page: .World, review: test_review() }
+    s.world.mode = .Free
+    s.world.seeded = true
+    let now = 1_000_000_000u64
+    let writer = SessionWriter {}
+    assert writer.due(s, 1080.0, 700.0, now)
+    writer.saved = s.snapshot_session(100.0, 400.0, now)
+    poll_saved_session(writer, s)
+    assert !writer.due(s, 1080.0, 700.0, now + 250_000_000)
+    assert writer.due(s, 1081.0, 700.0, now + 1)
+    s.world.yaw += 1.0
+    poll_saved_session(writer, s)
+    assert writer.due(s, 1080.0, 700.0, now + 250_000_000)
+    s.world.yaw -= 1.0
+    s.world.position[1] += 5.0
+    assert writer.due(s, 1080.0, 700.0, now + 250_000_000)
+    s.review.tick += 1
+    assert !writer.due(s, 1080.0, 700.0, now + 1, true)
+    assert writer.due(s, 1080.0, 700.0, now + 1)
+    s.review.running = true
+    writer.saved = s.snapshot_session(1080.0, 700.0, now)
+    s.review.tick += 1
+    poll_saved_session(writer, s)
+    assert writer.due(s, 1080.0, 700.0, now + 250_000_000)
+    s.review.running = false
+    assert writer.due(s, 1080.0, 700.0, now + 1)
+    s.review.running = true
+    s.review.key = "another-recording"
+    assert writer.due(s, 1080.0, 700.0, now + 1)
+}
+
+test "a failed session write leaves the last durable snapshot intact and retries after a delay" {
+    provide { std.sys.MemFs } {
+        let s = App { root: "/session", resources: "", page: .Radar, review: test_review() }
+        let now = 2_000_000_000u64
+        let writer = SessionWriter {}
+        assert writer.save(s.root, s.snapshot_session(1440.0, 900.0, now))
+        let previous = s.review.tick
+        s.review.tick += 5
+        assert !writer.save("", s.snapshot_session(1440.0, 900.0, now + 1))
+        assert writer.saved.tick == previous
+        assert !writer.due(s, 1440.0, 900.0, now + 1_000_000_000)
+        assert writer.due(s, 1440.0, 900.0, now + 1_000_000_001)
+        assert writer.save(s.root, s.snapshot_session(1440.0, 900.0, now + 1_000_000_001))
+        let .Some(back) = read_session(s.root) else { assert false; return }
+        assert back.tick == s.review.tick && writer.retry_ns == 0
+    }
+}

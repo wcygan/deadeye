@@ -46,6 +46,8 @@ fn help_dialog(mut v: ui.View<Msg>) {
         key_row(mut v, "⌘O  /  ⌘F", "Import demos or folders  /  Search library")
         key_row(mut v, "⌘1  ⌘2  ⌘3  ⌘4", "Library, Overview, 2D Replay, 3D View")
         key_row(mut v, "⌘,  /  ⌘/", "Settings  /  Keyboard shortcuts")
+        key_row(mut v, "B  /  ⌘B", "Bookmark this tick  /  Open bookmarks")
+        key_row(mut v, "R  /  G", "Return to the lead-in  /  Jump to the event tick")
         key_row(mut v, "Space", "Play or pause")
         key_row(mut v, "←  /  →", "Seek 5 seconds back or forward")
         key_row(mut v, ",  /  .", "Previous or next recorded tick sample")
@@ -54,6 +56,7 @@ fn help_dialog(mut v: ui.View<Msg>) {
         key_row(mut v, "N  /  M", "Toggle player names  /  Mute replay audio")
         key_row(mut v, "X  /  H", "Toggle 3D X-ray  /  Toggle 3D playback dock")
         key_row(mut v, "−  =  C", "Zoom out, zoom in, center view")
+        key_row(mut v, "P", "Toggle playback performance")
         key_row(mut v, "V", "Switch between 2D and 3D at this tick")
         key_row(mut v, "WASD  /  Q E", "Move free camera  /  Lower or raise height")
         key_row(mut v, "Esc", "Close dialog or go back")
@@ -67,14 +70,17 @@ fn dialog_action(mut v: ui.View<Msg>, label: str, tone: Tone, msg: Msg) {
     }
 }
 
-// Lightweight anchored-style match actions menu (replaces text-heavy Manage Match modal)
+const MATCH_ACTIONS_WIDTH: f32 = 400.0
+
 fn App.storage_dialog(s: App, mut v: ui.View<Msg>) {
     let .Some(i) = s.catalog.find(s.library.selected) else { dialog_header(mut v, "Match unavailable"); return }
     let e = s.catalog.entries[i]
     let name = map_name(e.map)
     if s.dialog == .Remove {
         dialog_header(mut v, "Remove this match?")
-        text(mut v, "what", "Removes $name (${e.left} ${e.score_left}–${e.score_right} ${e.right}) and its local cache.", 13.5, SUB, ui.FACE_REGULAR)
+        fit_cell(mut v, "match", "$name   ·   ${e.left} ${e.score_left}–${e.score_right} ${e.right}", 424.0, 13.5, INK, ui.FACE_SEMIBOLD)
+        let count = if e.notes == 1 { "1 bookmark" } else { "${e.notes} bookmarks" }
+        text(mut v, "what", "Removes the match, its local cache and $count.", 13.5, SUB, ui.FACE_REGULAR)
         caption(mut v, "original", "Your original .dem file stays untouched on disk.")
         dialog_action(mut v, "Remove match", .Danger, .Confirm)
     } else if s.dialog == .Clear {
@@ -83,10 +89,19 @@ fn App.storage_dialog(s: App, mut v: ui.View<Msg>) {
         text(mut v, "what", "The match entry stays in your library and can be rebuilt from the demo.", 13.5, SUB, ui.FACE_REGULAR)
         dialog_action(mut v, "Clear cache", .Danger, .Confirm)
     } else {
-        v.row("head", ui.Box { h: px(32.0), gap: 10.0, align: .Center }) { mut v =>
+        // Exclude dialog padding, badge, close button, and both gaps.
+        let width = MATCH_ACTIONS_WIDTH - 36.0 - 22.0 - 30.0 - 20.0
+        v.row("head", ui.Box { h: px(40.0), gap: 10.0, align: .Center }) { mut v =>
             badge(mut v, s, e.map, 22.0)
             v.col("meta", ui.Box { gap: 1.0 }) { mut v =>
-                cell(mut v, "title", "$name  ·  ${e.left} ${e.score_left}–${e.score_right} ${e.right}", .Fill, 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+                let font = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                let map = fit_label(mut v, name, font, 90.0)
+                let score = " ${e.score_left}–${e.score_right} "
+                let budget = (width - v.measure_text("$map  ·  $score", font)) * 0.5
+                let left = fit_label(mut v, e.left, font, budget)
+                let right = fit_label(mut v, e.right, font, budget)
+                cell(mut v, "title", "$map  ·  $left$score$right", .Fill, 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+                v.describe(0, "$name  ·  ${e.left}$score${e.right}")
                 let cache_tag = match s.cache {
                     .Present(bytes) => "Cache ${file_size(bytes)}"
                     .Missing => "Cache missing"
@@ -97,7 +112,9 @@ fn App.storage_dialog(s: App, mut v: ui.View<Msg>) {
                 } else {
                     "${file_size(e.size)}  ·  $cache_tag"
                 }
-                cell(mut v, "sub", sub_line, .Fill, 11.5, DIM, ui.FACE_MEDIUM, .Left)
+                let sub = fit_label(mut v, sub_line, ui.Font.sized(11.5, ui.FACE_MEDIUM), width)
+                cell(mut v, "sub", sub, .Fill, 11.5, DIM, ui.FACE_MEDIUM, .Left)
+                v.describe(0, "${file_size(e.size)}  ·  $cache_tag  ·  ${build_label(e.build)}")
             }
             icon_button(mut v, "close", "xmark", "Close", .Bare, .Dismiss)
         }

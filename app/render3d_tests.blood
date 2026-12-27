@@ -1,5 +1,11 @@
 namespace deadeye.render3d
 
+priv fn prepare_host(host: u64, src: PackSources) -> World
+    needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
+    let empty_cache = WorldCache.empty()
+    prepare_cached(host, src, mut empty_cache)
+}
+
 priv fn sample_frame() -> deadeye.playback.Frame {
     let ct = bloodhound.datasets.PlayerTick {
         tick: 640, steamid: 101, has_steamid: true, side: 3, has_pos: true,
@@ -68,7 +74,7 @@ test "render3d ABI struct sizes match native/metal/m3_types.h byte-for-byte" {
     assert std.mem.size_of<GpuSmokeFrame>() == 1200
     assert std.mem.size_of<GpuFrameConfig>() == 4368
     assert std.mem.size_of<GpuMipDesc>() == 24
-    assert std.mem.size_of<GpuTimings>() == 24
+    assert std.mem.size_of<GpuTimings>() == 40
 }
 
 test "render3d quality helpers, coordinate transforms, and post look match reference" {
@@ -121,7 +127,7 @@ test "render3d falls back cleanly when pack is missing or corrupt" {
     }
 }
 
-priv fn make_synthetic_pack(path: str) needs { std.sys.Fs } fails { deadeye.pack.Error } {
+pub fn make_synthetic_pack(path: str) needs { std.sys.Fs } fails { deadeye.pack.Error } {
     // 1 ground quad (4 verts, 2 tris) in glTF scene space around player.
     let geom = std.bytes.Bytes.new()
     // positions at 0 (4 * 8 = 32 bytes): snorm16x4
@@ -212,6 +218,37 @@ priv fn make_synthetic_pack(path: str) needs { std.sys.Fs } fails { deadeye.pack
     }
 }
 
+// Include real staging, tracers, smoke, skins and the selected camera.
+// Resource loading and the first buffer growth happen in the warmup.
+@budget(max_heap_allocs: 0)
+priv fn render_warm_ticks(host: u64, mut w: World, cam: deadeye.perspective.Camera,
+    assets: deadeye.spatial.Assets, m: bloodhound.datasets.MatchData, f: deadeye.playback.Frame,
+    width: u32, height: u32, quality: u32, xray: bool) needs { std.sys.Fs, Metal3 } {
+    for i in 1..9 {
+        assert render_to_host_full(host, mut w, width, height, quality, cam, assets,
+            m, [], f, 101, 640 + i.to_i32(), 64.0, RenderOverlay { xray, subtick: 0.5 }, []) != 0
+    }
+}
+
+// Force both caches to miss, then wrap their texture slots. This includes
+// the first mask, sub-unit position changes, and actual native uploads.
+@budget(max_heap_allocs: 0)
+priv fn replace_smoke(host: u64, mut w: World, vis: bloodhound.geometry.VisibilityMesh) needs { std.sys.Fs, Metal3 } {
+    let before = w.smoke_sim_count
+    for i in 0..20 {
+        let x = i.to_f32() * 0.01
+        let cloud = lookup_or_sim_smoke(host, mut w, [x, 0.0, 0.0], 600, vis)
+        assert cloud.volume_id > 0
+        let dets = [deadeye.smoke_sim.HeDetonation { tick: 640, x, y: 0.0, z: 0.0 }]
+        let blasts = std.mem.take(mut w.scratch_blasts)
+        deadeye.smoke_sim.find_blasts_into(mut blasts, dets, 600, cloud.box_min, cloud.box_max, 641, 64.0)
+        assert lookup_or_build_blast_mask(host, mut w, cloud.volume_id, cloud.origin, blasts.view_of(), vis) != NONE
+        w.scratch_blasts = move blasts
+    }
+    assert w.smoke_sim_count == before + 20
+    assert w.smoke_cache.len() == 15 && w.blast_mask_cache.len() == 4
+}
+
 test "render3d renders synthetic NADESPK v5 pack on Metal 3 with non-zero varied readback" {
     provide { std.sys.Host, std.tasks.PoolTasks, Metal3 } {
         let dir = std.r#test.TempDir.with_prefix("deadeye-render3d-synth")?
@@ -244,6 +281,9 @@ test "render3d renders synthetic NADESPK v5 pack on Metal 3 with non-zero varied
         assert non_zero > 50000 && max_luma > min_luma
         let t = last_timings(host)
         assert t is .Some(tm) && tm.pipeline_count > 0
+        render_warm_ticks(host, mut w, cam, deadeye.spatial.Assets.empty(), bloodhound.datasets.MatchData.empty(),
+            sample_frame(), 320, 200, QUALITY_HIGH, false)
+        replace_smoke(host, mut w, deadeye.spatial.Assets.empty().visibility)
     }
 }
 
@@ -271,11 +311,11 @@ test "render3d renders real de_mirage.pack on Metal 3 when DEADEYE_PACKS_DIR is 
         let cam_follow = deadeye.perspective.Camera { mode: .Follow, pitch: 18.0 }
         let cam_orbit = deadeye.perspective.Camera { mode: .Follow, yaw: 35.0, pitch: 18.0 }
         let cam_eyes = deadeye.perspective.Camera { mode: .Eyes }
-        let tex1 = render_to_host_full(host, mut w, 640, 360, QUALITY_HIGH, cam_follow, assets, bloodhound.datasets.MatchData.empty(), f, 101, 640, 64.0, RenderOverlay { xray: true })
+        let tex1 = render_to_host_full(host, mut w, 640, 360, QUALITY_HIGH, cam_follow, assets, bloodhound.datasets.MatchData.empty(), [], f, 101, 640, 64.0, RenderOverlay { xray: true }, [])
         assert tex1 != 0
         assert w.smoke_sim_count == 1
         // Second render at identical (round, tick) with orbited camera must hit per-tick pose & smoke caches!
-        let tex1b = render_to_host_full(host, mut w, 640, 360, QUALITY_HIGH, cam_orbit, assets, bloodhound.datasets.MatchData.empty(), f, 101, 640, 64.0, RenderOverlay { xray: true })
+        let tex1b = render_to_host_full(host, mut w, 640, 360, QUALITY_HIGH, cam_orbit, assets, bloodhound.datasets.MatchData.empty(), [], f, 101, 640, 64.0, RenderOverlay { xray: true }, [])
         assert tex1b != 0
         assert w.smoke_sim_count == 1
         if w.has_players { assert w.pose_cache_hits >= 1 }
@@ -283,6 +323,8 @@ test "render3d renders real de_mirage.pack on Metal 3 when DEADEYE_PACKS_DIR is 
         let n1 = buf1.len()
         assert readback_bgra8(host, mut buf1.items.slice_mut(0, n1)) == .Some((640u32, 360u32))
 
+        render_warm_ticks(host, mut w, cam_follow, assets, bloodhound.datasets.MatchData.empty(),
+            f, 640, 360, QUALITY_HIGH, true)
         let tex2 = render_to_host(host, mut w, 640, 360, QUALITY_ULTRA, cam_eyes, assets, f, 101, 640, 64.0)
         assert tex2 != 0
         let buf2 = Vec.filled<u8>(640 * 360 * 4, 0)
@@ -299,6 +341,8 @@ test "render3d renders real de_mirage.pack on Metal 3 when DEADEYE_PACKS_DIR is 
             i += 4
         }
         assert max_l - min_l > 40 && diff > 20000
+        render_warm_ticks(host, mut w, cam_eyes, assets, bloodhound.datasets.MatchData.empty(),
+            f, 640, 360, QUALITY_ULTRA, false)
         // Guard against FP16 tonemap catastrophic cancellation (CS2 Mirage uses linear_strength=0.001, inv_cw=-354.9).
         let uniq_r1 = Set.new<u8>()
         let j1: u64 = 0
@@ -351,13 +395,22 @@ test "render3d Wave B POV FX, mip-0 cap, X-ray, tracers, pose cache, and smoke s
         })
 
         // 1. Follow frame with X-ray, analysis rays, bullet tracers, and flood-filled smoke + HE blast.
+        let idx = deadeye.playback.index(data)
         let ov = RenderOverlay {
             xray: true,
             rays: [AnalysisRay { a: [-360.0, -1580.0, -110.0], b: [-340.0, -1360.0, -110.0], color: [0.3, 0.9, 0.5, 0.85], radius: 1.0 }],
-            paths: [AnalysisPath { side: 3, points: [[-360.0, -1580.0, -168.0], [-360.0, -1500.0, -168.0]] }],
         }
+        let path = deadeye.study.Route { round: 0, id: 101, side: 3, points: [
+            deadeye.study.Point { tick: 636, x: -360.0, y: -1580.0, z: -168.0, start: true },
+            deadeye.study.Point { tick: 640, x: -360.0, y: -1500.0, z: -168.0, start: false },
+            deadeye.study.Point { tick: 664, x: -180.0, y: -500.0, z: -128.0, start: true },
+        ] }
+        let verts: Vec<GpuTrailVertex> = []
+        push_path(mut verts, path)
+        assert verts.len() == 24
+        let paths = [move path]
         let cam_follow = deadeye.perspective.Camera { mode: .Follow, pitch: 20.0 }
-        let tex1 = render_to_host_full(host, mut w, 320, 200, QUALITY_LOW, cam_follow, deadeye.spatial.Assets.empty(), data, f, 101, 640, 64.0, ov)
+        let tex1 = render_to_host_full(host, mut w, 320, 200, QUALITY_LOW, cam_follow, deadeye.spatial.Assets.empty(), data, idx.he_dets.view_of(), f, 101, 640, 64.0, ov, paths)
         assert tex1 != 0
         assert !w.last_scoped
         assert w.smoke_sim_count == 1
@@ -368,7 +421,7 @@ test "render3d Wave B POV FX, mip-0 cap, X-ray, tracers, pose cache, and smoke s
         f.players[0].sample.active_weapon = 3 // AWP
         f.players[0].sample.status_bits |= (1 << 7) // is_scoped
         let cam_eyes = deadeye.perspective.Camera { mode: .Eyes }
-        let tex2 = render_to_host_full(host, mut w, 320, 200, QUALITY_LOW, cam_eyes, deadeye.spatial.Assets.empty(), data, f, 101, 640, 64.0, RenderOverlay {})
+        let tex2 = render_to_host_full(host, mut w, 320, 200, QUALITY_LOW, cam_eyes, deadeye.spatial.Assets.empty(), data, idx.he_dets.view_of(), f, 101, 640, 64.0, RenderOverlay {}, [])
         assert tex2 != 0
         assert w.last_scoped
         assert w.last_tags.is_empty()
@@ -380,12 +433,27 @@ test "render3d Wave B POV FX, mip-0 cap, X-ray, tracers, pose cache, and smoke s
 
         // 3. Full flashbang whiteout in Eyes mode -> pixels near 255 white!
         f.players[0].flash = 2.0
-        let tex3 = render_to_host_full(host, mut w, 320, 200, QUALITY_LOW, cam_eyes, deadeye.spatial.Assets.empty(), data, f, 101, 640, 64.0, RenderOverlay {})
+        let tex3 = render_to_host_full(host, mut w, 320, 200, QUALITY_LOW, cam_eyes, deadeye.spatial.Assets.empty(), data, idx.he_dets.view_of(), f, 101, 640, 64.0, RenderOverlay {}, [])
         assert tex3 != 0
         let buf_flash = Vec.filled<u8>(320 * 200 * 4, 0)
         assert readback_bgra8(host, mut buf_flash.items.slice_mut(0, n)) == .Some((320u32, 200u32))
         assert buf_flash[0] >= 245 && buf_flash[1] >= 245 && buf_flash[2] >= 245
     }
+}
+
+test "lighting ranges allow empty volumes and reject gaps, overlap and wraparound" {
+    let slot = GpuSlot { probe_offset: 1, probe_count: 3, env_offset: 4, env_count: 0,
+        light_offset: 4, light_count: 2 }
+    assert valid_lighting_ranges(slot, 6) && !valid_lighting_ranges(slot, 5)
+    slot.env_offset = 5
+    assert !valid_lighting_ranges(slot, 7)
+    slot.env_offset = 4
+    slot.light_offset = 3
+    assert !valid_lighting_ranges(slot, 6)
+    let empty = GpuSlot {}
+    assert valid_lighting_ranges(empty, 0)
+    let wrapped = GpuSlot { probe_offset: 0xffff_ffff, probe_count: 1 }
+    assert !valid_lighting_ranges(wrapped, 8_000_000)
 }
 
 test "render3d Wave C .m3bin sidecar round-trip, corrupt rejection, VRAM LRU cache, and progressive streaming" {
@@ -414,7 +482,14 @@ test "render3d Wave C .m3bin sidecar round-trip, corrupt rejection, VRAM LRU cac
         // Verify corrupt/truncated/mismatched .m3bin rejection directly on encoded bytes.
         let raw = std.sys.Fs.read(sp)?
         let st = std.sys.Fs.stat(pack_path)?
-        assert decode_m3bin(raw.view_of(), st.len, "0000000000000001").is_some()
+        let .Some(decoded) = decode_m3bin(raw.view_of(), st.len, "0000000000000001") else {
+            assert false
+            return
+        }
+        assert !decoded.slots.is_empty()
+        decoded.slots[0].env_offset += 1
+        let malformed = encode_m3bin(decoded)
+        assert decode_m3bin(malformed.view_of(), st.len, "0000000000000001").is_none()
         assert decode_m3bin(raw.view_of(), st.len + 1, "0000000000000001").is_none()
         assert decode_m3bin(raw.view_of(), st.len, "ffffffffffffffff").is_none()
         assert decode_m3bin(raw.view_of()[0..raw.len() - 4], st.len, "0000000000000001").is_none()
@@ -644,6 +719,53 @@ test "render3d find_pov_weapon_timings is stateless across POV switches, spawns,
     assert eq_gap.is_none()
 }
 
+@budget(max_heap_allocs: 0)
+priv fn animate_rig(rig: ActorRig, mut actor: deadeye.playback.Actor,
+    mut scratch: Vec<[f32; 16]>, mut bones: Vec<[f32; 16]>) {
+    for i in 0..96 {
+        actor.alive = i < 80
+        actor.sample.vx = if i < 16 { 0.0 } else if i < 48 { 165.0 } else { -90.0 }
+        actor.sample.vz = if i >= 60 && i < 72 { 88.0 } else { 0.0 }
+        actor.sample.status_bits = if i % 2 == 0 { 0 } else { 8 }
+        bones.clear()
+        let _ = rig.eval_pose(rig.ct.skin.view_of(), actor, 640.0 + i.to_f32(), 64.0, mut scratch, mut bones)
+        assert bones.len() == 2 && bones[0] == bones[1]
+        assert std.f32.is_finite(bones[0][12])
+    }
+}
+
+test "render3d reuses pose scratch across movement, jumping and death" {
+    assert pose_clip_key("run_s_rifle") == .Some((.Run, .S, .Rifle))
+    assert pose_clip_key("walk_w_knife") == .Some((.Walk, .W, .Knife))
+    assert pose_clip_key("jump_n_pistol") == .Some((.JumpRun, .Still, .Pistol))
+    assert pose_clip_key("jump_crouch_stand_knife") == .Some((.JumpLow, .Still, .Knife))
+    assert pose_clip_key("idle_crouch_rifle") == .Some((.Low, .Still, .Rifle))
+    assert pose_clip_key("runaway_n_rifle").is_none()
+    let rig = ActorRig.empty()
+    rig.parents.push(.None)
+    rig.ct.skin.push(SkinJoint { rig_idx: .Some(0), parent: .None, inverse_bind: MAT4_ID })
+    rig.ct.skin.push(SkinJoint { rig_idx: .None, parent: .Some(0), inverse_bind: MAT4_ID })
+    for name in ["idle_rifle", "idle_crouch_rifle", "run_n_rifle", "death_chest_a"] {
+        let .Some(key) = pose_clip_key(name) else { assert false; return }
+        rig.clips.insert(key, CompiledClip { frames: 1, seconds: 1.0,
+            channels: [BoneXform { pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0] }] })
+    }
+    let f = sample_frame()
+    let scratch = Vec.with_capacity<[f32; 16]>(1)
+    let bones = Vec.with_capacity<[f32; 16]>(2)
+    f.players[0].sample.active_weapon = 1
+    animate_rig(rig, mut f.players[0], mut scratch, mut bones)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn animate_weapon(vm: VmEntry, mut scratch: Vec<[f32; 16]>, mut bones: Vec<[f32; 16]>) {
+    for _ in 0..64 {
+        bones.clear()
+        eval_vm_entry_bones(vm, 1, 1.0 / 30.0, false, .Some(0), 0.0, true, 0.5, 0.0, 0.0, mut scratch, mut bones)
+        assert std.f32.abs(bones[0][12] - 5.0) < 0.01
+    }
+}
+
 test "render3d eval_vm_entry_bones interpolates smoothly at sub-frame timestamps and crossfades" {
     let id = MAT4_ID
     let clip_a = VmClipCompiled {
@@ -668,13 +790,313 @@ test "render3d eval_vm_entry_bones interpolates smoothly at sub-frame timestamps
         clips: [move clip_a, move clip_b],
         idle_idx: 0, shoot_idx: .Some(1), reload_idx: .None, draw_idx: .None,
     }
+    let scratch: Vec<[f32; 16]> = []
     let b0: Vec<[f32; 16]> = []
     let b1: Vec<[f32; 16]> = []
     let b_blend: Vec<[f32; 16]> = []
-    eval_vm_entry_bones(vm, 1, 0.25 / 30.0, false, .None, 0.0, true, 1.0, 0.0, 0.0, mut b0)
-    eval_vm_entry_bones(vm, 1, 0.75 / 30.0, false, .None, 0.0, true, 1.0, 0.0, 0.0, mut b1)
-    eval_vm_entry_bones(vm, 1, 1.0 / 30.0, false, .Some(0), 0.0, true, 0.5, 0.0, 0.0, mut b_blend)
+    eval_vm_entry_bones(vm, 1, 0.25 / 30.0, false, .None, 0.0, true, 1.0, 0.0, 0.0, mut scratch, mut b0)
+    eval_vm_entry_bones(vm, 1, 0.75 / 30.0, false, .None, 0.0, true, 1.0, 0.0, 0.0, mut scratch, mut b1)
+    eval_vm_entry_bones(vm, 1, 1.0 / 30.0, false, .Some(0), 0.0, true, 0.5, 0.0, 0.0, mut scratch, mut b_blend)
     assert std.f32.abs(b0[0][12] - 2.5) < 0.01
     assert std.f32.abs(b1[0][12] - 7.5) < 0.01
     assert std.f32.abs(b_blend[0][12] - 5.0) < 0.01
+    animate_weapon(vm, mut scratch, mut b_blend)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_blast_keys(mut blasts: Vec<deadeye.smoke_sim.SmokeBlast>) {
+    let original = mask_key(1, [0.0; 3], blasts.view_of())
+    assert original != mask_key(1, [1.0; 3], blasts.view_of())
+    for i in 0..4 {
+        blasts[i].key.tick += 1
+        assert original != mask_key(1, [0.0; 3], blasts.view_of())
+        blasts[i].key.tick -= 1
+    }
+}
+
+test "all four smoke blast channels and grid origin identify a cached mask" {
+    let dets: Vec<deadeye.smoke_sim.HeDetonation> = []
+    for i in 0..4 { dets.push(deadeye.smoke_sim.HeDetonation { tick: 100 + i.to_i32(), x: 0.0, y: 0.0, z: 0.0 }) }
+    let blasts: Vec<deadeye.smoke_sim.SmokeBlast> = []
+    deadeye.smoke_sim.find_blasts_into(mut blasts, dets.view_of(), 99, [-128.0; 3], [128.0; 3], 104, 64.0)
+    assert blasts.len() == 4
+    check_blast_keys(mut blasts)
+}
+
+test "recorded weapons prime held props once and limit Eyes meshes to the selected round" {
+    let data = bloodhound.datasets.MatchData.empty()
+    let frame = sample_frame()
+    let p = frame.players[0].sample
+    for (tick, weapon) in [(99i32, 1u8), (100, 3), (149, 3), (200, 1), (201, 10)] {
+        p.tick = tick
+        p.active_weapon = weapon
+        data.snapshots.push(p)
+    }
+    let plan = recorded_weapons(data, 100, 200, true)
+    assert plan.held.len() == 3 && plan.held.contains("ak47") && plan.held.contains("m4a1_silencer")
+    assert plan.eyes.len() == 2 && plan.eyes.contains("awp") && plan.eyes.contains("ak47")
+    let follow = recorded_weapons(data, 100, 200, false)
+    assert follow.held == plan.held && follow.eyes.is_empty()
+    let empty = recorded_weapons(bloodhound.datasets.MatchData.empty(), 100, 200, true)
+    assert empty.held.is_empty() && empty.eyes.is_empty()
+}
+
+test "world reloads reuse weapon lookups only for the same shared pack roots" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Metal3 } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-shared-world")?
+        defer std.r#test.TempDir.close(move dir)?
+        let host: u64 = 7403
+        let cache = WorldCache.empty()
+        let src = PackSources {
+            cache_dir: dir.path(),
+            pack_path: "${dir.path()}/synthetic.pack",
+            shared_dir: "${dir.path()}/shared",
+            quality: QUALITY_HIGH,
+        }
+        make_synthetic_pack(src.pack_path)?
+        let first = prepare_cached(host, src, mut cache)
+        assert first.ready && first.shared.c4_mesh.is_some()
+        assert !ensure_held_prop_uploaded(host, mut first, "absent")
+        assert first.shared.held_missing.contains("absent")
+        stash_world(mut first, mut cache)
+
+        src.quality = QUALITY_MEDIUM
+        let medium = prepare_cached(host, src, mut cache)
+        assert medium.ready && !medium.lru_hit && medium.shared.held_missing.contains("absent")
+        stash_world(mut medium, mut cache)
+
+        src.quality = QUALITY_HIGH
+        let warm = prepare_cached(host, src, mut cache)
+        assert warm.ready && warm.lru_hit && warm.shared.held_missing.contains("absent")
+        stash_world(mut warm, mut cache)
+
+        src.fallback_shared_dir = "${dir.path()}/different"
+        let fresh = prepare_cached(host, src, mut cache)
+        defer release_host(host, mut fresh)
+        assert fresh.ready && !fresh.lru_hit && !fresh.shared.held_missing.contains("absent")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tracer_burst(mut w: World) {
+    w.scratch_cues.clear()
+    w.scratch_glows.clear()
+    w.scratch_trails.clear()
+    for i in 0..10 {
+        push_tracer(mut w.scratch_cues, mut w.scratch_glows, mut w.scratch_trails,
+            [1.0, 2.0, 3.0], [11.0, 12.0, 13.0], i.to_i32(), 0.5, 0.75)
+    }
+    assert w.scratch_cues.len() == 20 && w.scratch_glows.len() == 10
+    assert w.scratch_trails.len() == 240
+    assert w.scratch_cues[0].centre == [1.0, 2.0, 3.0, 5.0]
+    assert w.scratch_cues[1].centre == [1.0, 2.0, 3.0, 1.0]
+    assert w.scratch_glows[9].centre[3] == 13.5
+}
+
+test "render3d reserves tracer geometry and muzzle effects before the first shot" {
+    let w = World.empty()
+    reserve_tracers(mut w)
+    tracer_burst(mut w)
+    tracer_burst(mut w)
+}
+
+priv fn make_synthetic_occluder_pack(path: str) needs { std.sys.Fs } fails { deadeye.pack.Error } {
+    // 1 vertical quad in XY plane (4 verts, 2 tris) spanning [-1, 1] x [-1, 1] at local z = 0.
+    let geom = std.bytes.Bytes.new()
+    let pos_pts: [[i16; 4]; 4] = [
+        [-32767, -32767, 0, 32767],
+        [32767, -32767, 0, 32767],
+        [32767, 32767, 0, 32767],
+        [-32767, 32767, 0, 32767],
+    ]
+    for p in pos_pts {
+        for k in 0..4 { geom.push_u16_le(p[k].to_u16()) }
+    }
+    geom.resize(256, 0)
+    let uvs: [[u16; 2]; 4] = [[0, 0], [65535, 0], [65535, 65535], [0, 65535]]
+    for uv in uvs { geom.push_u16_le(uv[0]); geom.push_u16_le(uv[1]) }
+    geom.resize(512, 0)
+    for _ in 0..4 {
+        geom.push_byte(0); geom.push_byte(0); geom.push_byte(-127i8.to_u8()); geom.push_byte(0)
+        geom.push_byte(127); geom.push_byte(0); geom.push_byte(0); geom.push_byte(127)
+    }
+    geom.resize(768, 0)
+    for idx in [0u16, 1u16, 2u16, 0u16, 2u16, 3u16] { geom.push_u16_le(idx) }
+    geom.resize(1024, 0)
+
+    let tex_bytes = Vec.filled<u8>(deadeye.pack.CHUNK_ALIGN, 0)
+    for r in 0..4 {
+        for x in 0..4 {
+            let o = r * 256 + x * 4
+            tex_bytes[o + 0] = 180; tex_bytes[o + 1] = 152; tex_bytes[o + 2] = 120; tex_bytes[o + 3] = 255
+        }
+    }
+    let mip = deadeye.pack.Mip { width: 4, height: 4, offset: 0, bytes_per_row: 256, rows: 4, layers: 1 }
+    let tex = deadeye.pack.Texture {
+        name: "wall", format: .Rgba8, srgb: true, semantic: .Color,
+        width: 4, height: 4, layers: 1, volume: false,
+        storage: .Local { chunk: 0 }, mips: [mip],
+        source: .ByName { file: "wall", first_mip: 0 },
+    }
+    let mat = deadeye.pack.Material {
+        name: "wall_mat", shader: "csgo_simple.vfx", shading: .Generic,
+        base_color: .Some(0), base_color_factor: [1.0; 4],
+        normal: .None, occlusion: .None, alpha: .Opaque, double_sided: true,
+    }
+    // Near occluder wall at scene z = 5.0 covering the entire view frustum of player 101 at (0,0,0) -> +Z.
+    let near_model: [f32; 16] = [
+        20.0, 0.0, 0.0, 0.0,
+        0.0, 20.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 5.0, 1.0,
+    ]
+    let near_draw = deadeye.pack.Draw {
+        name: "near_wall", model: near_model, vertex_count: 4,
+        positions: deadeye.pack.Span { offset: 0, len: 32 },
+        uv0: deadeye.pack.UvSpan {
+            span: deadeye.pack.Span { offset: 256, len: 16 },
+            encoding: .Unorm16 { offset: [0.0, 0.0], scale: [1.0, 1.0] },
+        },
+        uv1: .None, lightmap: .None,
+        frames: deadeye.pack.Span { offset: 512, len: 32 },
+        colors: .None, paint: .None,
+        indices: deadeye.pack.Span { offset: 768, len: 12 },
+        index_format: .U16, index_count: 6, instances: .None, material: 0,
+        bounds: deadeye.pack.Bounds { min: [-20.0, -20.0, 4.9], max: [20.0, 20.0, 5.1] },
+    }
+    // Far occluded quad at scene z = 20.0, strictly inside player 101's frustum and strictly behind near_wall.
+    let far_model: [f32; 16] = [
+        5.0, 0.0, 0.0, 0.0,
+        0.0, 5.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 20.0, 1.0,
+    ]
+    let far_draw = deadeye.pack.Draw {
+        name: "far_quad", model: far_model, vertex_count: 4,
+        positions: deadeye.pack.Span { offset: 0, len: 32 },
+        uv0: deadeye.pack.UvSpan {
+            span: deadeye.pack.Span { offset: 256, len: 16 },
+            encoding: .Unorm16 { offset: [0.0, 0.0], scale: [1.0, 1.0] },
+        },
+        uv1: .None, lightmap: .None,
+        frames: deadeye.pack.Span { offset: 512, len: 32 },
+        colors: .None, paint: .None,
+        indices: deadeye.pack.Span { offset: 768, len: 12 },
+        index_format: .U16, index_count: 6, instances: .None, material: 0,
+        bounds: deadeye.pack.Bounds { min: [-5.0, -5.0, 19.9], max: [5.0, 5.0, 20.1] },
+    }
+    let scene = deadeye.pack.Scene {
+        draws: [move near_draw, move far_draw], materials: [move mat], textures: [move tex],
+        chunks: [deadeye.pack.Chunk { offset: 0, len: deadeye.pack.CHUNK_ALIGN }],
+        lightmaps: .None, probes: .None, env_maps: .None, lights: [],
+        sun: .Some(deadeye.pack.Sun { direction: [0.0, 0.5, -0.86], color: [2.4, 2.2, 1.9] }),
+        sky: .None, skybox: .None,
+        post: deadeye.pack.Post { tonemap: .None, exposure: .None, bloom: .None, lut: .None, fog: .None, gradient_fog: .None },
+        stats: deadeye.pack.Stats.empty(),
+    }
+    scene.validate(geom.len(), tex_bytes.len())?
+    let scene_bytes = std.bytes.Bytes.into_vec(scene.encode())
+    let sections: Vec<deadeye.pack.SectionData> = [
+        deadeye.pack.SectionData { kind: .Scene, bytes: move scene_bytes },
+        deadeye.pack.SectionData { kind: .Geometry, bytes: std.bytes.Bytes.into_vec(move geom) },
+        deadeye.pack.SectionData { kind: .Textures, bytes: move tex_bytes },
+    ]
+    let source = deadeye.pack.Source { map: "de_occ", game_build: "test", export_hash: "0000000000000002" }
+    let encoded = deadeye.pack.encode_pack(source, sections)?
+    try { std.sys.Fs.write_atomic(path, encoded.view_of())? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot write $path" }
+    }
+}
+
+test "render3d cut-frame two-phase Hi-Z culls occluded geometry immediately and matches pixels byte-for-byte" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Metal3 } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-render3d-hiz-cut")?
+        defer std.r#test.TempDir.close(move dir)?
+        let pack_path = "${dir.path()}/de_occ.pack"
+        make_synthetic_occluder_pack(pack_path)?
+        let host: u64 = 7501
+        let w = prepare_host(host, PackSources { cache_dir: "${dir.path()}/shaders", pack_path })
+        assert w.ready && w.draw_count == 2 && w.has_batch_bounds
+        defer { release_host(host, mut w) }
+
+        let base = sample_frame().players[0].sample
+        let p_a = bloodhound.datasets.PlayerTick {
+            tick: 640, steamid: 101, has_steamid: true, side: 3, has_pos: true,
+            x: 0.0, y: 0.0, z: -64.0, yaw: 0.0, pitch: 0.0, health: 100, active_weapon: 1, status_bits: 0, ..base
+        }
+        let p_b = bloodhound.datasets.PlayerTick {
+            tick: 640, steamid: 202, has_steamid: true, side: 2, has_pos: true,
+            x: 1200.0, y: 0.0, z: -64.0, yaw: 180.0, pitch: 0.0, health: 100, active_weapon: 7, status_bits: 0, ..base
+        }
+        let f = deadeye.playback.Frame {
+            players: [
+                deadeye.playback.Actor { id: 101, sample: p_a, alive: true },
+                deadeye.playback.Actor { id: 202, sample: p_b, alive: true },
+            ],
+        }
+        let assets = deadeye.spatial.Assets.empty()
+        let cam_eyes = deadeye.perspective.Camera { mode: .Eyes }
+        let buf_cut = Vec.filled<u8>(320 * 200 * 4, 0)
+        let buf_cont = Vec.filled<u8>(320 * 200 * 4, 0)
+        let n = buf_cut.len()
+
+        for q in [QUALITY_LOW, QUALITY_HIGH, QUALITY_ULTRA] {
+            // 1. Render player 202 (far away, looking opposite direction) to populate prev-frame Hi-Z for 202.
+            assert render_to_host(host, mut w, 320, 200, q, cam_eyes, assets, f, 202, 640, 64.0) != 0
+            // 2. Cut camera to player 101 (> 30 m teleport, 180 deg yaw flip -> hizActive is false!).
+            //    Cut-frame depth-only two-phase Hi-Z must test both batches and cull far_quad immediately!
+            assert render_to_host(host, mut w, 320, 200, q, cam_eyes, assets, f, 101, 640, 64.0) != 0
+            let tm_cut = last_timings(host) ?? GpuTimings {}
+            assert tm_cut.hiz_tested >= 1 && tm_cut.hiz_culled >= 1
+            assert readback_bgra8(host, mut buf_cut.items.slice_mut(0, n)) == .Some((320u32, 200u32))
+
+            // 3. Continuous frame on player 101 (prev-frame Hi-Z active).
+            assert render_to_host(host, mut w, 320, 200, q, cam_eyes, assets, f, 101, 640, 64.0) != 0
+            let tm_cont = last_timings(host) ?? GpuTimings {}
+            assert tm_cont.hiz_tested >= 1 && tm_cont.hiz_culled >= 1
+            assert readback_bgra8(host, mut buf_cont.items.slice_mut(0, n)) == .Some((320u32, 200u32))
+
+            // 4. Cut-frame pixels must match continuous-frame pixels byte-for-byte.
+            let diff_bytes: u64 = 0
+            for i in 0..n {
+                if buf_cut[i] != buf_cont[i] { diff_bytes += 1 }
+            }
+            assert diff_bytes == 0
+        }
+    }
+}
+
+test "render3d caches missing viewmodels and keeps pose and scope state clean across Eyes subject cuts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Metal3 } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-render3d-cut-state")?
+        defer std.r#test.TempDir.close(move dir)?
+        let pack_path = "${dir.path()}/de_cut_state.pack"
+        make_synthetic_pack(pack_path)?
+        let host: u64 = 7502
+        let w = prepare_host(host, PackSources { cache_dir: "${dir.path()}/shaders", pack_path, quality: QUALITY_HIGH })
+        assert w.ready
+        defer { release_host(host, mut w) }
+
+        // Missing viewmodel lookup is negatively cached in vm_missing (mirrors held_missing).
+        assert !ensure_viewmodel_uploaded(host, mut w, "absent_weapon")
+        assert w.shared.vm_missing.contains("absent_weapon")
+        assert !ensure_viewmodel_uploaded(host, mut w, "absent_weapon")
+
+        // Switch Eyes subject between a scoped AWP player (101) and an unscoped AK-47 player (202) at same tick.
+        let f = sample_frame()
+        f.players[0].sample.active_weapon = 3 // AWP
+        f.players[0].sample.status_bits |= (1 << 7) // scoped
+        f.players[1].sample.active_weapon = 7 // AK-47
+        f.players[1].sample.status_bits = 0
+        let assets = deadeye.spatial.Assets.empty()
+        let cam_eyes = deadeye.perspective.Camera { mode: .Eyes }
+        let data = bloodhound.datasets.MatchData.empty()
+
+        assert render_to_host_full(host, mut w, 320, 200, QUALITY_HIGH, cam_eyes, assets, data, [], f, 101, 640, 64.0, RenderOverlay {}, []) != 0
+        assert w.last_scoped
+        assert render_to_host_full(host, mut w, 320, 200, QUALITY_HIGH, cam_eyes, assets, data, [], f, 202, 640, 64.0, RenderOverlay {}, []) != 0
+        assert !w.last_scoped
+        assert render_to_host_full(host, mut w, 320, 200, QUALITY_HIGH, cam_eyes, assets, data, [], f, 101, 640, 64.0, RenderOverlay {}, []) != 0
+        assert w.last_scoped
+    }
 }

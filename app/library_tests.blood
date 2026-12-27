@@ -1,5 +1,21 @@
 namespace deadeye.library
 
+// Test fixtures follow the same checked load, transaction and publication
+// sequence as the application. Never create a library for an empty queue.
+pub fn upsert_batch(root: str, entries: [Entry]) -> Catalog needs { std.sys.Fs } fails { Error } {
+    if entries.is_empty() { return Catalog.empty() }
+    let connection = Connection.open(root)?
+    defer Connection.close(move connection)
+    let current = connection.load()?
+    let _ = current.apply_batch(connection.upsert_batch(entries)?)
+    move current
+}
+
+// Use the same transaction as a one-receipt drain.
+priv fn upsert(root: str, entry: Entry) needs { std.sys.Fs } fails { Error } {
+    let _ = upsert_batch(root, [entry.clone()])?
+}
+
 priv const KEY_A: str = "0123456789abcdef0123456789abcdef0123456789abcdef"
 priv const KEY_B: str = "fedcba9876543210fedcba9876543210fedcba9876543210"
 
@@ -263,7 +279,7 @@ priv fn seed(mut db: bsqlite.Database, count: u64) needs { std.sys.Fs } fails { 
             e.players = "Sable North Reed Kite Dawn Copper Aspen Vale Moss Wave"
             e.path = "matches/season-${i % 20}/qualifier-$i.dem"
             e.mtime += ((i * 717) % count).to_i64()
-            write_entry(mut tx, e)?
+            let _ = write_entry(mut tx, e)?
         }
     }?
 }
@@ -322,14 +338,15 @@ priv fn death_to_save(key: str, m: bloodhound.datasets.MatchData, s: deadeye.gam
 
 priv fn actor_at_death(m: bloodhound.datasets.MatchData, start: i32, note: Note) -> Option<deadeye.playback.Actor> {
     let index = deadeye.playback.index(m)
-    let frame = deadeye.playback.frame(m, index, start, note.tick)
+    let frame = deadeye.playback.Frame {}
+    deadeye.playback.frame_into(mut frame, m, index, start, note.tick)
     let .Some(i) = deadeye.playback.find(frame.players.view_of(), note.player) else { return .None }
     frame.players.get_cloned(i)
 }
 
 // Set DEADEYE_TEST_DEMO to a complete match with recorded player deaths.
 test "a real death bookmark survives cache removal and reimport" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadeye.ingest.WorkerHost } {
         // Report-only search must also work before the first catalog reload.
         let c = Catalog.empty()
         c.entries.push(Entry.from_report(deadeye.ingest.Report {
@@ -391,6 +408,212 @@ test "a real death bookmark survives cache removal and reimport" {
             std.sys.Stdio.write_out("Restored a recorded death after cache removal and reimport (${summary.rounds.len()} rounds).\n")?
         } else {
             std.sys.Stdio.write_out("DEADEYE_TEST_DEMO unset. Checked worker metadata without importing a demo.\n")?
+        }
+    }
+}
+
+test "batch upsert validates all entries and preserves review state through repeated digests" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-batch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let empty = upsert_batch(root, [])?
+        assert empty.entries.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(root, "library.sqlite3"))?
+        upsert(root, example(KEY_A))?
+        favorite(root, KEY_A, true)?
+        resume(root, KEY_A, 321, 12)?
+        save_note(root, Note { key: KEY_A, round: 2, tick: 320, text: "Keep" })?
+        let a = example(KEY_A)
+        a.path = "new.dem"
+        assert (try upsert_batch(root, [example(KEY_B), a.clone(), example("bad")])).is_err()
+        let before = load(root)?
+        assert before.entries.len() == 1 && before.entries[0].path != a.path
+        let batch = upsert_batch(root, [example(KEY_A), example(KEY_B), a.clone()])?
+        assert batch.entries.len() == 2 && batch.notes.len() == 1
+        let after = load(root)?
+        let .Some(idx) = after.find(KEY_A) else { assert false; return }
+        let row = after.entries[idx]
+        assert after.entries.len() == 2 && row.path == "new.dem"
+        assert row.favorite && row.tick == 321 && row.player == 12 && row.reviewed > 0
+        assert after.notes.len() == 1 && after.notes[0].text == "Keep"
+    }
+}
+
+test "a reused import connection rolls back a failed drain and accepts the next one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-drain")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        {
+            let connection = Connection.open(root)?
+            defer Connection.close(move connection)
+            // Force a real SQLite constraint failure on the second statement.
+            let _ = connection.db.exec("CREATE UNIQUE INDEX unique_test_path ON matches(path)")?
+            let first = connection.upsert_batch([example(KEY_A)])?
+            assert first.entries.len() == 1 && first.load_start_ns > 0
+            let a = example(KEY_A)
+            a.path = "relocated.dem"
+            let b = example(KEY_B)
+            b.path = a.path.clone()
+            assert (try connection.upsert_batch([a.clone(), b.clone()])).is_err()
+            let previous = connection.load()?
+            assert previous.entries.len() == 1 && previous.entries[0].path == example(KEY_A).path
+            let second = connection.upsert_batch([b.clone()])?
+            assert second.entries.len() == 1 && second.entries[0].key == KEY_B
+        }
+        let after = load(root)?
+        assert after.entries.len() == 2
+        let .Some(i) = after.find(KEY_B) else { assert false; return }
+        assert after.entries[i].path == "relocated.dem"
+    }
+}
+
+test "a window connection sees review writes between import transactions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-window")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        {
+            let connection = Connection.open(root)?
+            defer Connection.close(move connection)
+            let _ = connection.upsert_batch([example(KEY_A)])?
+            favorite(root, KEY_A, true)?
+            resume(root, KEY_A, 279, std.u64.MAX)?
+            save_note(root, Note { key: KEY_A, round: 1, tick: 279, player: std.u64.MAX, text: "Hold" })?
+            set(root, "audio-muted", "true")?
+            let a = example(KEY_A)
+            a.path = "relinked.dem"
+            let c = connection.load()?
+            let batch = connection.upsert_batch([a.clone(), example(KEY_B)])?
+            assert c.apply_batch(move batch)
+            let .Some(i) = c.find(KEY_A) else { assert false; return }
+            assert c.entries[i].path == a.path && c.entries[i].favorite
+            assert c.entries[i].tick == 279 && c.entries[i].player == std.u64.MAX
+            assert c.entries[i].reviewed == 1 && c.entries[i].notes == 1
+            assert c.notes.len() == 1 && c.notes[0].text == "Hold"
+            assert c.settings.lookup("audio-muted") == .Some("true")
+        }
+        let saved = load(root)?
+        assert saved.entries.len() == 2 && saved.notes.len() == 1
+        let .Some(i) = saved.find(KEY_A) else { assert false; return }
+        assert saved.entries[i].tick == 279 && saved.entries[i].favorite && saved.entries[i].notes == 1
+    }
+}
+
+test "refreshing a drain matches a full reload for duplicate, moved and new entries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-refresh")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        upsert(root, example(KEY_A))?
+        favorite(root, KEY_A, true)?
+        resume(root, KEY_A, 321, std.u64.MAX)?
+        save_note(root, Note { key: KEY_A, round: 2, tick: 320, text: "Review" })?
+        set(root, "filter", "test")?
+        let connection = Connection.open(root)?
+        defer Connection.close(move connection)
+        let current = connection.load()?
+        let a = example(KEY_A)
+        a.path = "replacement.dem"
+        a.map = "de_nuke"
+        a.players = "Iris"
+        let b = example(KEY_B)
+        b.path = "first.dem"
+        let c = example("000000000000000000000000000000000000000000000000")
+        c.path = "second.dem"
+        let b2 = b.clone()
+        b2.path = "final.dem"
+        assert current.apply_batch(connection.upsert_batch([b.clone(), a.clone(), c.clone(), b2.clone()])?)
+        assert !current.apply_batch(connection.upsert_batch([a.clone(), b2.clone(), c.clone()])?)
+        let saved = connection.load()?
+        assert current.entries.len() == 3 && saved.entries.len() == 3
+        assert current.entries[0].key == c.key && current.entries[1].key == b.key
+        for i in 0..3 {
+            let x = current.entries[i]
+            let y = saved.entries[i]
+            assert x.key == y.key && x.path == y.path && x.map == y.map && x.players == y.players
+            assert x.favorite == y.favorite && x.reviewed == y.reviewed && x.notes == y.notes
+            assert x.tick == y.tick && x.player == y.player
+            assert current.words.lookup(x.key) == saved.words.lookup(y.key)
+        }
+        assert current.entries[2].notes == 1 && current.notes[0].text == "Review"
+        assert current.settings.lookup("filter") == .Some("test")
+        assert current.search("Iris", "", true, .Recent).len() == 1
+        assert current.search("first", "", false, .Newest).is_empty()
+        assert current.search("final", "", false, .Newest).len() == 1
+        let _ = connection.db.exec("CREATE UNIQUE INDEX unique_refresh_path ON matches(path)")?
+        b.path = "another.dem"
+        c.path = b.path.clone()
+        assert (try connection.upsert_batch([b.clone(), c.clone()])).is_err()
+        assert current.entries[1].path == b2.path && current.entries[0].path == "second.dem"
+        assert current.search("another", "", false, .Newest).is_empty()
+        let after = connection.load()?
+        assert after.entries[1].path == b2.path && after.entries[0].path == "second.dem"
+    }
+}
+
+// Small regression by default. Set DEADEYE_LIBRARY_BENCH=1000 or 10000 for timing.
+test "catalog find and apply_batch scale with library size" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-apply-bench")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let count = std.num.clamp(std.num.parse_u64(std.sys.Env.var("DEADEYE_LIBRARY_BENCH") ?? "") ?? 32, 2, 50000)
+        access(root) { mut db => try seed(mut db, count) }?
+        let connection = Connection.open(root)?
+        defer Connection.close(move connection)
+        let c = connection.load()?
+        assert c.entries.len() == count
+
+        // Measure 100 lookups spread across the catalog (including misses).
+        let find_start = std.perf.now_ns()
+        let found: u64 = 0
+        for i in 0..100u64 {
+            let k = "00000000000000000000000000000000${std.text.fmt_hex_u64((i * 13) % count, 16)}"
+            if c.find(k).is_some() { found += 1 }
+        }
+        let find_us = (std.perf.now_ns() - find_start) / 1000
+        assert found == 100
+        assert c.find("ffffffffffffffffffffffffffffffffffffffffffffffff").is_none()
+
+        // Measure apply_batch on 25 relocated duplicates (existing keys).
+        let dup_entries: Vec<Entry> = Vec.with_capacity(25)
+        for i in 0..25u64 {
+            let idx = (i * 37) % count
+            let e = example("00000000000000000000000000000000${std.text.fmt_hex_u64(idx, 16)}")
+            e.path = "relocated/batch-$i.dem"
+            dup_entries.push(move e)
+        }
+        let dup_upsert_start = std.perf.now_ns()
+        let dup_batch = connection.upsert_batch(dup_entries.view_of())?
+        let dup_upsert_us = (std.perf.now_ns() - dup_upsert_start) / 1000
+        let dup_apply_start = std.perf.now_ns()
+        assert c.apply_batch(move dup_batch)
+        let dup_apply_us = (std.perf.now_ns() - dup_apply_start) / 1000
+        assert c.entries.len() == count
+
+        // Measure apply_batch on 25 brand-new entries.
+        let new_entries: Vec<Entry> = Vec.with_capacity(25)
+        for i in 0..25u64 {
+            let e = example("11111111111111111111111111111111${std.text.fmt_hex_u64(i, 16)}")
+            e.path = "new/batch-$i.dem"
+            new_entries.push(move e)
+        }
+        let new_upsert_start = std.perf.now_ns()
+        let new_batch = connection.upsert_batch(new_entries.view_of())?
+        let new_upsert_us = (std.perf.now_ns() - new_upsert_start) / 1000
+        let new_apply_start = std.perf.now_ns()
+        assert c.apply_batch(move new_batch)
+        let new_apply_us = (std.perf.now_ns() - new_apply_start) / 1000
+        assert c.entries.len() == count + 25
+        // Newest entry must still be at index 0, matching read_catalog ORDER BY rowid DESC.
+        assert c.entries[0].key == "11111111111111111111111111111111${std.text.fmt_hex_u64(24, 16)}"
+        assert c.find(c.entries[0].key) == .Some(0)
+        assert c.find(c.entries[count + 24].key) == .Some(count + 24)
+
+        if count > 32 {
+            std.sys.Stdio.write_out("rows=$count find100_us=$find_us dup_upsert25_us=$dup_upsert_us dup_apply25_us=$dup_apply_us new_upsert25_us=$new_upsert_us new_apply25_us=$new_apply_us\n")?
         }
     }
 }

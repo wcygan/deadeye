@@ -1,0 +1,474 @@
+namespace deadeye.roster_check
+
+// DE #30: Live roster verification, independent teammate position-sample
+// qualification, response-window capping, and death-outcome classification
+// over Bloodhound's `build_round_state_timeline` and
+// `build_credit_graph_with_evidence`.
+//
+// Design invariants:
+// - Keep recorded facts distinct from estimates and never infer visibility or
+//   blame from Euclidean distance.
+// - Evaluate health, identity, side, coordinate validity, and sample age
+//   independently so stale or corrupted evidence cannot establish proximity.
+// - Preserve every death row even when zero teammates qualify.
+// - Distinguish recorded trade credit, later kill, later damage, and an
+//   incomplete (shortened) response window.
+// - Never fabricate a live phase for terminal freeze-time surrenders.
+
+pub const RESPONSE_WINDOW_SECONDS: f32 = 5.25
+pub const DEFAULT_TICKRATE: f32 = 64.0
+pub const DEFAULT_MAX_SAMPLE_AGE_TICKS: i32 = 4
+
+priv fn valid_tickrate(rate: f32) -> f32 {
+    if std.f32.is_finite(rate) && rate > 0.0 && rate <= 1024.0 { rate } else { DEFAULT_TICKRATE }
+}
+
+priv fn side_code_opt(side: Option<str>) -> u8 {
+    match side {
+        .Some("terrorist") | .Some("T") | .Some("t") => 2
+        .Some("counter-terrorist") | .Some("CT") | .Some("ct") => 3
+        _ => 0
+    }
+}
+
+priv fn is_finite_pos(x: f32, y: f32, z: f32) -> bool {
+    std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)
+}
+
+/// Response window duration in ticks capped at 5.25 s (336 ticks at 64 Hz).
+pub fn response_window_ticks(tickrate: f32) -> i32 {
+    let ticks = std.f32.round(RESPONSE_WINDOW_SECONDS * valid_tickrate(tickrate)).to_i32()
+    if ticks > 0 { ticks } else { 1 }
+}
+
+/// Effective response window for a death tick clamped to the round result tick.
+@derive(Copy, Eq)
+pub struct ResponseWindow {
+    pub start_tick: i32
+    pub end_tick: i32
+    pub max_ticks: i32
+    pub actual_ticks: i32
+    pub shortened: bool
+}
+
+pub fn capped_response_window(death_tick: i32, round_end_tick: i32, tickrate: f32) -> ResponseWindow {
+    let max_ticks = response_window_ticks(tickrate)
+    let uncapped_end_64 = death_tick.to_i64() + max_ticks.to_i64()
+    let end_64 = round_end_tick.to_i64()
+    let shortened = uncapped_end_64 > end_64
+    let eff_end = if shortened { round_end_tick } else { uncapped_end_64.to_i32() }
+    let actual_64 = eff_end.to_i64() - death_tick.to_i64()
+    let actual_ticks = if actual_64 > 0 { actual_64.to_i32() } else { 0 }
+    ResponseWindow {
+        start_tick: death_tick,
+        end_tick: eff_end,
+        max_ticks,
+        actual_ticks,
+        shortened,
+    }
+}
+
+/// Primary reason a teammate position sample failed qualification.
+@derive(Copy, Eq, Show)
+pub enum RejectReason {
+    MissingSample
+    IdentityMismatch
+    InvalidSide
+    WrongSide
+    NonPositiveHealth
+    InvalidCoords
+    FutureSample
+    StaleSample
+}
+
+/// Inputs for independent validation of a single teammate position sample.
+@derive(Copy)
+pub struct SampleCheckInput {
+    pub expected_steamid: u64
+    pub expected_side: u8
+    pub event_tick: i32
+    pub max_age_ticks: i32
+    pub has_sample: bool
+    pub has_steamid: bool
+    pub sample_steamid: u64
+    pub sample_side: u8
+    pub sample_health: i32
+    pub sample_has_pos: bool
+    pub sample_x: f32
+    pub sample_y: f32
+    pub sample_z: f32
+    pub sample_tick: i32
+}
+
+/// Independent predicate results for one teammate position sample.
+/// None of the five checks short-circuit the others so callers can inspect
+/// every failure mode accurately.
+@derive(Copy, Eq)
+pub struct SampleCheck {
+    pub valid: bool
+    pub age_ticks: Option<i32>
+    pub health_ok: bool
+    pub identity_ok: bool
+    pub side_ok: bool
+    pub coords_ok: bool
+    pub age_ok: bool
+    pub first_reject: Option<RejectReason>
+}
+
+pub fn check_sample(input: SampleCheckInput) -> SampleCheck {
+    let identity_ok = input.has_sample
+        && input.has_steamid
+        && input.sample_steamid != 0
+        && input.sample_steamid == input.expected_steamid
+
+    let expected_side_valid = input.expected_side == 2 || input.expected_side == 3
+    let side_ok = input.has_sample && expected_side_valid && input.sample_side == input.expected_side
+
+    let health_ok = input.has_sample && input.sample_health > 0
+
+    let coords_ok = input.has_sample
+        && input.sample_has_pos
+        && is_finite_pos(input.sample_x, input.sample_y, input.sample_z)
+
+    let future = input.has_sample && input.sample_tick > input.event_tick
+    let age_ticks: Option<i32> = if !input.has_sample || future {
+        .None
+    } else {
+        let diff = input.event_tick.to_i64() - input.sample_tick.to_i64()
+        .Some(diff.to_i32())
+    }
+    let age_ok = if !input.has_sample || future || input.max_age_ticks < 0 {
+        false
+    } else {
+        let diff = input.event_tick.to_i64() - input.sample_tick.to_i64()
+        diff <= input.max_age_ticks.to_i64()
+    }
+
+    let first_reject: Option<RejectReason> = if !input.has_sample {
+        .Some(.MissingSample)
+    } else if !identity_ok {
+        .Some(.IdentityMismatch)
+    } else if !expected_side_valid {
+        .Some(.InvalidSide)
+    } else if !side_ok {
+        .Some(.WrongSide)
+    } else if !health_ok {
+        .Some(.NonPositiveHealth)
+    } else if !coords_ok {
+        .Some(.InvalidCoords)
+    } else if future {
+        .Some(.FutureSample)
+    } else if !age_ok {
+        .Some(.StaleSample)
+    } else {
+        .None
+    }
+
+    let valid = identity_ok && side_ok && health_ok && coords_ok && age_ok
+    SampleCheck {
+        valid,
+        age_ticks,
+        health_ok,
+        identity_ok,
+        side_ok,
+        coords_ok,
+        age_ok,
+        first_reject,
+    }
+}
+
+/// Compute 3D Euclidean distance only when the teammate sample passes all five
+/// independent checks and the target position is present and finite.
+/// Identical valid coordinates yield `.Some(0.0)`.
+pub fn qualified_distance(input: SampleCheckInput, target: Option<[f32; 3]>) -> Option<f32> {
+    if !check_sample(input).valid { return .None }
+    let .Some(tp) = target else { return .None }
+    if !is_finite_pos(tp[0], tp[1], tp[2]) { return .None }
+    let dx = (input.sample_x - tp[0]).to_f64()
+    let dy = (input.sample_y - tp[1]).to_f64()
+    let dz = (input.sample_z - tp[2]).to_f64()
+    .Some(std.f64.sqrt(dx * dx + dy * dy + dz * dz).to_f32())
+}
+
+/// Discrete outcome for a victim's death within the capped response window.
+/// Never encodes visibility or blame.
+@derive(Copy, Eq, Show)
+pub enum ResponseOutcome {
+    Traded
+    LaterKill
+    LaterDamage
+    IncompleteWindow
+    NoResponse
+}
+
+/// Verified death-response edge combining Bloodhound evidence with independent
+/// sample qualification. Distances are cleared to `.None` whenever the
+/// teammate sample fails validation (including stale or future samples).
+pub struct VerifiedResponseEdge {
+    pub death_kill_idx: u64
+    pub teammate_steamid: u64
+    pub teammate_sample_tick: Option<i32>
+    pub sample_age_ticks: Option<i32>
+    pub victim_position: bloodhound.credit_graph.PositionSource
+    pub killer_position: bloodhound.credit_graph.PositionSource
+    pub sample_check: SampleCheck
+    pub dist_to_victim: Option<f32>
+    pub dist_to_killer: Option<f32>
+    pub dealt_damage_in_window: i32
+    pub got_revenge_kill: bool
+    pub revenge_delay_ticks: Option<i32>
+}
+
+/// One preserved death row, including deaths with zero qualifying teammates.
+pub struct DeathEvidenceSummary {
+    pub kill_idx: u64
+    pub round_num: i32
+    pub death_tick: i32
+    pub victim_steamid: Option<u64>
+    pub killer_steamid: Option<u64>
+    pub window: ResponseWindow
+    pub recorded_trade_by: Option<u64>
+    pub qualifying_teammates: u64
+    pub rejected_teammates: u64
+    pub teammate_edges: Vec<VerifiedResponseEdge>
+    pub outcome: ResponseOutcome
+}
+
+/// Per-round live-phase audit metadata, including terminal surrender detection.
+@derive(Copy, Eq)
+pub struct RoundPhaseAudit {
+    pub round_num: i32
+    pub terminal_freeze_surrender: bool
+    pub has_live_phase: bool
+    pub raw_timeline_has_live: bool
+    pub end_tick: i32
+}
+
+/// Complete match audit produced from Bloodhound's timeline and evidence graph.
+pub struct MatchRosterAudit {
+    pub timeline: bloodhound.round_state.RoundStateTimeline
+    pub rounds: Vec<RoundPhaseAudit>
+    pub deaths: Vec<DeathEvidenceSummary>
+    pub total_edges: u64
+    pub qualifying_edges: u64
+    pub rejected_edges: u64
+    pub stale_edges_rejected: u64
+    pub shortened_windows: u64
+}
+
+priv fn find_sample_at_tick(
+    snaps: bloodhound.datasets.PlayerTickSoAView,
+    steamid: u64,
+    tick: i32,
+) -> Option<u64> {
+    let n = snaps.tick.len()
+    if n == 0 { return .None }
+    let i = bloodhound.datasets.partition_point_i32(snaps.tick, tick)
+    // `partition_point_i32` returns the first index with value > tick, so walk
+    // backwards across rows with the exact target tick.
+    while i > 0 {
+        i -= 1
+        if snaps.tick[i] < tick { break }
+        if snaps.tick[i] == tick && snaps.has_steamid[i] && snaps.steamid[i] == steamid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn round_end_for_num(rounds: [bloodhound.datasets.Round], round_num: i32) -> Option<i32> {
+    for r in rounds {
+        if r.round_num == round_num { return .Some(r.end_tick) }
+    }
+    .None
+}
+
+/// Run Bloodhound's round state timeline and `build_credit_graph_with_evidence`,
+/// independently validate every teammate position sample against `max_age_ticks`,
+/// clear proximity on invalid/stale samples, cap every response window at
+/// 5.25 s or round end, and preserve every death row including zero-edge deaths.
+pub fn audit_match_rosters(
+    m: bloodhound.datasets.MatchData,
+    max_age_ticks: i32,
+) -> MatchRosterAudit {
+    let tl = bloodhound.round_state.build_round_state_timeline(m)
+    let win_ticks = response_window_ticks(m.tickrate)
+    let opts = bloodhound.credit_graph.KillCreditOptions.default()
+    opts.trade_window_ticks = win_ticks
+    opts.response_window_ticks = win_ticks
+
+    let (graph, evidence) = bloodhound.credit_graph.build_credit_graph_with_evidence(m, tl, opts)
+    let snaps = m.snapshots.view_of()
+
+    let round_audits: Vec<RoundPhaseAudit> = []
+    for ri in 0..m.rounds.len() {
+        let r = m.rounds[ri]
+        let is_surrender = bloodhound.datasets.is_terminal_freeze_surrender(m.rounds.view_of(), ri)
+        let raw_live = false
+        for iv in tl.intervals {
+            if iv.round_num == r.round_num && iv.phase == .Live {
+                raw_live = true
+                break
+            }
+        }
+        round_audits.push(RoundPhaseAudit {
+            round_num: r.round_num,
+            terminal_freeze_surrender: is_surrender,
+            has_live_phase: if is_surrender { false } else { raw_live },
+            raw_timeline_has_live: raw_live,
+            end_tick: r.end_tick,
+        })
+    }
+
+    let edge_cursor: u64 = 0
+    let deaths: Vec<DeathEvidenceSummary> = []
+    let total_edges: u64 = 0
+    let qualifying_edges: u64 = 0
+    let rejected_edges: u64 = 0
+    let stale_edges_rejected: u64 = 0
+    let shortened_windows: u64 = 0
+
+    for node in graph.kills {
+        let kill = m.kills[node.kill_idx]
+        let victim_side = side_code_opt(kill.victim_side)
+        let r_end = round_end_for_num(m.rounds.view_of(), node.round_num) ?? node.tick
+        let window = capped_response_window(node.tick, r_end, m.tickrate)
+        if window.shortened { shortened_windows += 1 }
+
+        let tm_edges: Vec<VerifiedResponseEdge> = []
+        let q_count: u64 = 0
+        let rej_count: u64 = 0
+        let any_rev_kill = false
+        let any_dmg = false
+
+        while edge_cursor < graph.death_responses.len()
+            && graph.death_responses[edge_cursor].death_kill_idx == node.kill_idx
+        {
+            let edge = graph.death_responses[edge_cursor]
+            let ev = evidence[edge_cursor]
+            edge_cursor += 1
+            total_edges += 1
+
+            let check_in = match ev.teammate_sample_tick {
+                .Some(st) => match find_sample_at_tick(snaps, edge.teammate_steamid, st) {
+                    .Some(si) => SampleCheckInput {
+                        expected_steamid: edge.teammate_steamid,
+                        expected_side: victim_side,
+                        event_tick: node.tick,
+                        max_age_ticks,
+                        has_sample: true,
+                        has_steamid: snaps.has_steamid[si],
+                        sample_steamid: snaps.steamid[si],
+                        sample_side: snaps.side[si],
+                        sample_health: snaps.health[si],
+                        sample_has_pos: snaps.has_pos[si],
+                        sample_x: snaps.x[si],
+                        sample_y: snaps.y[si],
+                        sample_z: snaps.z[si],
+                        sample_tick: snaps.tick[si],
+                    }
+                    .None => SampleCheckInput {
+                        expected_steamid: edge.teammate_steamid,
+                        expected_side: victim_side,
+                        event_tick: node.tick,
+                        max_age_ticks,
+                        has_sample: false,
+                        has_steamid: false,
+                        sample_steamid: 0,
+                        sample_side: 0,
+                        sample_health: 0,
+                        sample_has_pos: false,
+                        sample_x: 0.0,
+                        sample_y: 0.0,
+                        sample_z: 0.0,
+                        sample_tick: st,
+                    }
+                }
+                .None => SampleCheckInput {
+                    expected_steamid: edge.teammate_steamid,
+                    expected_side: victim_side,
+                    event_tick: node.tick,
+                    max_age_ticks,
+                    has_sample: false,
+                    has_steamid: false,
+                    sample_steamid: 0,
+                    sample_side: 0,
+                    sample_health: 0,
+                    sample_has_pos: false,
+                    sample_x: 0.0,
+                    sample_y: 0.0,
+                    sample_z: 0.0,
+                    sample_tick: 0,
+                }
+            }
+
+            let check = check_sample(check_in)
+            let d_vic: Option<f32> = if check.valid { edge.dist_to_victim } else { .None }
+            let d_kil: Option<f32> = if check.valid { edge.dist_to_killer } else { .None }
+
+            if check.valid {
+                q_count += 1
+                qualifying_edges += 1
+            } else {
+                rej_count += 1
+                rejected_edges += 1
+                if !check.age_ok { stale_edges_rejected += 1 }
+            }
+
+            if edge.got_revenge_kill { any_rev_kill = true }
+            if edge.dealt_damage_in_window > 0 { any_dmg = true }
+
+            tm_edges.push(VerifiedResponseEdge {
+                death_kill_idx: edge.death_kill_idx,
+                teammate_steamid: edge.teammate_steamid,
+                teammate_sample_tick: ev.teammate_sample_tick,
+                sample_age_ticks: check.age_ticks,
+                victim_position: ev.victim_position,
+                killer_position: ev.killer_position,
+                sample_check: check,
+                dist_to_victim: d_vic,
+                dist_to_killer: d_kil,
+                dealt_damage_in_window: edge.dealt_damage_in_window,
+                got_revenge_kill: edge.got_revenge_kill,
+                revenge_delay_ticks: edge.revenge_delay_ticks,
+            })
+        }
+
+        let outcome: ResponseOutcome = if node.traded_by_kill_idx.is_some() {
+            .Traded
+        } else if any_rev_kill {
+            .LaterKill
+        } else if any_dmg {
+            .LaterDamage
+        } else if window.shortened {
+            .IncompleteWindow
+        } else {
+            .NoResponse
+        }
+
+        deaths.push(DeathEvidenceSummary {
+            kill_idx: node.kill_idx,
+            round_num: node.round_num,
+            death_tick: node.tick,
+            victim_steamid: node.victim_steamid,
+            killer_steamid: node.killer_steamid,
+            window,
+            recorded_trade_by: node.traded_by_kill_idx,
+            qualifying_teammates: q_count,
+            rejected_teammates: rej_count,
+            teammate_edges: move tm_edges,
+            outcome,
+        })
+    }
+
+    MatchRosterAudit {
+        timeline: move tl,
+        rounds: move round_audits,
+        deaths: move deaths,
+        total_edges,
+        qualifying_edges,
+        rejected_edges,
+        stale_edges_rejected,
+        shortened_windows,
+    }
+}

@@ -1,5 +1,18 @@
 namespace deadeye.playback
 
+// Return an independent result for tests that compare several frames.
+priv fn frame(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32) -> Frame {
+    let result = Frame {}
+    frame_into(mut result, m, idx, start, tick)
+    move result
+}
+
+priv fn smooth(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32, last: i32, subtick: f32 = 0.0) -> Frame {
+    let result = Frame {}
+    smooth_into(mut result, m, idx, start, tick, last, subtick)
+    move result
+}
+
 priv fn row(tick: i32, id: u64, x: f32) -> bloodhound.datasets.PlayerTick {
     bloodhound.datasets.PlayerTick {
         tick, steamid: id, has_steamid: true, side: if id == 1 { 2 } else { 3 },
@@ -424,7 +437,7 @@ priv fn verify_reconstruction(m: bloodhound.datasets.MatchData, summary: deadeye
 // By default exercise the same assertions on a tiny binary round trip.
 // DEADEYE_TEST_DEMO enables a cold import of a complete competitive match.
 test "cached replay matches sampled players and exact eliminations in a fixture or real demo" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadeye.ingest.WorkerHost } {
         // The collection option expects a disposable, fully imported library.
         // Load one recording at a time, and avoid logging player IDs or paths.
         if std.sys.Env.var("DEADEYE_TEST_COLLECTION") is .Some(root) {
@@ -437,11 +450,12 @@ test "cached replay matches sampled players and exact eliminations in a fixture 
                 let entry = catalog.entries[i]
                 let m = deadeye.ingest.load(root, entry.key)?
                 let summary = deadeye.game.describe(m)
-                assert summary.rounds.len() == entry.rounds && summary.map == entry.map
+                assert summary.rounds.len() == entry.rounds && summary.map == entry.map && summary.partial == entry.partial
                 assert summary.scores[0] == entry.score_left && summary.scores[1] == entry.score_right
                 rounds += entry.rounds
                 players += summary.players.len()
                 deadeye.game.verify_histories(m, summary)
+                deadeye.ingest.verify_mapped_summary(root, entry.key, summary)?
                 verify_reconstruction(m, summary, mut totals)
             }
             std.sys.Stdio.write_out("collection matches=${catalog.entries.len()} rounds=$rounds players=$players snapshots=${totals.samples} deaths=${totals.deaths} between=${totals.between} health=${totals.health} bomb=${totals.bomb} smokes=${totals.smoke} fires=${totals.fire} flashes=${totals.flashes}\n")?
@@ -490,4 +504,278 @@ test "smooth interpolates player velocity across fractional subticks" {
     assert std.f32.abs(p.vx - 75.0) < 0.01
     assert std.f32.abs(p.vz - 37.5) < 0.01
     assert std.f32.abs(p.velocity - 75.0) < 0.01
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replay_warm_frames(mut f: Frame, m: bloodhound.datasets.MatchData, idx: Index) {
+    for _ in 0..64 {
+        smooth_into(mut f, m, idx, 100, 102, 120, 0.5)
+        assert f.utility.len() == 1 && f.utility[0].path.len() == 2
+        assert f.players[0].sample.health == 77 && f.kills.is_empty()
+        frame_into(mut f, m, idx, 100, 104)
+        assert f.kills.len() == 1 && !f.players[0].alive && f.utility.is_empty()
+        frame_into(mut f, m, idx, 100, 99)
+        assert f.players.is_empty() && f.kills.is_empty() && f.bomb.state.is_empty()
+    }
+}
+
+test "warmed exact and smooth frames reuse actors, events and projectile paths" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.snapshots.push(row(101, 1, 10.0))
+    m.snapshots.push(row(105, 1, 14.0))
+    m.kills = [kill(104)]
+    m.damages = [hurt(102)]
+    m.grenades = [nade(101, 1, 4.0), nade(102, 1, 8.0), nade(103, 1, 12.0)]
+    let idx = index(m)
+    let f = frame(m, idx, 100, 103)
+    frame_into(mut f, m, idx, 100, 104)
+    replay_warm_frames(mut f, m, idx)
+}
+
+test "HE flights use final positions per recording, independent of reused slots and identical endpoints" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let g = bloodhound.datasets.Grenade {
+        tick: 50, thrower_name: .None, thrower_steamid: .None, thrower_side: .None,
+        grenade_type: "he", entity_id: 8, entity_serial: 3,
+        x: 1.0, y: 0.0, z: 0.0, start_tick: 45, end_tick: 65,
+    }
+    m.grenades.push(g.clone())
+    g.tick = 55
+    g.x = 1.125
+    m.grenades.push(g.clone())
+    g.entity_serial = 4
+    g.start_tick = 51
+    g.tick = 60
+    g.end_tick = 59
+    g.x = 2.0
+    m.grenades.push(g.clone())
+    g.start_tick = 70
+    g.tick = 85
+    g.end_tick = 86
+    g.x = std.f32.NAN
+    m.grenades.push(g)
+    let first = index(m)
+    assert first.he_dets.len() == 2
+    assert first.he_dets[0].tick == 60 && first.he_dets[0].x == 2.0
+    assert first.he_dets[1].tick == 65 && first.he_dets[1].x == 1.125
+    m.grenades[1].x = 1.25
+    let second = index(m)
+    assert second.he_dets.len() == 2 && second.he_dets[1].x == 1.25
+    assert first.he_dets[1].x == 1.125
+    let a: Vec<deadeye.smoke_sim.SmokeBlast> = []
+    let b: Vec<deadeye.smoke_sim.SmokeBlast> = []
+    deadeye.smoke_sim.find_blasts_into(mut a, first.he_dets.view_of(), 61, [-32.0; 3], [32.0; 3], 65, 64.0)
+    deadeye.smoke_sim.find_blasts_into(mut b, second.he_dets.view_of(), 61, [-32.0; 3], [32.0; 3], 65, 64.0)
+    assert a.len() == 1 && b.len() == 1 && a[0].key != b[0].key
+    deadeye.smoke_sim.find_blasts_into(mut b, second.he_dets.view_of(), 61, [-32.0; 3], [32.0; 3], 269, 64.0)
+    assert b.len() == 1
+    deadeye.smoke_sim.find_blasts_into(mut b, second.he_dets.view_of(), 61, [-32.0; 3], [32.0; 3], 270, 64.0)
+    assert b.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn seek_volley(mut f: Frame, m: bloodhound.datasets.MatchData, idx: Index) {
+    for _ in 0..4 {
+        for tick in [101i32, 159, 126, 100, 130, 160] {
+            frame_into(mut f, m, idx, 100, tick)
+            if tick < 101 || tick >= 160 { assert f.utility.is_empty(); continue }
+            assert f.utility.len() == 10
+            for e in f.utility {
+                assert e.path.len() == (tick - 100).to_u64()
+                assert e.path[e.path.len() - 1][0] == tick.to_f32()
+            }
+        }
+    }
+}
+
+test "an interactive frame handles overlapping grenades on first use and backward seeks without allocating" {
+    let m = bloodhound.datasets.MatchData.empty()
+    for tick in 101i32..160 {
+        for serial in 0u32..10 { m.grenades.push(nade(tick, serial, tick.to_f32())) }
+    }
+    let idx = index(m)
+    let f = Frame.reserved(idx, 10)
+    seek_volley(mut f, m, idx)
+}
+
+test "preallocated storage never limits how many projectiles or positions can be reviewed" {
+    let m = bloodhound.datasets.MatchData.empty()
+    for tick in 101i32..2151 {
+        m.grenades.push(nade(tick, 1, tick.to_f32()))
+    }
+    for serial in 2u32..=34 { m.grenades.push(nade(2150, serial, 0.0)) }
+    let idx = index(m)
+    let f = Frame.reserved(idx, 0)
+    frame_into(mut f, m, idx, 100, 2150)
+    assert f.utility.len() == 34 && f.utility[0].path.len() == 2050
+    frame_into(mut f, m, idx, 100, 102)
+    assert f.utility.len() == 1 && f.utility[0].path.len() == 2
+}
+
+test "a surrender in freeze does not turn post-result exits into replay deaths" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds = [round_one()]
+    m.rounds[0].freeze_end_tick = .None
+    m.rounds[0].official_end_tick = .None
+    m.rounds[0].reason = 18
+    m.rounds[0].reason_name = "ct_surrender"
+    m.snapshots.push(row(297, 1, 4.0))
+    m.snapshots.push(row(317, 1, 4.0))
+    m.kills = [kill(320)]
+    m.kills[0].attacker_steamid = m.kills[0].victim_steamid
+    m.damages = [hurt(299)]
+    let idx = index(m)
+    let buying = frame(m, idx, 50, 299)
+    assert buying.players.len() == 1 && buying.players[0].sample.health == 100
+    let held = frame(m, idx, 50, 320)
+    assert held.kills.is_empty() && held.players.len() == 1 && held.players[0].death.is_none()
+    assert held.players[0].alive && held.players[0].sample.health == 100
+    assert m.kills.len() == 1 && m.kills[0].tick == 320
+    m.rounds[0].freeze_end_tick = .Some(100)
+    let live = frame(m, index(m), 50, 320)
+    assert live.kills.len() == 1 && live.players[0].death == .Some(320)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn collect_throws(idx: Index, previous: i32, tick: i32, mut rows: Vec<u64>) {
+    rows.clear()
+    idx.for_each_throw(previous, tick) { row => rows.push(row) }
+}
+
+test "throw cues use recorded start ticks, preserve ties and belong to one recording" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let later = nade(104, 1, 11.0)
+    later.start_tick = 103
+    m.grenades = [later.clone(), nade(105, 2, 20.0), nade(105, 3, 30.0), nade(110, 2, 25.0)]
+    let first = index(m)
+    let rows: Vec<u64> = Vec.with_capacity(4)
+    collect_throws(first, 100, 101, mut rows)
+    assert rows.len() == 2 && rows[0] == 1 && rows[1] == 2
+    collect_throws(first, 101, 103, mut rows)
+    assert rows.len() == 1 && rows[0] == 0
+    collect_throws(first, 103, 110, mut rows)
+    assert rows.is_empty()
+    collect_throws(first, std.i32.MAX, std.i32.MAX, mut rows)
+    assert rows.is_empty()
+    // Keep the same count and endpoint samples but change a middle flight.
+    m.grenades[2].start_tick = 102
+    let second = index(m)
+    collect_throws(second, 101, 102, mut rows)
+    assert rows.len() == 1 && rows[0] == 2
+    collect_throws(first, 101, 102, mut rows)
+    assert rows.is_empty()
+}
+
+priv fn make_budget_match() -> bloodhound.datasets.MatchData {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds = [round_one()]
+    for tick_step in 0i32..160 {
+        let tick = 100 + tick_step * 4
+        for pid in 1u64..=10 {
+            let p = row(tick, pid, pid.to_f32() * 10.0 + tick_step.to_f32())
+            p.side = if pid <= 5 { 2 } else { 3 }
+            p.yaw = (tick_step % 360).to_f32() - 180.0
+            p.has_vel = true
+            p.vx = 100.0
+            p.vy = 20.0
+            p.velocity = 102.0
+            if pid == 1 { p.status_bits |= 4 }
+            if pid == 1 && tick >= 180 { p.health = 0 }
+            if pid == 6 && tick >= 200 { p.status_bits |= 256 }
+            m.snapshots.push(p)
+        }
+    }
+    m.kills = [kill(180), kill(260)]
+    m.damages = [hurt(150), hurt(220)]
+    m.bomb = [
+        bomb(100, "pickup", 1, 10.0),
+        bomb(190, "finish_plant", 1, 25.0),
+        bomb(290, "defuse", 6, 28.0),
+    ]
+    m.smokes = [
+        bloodhound.datasets.Smoke {
+            start_tick: 120, end_tick: 500, thrower_name: .None, thrower_steamid: .Some(1),
+            thrower_side: .Some("terrorist"), entity_id: 70, entity_serial: 1, x: 40.0, y: 12.0, z: -32.0
+        },
+        bloodhound.datasets.Smoke {
+            start_tick: 160, end_tick: 560, thrower_name: .None, thrower_steamid: .Some(6),
+            thrower_side: .Some("counter-terrorist"), entity_id: 71, entity_serial: 2, x: 80.0, y: 18.0, z: -32.0
+        },
+    ]
+    m.fires = [
+        bloodhound.datasets.Fire {
+            start_tick: 140, end_tick: 420, thrower_name: .None, thrower_steamid: .Some(2),
+            fire_type: "molotov", thrower_side: .Some("terrorist"), entity_id: 72, entity_serial: 3, x: 60.0, y: 14.0, z: -32.0
+        },
+    ]
+    // Overlapping in-flight projectiles (tracers/arcs) across the window.
+    for tick in 110i32..240 {
+        for serial in 0u32..4 {
+            let g = nade(tick, serial, tick.to_f32() + serial.to_f32())
+            g.start_tick = 110
+            g.end_tick = 240
+            m.grenades.push(g)
+        }
+    }
+    m.blinds.push(bloodhound.datasets.Blind {
+        tick: 170, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(6),
+        attacker_name: .None, attacker_side: .None, attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(1),
+        victim_name: .None, victim_side: .None, victim_x: .None, victim_y: .None, victim_z: .None,
+        duration: 1.5
+    })
+    m
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_600_seeks(mut f: Frame, m: bloodhound.datasets.MatchData, idx: Index) {
+    for i in 0i32..600 {
+        // Jump forward/backward across freeze, live, smoke/fire bloom, active flights, plant, kill and defuse.
+        let tick = match i % 6 {
+            0 => 100
+            1 => 150
+            2 => 185
+            3 => 230
+            4 => 295
+            _ => 99
+        }
+        frame_into(mut f, m, idx, 100, tick)
+        if tick == 99 {
+            assert f.players.is_empty() && f.utility.is_empty() && f.bomb.state.is_empty()
+        } else {
+            assert f.players.len() == 10
+            if tick == 185 {
+                assert f.kills.len() == 1 && !f.players[0].alive
+                assert f.utility.len() >= 6
+            }
+            if tick == 295 {
+                assert f.bomb.state == "defused"
+            }
+        }
+        let _ = weapon(bloodhound.tables.WPN_AK47)
+        let _ = label("smokegrenade")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_600_steps(mut f: Frame, m: bloodhound.datasets.MatchData, idx: Index) {
+    for i in 0i32..600 {
+        let tick = 100 + (i % 300)
+        let subtick = (i % 4).to_f32() * 0.25
+        smooth_into(mut f, m, idx, 100, tick, 736, subtick)
+        assert f.players.len() == 10
+        let _ = clock(f.bomb, tick, 100, 300, 64.0, 115, 40)
+        let _ = step(m, tick, true)
+    }
+}
+
+test "warmed 600 seeks and 600 playback steps allocate zero Blood heap bytes" {
+    let m = make_budget_match()
+    let idx = index(m)
+    let f = Frame.reserved(idx, 10)
+    // Warm up once across peak utility + flights.
+    frame_into(mut f, m, idx, 100, 230)
+    smooth_into(mut f, m, idx, 100, 185, 736, 0.5)
+    run_600_seeks(mut f, m, idx)
+    run_600_steps(mut f, m, idx)
 }

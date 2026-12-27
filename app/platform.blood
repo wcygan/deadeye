@@ -1,6 +1,20 @@
 namespace deadeye
 
+@repr(C)
+@derive(Copy)
+struct ReadbackTimings {
+    ui_start_ns: u64 = 0
+    ui_device_ns: u64 = 0
+    readback_start_ns: u64 = 0
+    readback_device_ns: u64 = 0
+}
+
 extern service Desktop {
+    fn readback_open(host: u64, acquire_queue: u64) -> u64 = "deye_readback_open"
+    fn readback_complete(token: u64, expected: u64, mut copy: [u8], @ptr mut out: [ReadbackTimings]) -> u64 = "deye_readback_complete"
+    fn readback_close(token: u64) = "deye_readback_close"
+    fn cpu_brand(mut out: [u8]) -> u64 = "deye_cpu_brand"
+    fn thread_cpu_ns() -> u64 = "deye_thread_cpu_ns"
     fn documents() = "deye_documents"
     fn start_error(message: [u8]) = "deye_start_error"
     fn setup(host: u64) -> u64 = "deye_setup"

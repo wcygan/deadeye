@@ -76,90 +76,6 @@ priv fn grenade_throw_cue(kind: str) -> str {
     }
 }
 
-@derive(Copy)
-priv struct AudioThrow {
-    tick: i32
-    kind: u8 // 0=smoke, 1=flash, 2=he, 3=molotov, 4=inc, 5=decoy
-    x: f32
-    y: f32
-    z: f32
-    thrower: u64
-}
-
-@derive(Copy)
-priv struct AudioHeDet {
-    tick: i32
-    x: f32
-    y: f32
-    z: f32
-}
-
-priv fn grenade_kind_tag(kind: str) -> u8 {
-    match kind {
-        "flashbang" => 1
-        "he" | "hegrenade" => 2
-        "molotov" => 3
-        "incendiary" | "incgrenade" => 4
-        "decoy" => 5
-        _ => 0
-    }
-}
-
-priv fn throw_cue_for_tag(tag: u8) -> str {
-    match tag {
-        1 => "throw_flash"
-        2 => "throw_he"
-        3 => "throw_fire"
-        4 => "throw_inc"
-        5 => "throw_decoy"
-        _ => "throw"
-    }
-}
-
-@overflow(wrap)
-priv fn mix_audio_sig(h: u64, v: u64) -> u64 {
-    (h ^ v) * 1099511628211u64
-}
-
-priv fn grenades_signature(grenades: [bloodhound.datasets.Grenade]) -> u64 {
-    let n = grenades.len()
-    if n == 0 { return 0 }
-    let g0 = grenades[0]
-    let gn = grenades[n - 1]
-    mix_audio_sig(mix_audio_sig(n, g0.tick.to_u64()), mix_audio_sig(gn.tick.to_u64(), gn.entity_serial.to_u64()))
-}
-
-priv fn build_audio_grenades(grenades: [bloodhound.datasets.Grenade]) -> (Vec<AudioThrow>, Vec<AudioHeDet>) {
-    let throws: Vec<AudioThrow> = []
-    let he_dets: Vec<AudioHeDet> = []
-    let thrown_seen = Set.new<(i32, u32, i32)>()
-    let he_last = Map.new<(i32, u32, i32), u64>()
-    for i in 0..grenades.len() {
-        let g = grenades[i]
-        let key = (g.entity_id, g.entity_serial, g.start_tick)
-        if thrown_seen.insert(key) {
-            throws.push(AudioThrow {
-                tick: g.start_tick,
-                kind: grenade_kind_tag(g.grenade_type),
-                x: g.x, y: g.y, z: g.z,
-                thrower: g.thrower_steamid ?? 0,
-            })
-        }
-        if g.grenade_type == "he" || g.grenade_type == "hegrenade" {
-            he_last.insert(key, i)
-        }
-    }
-    for key in he_last.keys_view() {
-        let .Some(idx) = he_last.lookup(key) else { continue }
-        let g = grenades[idx]
-        let det_tick = if g.end_tick > g.tick { g.end_tick } else { g.tick }
-        he_dets.push(AudioHeDet { tick: det_tick, x: g.x, y: g.y, z: g.z })
-    }
-    throws.sort_by { a, b => a.tick.cmp(b.tick) }
-    he_dets.sort_by { a, b => a.tick.cmp(b.tick) }
-    (move throws, move he_dets)
-}
-
 priv fn shots_lower_bound(shots: [bloodhound.datasets.Shot], min_tick: i32) -> u64 {
     let lo: u64 = 0
     let hi = shots.len()
@@ -170,17 +86,7 @@ priv fn shots_lower_bound(shots: [bloodhound.datasets.Shot], min_tick: i32) -> u
     lo
 }
 
-priv fn throws_lower_bound(throws: [AudioThrow], min_tick: i32) -> u64 {
-    let lo: u64 = 0
-    let hi = throws.len()
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1)
-        if throws[mid].tick < min_tick { lo = mid + 1 } else { hi = mid }
-    }
-    lo
-}
-
-priv fn he_dets_lower_bound(dets: [AudioHeDet], min_tick: i32) -> u64 {
+priv fn he_dets_lower_bound(dets: [deadeye.smoke_sim.HeDetonation], min_tick: i32) -> u64 {
     let lo: u64 = 0
     let hi = dets.len()
     while lo < hi {
@@ -210,6 +116,13 @@ priv fn bomb_lower_bound(bomb: [bloodhound.datasets.BombEvent], min_tick: i32) -
     lo
 }
 
+@derive(Copy)
+priv struct Stride {
+    x: f32
+    y: f32
+    distance: f32 = 0.0
+}
+
 pub struct Engine {
     pub attempted: bool = false
     pub ready: bool = false
@@ -221,13 +134,8 @@ pub struct Engine {
     priv last_tick: i32 = -1
     priv last_round: u64 = 0
     priv last_beep_bucket: i32 = -1
-    priv step_dist: Map<u64, f32> = Map.new()
-    priv step_pos: Map<u64, [f32; 3]> = Map.new()
+    priv strides: Map<u64, Stride> = Map.new()
     priv step_cycle: u32 = 0
-    priv cached_grenades_len: u64 = 0
-    priv cached_grenades_sig: u64 = 0
-    priv cached_throws: Vec<AudioThrow> = []
-    priv cached_he_dets: Vec<AudioHeDet> = []
 }
 
 pub fn Engine.empty() -> Engine { Engine {} }
@@ -254,9 +162,16 @@ pub fn Engine.ensure_loaded(
     shared_dir: str,
     fallback_shared_dir: str,
 ) -> bool needs { std.sys.Fs, Audio } {
-    let .Some(path) = find_cues_file(shared_dir, fallback_shared_dir) else { return false }
-    if eng.ready && eng.loaded_path == path { return true }
-    if eng.attempted && eng.loaded_path == path { return eng.ready }
+    // The app invalidates the lookup when it opens a different recording
+    // or installs a pack. Missing audio should not probe the disk at 120 Hz.
+    if eng.attempted { return eng.ready }
+    let .Some(path) = find_cues_file(shared_dir, fallback_shared_dir) else {
+        if eng.ready { eng.shutdown() }
+        eng.attempted = true
+        return false
+    }
+    if eng.ready && eng.loaded_path == path { eng.attempted = true; return true }
+    if eng.ready { eng.shutdown() }
     eng.attempted = true
     eng.loaded_path = path.clone()
     let .Ok(bank) = (try deadeye.source2.open_cues_pack(path)) else { return false }
@@ -305,8 +220,7 @@ pub fn Engine.apply_controls(mut eng: Engine, muted: bool, volume: f32) needs { 
 pub fn Engine.silence(mut eng: Engine) needs { Audio } {
     eng.last_tick = -1
     eng.last_beep_bucket = -1
-    eng.step_dist.clear()
-    eng.step_pos.clear()
+    eng.strides.clear()
     if eng.ready { Audio.stop_all() }
 }
 
@@ -320,8 +234,7 @@ pub fn Engine.shutdown(mut eng: Engine) needs { Audio } {
     eng.cue_count = 0
     eng.cue_ids = Map.new()
     eng.last_tick = -1
-    eng.step_dist.clear()
-    eng.step_pos.clear()
+    eng.strides.clear()
 }
 
 priv fn Engine.emit(eng: Engine, name: str, listener: Listener, pos: [f32; 3], base_gain: f32, ref_dist: f32, max_dist: f32, is_self: bool) needs { Audio } {
@@ -358,6 +271,26 @@ pub fn listener_from_view(
     .Some(Listener { pos: eye, right: [s, -c, 0.0], focus_id: selected, eyes: is_3d && mode == .Eyes && a.alive })
 }
 
+// Estimate a footstep from consecutive grounded running positions. Update
+// the last position even while silent, so a walk or jump adds no distance.
+priv fn Engine.footstep(mut eng: Engine, id: u64, x: f32, y: f32, status: u16) -> bool {
+    let step = Stride { x, y }
+    let play = false
+    if eng.strides.lookup(id) is .Some(old) {
+        step.distance = old.distance
+        // Crouching, walking and jumping all suppress running cues.
+        if (status & ((1 << 3) | (1 << 4) | (1 << 5))) == 0 {
+            let d = std.f32.hypot(x - old.x, y - old.y)
+            if d >= 1.0 && d <= 96.0 {
+                step.distance += d
+                if step.distance >= 94.0 { play = true; step.distance -= 94.0 }
+            }
+        }
+    }
+    eng.strides.insert(id, step)
+    play
+}
+
 /// Steps spatialized replay audio across `(prev_tick, tick]` during active playback.
 /// Automatically silences on pause, seek, round switch, extreme speed, or mute.
 pub fn Engine.step(
@@ -368,6 +301,7 @@ pub fn Engine.step(
     tick: i32,
     rate: f64,
     data: bloodhound.datasets.MatchData,
+    index: deadeye.playback.Index,
     frame: deadeye.playback.Frame,
     listener_opt: Option<Listener>,
     shared_dir: str,
@@ -387,11 +321,11 @@ pub fn Engine.step(
         eng.last_tick = tick
         eng.last_round = round
         eng.last_beep_bucket = -1
-        eng.step_dist.clear()
-        eng.step_pos.clear()
+        eng.strides.clear()
+        eng.strides.reserve(frame.players.len())
         for a in frame.players {
             if a.alive && a.sample.has_pos {
-                eng.step_pos.insert(a.id, [a.sample.x, a.sample.y, a.sample.z])
+                eng.strides.insert(a.id, Stride { x: a.sample.x, y: a.sample.y })
             }
         }
         return
@@ -421,27 +355,18 @@ pub fn Engine.step(
         shot_budget += 1
     }
 
-    // 2. Grenade throws & HE detonations in (prev, tick] via cached sorted index (zero Set alloc per tick).
-    let g_len = data.grenades.len()
-    let g_sig = grenades_signature(data.grenades.view_of())
-    if g_len != eng.cached_grenades_len || g_sig != eng.cached_grenades_sig {
-        let (th, hd) = build_audio_grenades(data.grenades.view_of())
-        eng.cached_throws = move th
-        eng.cached_he_dets = move hd
-        eng.cached_grenades_len = g_len
-        eng.cached_grenades_sig = g_sig
+    // 2. Read both kinds of grenade cue from the open review. A throw
+    // uses the launch sample, while the explosion uses the final position.
+    index.for_each_throw(prev, tick) { row =>
+        let g = data.grenades[row]
+        if std.f32.is_finite(g.x) && std.f32.is_finite(g.y) && std.f32.is_finite(g.z) {
+            eng.emit_exact(grenade_throw_cue(g.grenade_type), listener, [g.x, g.y, g.z], 0.34, 180.0, 1400.0,
+                (g.thrower_steamid ?? 0) == listener.focus_id)
+        }
     }
-    let ti = throws_lower_bound(eng.cached_throws.view_of(), prev + 1)
-    while ti < eng.cached_throws.len() {
-        let th = eng.cached_throws[ti]
-        ti += 1
-        if th.tick > tick { break }
-        let cue = throw_cue_for_tag(th.kind)
-        eng.emit_exact(cue, listener, [th.x, th.y, th.z], 0.34, 180.0, 1400.0, th.thrower == listener.focus_id)
-    }
-    let hi = he_dets_lower_bound(eng.cached_he_dets.view_of(), prev + 1)
-    while hi < eng.cached_he_dets.len() {
-        let hd = eng.cached_he_dets[hi]
+    let hi = he_dets_lower_bound(index.he_dets.view_of(), prev + 1)
+    while hi < index.he_dets.len() {
+        let hd = index.he_dets[hi]
         hi += 1
         if hd.tick > tick { break }
         eng.emit_exact("he", listener, [hd.x, hd.y, hd.z], 0.65, 360.0, 3400.0, false)
@@ -510,32 +435,18 @@ pub fn Engine.step(
     // 5. Footsteps for running grounded players (~95 HU stride).
     for a in frame.players {
         if !a.alive || !a.sample.has_pos {
-            let _ = eng.step_pos.remove(a.id)
+            let _ = eng.strides.remove(a.id)
             continue
         }
         let p = a.sample
-        let cur: [f32; 3] = [p.x, p.y, p.z]
-        let prev_p_opt = eng.step_pos.lookup(a.id)
-        eng.step_pos.insert(a.id, cur)
-        let .Some(pp) = prev_p_opt else { continue }
-        let walking = (p.status_bits & (1 << 4)) != 0
-        let crouched = (p.status_bits & (1 << 3)) != 0
-        let jumping = (p.status_bits & (1 << 5)) != 0
-        if walking || crouched || jumping { continue }
-        let step_d = std.f32.hypot(cur[0] - pp[0], cur[1] - pp[1])
-        if step_d < 1.0 || step_d > 96.0 { continue }
-        let acc = (eng.step_dist.lookup(a.id) ?? 0.0) + step_d
-        if acc >= 94.0 {
-            eng.step_dist.insert(a.id, acc - 94.0)
+        if eng.footstep(a.id, p.x, p.y, p.status_bits) {
             let cue = match eng.step_cycle % 3 {
                 0 => "step1"
                 1 => "step2"
                 _ => "step3"
             }
             eng.step_cycle += 1
-            eng.emit_exact(cue, listener, cur, 0.24, 140.0, 1150.0, a.id == listener.focus_id)
-        } else {
-            eng.step_dist.insert(a.id, acc)
+            eng.emit_exact(cue, listener, [p.x, p.y, p.z], 0.24, 140.0, 1150.0, a.id == listener.focus_id)
         }
     }
 }
@@ -611,10 +522,42 @@ test "audio indexed grenade extraction handles slot reuse and binary search boun
             x: 50.0, y: 60.0, z: 70.0, start_tick: 200, end_tick: 250,
         },
     ]
-    let (throws, dets) = build_audio_grenades(gs.view_of())
-    assert throws.len() == 2 && throws[0].tick == 100 && throws[1].tick == 200 && throws[1].kind == 1
+    let data = bloodhound.datasets.MatchData.empty()
+    data.grenades = move gs
+    let idx = deadeye.playback.index(data)
+    let rows: Vec<u64> = Vec.with_capacity(2)
+    idx.for_each_throw(99, 100) { row => rows.push(row) }
+    assert rows.len() == 1 && rows[0] == 0 && grenade_throw_cue(data.grenades[rows[0]].grenade_type) == "throw_he"
+    idx.for_each_throw(100, 199) { row => rows.push(row) }
+    assert rows.len() == 1
+    idx.for_each_throw(199, 200) { row => rows.push(row) }
+    assert rows.len() == 2 && rows[1] == 2 && grenade_throw_cue(data.grenades[rows[1]].grenade_type) == "throw_flash"
+    let dets = idx.he_dets
     assert dets.len() == 1 && dets[0].tick == 160 && dets[0].x == 10.0
-    assert throws_lower_bound(throws.view_of(), 101) == 1
     assert he_dets_lower_bound(dets.view_of(), 160) == 0
     assert he_dets_lower_bound(dets.view_of(), 161) == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_stride(mut engine: Engine) {
+    assert !engine.footstep(5, 0.0, 0.0, 0)
+    assert !engine.footstep(5, 50.0, 0.0, 0)
+    assert !engine.footstep(6, 0.0, 0.0, 0)
+    assert !engine.footstep(6, 0.0, 93.0, 0)
+    assert !engine.footstep(5, 100.0, 0.0, 1 << 4)
+    assert !engine.footstep(5, 150.0, 0.0, 1 << 3)
+    assert !engine.footstep(5, 200.0, 0.0, 1 << 5)
+    assert engine.footstep(5, 244.0, 0.0, 0)
+    assert engine.footstep(6, 0.0, 94.0, 0)
+    assert !engine.footstep(6, 0.0, 400.0, 0)
+    assert !engine.footstep(6, 0.0, 460.0, 0)
+    let _ = engine.strides.remove(6)
+    assert !engine.footstep(6, 0.0, 470.0, 0)
+    assert !engine.footstep(6, 0.0, 504.0, 0)
+}
+
+test "footstep distances are per player and reset after missing positions" {
+    let engine = Engine.empty()
+    engine.strides.reserve(2)
+    check_stride(mut engine)
 }

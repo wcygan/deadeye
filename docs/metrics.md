@@ -1,6 +1,6 @@
 # Reading a match
 
-[Deadeye's match model](../app/match.blood) uses the [pinned Bloodhound statistics](https://github.com/wcygan/bloodhound/blob/e3a8a9cf4f37d09999045bb850428c8c5d54157f/lib/stats.blood) and [round and economy tables](https://github.com/wcygan/bloodhound/blob/e3a8a9cf4f37d09999045bb850428c8c5d54157f/lib/datasets.blood). Different analysts use different rules for assists, trades and damage. The figures here follow these definitions.
+[Deadeye's match model](../app/match.blood) uses the [pinned Bloodhound statistics](https://github.com/wcygan/bloodhound/blob/7c81bba306a2623f00f946efa74e04d62940cc0c/lib/stats.blood) and [round and economy tables](https://github.com/wcygan/bloodhound/blob/7c81bba306a2623f00f946efa74e04d62940cc0c/lib/datasets.blood). Different analysts use different rules for assists, trades and damage. The figures here follow these definitions.
 
 ## Score and rounds
 
@@ -11,6 +11,7 @@ A recorded team name needs support from a majority of the roster. Otherwise Dead
 - A round begins at its recorded start, goes live at freeze end and awards a point on the result tick. Review can continue through the aftermath. The next spawn belongs to the next round.
 - A discarded buy following a technical restart is outside the playable interval. When the final result and official end coincide, playback continues to the last recorded player sample or gameplay event. This keeps a death visible even if the recording ends before the next position sample. Estimated utility expiration times do not extend the match.
 - Warmup, rounds marked as knife rounds, freeze time and discarded intervals do not count toward player histories. The original recording and cache keep these events. Bloodhound tags rounds containing knife or bayonet kills and no other non-world kills, which can exclude a rare all-knife competitive round.
+- A surrender during the final buy can award a point without a recorded freeze end or official end. The scoreboard uses the roster at the buy to confirm the winning team. The round remains partial and the clock shows a dash. Deaths after this result stay in the raw data and do not enter the live feed or player histories. The round still counts toward the non-knife round total.
 - A partial result reports only confirmed points. Missing boundaries, a gap in round numbers, an unknown winner, tied or absent side evidence, missing snapshots and an invalid tick rate can all make a result partial. A standard first-to-13 result, a three-round-half overtime finish, a regulation or overtime tie, or a surrender can qualify as complete. Other rulesets may show as partial. The recording's tick rate drives timing, with a 64 Hz fallback for invalid rates.
 
 ## Player statistics

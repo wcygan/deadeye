@@ -6,25 +6,36 @@ Importing a renamed copy updates its location without creating a second match. T
 
 ## What happens during an import
 
-1. [The queue](../app/jobs.blood) starts a separate copy of the executable for one file. [The worker](../worker/ingest.blood) opens a nonblocking, read-only descriptor, verifies that it names a regular file and maps those bytes. It releases the mapping and descriptor on normal or error exits. The OS reclaims them if the process stops abruptly.
-2. [Bloodhound](https://github.com/wcygan/bloodhound/tree/e3a8a9cf4f37d09999045bb850428c8c5d54157f/lib) checks the signature, file information and header. The worker records the reported game build and checks for valid playback ticks and duration. The game build alone cannot verify the version of a radar image.
+1. [The queue](../app/jobs.blood) runs up to four persistent copies of the executable as `--ingest-worker`. Each child reads one request at a time, with its own Bloodhound schema cache and reusable encoder buffer. The main process divides the available Blood task threads among the children. A single recording in a CLI batch can use the full pool. Each [worker](../worker/ingest.blood) opens a nonblocking read-only descriptor, checks for a regular file and maps it. The OS reclaims that mapping even if the child exits abruptly.
+2. [Bloodhound](https://github.com/wcygan/bloodhound/tree/7c81bba306a2623f00f946efa74e04d62940cc0c/lib) checks the signature, file information and header. The worker records the reported game build and checks for valid playback ticks and duration. The game build alone cannot verify the version of a radar image.
 3. The match key concatenates the byte length, XXH64 and WyHash. Each component is a fixed-width, 16-digit lowercase hexadecimal number. Both hashes use seed zero over all source bytes. This local fingerprint detects duplicate files. It offers no protection against hostile inputs. Renames, copies, parser upgrades and sampling changes leave the key unchanged. Locating or rebuilding checks the selected match key before parsing or writing any replay cache. A different recording can still be imported as a separate match.
-4. An intact cache can supply the full match. On a miss or explicit rebuild, the worker calls `prepare_demo_par` and `parse_match` with `DS_ALL` and four ticks per player sample. The library records rounds, players, kills, damage, bomb events, blinds, shots, grenades, fires, smokes, item events, chat, round economy and player snapshots. [The match model](../app/match.blood) calls Bloodhound for player statistics, the fifteenth dataset. The full shot dataset includes the information required by the lighter statistics path.
+4. The scanner orders files by decreasing size. A small batch starting on three or four idle workers keeps the two largest first. The queue can swap later files to reduce the estimated load on the busiest worker. Files of equal length wait for one another so a second copy can reuse the first cache. The CLI checks possible cache sizes once during [startup recovery](../worker/recovery.blood), including caches missing from the catalog. Only the first request of a given size can rely on an absent cache. Subsequent copies, changed lengths and worker restarts require a lookup by full key. If no cache has the matching length prefix and the worker has at least three threads, parsing can overlap the two hashes on the same mapping. Otherwise the worker checks the full fingerprint first. For a possible hit, the worker checks the [cache](#reusing-a-replay-cache) before starting a new parse. On a miss or explicit rebuild the worker calls `parse_match_cached_profiled_traced` with `DS_ALL` and four ticks per player sample. The library records rounds, players, kills, damage, bomb events, blinds, shots, grenades, fires, smokes, item events, chat, round economy and player snapshots. [The match model](../app/match.blood) calls Bloodhound for player statistics, the fifteenth dataset. The full shot dataset includes the information required by the lighter statistics path.
 5. The worker reads initial round and bomb durations from sign-on convars. A zero in the report means the recording did not supply a usable setting. The sign-on values do not track later changes to server rules. Playback uses the match tick rate. See [playback](../app/playback.blood) for clock fallbacks.
 6. An import requires at least one playable round. The worker derives a compact library row from the same summary used for the overview. Search text for player names has a 4,096-byte limit. The full cache retains the source strings. The worker rechecks the source metadata before publication. If a file moved or changed, retry once it is stable.
+7. The main process drains ready receipts, refills idle lanes and calls [`upsert_batch`](../app/library.blood) once per drain. SQLite supplies the affected match rows inside that transaction. A failed write or row validation rolls back the drain. After commit the main process applies the rows and refreshes the library view once. A window or CLI batch keeps a single checked import connection. The parent checks the file, application ID, schema and version before dispatching any work. For an empty database the first parses can run while the parent enables the write-ahead log and creates the schema. The parent loads the catalog before accepting any writes. For an existing database it also finishes migration and loading before dispatch. Workers never open the catalog.
+
+### Reusing a replay cache
+
+A cache can outlive its catalog row. The worker verifies the key, format, dataset mask, sampling interval and parser revision in the trailer before releasing the recording mapping. A stale trailer leaves the recording mapped for parsing. The worker keeps its file descriptor open until the body passes validation so it can remap the same file if necessary.
+
+After the checksum succeeds, the worker gives `CacheView.from_mapping` the existing mapping and the length of the BHND payload. All offsets must stay within this boundary. The worker calls `decode_events()` to load the event tables, round economy and name dictionary. This leaves the snapshot columns empty. [The match summary](../app/match.blood) uses `snapshot_at` to find the last sample, the first observed live side for each player in a round and any missing names. It ignores missing identities and name indices. After extracting the catalog fields the worker closes the view.
+
+When you open a recording for review, Deadeye checks the same trailer and checksum and decodes the full match. The replay loop uses the decoded match, its in-memory index and reusable frame buffers.
 
 ### Round boundary recovery
 
-At this pin, parallel extraction can miss a transition on a full-packet tick. Deadeye checks for missing or repeated round numbers, missing starts and freeze ends, and inconsistent tick order. It repeats a suspect extraction with Bloodhound's `parse_match_with_workers` and one worker. This keeps the entire match consistent, including team economy.
+Deadeye checks round numbers, start and end order, freeze-end ticks and official ends. A final surrender with the corresponding winning side during freeze time can lack both the freeze end and official end. Deadeye preserves the missing ticks, the confirmed point and the partial flag. A final buy with no live interval contributes no combat events to the [player histories](metrics.md). This was the cause of the redundant retry on the seven-round recording in the [performance sample](performance.md#batch-import).
 
-On 188 local pro recordings, a comparison of the 15 binary cache sections from one and 18 parser workers found three missing starts and one missing round in the parallel results. The single-segment retry restored all four. Six other recordings had different item-event order on simultaneous ticks. The compared event payloads were present in both runs. All 773 C4 item events in those six demos appeared in the same order with identical values. No other sections differed beyond the affected round and economy data. [Match verification](metrics.md) describes how to check scores and player histories.
+Other inconsistent boundaries still trigger one retry with `max_workers = 1` when the first extraction used a wider pool. The retry replaces the entire result, keeping rounds, economy and snapshots together. The profile counts this as `round_retry_count` and the trace shows the discarded attempt. Bloodhound can also scan the index sequentially, for example at width one or with at most 4,000,000 bytes after sign-on. That contributes to `sequential_scan_count`. The combined `fallback_sequential_count` counts each affected recording once.
+
+An earlier comparison on 188 local pro recordings covered the 15 binary cache sections from one and 18 parser workers. It found three missing starts and one missing round in the parallel results. The single-segment retry restored all four. Six other recordings had different item-event order on simultaneous ticks. The compared event payloads were present in both runs. All 773 C4 item events in those six demos appeared in the same order with identical values. No other sections differed beyond the affected round and economy data. [Match verification](metrics.md) describes how to check scores and player histories.
 
 ## What survives an interruption
 
-- A worker publishes progress as `jobs/<job>.json`. These percentages mark stages. The queue waits for a complete success report and a clean child exit before accepting a match. The worker has no database write path.
+- A persistent child publishes compact progress in `jobs/<job>.json`, then a final status record before replying. Both stay below the recovery reader’s size limit even for large traces. The pipe carries the full catalog fields, verified key, timing data and worker spans. Standalone `--ingest` writes its full result to the job file. A broken worker pipe triggers one retry in a new child. Canceling an active job stops its child. Sibling lanes keep working. Canceling the whole queue also prevents pending jobs from starting.
 - [Cache files](../worker/cache.blood) contain Bloodhound's binary match followed by a trailer binding Deadeye schema 2, the pinned parser commit, dataset mask, sampling interval, match key and timer settings. An XXH64 checksum covers the body and trailer. Deadeye checks both before decoding. Change the revision constant with the dependency pin and advance the schema when the derived content changes.
-- A report or cache is written to a private sibling file, then renamed into place. The cache uses an ordered flush. The old file stays in place until the replacement is ready. A failed or canceled parse never edits the demo, database or notes. A late cancellation can leave a complete reusable cache without a library entry. Import the file again to recreate that row.
-- [Cleanup](../worker/recovery.blood) removes a consumed report and matching unfinished staging files after child exit. Startup recovery considers abandoned records older than 24 hours. Deleting a generated cache leaves the source demo and saved review state alone.
+- A report or cache is written to a private sibling file, then renamed into place. The worker computes the checksum while writing the body, appends the checksum, checks source identity again and publishes the disposable cache before reporting success. Rename gives atomic visibility. A power loss can require a rebuild. The SQLite library retains full durability. The old file stays in place until the replacement is ready. A failed or canceled parse never edits the demo, database or notes. A late cancellation can leave a complete reusable cache without a library entry. Import the file again to recreate that row.
+- [Cleanup](../worker/recovery.blood) removes a consumed report and matching unfinished staging files after that request. Startup recovery considers abandoned records older than 24 hours. Deleting a generated cache leaves the source demo and saved review state alone.
 
 ## Reproduce a worker check
 
@@ -32,7 +43,7 @@ Run from the repository root. Use a complete local demo. The test uses a tempora
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 \
-DEADEYE_TEST_DEMO="$HOME/Downloads/match.dem" \
+DEADEYE_TEST_DEMO="$demo" \
 blood test worker/ingest_tests.blood --release --show-output --timeout 60
 ```
 
@@ -42,14 +53,22 @@ To time the actual child process separately from the interface, use a new privat
 
 ```sh
 scratch="$(mktemp -d)"
-source_demo="$HOME/Downloads/match.dem"
+source_demo="$demo"
 /usr/bin/time -l ./deadeye --ingest "$scratch" first "$source_demo"
 /usr/bin/time -l ./deadeye --ingest "$scratch" second "$source_demo"
 expected="$(plutil -extract key raw "$scratch/jobs/first.json")"
 /usr/bin/time -l ./deadeye --rebuild "$scratch" refresh "$source_demo" "$expected"
 ```
 
+The persistent-worker stress test also injects malformed input, cancellation, a blocked cache destination and a killed child. It uses disposable copies of the source.
+
+```sh
+DEADEYE_EXE="$binary" scripts/test-workers.sh "$demo"
+```
+
 ## Worker measurements
+
+See the [current batch measurements](performance.md#batch-import) for concurrent workers. The historical runs below used a separate process per file.
 
 Measurements used a separate Blood driver calling the same worker and cache functions on an 18-core Apple M5 Max with 128 GiB of memory, macOS 26.5.2, Blood 0.0.19 and `--opt 3 --lto thin`. A cold cache means the derived file did not exist. The OS page cache was left alone. These numbers exclude queue polling, SQLite, map loading and display.
 

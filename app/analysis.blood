@@ -34,13 +34,14 @@ struct Analysis {
     scene: deadeye.spatial.Scene = deadeye.spatial.Scene {}
     field: Vec<[f32; 3]> = []
     segments: Vec<(u64, deadeye.spatial.Sight)> = []
-    route: Vec<[f32; 3]> = []
+    route: deadeye.spatial.Route = deadeye.spatial.Route {}
+    queries: deadeye.spatial.Queries = deadeye.spatial.Queries {}
     control: Option<bloodhound.map_control.MapControl> = .None
     teammate: u64 = 0
     distance: f32 = 0.0
-    seconds: Option<f64> = .None
     reach_count: u64 = 0
     paths: Vec<deadeye.study.Route> = []
+    spare_paths: Vec<Vec<deadeye.study.Point>> = []
     other: Vec<deadeye.study.Route> = []
     groups: Vec<deadeye.study.Group> = []
     loss: Option<u64> = .None
@@ -99,7 +100,7 @@ fn loss_index(r: Review) -> Option<u64> {
     let current = r.summary.rounds[r.round]
     for i in 0..r.data.kills.len() {
         let k = r.data.kills[i]
-        if k.tick < current.live || k.tick > current.last || !deadeye.game.counts_as_kill(k) { continue }
+        if !current.includes_live_tick(k.tick) || !deadeye.game.counts_as_kill(k) { continue }
         if first.is_none() { first = .Some(i) }
         if k.victim_steamid == .Some(r.selected) {
             if k.tick == r.reference { return .Some(i) }
@@ -109,21 +110,29 @@ fn loss_index(r: Review) -> Option<u64> {
     if focused.is_some() { focused } else { first }
 }
 
-// Use the same eligible rows as the scoreboard. A warmup or a reset kill
-// must not consume a revenge kill that belongs to a live death.
-fn revenge_index(r: Review, death: u64) -> Option<u64> {
-    let live: Vec<bloodhound.datasets.Kill> = []
-    let origin: Vec<u64> = []
-    for i in 0..r.data.kills.len() {
-        let k = r.data.kills[i]
-        if r.summary.live_at(k.tick).is_some() {
-            live.push(k.clone())
-            origin.push(i)
+// Keep the exact source indices for one immutable review. Compute them
+// only on first use of Trades. Exclude reset deaths before pairing so
+// they cannot consume a revenge kill that belongs to a live death.
+fn live_trades(r: Review) -> Vec<(u64, u64)> {
+    let window = bloodhound.datasets.trade_ticks(r.summary.rate.to_f32())
+    let kills = r.data.kills
+    let all_live = for k in kills {
+        if r.summary.live_at(k.tick).is_none() { break false }
+    } else { true }
+    if all_live { return bloodhound.datasets.trade_pairs(kills, window) }
+    let indices = Vec.with_capacity<u64>(kills.len())
+    for i in 0..kills.len() {
+        if r.summary.live_at(kills[i].tick).is_some() {
+            indices.push(i)
         }
     }
-    let window = bloodhound.datasets.trade_ticks(r.summary.rate.to_f32())
-    for (a, b) in bloodhound.datasets.trade_pairs(live.view_of(), window) {
-        if origin[a] == death { return .Some(origin[b]) }
+    bloodhound.datasets.trade_pairs_selected(kills, indices.view_of(), window)
+}
+
+fn revenge_index(r: Review, death: u64) -> Option<u64> {
+    let .Some(pairs) = r.trade_pairs else { return .None }
+    for (a, b) in pairs {
+        if a == death { return .Some(b) }
     }
     .None
 }
@@ -132,7 +141,7 @@ fn Analysis.sightlines(mut a: Analysis, assets: deadeye.spatial.Assets, r: Revie
     let scene = a.scene
     let .Some(i) = scene.find(r.selected) else { return }
     let eye = scene.observers[i]
-    a.field = deadeye.spatial.field(assets, eye, scene.smokes.view_of(), 2500.0)
+    deadeye.spatial.field_into(mut a.field, assets, eye, scene.smokes.view_of(), 2500.0)
     for j in 0..scene.ids.len() {
         if i == j { continue }
         let target = scene.observers[j]
@@ -146,16 +155,14 @@ fn Analysis.sightlines(mut a: Analysis, assets: deadeye.spatial.Assets, r: Revie
     }
     a.segments.sort_by { p, q => p.1.distance.cmp(q.1.distance) }
     if scene.find(a.teammate) is .Some(other) {
-        let route = deadeye.spatial.route(assets, scene.observers[other].pos, eye.pos)
-        a.route = move route.points
-        a.seconds = route.seconds
+        a.queries.route_into(assets, scene.observers[other].pos, eye.pos, mut a.route)
     }
 }
 
-fn Analysis.trades(mut a: Analysis, assets: deadeye.spatial.Assets, r: Review, old: Analysis) {
+fn Analysis.trades(mut a: Analysis, assets: deadeye.spatial.Assets, r: Review) {
     let .Some(loss) = loss_index(r) else { return }
     a.loss = .Some(loss)
-    a.revenge = if old.loss == a.loss { old.revenge } else { revenge_index(r, loss) }
+    a.revenge = revenge_index(r, loss)
     let k = r.data.kills[loss]
     let scene = a.scene
     let .Some(i) = scene.find(k.attacker_steamid ?? 0) else { return }
@@ -170,10 +177,18 @@ fn Analysis.trades(mut a: Analysis, assets: deadeye.spatial.Assets, r: Review, o
 }
 
 fn Analysis.paths_for(mut a: Analysis, r: Review, f: deadeye.study.Filter) {
+    // Reuse capacity only. Every tick rebuilds paths from the exact window.
+    while !a.paths.is_empty() {
+        let .Ok(path) = try a.paths.pop() else { break }
+        path.points.clear()
+        a.spare_paths.push(move path.points)
+    }
     for p in r.summary.players {
         if f.id != 0 && f.id != p.id { continue }
-        let points = deadeye.study.trail(r.data, r.summary, r.round, r.tick, p.id, 5.0, f)
-        if points.is_empty() { continue }
+        // Five seconds at 64 ticks/s with one sample per four ticks.
+        let points = a.spare_paths.pop() ?? Vec.with_capacity<deadeye.study.Point>(81)
+        deadeye.study.trail_into(mut points, r.data, r.index, r.summary, r.round, r.tick, p.id, 5.0, f)
+        if points.is_empty() { a.spare_paths.push(move points); continue }
         let side: u8 = if p.team == r.summary.rounds[r.round].ct { 3 } else { 2 }
         a.paths.push(deadeye.study.Route { round: r.round, id: p.id, side, points: move points })
     }
@@ -184,37 +199,70 @@ fn App.update_analysis(mut s: App) {
         s.analysis = Analysis {}
         return
     }
+    if s.layer == .Trades && s.review.trade_pairs.is_none() {
+        s.review.trade_pairs = .Some(live_trades(s.review))
+    }
     let r = s.review
     let f = s.study_filter()
     let key = s.study_key(f)
     if key.is_some() && s.analysis.reusable == key { return }
+    let visibility = s.layer == .Sight || s.layer == .Trades || s.layer == .Vision
+    let start = if visibility { std.perf.now_ns() } else { 0 }
     let a = Analysis { reusable: key }
-    if key.is_none() { a.scene = deadeye.spatial.scene(r.frame) }
+    if visibility || s.layer == .Reach {
+        a.scene = std.mem.replace(mut s.analysis.scene, deadeye.spatial.Scene {})
+        a.scene.refresh(r.frame)
+        a.queries = std.mem.replace(mut s.analysis.queries, deadeye.spatial.Queries {})
+    }
+    if s.layer != .Vision && s.layer != .Reach {
+        a.queries.release_control()
+    }
+    if s.layer == .Sight || s.layer == .Trades {
+        a.segments = std.mem.replace(mut s.analysis.segments, [])
+        a.segments.clear()
+        a.field = std.mem.replace(mut s.analysis.field, [])
+        a.field.clear()
+        a.route = std.mem.replace(mut s.analysis.route, deadeye.spatial.Route {})
+        a.route.clear()
+    }
     match s.layer {
         .Plain => {}
         .Sight => a.sightlines(s.spatial, r)
-        .Trades => a.trades(s.spatial, r, s.analysis)
+        .Trades => a.trades(s.spatial, r)
         .Vision | .Reach => {
             let scene = a.scene
-            a.control = deadeye.spatial.control(s.spatial, scene.observers.view_of(), scene.smokes.view_of(),
-                scene.fires.view_of(), s.layer == .Reach)
-            if s.layer == .Reach { a.reach_count = scene.reach_count(s.spatial) }
+            let out = match (std.mem.take(mut s.analysis.control)) {
+                .Some(prev) => move prev
+                .None => bloodhound.map_control.MapControl.empty()
+            }
+            if a.queries.control_into(s.spatial, scene.observers.view_of(), scene.smokes.view_of(),
+                scene.fires.view_of(), s.layer == .Reach, mut out) {
+                a.control = .Some(move out)
+            } else {
+                a.control = .None
+            }
+            if s.layer == .Reach { a.reach_count = a.queries.reach_count() }
         }
-        .Trails => a.paths_for(r, f)
+        .Trails => {
+            a.paths = std.mem.take(mut s.analysis.paths)
+            a.spare_paths = std.mem.take(mut s.analysis.spare_paths)
+            a.paths_for(r, f)
+        }
         .Opening => {
-            a.paths = deadeye.study.routes(r.data, r.summary, r.round, 15.0, f)
+            a.paths = deadeye.study.routes(r.data, r.index, r.summary, r.round, 15.0, f)
             if s.comparison.ready() {
                 let q = s.comparison
-                a.other = deadeye.study.routes(q.data, q.summary, s.comparison_round, 15.0, f)
+                a.other = deadeye.study.routes(q.data, q.index, q.summary, s.comparison_round, 15.0, f)
                 if s.catalog.find(q.key) is .Some(i) { a.other_build = s.catalog.entries[i].build }
             } else {
-                a.other = deadeye.study.routes(r.data, r.summary, s.comparison_round, 15.0, f)
+                a.other = deadeye.study.routes(r.data, r.index, r.summary, s.comparison_round, 15.0, f)
             }
         }
         .Deaths | .Duels => a.groups = deadeye.study.heat(r.data, r.summary, s.layer == .Duels, f)
         .Smokes => a.groups = deadeye.study.smokes(r.data, r.summary, f)
     }
     if s.group >= a.groups.len() { s.group = 0 }
+    if visibility { s.analysis_visibility_ns += std.perf.now_ns() - start }
     s.analysis = move a
 }
 

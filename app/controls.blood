@@ -25,6 +25,27 @@ fn cell(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, size: f32, colo
     v.text_box(key, label, w, px(size + 7.0), style)
 }
 
+// Clip display labels at a UTF-8 boundary. Keep the full value available
+// to accessibility and to the editor.
+fn fit_label(mut v: ui.View<Msg>, label: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(label, font) <= width { return label.clone() }
+    let available = width - v.measure_text("…", font)
+    let lo: u64 = 0
+    let hi = label.len()
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let prefix = label[0..label.floor_char_boundary(mid)]
+        if v.measure_text(prefix, font) <= available { lo = mid } else { hi = mid - 1 }
+    }
+    "${label[0..label.floor_char_boundary(lo)]}…"
+}
+
+fn fit_cell(mut v: ui.View<Msg>, key: str, label: str, width: f32, size: f32, color: u32, face: u8) {
+    let visible = fit_label(mut v, label, ui.Font.sized(size, face), width)
+    cell(mut v, key, visible, .Fill, size, color, face, .Left)
+    if visible != label { v.describe(0, label) }
+}
+
 fn figure(mut v: ui.View<Msg>, key: str, label: str, w: f32, color: u32) {
     cell(mut v, key, label, px(w), 13.0, color, ui.FACE_TABULAR_MONO, .Right)
 }
@@ -152,18 +173,20 @@ fn slot(mut v: ui.View<Msg>, side: u8, number: u64, alive: bool) {
 }
 
 fn initials_for(name: str) -> str {
-    let trimmed = name.trim()
-    if trimmed.is_empty() { return "?" }
-    let out = std.bytes.Bytes.new()
-    for ch in trimmed.chars() {
-        let up: u32 = if ch >= 97u32 && ch <= 122u32 { ch - 32u32 } else { ch }
-        if (up >= 65u32 && up <= 90u32) || (up >= 48u32 && up <= 57u32) {
-            out.push_byte(up.to_u8())
-            if out.len() >= 2 { break }
+    // UTF-8 continuation bytes cannot match an ASCII letter or digit.
+    let bytes: [u8; 2] = [0; 2]
+    let n: u64 = 0
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        let up = if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+        if (up >= 65 && up <= 90) || (up >= 48 && up <= 57) {
+            bytes[n] = up
+            n += 1
+            if n == 2 { break }
         }
     }
-    if out.is_empty() { return "?" }
-    out.to_str() catch { std.Malformed { .. } => "?" }
+    if n == 0 { return "?" }
+    std.text.from_utf8_slice(bytes[0..n]) catch { std.Malformed { .. } => "?" }
 }
 
 fn player_avatar(mut v: ui.View<Msg>, s: App, steam_id: u64, name: str, side: u8, size: f32, alive: bool) {
@@ -224,4 +247,21 @@ fn file_size(size: u64) -> str {
     let mb = size / 100_000
     if mb >= 10000 { "${mb / 10000}.${mb % 10000 / 1000} GB" }
     else { "${mb / 10}.${mb % 10} MB" }
+}
+
+// Pass the common short descriptions straight to the UI byte arena.
+// Preserve the whole UTF-8 label even when an unusual name exceeds the buffer.
+fn describe_parts(mut v: ui.View<Msg>, a: str, b: str, c: str = "", d: str = "", e: str = "") {
+    let bytes: [u8; 256] = [0; 256]
+    if a.len() + b.len() + c.len() + d.len() + e.len() > bytes.len() {
+        v.describe(0, "$a$b$c$d$e")
+        return
+    }
+    let n: u64 = 0
+    for i in 0..5 {
+        let part: view str = match i { 0 => a, 1 => b, 2 => c, 3 => d, _ => e }
+        for j in 0..part.len() { bytes[n + j] = part.byte(j) }
+        n += part.len()
+    }
+    v.describe_bytes(0, bytes[0..n])
 }

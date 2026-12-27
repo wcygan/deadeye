@@ -389,6 +389,15 @@ priv fn encode_m3bin(sc: M3Sidecar) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move w.buf)
 }
 
+// Metal sends a single base address and three counts to each fragment.
+// Check the same layout the scene builder writes, including empty lists.
+// A mismatched disposable sidecar is rebuilt from the pack.
+priv fn valid_lighting_ranges(slot: GpuSlot, capacity: u64) -> bool {
+    slot.probe_offset.to_u64() + slot.probe_count.to_u64() == slot.env_offset.to_u64()
+        && slot.env_offset.to_u64() + slot.env_count.to_u64() == slot.light_offset.to_u64()
+        && slot.light_offset.to_u64() + slot.light_count.to_u64() <= capacity
+}
+
 priv fn decode_m3bin(bytes: [u8], expected_pack_size: u64, expected_hash: str) -> Option<M3Sidecar> {
     if bytes.len() < 24 { return .None }
     let payload_len = bytes.len() - 8
@@ -551,6 +560,9 @@ priv fn decode_m3bin(bytes: [u8], expected_pack_size: u64, expected_hash: str) -
 
     let n_sl = r.u32().to_u64()
     if n_sl > 8_000_000 || !r.ok { return .None }
+    for slot in slots {
+        if !valid_lighting_ranges(slot, n_sl) { return .None }
+    }
     let slot_lists = Vec.with_capacity<u32>(n_sl)
     for _ in 0..n_sl { slot_lists.push(r.u32()) }
     if !r.ok { return .None }

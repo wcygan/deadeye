@@ -49,8 +49,8 @@ Keep the resulting bundle private unless you have redistribution rights for thos
 
 1. Click your name in **Overview**, then a row under **Deaths**. Replay pauses at the lead-in.
 2. Press **Space** to play, **R** to repeat the lead-in and **G** for the exact event. Press **1–9** or **0** to change focus while the event stays marked.
-3. Choose **Analyze → Trade review** to compare the recorded outcome with the available support angles. A clear line cannot establish what anyone perceived.
-4. Press **B**, add a note and press **Return**. Reopen it under **Bookmarks** after restarting.
+3. Press **V** to switch between 2D and 3D at the same tick. **P** toggles the [performance overlay](docs/performance.md#replay-timing).
+4. Press **B**, add a note and press **Return**. After restarting, press **⌘B** and select the bookmark to restore the player and tick.
 
 Press **⌘/** for shortcuts. [Import and recovery](docs/import.md) and [local storage](docs/storage.md) cover duplicates, moved files, cache rebuilding and backups.
 
@@ -66,7 +66,7 @@ blood build --opt 3 --lto thin -o ./deadeye
 
 [Testing](TESTING.md) includes real recordings, screenshots, offline verification, interruption tests and measurements. [Architecture](ARCHITECTURE.md) explains the worker, SQLite library, replay clock and Metal renderer.
 
-[package.blood](package.blood) pins the [Bloodhound library](https://github.com/wcygan/bloodhound/tree/e3a8a9cf4f37d09999045bb850428c8c5d54157f/lib) by commit. Keep [package.lock](package.lock) with it. A build has no dependency on local checkouts outside this repository.
+[package.blood](package.blood) pins the [Bloodhound library](https://github.com/wcygan/bloodhound/tree/7c81bba306a2623f00f946efa74e04d62940cc0c/lib) by commit. Keep [package.lock](package.lock) with it. A build has no dependency on local checkouts outside this repository.
 
 [Product spec](SPEC.md) · [User stories](STORIES.md) · [Interface guide](design/README.md) · [Original interactive study](design/review.html) · [Implementation plan](PLAN.md)
 

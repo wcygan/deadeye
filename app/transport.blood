@@ -48,7 +48,7 @@ priv fn App.scrubber_marks(s: App, mut v: ui.View<Msg>, w: f32, h: f32, fill_col
         mark_rect(mut v, ev - 1.0, cy - 6.0, 2.0, 12.0, 1.0, rgb(ACTION))
     }
     for k in r.data.kills {
-        if k.tick < rnd.live || k.tick > rnd.last { continue }
+        if !rnd.includes_live_tick(k.tick) { continue }
         let x = track_x(k.tick, rnd, w)
         mark_rect(mut v, x - 1.0, cy - 5.0, 2.0, 10.0, 1.0, rgb(kill_tick_color(k.attacker_side)))
     }
@@ -89,7 +89,7 @@ fn App.track_marks(s: App, mut v: ui.View<Msg>, w: f32) {
         mark_rect(mut v, event - 1.0, 3.0, 2.0, 32.0, 1.0, rgb(ACTION))
     }
     for k in r.data.kills {
-        if k.tick < rnd.live || k.tick > rnd.last { continue }
+        if !rnd.includes_live_tick(k.tick) { continue }
         let x = track_x(k.tick, rnd, w)
         mark_rect(mut v, x - 2.0, 6.0, 4.0, 10.0, 1.5, rgb(event_color(k.attacker_side)))
     }
@@ -131,7 +131,7 @@ fn App.timeline(s: App, mut v: ui.View<Msg>, layout: Stage) {
         cell(mut v, "now", elapsed(r, r.round, r.tick), px(58.0), 13.0, ACTION, ui.FACE_TABULAR_MONO, .Center)
         v.col("scrub", ui.Box { w: px(w), h: .Fill }) { mut v =>
             v.on_drag { d => .Some(Msg.Scrub(d)) }
-            v.describe(0, "Round timeline, tick ${r.tick}")
+            describe_parts(mut v, "Round timeline, tick ", "${r.tick}")
             s.track_marks(mut v, w)
         }
         v.on_input { move e =>
@@ -184,7 +184,7 @@ fn App.transport(s: App, mut v: ui.View<Msg>, layout: Stage) {
         radius: 14.0
     })
     v.row("transport", ui.Box { h: px(BUTTONS_H), gap: 12.0, pad: ui.Insets.xy(16.0, 0.0), align: .Center,
-        style: color_box(mut v, LENS_BAR) }) { mut v =>
+        style: s.replay_bar(mut v) }) { mut v =>
         v.button_box("speed", speed_label(r.speed, true), px(46.0), px(26.0), speed_style, .CycleSpeed)
         v.row("play", ui.Box { w: px(28.0), h: px(28.0), align: .Center, justify: .Center, style: play_style }) { mut v =>
             v.on_click(.Play)
@@ -193,7 +193,7 @@ fn App.transport(s: App, mut v: ui.View<Msg>, layout: Stage) {
         }
         v.col("scrub", ui.Box { w: px(track_w), h: px(28.0) }) { mut v =>
             v.on_drag { d => .Some(Msg.Scrub(d)) }
-            v.describe(0, "Round timeline, tick ${r.tick}")
+            describe_parts(mut v, "Round timeline, tick ", "${r.tick}")
             s.scrubber_marks(mut v, track_w, 28.0, rgba(0xFFFFFF, 0.85), LENS_CT_PIN)
         }
         v.on_input { move e =>
@@ -203,7 +203,7 @@ fn App.transport(s: App, mut v: ui.View<Msg>, layout: Stage) {
                 _ => .Pass
             }
         }
-        cell(mut v, "clock", timestamp_padded(r.clock_at(r.tick)), px(50.0), 13.0, INK, ui.FACE_TABULAR_MONO, .Right)
+        cell(mut v, "clock", r.clock_label(true), px(50.0), 13.0, INK, ui.FACE_TABULAR_MONO, .Right)
         v.row("tools", ui.Box { w: px(92.0), h: px(28.0), gap: 4.0, align: .Center, justify: .End }) { mut v =>
             lens_tool_button(mut v, "names", "tag.fill", if s.prefs.names { "Hide player names (N)" } else { "Show player names (N)" }, s.prefs.names, .Names)
             lens_tool_button(mut v, "mute", if s.prefs.audio_muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },
@@ -299,7 +299,7 @@ fn App.world_floating_dock(s: App, mut v: ui.View<Msg>, w: f32) {
                 }
                 v.col("scrub", ui.Box { w: px(track_w), h: px(24.0) }) { mut v =>
                     v.on_drag { d => .Some(Msg.Scrub(d)) }
-                    v.describe(0, "Round timeline, tick ${r.tick}")
+                    describe_parts(mut v, "Round timeline, tick ", "${r.tick}")
                     s.scrubber_marks(mut v, track_w, 24.0, rgb(ACTION), ACTION)
                 }
                 cell(mut v, "end", elapsed(r, r.round, rnd.last), px(end_w), 11.5, DIM, ui.FACE_TABULAR_MONO, .Right)
@@ -313,7 +313,7 @@ fn App.world_floating_dock(s: App, mut v: ui.View<Msg>, w: f32) {
                     }
                     small(mut v, "back5", "−5s", .Bare, .Shift(-5))
                     small(mut v, "fwd5", "+5s", .Bare, .Shift(5))
-                    let time_str = "${timestamp(r.clock_at(r.tick))} / ${elapsed(r, r.round, rnd.last)}"
+                    let time_str = if rnd.freeze_surrender { "—" } else { "${r.clock_label(false)} / ${elapsed(r, r.round, rnd.last)}" }
                     cell(mut v, "time", time_str, px(92.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Left)
                 }
                 v.space()
@@ -360,7 +360,7 @@ fn App.hover_track(s: App, mut v: ui.View<Msg>) {
     let bottom = BUTTONS_H + 6.0
     v.col("preview", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: x, bottom } }) { mut v =>
         v.col("details", ui.Box { w: px(width), style: panel(mut v, RAISED, STROKE, 6.0), gap: 2.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
-            let (kind, label) = s.describe_cue(mark, false)
+            let (kind, label) = s.describe_cue(mark)
             let title = if event { "$kind    $at    ·    Tick ${mark.tick}" } else { "$at   ·   Tick ${mark.tick}" }
             cell(mut v, "title", title, .Fill, 12.0, if event { ACTION } else { INK }, ui.FACE_TABULAR_MONO, .Center)
             if event { cell(mut v, "detail", label, .Fill, 13.0, INK, ui.FACE_MEDIUM, .Center) }

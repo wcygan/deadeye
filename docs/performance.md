@@ -1,5 +1,176 @@
 # Deadeye performance and replay checks
 
+Deadeye uses a [release gate](../TESTING.md#performance-regression-checks) for local import and playback. It builds with `--opt 3 --lto thin` and saves JSON and Chrome traces for one fixed workload per comparison. Keep recordings, map files, screenshots, raw job receipts and library contents private. The numbers below are aggregates. Times vary with system load, display cadence, file residency and map complexity.
+
+## Release checks
+
+The [worker stress test](../scripts/test-workers.sh) passed with cancellation, failed cache writes, damaged and truncated inputs, duplicate and relocated recordings, and a child killed both during parsing and during a write. Removing the parent during a batch left both a new library and an existing one recoverable. The [offline walkthrough](../scripts/verify-review.py) passed four times at each of 1080 and 1440 points with networking denied. Each test selected a player and death, played the 320-tick lead-in, switched between radar, Follow and Eyes, saved a note, checked SQLite integrity and verified the saved position across two restarts.
+
+### What changed
+
+- Deadeye gives four isolated workers four parser threads each on the 18-core machine. Workers reuse the schema and encoder buffers. Full-file hashes overlap extraction on a known cache miss. The 48-character identity is unchanged. Each worker writes the replay while a task computes its checksum, then publishes it by atomic rename before returning success. This lets the other workers parse during I/O.
+- A valid terminal surrender during freeze time caused the seven-round [retry](import.md#round-boundary-recovery). The parser reported missing end markers. Deadeye now preserves that absence and the partial flag. A bad boundary still gets a retry. The trace separates those retries from a sequential keyframe scan.
+- The narrow match controls fit at 1080 points. Benchmarks use the visible scrubber in each view. **P** toggles the [performance overlay](#finding-a-hitch). It shows frame rate, p95, hitches, RSS and the timings for the most recent hitch.
+- Experiments with extra page touches, unmapping the recording before validating a cache hit, a different live GPU queue and direct painting of round buttons did not improve repeated measurements consistently. A camera-cut depth experiment also changed rendered pixels. Those changes were removed.
+
+### Bloodhound integration
+
+The pinned GitHub revision includes [cached parser phase spans](https://github.com/wcygan/bloodhound/issues/23), [reusable encoding buffers](https://github.com/wcygan/bloodhound/issues/25), [mapped cache views](https://github.com/wcygan/bloodhound/issues/35), [per-segment allocation counters](https://github.com/wcygan/bloodhound/issues/36), [smaller parser scratch allocations](https://github.com/wcygan/bloodhound/issues/49), [event-only decoding](https://github.com/wcygan/bloodhound/issues/62) and [terminal surrender identification](https://github.com/wcygan/bloodhound/issues/69). The batch uses the cached profiled parser on every worker request that needs extraction.
+
+Remaining requests cover [area control scratch buffers](https://github.com/wcygan/bloodhound/issues/71), [path output reuse](https://github.com/wcygan/bloodhound/issues/72), [trade event selection](https://github.com/wcygan/bloodhound/issues/73), [snapshot merge memory](https://github.com/wcygan/bloodhound/issues/74) and [numeric trace arguments](https://github.com/wcygan/bloodhound/issues/75). The current measurements use the published dependency without these proposals.
+
+## Batch import
+
+The **Baseline** and **Compare** columns below are consecutive release comparisons. Both passed `--require-targets` and the relative checks. The first used a separate recording pass as its reference. The second used the first comparison as its reference. The [test history](#load-sensitivity-and-interruptions) includes misses during the recording pass and under heavier load.
+
+The warm batch contained 11 recordings, 2,273,512,946 bytes and 206 rounds. On the 18-core Apple M5 Max, each pass built a fresh library and caches from previously read inputs. The original reference was 522 ms, 4.35 GB/s, 2.64× wrapper tax and 611 MiB peak child RSS. The table compares an independent rerun of `08073ed` with two consecutive release gates on the same working tree at Bloodhound [`7c81bba`](https://github.com/wcygan/bloodhound/commit/7c81bba306a2623f00f946efa74e04d62940cc0c). All three series used one warmup and three timed passes. With three observations, p95 across runs is the highest value.
+
+| Metric | Original rerun | Baseline | Compare |
+| --- | ---: | ---: | ---: |
+| Queue wall median / p95 | 439.45 / 459.85 ms | 232.26 / 232.49 ms | 230.53 / 232.86 ms |
+| Median throughput | 5.17 GB/s | 9.79 GB/s | 9.86 GB/s |
+| Median wrapper tax | 2.587× | 1.524× | 1.538× |
+| Peak child RSS, median / highest | 618.5 / 619.9 MiB | 453.4 / 453.9 MiB | 453.8 / 476.4 MiB |
+| Cache output / input | 0.166× | 0.166× | 0.166× |
+| Schema cache hits / misses | 24 / 12 | 21 / 12 | 21 / 12 |
+| Recordings with a sequential scan or retry | 1 | 0 | 0 |
+
+All six timed imports met the wall time, throughput, wrapper tax and peak child memory targets. The largest wrapper tax was 1.544×. Median entry to catalog readiness was 233.06 ms and 231.37 ms. The workers used 2.97 and 2.95 CPU seconds per batch at the median.
+
+The app records startup and the library open separately. On a new library the first worker requests can overlap SQLite setup, so these times cannot be added together. `wall_ns` begins when the queue accepts the files and ends after the catalog connection closes. `entry_to_ready_ns` also includes startup. Both end before exporting telemetry and reaping idle children. The profile reports the CPU family from a fixed vocabulary, available cores, task budget, active worker count and maximum child width. `total_child_cpu_ns` sums CPU time spent on the worker requests across all child threads. It excludes process launch, queue waits and final receipt publication. The wrapper ratio divides the sum of per-recording import times by the sum of reported parse times. For each recording the numerator includes the host round trip (`worker_request`) and the duration of the `catalog_update` shared by that group of receipts. This excludes any gap before the app drains the receipt. The trace preserves that gap. Each catalog update appears once before the corresponding requests in export order, with timestamps showing the actual execution order. It can increase as parsing gets faster. Overlapping workers make both sums different from wall time.
+
+### Per-recording phase times
+
+Each cell gives the median of the runs’ p50 and p95 values in milliseconds. The original persistent worker combined preparation, parsing and merging into one measurement. The current [worker](../worker/ingest.blood) separates them via `parse_match_cached_profiled_traced`. The scan runs inside preparation. Full-file hashing can overlap preparation and parsing. After unmapping the source, the worker computes the library summary alongside replay encoding. Player statistics run inside the summary. The checksum runs alongside the cache write. Adding all columns or percentiles would double count work.
+
+| Phase | Original p50 / p95 | Baseline p50 / p95 | Compare p50 / p95 |
+| --- | ---: | ---: | ---: |
+| Child creation | 0 / 8.49  | 0.00 / 0.72 | 0.00 / 0.71 |
+| Map input | 1.17 / 1.73  | 1.42 / 2.06 | 1.29 / 2.13 |
+| Read-ahead submission | Unavailable  | 0.01 / 0.01 | 0.01 / 0.01 |
+| Full-file fingerprint | 52.54 / 83.40  | 26.05 / 40.23 | 26.02 / 40.14 |
+| Bloodhound preparation | Combined  | 9.02 / 17.68 | 10.95 / 18.91 |
+| Keyframe scan | Combined  | 8.39 / 16.02 | 9.59 / 17.22 |
+| Reported parse | 47.15 / 124.73 combined  | 55.68 / 85.72 | 55.31 / 84.11 |
+| Merge | Combined  | 1.32 / 3.50 | 1.41 / 3.15 |
+| Player statistics | Unavailable  | 0.21 / 0.34 | 0.21 / 0.35 |
+| BHND encode | 4.53 / 12.37  | 3.94 / 10.59 | 4.24 / 8.91 |
+| Replay write | 3.73 / 11.14  | 4.19 / 6.28 | 3.93 / 8.45 |
+| Job publication | 0.93 / 4.79  | 1.02 / 1.42 | 1.02 / 1.23 |
+| SQLite write | 2.66 / 13.09  | 1.27 / 1.89 | 1.26 / 2.68 |
+| Unmap input | Unavailable | 1.41 / 2.65 | 1.42 / 2.61 |
+| Match summary | Unavailable | 0.90 / 1.65 | 0.92 / 1.56 |
+
+The original cache-write and SQLite times varied substantially from the initial reference (19.7 / 37.8 and 4.7 / 17.7 ms). Faster storage runs can reverse a small write-time difference. The current path writes a complete cache and a recovery receipt before replying. The main process upserts each group of ready rows in a single transaction. It validates SQLite’s result before commit and refreshes the visible catalog once after commit. A drain can contain just one row. Across the six passes the transaction counts were 11, 10, 11, 11, 11, 11. The persistent worker sends detailed timing over the pipe and writes a small recovery record. In a separate paired test this reduced staging output from 94.8 to 8.5 kB per batch. In a separate 10,000-row test, reusing a CLI connection reduced median SQLite write time from 13.6 to 1.8 ms. No durability setting changed on the catalog.
+
+### Cached imports
+
+[Bloodhound #63](https://github.com/wcygan/bloodhound/pull/63) lets a worker recover a catalog entry from events and a bounded snapshot view. The benchmark used the same 11 recordings, 376,595,488 BHND payload bytes and 3,029,150 snapshot rows in one four-thread worker. Each series excluded one warmup and timed three passes. Both decoders shared the same checked mapping. Full decode ran first, so the second decoder could benefit from warm pages.
+
+| Per 11 hits | Full decode | Events and view |
+| --- | ---: | ---: |
+| Decoder p50 / p95 per hit | 4.92 / 7.83 ms | 0.41 / 0.68 ms |
+| Median decoder time, summed per pass | 54.68 ms | 4.52 ms |
+| Median summary time including player stats, summed per pass | 7.40 ms | 8.35 ms |
+| Requested heap bytes for decode | 392,861,818 | 56,623,352 |
+
+A repeat gave 59.64 and 4.84 ms for decoding. Both methods produced identical catalog fields on every input. In 11 separate paired reimports alternating original and relocated paths, `cache_restore_ns` fell from 12.42 / 31.94 to 4.24 / 8.27 ms per hit. This interval starts after the mapping and tag check and includes checksum verification, opening the view and decoding events. `match_summary_ns` covers roster reconstruction and statistics. The test checked file reuse, catalog integrity, favorites and review positions after every run.
+
+### Scheduling, memory and file residency
+
+- One persistent child with 18 task threads took about 398 ms in a worker-count comparison. Two with nine each took 271 ms. Three with six each took 256 ms with 1.72× wrapper tax. Four with four each took 257 ms with 1.62× tax. The four-child configuration bounded the previous 72-thread demand and kept child RSS below 500 MiB on the sample. The hit count dropped because the seven-round surrender no longer triggers an unnecessary [second extraction](import.md#round-boundary-recovery).
+- A later test kept the two largest recordings first and reordered the others to balance total bytes. In 11 alternating pairs, the median time between the first and last workers finishing their final writes fell from 47 to 11 ms. Median / p95 wall time fell from 257.03 / 262.42 to 239.25 / 244.32 ms with 1.589× median tax. This helped three and four workers. Two workers kept the original order. Deferring the second largest file had raised peak memory on smaller batches.
+- With 10,000 synthetic catalog rows and 10,000 unrelated cache filenames, reusing the startup directory scan reduced median / p95 wall time from 270.88 / 280.04 to 246.34 / 255.20 ms over nine pairs. Median tax fell from 1.847× to 1.684×. The placeholders measured directory size only. The 11 incoming files were real recordings, and each run verified the catalog and the existing review positions.
+- On a new library the parent checks ownership, version and schema before sending any job. It can create the schema in parallel with parsing. In 11 alternating pairs this reduced median / p95 time from process entry to a ready catalog from 290.6 / 294.9 to 236.1 / 244.6 ms. Queue wall time changed from 231.6 / 233.7 to 235.3 / 243.7 ms, now including the overlap. In a second series of 15 pairs under load, the median ready time fell from 451.4 to 394.1 ms and queue time went from 394.3 to 393.2 ms. Both used WAL with full synchronization. Existing libraries still finish migration before starting workers.
+- Apple read-ahead uses bounded 8 MiB requests when sparse page probes find a cold page. Fresh private copies took 526 / 538 ms before this change and 377 / 385 ms after it (batch median / p95). Immediately repeated reads took 254 / 261 and 252 / 262 ms. This test left system caches intact. Touching pages explicitly added work without a consistent wall-time gain.
+- At widths 4 and 18, 331 segment spans covered the batch. The sum of requested heap bytes fell from 800,925,728 before [#51](https://github.com/wcygan/bloodhound/pull/51) to 743,832,560 after [#52](https://github.com/wcygan/bloodhound/pull/52) and 698,644,014 after [#55](https://github.com/wcygan/bloodhound/pull/55). The request count fell from 159,913 to 120,243. Peak decoder scratch fell from 324 to 292 KiB. The span totals exclude caller counters, which can overlap when the caller runs a segment. An empty segment can take zero clock ticks. The gate verifies span counts and allocation totals against the profile.
+- After [#58](https://github.com/wcygan/bloodhound/pull/58), width 1 saved one allocation per input, from 43,764 requests to 43,753 across the 11 recordings. The change saved 1,261,656 requested bytes. Widths 4 and 18 retained the same counts. All 132 rebuilds at [#60](https://github.com/wcygan/bloodhound/pull/60) matched the original payloads.
+- Forced rebuilds put a different load on one long-lived child. Processing the batch 16 times in a single four-thread child reached 608.7 MiB peak RSS including the mapping. The 500 MiB target applies to the ordinary four-child batch. The checkpoint matched all 132 reference BHND payloads in forced rebuilds at widths 1, 4 and 18 after excluding the revision stamp and checksum. These results cover the measured recordings only.
+
+## Replay timing
+
+The [benchmark](../app/benchmark.blood) drives the visible scrubber at deterministic positions and verifies capture. It restores the opening moment for playback. First frame includes map loading and a completed full-surface readback. Each seek or playback step has separate cumulative times to submission and completion. Before the first 3D draw, an empty UI pass gives the renderer access to the composite queue. Its cost counts toward the first frame. The offscreen Metal renderer can submit the scene and UI composite to that same queue. This overlaps UI work with 3D rendering. Submission still includes waiting for the composite. A separate blit queues behind the composite and can run while the CPU returns from submission. Completion waits for the entire BGRA surface to reach CPU-readable storage. When the selected player loses a usable pose, both `--benchmark` and `--pace` can follow a different recorded player at the same tick. Eyes requires a living player. The profile records the number of these changes in `camera_subject_changes`. If no valid pose exists, the benchmark counts the seek as excluded and tries another position. Playback stops the measurement on a missing pose. Interactive review keeps the user’s selection.
+
+The release gate uses 60 valid seeks and 60 playback steps at 1440 × 900 points with 1× and 2× backing. High 3D needs a working map pack. The 2D targets include readback, under 2 ms p95 for seeking and under 1.8 ms for playback. The High 3D target is under 4.5 ms p95 through playback submission. Report full completion alongside submission. In a live window, `--pace 120` follows 120 tick advances on the 64 Hz recording. The frame ring also includes visual changes between ticks. Live `work_ns` measures CPU consumed on the UI thread, targeting under 1 ms p95 on radar and under 3.5 ms in 3D. Wall time includes scheduling and waits for presentation. A submitted frame gives no guarantee about physical scanout.
+
+### Replay measurements
+
+The original v2 benchmark failed at the first seek because it addressed an obsolete timeline widget. The corrected benchmark drives the actual 2D and 3D scrubbers. Both passing comparisons used the same cached 24-round recording with the first player and first death selected. Each table reports medians across three measured runs after one warmup. First frame and ready are elapsed milliseconds. Other latency columns show p50 / p95 in milliseconds. Hitches and drops are totals.
+
+| Offscreen view | Gate | First frame | Seek submit | Seek complete | Play submit | Play complete | Hitches | Drops |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Radar 2D 1× | Baseline | 86.78 | 0.86 / 1.18 | 0.89 / 1.21 | 0.58 / 0.64 | 0.61 / 0.68 | 0 | 0 |
+| Radar 2D 1× | Compare | 82.65 | 0.81 / 1.20 | 0.85 / 1.23 | 0.58 / 0.64 | 0.61 / 0.67 | 0 | 0 |
+| Radar 2D 2× | Baseline | 83.29 | 1.45 / 1.87 | 1.57 / 1.98 | 1.19 / 1.24 | 1.31 / 1.36 | 0 | 0 |
+| Radar 2D 2× | Compare | 83.26 | 1.45 / 1.74 | 1.56 / 1.85 | 1.19 / 1.22 | 1.31 / 1.34 | 0 | 0 |
+| Follow 1× | Baseline | 251.74 | 2.29 / 3.89 | 2.29 / 3.90 | 1.02 / 1.06 | 1.02 / 1.06 | 0 | 0 |
+| Follow 1× | Compare | 247.01 | 2.28 / 3.89 | 2.28 / 3.89 | 1.03 / 1.08 | 1.03 / 1.08 | 0 | 0 |
+| Follow 2× | Baseline | 246.19 | 3.27 / 4.88 | 3.30 / 4.92 | 1.95 / 2.03 | 1.99 / 2.06 | 0 | 0 |
+| Follow 2× | Compare | 239.05 | 3.21 / 4.71 | 3.24 / 4.74 | 1.96 / 2.02 | 1.99 / 2.05 | 0 | 0 |
+| Eyes 1× | Baseline | 260.63 | 2.39 / 4.00 | 2.40 / 4.00 | 0.96 / 1.03 | 0.96 / 1.03 | 0 | 0 |
+| Eyes 1× | Compare | 254.91 | 2.38 / 3.61 | 2.39 / 3.62 | 0.96 / 1.04 | 0.96 / 1.04 | 0 | 0 |
+| Eyes 2× | Baseline | 257.18 | 3.39 / 4.93 | 3.43 / 4.93 | 1.85 / 2.02 | 1.88 / 2.04 | 0 | 0 |
+| Eyes 2× | Compare | 254.56 | 3.34 / 4.62 | 3.37 / 4.64 | 1.84 / 1.99 | 1.87 / 2.02 | 0 | 0 |
+
+The live window had a 2624 × 1644 backing surface on the available display. Each run advanced 120 ticks at 64 Hz. Ready includes activating the window and starting the playback clock.
+
+| Live view | Gate | First frame | Ready | UI thread CPU | Frame interval | Hitches | Drops |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Radar 2D | Baseline | 178.59 | 198.53 | 0.20 / 0.31 | 8.33 / 8.46 | 0 | 0 |
+| Radar 2D | Compare | 177.76 | 194.64 | 0.21 / 0.32 | 8.33 / 8.43 | 0 | 0 |
+| Follow | Baseline | 333.78 | 353.96 | 0.38 / 0.50 | 8.32 / 8.47 | 0 | 0 |
+| Follow | Compare | 347.15 | 366.64 | 0.43 / 0.55 | 8.32 / 8.49 | 0 | 0 |
+| Eyes | Baseline | 338.22 | 360.64 | 0.39 / 0.49 | 8.33 / 8.47 | 0 | 0 |
+| Eyes | Compare | 338.50 | 356.39 | 0.37 / 0.49 | 8.33 / 8.47 | 0 | 0 |
+
+**Both comparisons passed the absolute targets and the relative checks.** Across all 54 timed replay runs, the gate recorded zero hitches and drops. Live radar CPU time was 0.307 and 0.318 ms p95. The limit is 1 ms. Earlier repeats on the same machine exceeded the relative limits on radar playback, live radar CPU time and Follow memory.
+
+The UI thread made zero Blood heap requests during the 2,160 measured offscreen playback steps. Seeks still grew buffers. In the live windows, 42 of 4,108 frames requested memory. Each radar run made five requests totaling 480 bytes. Each Follow or Eyes run made four totaling 416 bytes. The zero-allocation tests cover the warmed review, frame ring, effect updates and HUD.
+
+A pause can redraw the same tick without advancing the recording. When live playback stops early, the CLI can still export the samples it collected. The [gate](../TESTING.md#performance-regression-checks) validates those files separately and fails the run. A forced 1.15-second stall in each of four trials per view produced 12 interrupted profiles. All were rejected as incomplete.
+
+### Load sensitivity and interruptions
+
+The recording pass immediately preceding the two passing comparisons imported the batch in 230.87 ms. It had zero hitches and drops but missed both Retina radar latency targets at 2.61 ms p95 seek and 2.14 ms p95 playback.
+
+An earlier quiet comparison before interruption reporting took 221.41 ms at 10.27 GB/s with 1.523× wrapper tax. Across that pair of gates, live radar CPU time varied from 1.010 to 0.982 ms p95. The comparison passed. The recording pass narrowly missed 1 ms.
+
+The tables above use the final source under light load. In a separate pair with moderate and variable contention, the two batches took 242.92 and 241.57 ms at the median. Six 3D seeks exceeded 10 ms across the 54 timed replay runs. A pair with heavier concurrent CPU workloads averaged 15.7 of 18 cores busy across all processes, including Deadeye. It failed the absolute and relative checks. Median / p95 import wall time was 402.26 / 429.93 ms and 378.69 / 408.36 ms. Median wrapper tax stayed at 1.509× and 1.494×. The two runs recorded 29 seek hitches and 13 offscreen playback hitches in total. The live windows had zero hitches and no run dropped a frame. Both pairs used the same thresholds.
+
+In a separate long run, live Eyes hit a 17–20 ms frame after the camera switched players near an elimination. This occurred on all three 600-tick passes. The shorter test ends before this transition. A Metal diagnostic also observed a wait over one second for a drawable during a different live run. The playback clock pauses after a gap of that length. A paused redraw now keeps the original tick and cannot complete a measurement.
+
+### Opening a review
+
+Cache verification and decoding start as soon as the catalog and preferences identify an existing recording. Window creation, map images, spatial loading and review indexing can overlap. In a separate test with seven alternating pairs, deferring the full pack inventory to Settings and the missing-map screen reduced Retina radar startup from 102.38 to 83.34 ms and peak RSS from 219.9 to 190.0 MiB. The renderer validates the packs it opens. The window processes pending activation events before entering playback. Skipping that step during testing introduced a 23 ms gap near the start of every live run.
+
+In the trace, `first_frame` covers process entry through the first complete offscreen readback or the first live submission. `review_load` includes three parallel jobs. The recording job verifies the complete cache before `bhc_decode` and then builds the playback index. `radar_load` and `spatial_load` read the map data. `map_validate` waits for all three. `review_install` brings the result into the window. For High 3D, `world_prepare` also covers loading map geometry, preparing materials and uploading resources. These costs belong to startup and are separate from timed seeks and playback.
+
+Shared assets decode while Metal uploads map geometry and textures. Deadeye closes the large viewmodel mapping before decoding the smaller packs in parallel and flushes copied staging data at 8 MiB. In nine alternating pairs this reduced median time to the first Retina frame from 258.7 to 226.4 ms in Follow and 270.4 to 234.1 ms in Eyes. Peak RSS in Eyes fell from 549.1 to 514.8 MiB. The same playback submissions took 1.97 and 1.98 ms p95 in Follow, and 1.94 ms in both Eyes runs.
+
+### Import during playback
+
+Run `--pace 120 --during-import "$folder" --profile-json --trace "$trace"` against a library with an existing review. On the UI thread, both `work_ns` and host time include handling requests and incoming jobs. The `event_pump` trace span contains the catalog update for each completed group. `sqlite_commit` spans the whole transaction, including the nested `catalog_load`. The profile’s `sqlite_commit_ns` includes executing the upserts with `RETURNING` and subtracts the time to decode and validate those rows. `catalog_update` also includes applying the changed rows and refreshing the view. A completed concurrent import reports elapsed time from enqueue to the last catalog update. Isolated playback and incomplete batches report zero import duration and throughput.
+
+With one cached recording, ten fresh imports and 10,000 unrelated fixture entries, rebuilding the whole catalog took 103.08 / 110.96 ms per batch across seven alternating pairs. Returning the affected rows from each upsert reduced total catalog updates to 35.86 / 41.67 ms (median / p95). Radar playback had 15 hitches with full reloads and zero with the incremental refresh. Both had zero drops. The median longest foreground job interval fell from 18.75 to 11.75 ms. In a separate seven-pair test, skipping redundant sorting when all 11 matches were unchanged reduced catalog updates from 17.73 to 7.72 ms at the median. Every run checked saved review data and SQLite integrity.
+
+### Finding a hitch
+
+Press **P** in replay or launch with `--perf-hud`. [The HUD](../app/perf_hud.blood) refreshes cadence and resident memory every quarter second and updates immediately on a hitch. It uses up to 120 recent presented intervals since the last pause.
+
+**Host** covers the work from the start of a live frame through submission, including waits. A presentation interval may be longer. **CPU** measures CPU time on the UI thread. **3D GPU** appears when the device supplied a scene duration. These three durations overlap. **Jobs** covers requests and worker results before advancing the clock. Tick, UI, draw and wait cover the subsequent work. Draw includes submission, which can block for a drawable. Fog and smoke are nested within other work. A dash means no positive sample. The HUD reports short durations in microseconds.
+
+[The telemetry ring](../app/telemetry.blood) holds 512 frame samples and the latest 32 hitches. For `--benchmark` and `--pace` profiles, Deadeye reserves space before drawing for frames evicted from the ring. Every measured frame contributes to the percentiles and the exported trace. Live runs reserve eight samples per requested tick, with a minimum of 512 slots. A run that exceeds this capacity fails without exporting a partial profile. The [long gate](../TESTING.md) uses `--soak` to check 600 seeks, 600 playback steps and 600 live tick advances per view. A playback hitch occurs when either wall time or the frame interval exceeds 16.6 ms. A seek hitch requires more than 10 ms through completion. Drops and hitches have separate counters.
+
+The profile separates `seek_heap` and `playback_heap`. Each includes the number of samples, samples with a heap request, total requests, total requested bytes and single-sample maxima. The `heap_allocs` and `heap_bytes` arguments on each seek or frame cover the same UI thread interval as CPU time. They count Blood heap requests, including buffer growth. Native allocations, worker threads, GPU memory and profile serialization are outside these counts. Process RSS and GPU allocation totals are separate measurements.
+
+On Metal the trace uses hardware timestamps for the 3D scene on `deadeye.gpu` and the UI and readback on `deadeye.composite`. These commands can overlap. In an offscreen frame on a shared queue, `world_wait_ns` covers binding the pending texture and `gpu_encode_ns` includes the remaining wait for both commands. In a live window only world completion is available. Waiting for the other commands would change the workload. `gpu_device_ns` covers the world, `ui_device_ns` the offscreen composite and `readback_device_ns` the transfer. These intervals can overlap CPU activity. Visibility and smoke are nested costs. On offscreen frames, `after_readback_ns` measures the time from the GPU transfer ending until the CPU returns from the readback. This can include a wait for the UI completion callback. It overlaps the CPU intervals and cannot identify a scheduling cause on its own. The ring also records the Metal device’s current allocation in MiB and the fraction of tested batches culled by hierarchical depth. A pass without eligible batches has no culling sample.
+
+An extra High run with active smoke and X-ray measured Follow / Eyes p95 smoke work of 0.29 / 0.21 µs and visibility work of 1.79 / 1.96 µs. The GPU rejected 78% / 81% of tested batches. The radar sight layer used 74 µs p95. These numbers cover the measured view and effects. They do not estimate worst-case cost for another map.
+
+## Earlier release measurements
+
+The following sections preserve prior checks with other fixtures, renderers and timing boundaries. Use the current gate for comparisons with this build.
+
 Deadeye 0.1.0 on an 18-core Apple M5 Max with 128 GiB of RAM, macOS 26.5.2 and Blood 0.0.19. The native arm64 build used `--opt 3 --lto thin`, Metal, local radar artwork and AWPy 2000951 spatial files. These are observations on this Mac. A different GPU, storage device, game build or recording can change the result.
 
 ## From a local file to playback
@@ -17,7 +188,7 @@ The table shows the packaged build with clickable player names. Three earlier ru
 
 **Timing boundaries.** [The benchmark](../app/benchmark.blood) starts at entry to the application and stops the first-frame timer after a successful GPU pixel readback. It includes opening the library, parsing when needed, reading the cache, loading and checking the map, constructing the scene and completing a frame. It excludes finding a file in the picker, OS launch time before entry and physical display latency. A missing replay or required view fails the measurement.
 
-Each seek run sends 300 pointer down/up pairs to the displayed round timeline at deterministic nonsequential positions. The elapsed time includes rebuilding state, updating overlays, composing the full UI, submitting the frame and reading the pixels. For cached 2D at 1440 × 900, the p95 times to state update, submission and readback were 0.296, 1.867 and 2.608 ms respectively. These are cumulative measurements. All four runs met the 100 ms seek target.
+Each historical seek run sent 300 pointer down/up pairs to the displayed round timeline at deterministic nonsequential positions. The elapsed time includes rebuilding state, updating overlays, composing the full UI, submitting the frame and reading the pixels. For cached 2D at 1440 × 900, the p95 times to state update, submission and readback were 0.296, 1.867 and 2.608 ms respectively. These are cumulative measurements. All four runs met the 100 ms seek target.
 
 The playback run restores the starting moment and advances the playhead at simulated 60 Hz for 300 changes. Times include GPU readback and exclude deliberate waiting. Percentiles use nearest rank. The reported median is the lower middle observation for even sample sizes.
 
@@ -155,13 +326,11 @@ Each row used a separate process. macOS `/usr/bin/time -l` reports resident size
 
 **Spatial queries.** Across seven maps and 1,448 moments, per-map p95 values were 1.00–2.33 µs for a sightline, 124–144 µs for a 49-ray field of view, 61–84 µs for a route, 0.79–1.75 ms for vision control and 0.15–0.22 ms for reachability. See [spatial measurements](spatial.md#reference-measurements) and [3D render measurements](perspective.md#reference-measurements) for map details and outliers.
 
-## Bloodhound core telemetry & upstream feedback loop
+## Bloodhound core telemetry and feedback
 
-Bloodhound is Deadeye's core engine for parsing, binary caching, spatial queries, and Layer-2 analytics. Keep end-to-end profiling split cleanly at the engine boundary so regressions and optimization opportunities route to the right codebase immediately:
+Compare like-for-like release workloads. An earlier standalone Bloodhound parse reference was 11–13 GB/s. A Deadeye import includes the file mapping, duplicate detection, parsing, player statistics, a reusable replay cache and a catalog transaction. Keep the scope of the denominator explicit. Layer-2 analytical storage and DuckDB remain [planned](storage.md#planned-analytical-store-analyticsduckdb). Empty distributions indicate that the phase was unavailable or did not run.
 
-- **Attribute every hot path by phase:** Record separate timings and memory peaks for Bloodhound engine phases (`prep`, `parse`, `merge`, `stats`, Layer-2 analytics, BHND `.bhc` encode/decode, `.blnav`/`.blmesh`/`.blpvs` load, spatial queries) versus Deadeye host work (child spawn, `staging/` write, DuckDB bulk append/query, SQLite commit, UI layout, Metal/Vulkan GPU pass, audio).
-- **Track the gap to hardware speed limits:** Compare Deadeye's end-to-end numbers against Bloodhound's standalone release baselines on the same machine (cold full-match parse ~11–13 GB/s / ~20–25 ms per 270 MB match on 18-core M5 Max, BHND v3 `CacheView` scan `0.091 ms`, full `MatchData` reload `1.05 ms`, `AllPairsDist` reachability `0.27 ms` / 100 ticks). Large gaps point directly to unnecessary copies, missing `SchemaCache` reuse, redundant serialization, or process-spawn overhead.
-- **Zero-workaround rule:** Never duplicate Bloodhound caches, re-parse whole demos when `ReplayIndex`/`read_range` or `CacheView` fits, or add ad-hoc Deadeye post-passes to work around an engine limitation. Instead, use the `bloodhound-feedback` skill (`.agents/skills/bloodhound-feedback/SKILL.md`) to file an anonymized `perf(...)` or `api(...)` issue on `wcygan/bloodhound` with exact phase timings, input sizes, RSS, and the proposed zero-copy / batch / `_with` / `_into` improvement.
+Use Bloodhound’s existing schema cache, binary cache views, range readers and scratch APIs when they cover the task. Report missing primitives and measured engine costs through [Bloodhound feedback](../.agents/skills/bloodhound-feedback/SKILL.md). The performance work used [cached phase timings](https://github.com/wcygan/bloodhound/issues/23), [encoder reuse](https://github.com/wcygan/bloodhound/issues/25), [worker counters](https://github.com/wcygan/bloodhound/issues/36) and [decoder allocation reductions](https://github.com/wcygan/bloodhound/issues/49). Share aggregate inputs, hardware and timing boundaries. Keep user data, local paths, content keys and binary assets private.
 
 ## Repeat the checks
 

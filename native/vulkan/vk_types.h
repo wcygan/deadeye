@@ -541,7 +541,11 @@ typedef struct DeyeM3Timings {
     double gpu_ms;
     uint32_t archive_hit;
     uint32_t pipeline_count;
+    uint32_t hiz_culled;
+    uint32_t hiz_tested;
+    uint64_t gpu_start_ns;
 } DeyeM3Timings;
+_Static_assert(sizeof(DeyeM3Timings) == 40, "DeyeM3Timings size mismatch");
 
 // Exact 16-byte GPU alignment & ABI layout verification (identical to Metal 3).
 static_assert(sizeof(DeyeM3Slot) == 208, "DeyeM3Slot size mismatch");
@@ -672,6 +676,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params);
 uint64_t deye_m3_finish(uint64_t host);
 uint64_t deye_m3_draw(uint64_t host, const DeyeM3DrawParams *params);
 
+uint64_t deye_m3_device_bytes(void);
 uint64_t deye_m3_last_timings(uint64_t host, DeyeM3Timings *out_timings);
 uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len,
                                 uint32_t *out_w, uint32_t *out_h);

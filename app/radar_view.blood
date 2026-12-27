@@ -111,7 +111,37 @@ fn App.grenades(s: App, mut c: ui.canvas.Ctx, side: f32) {
     }
 }
 
-fn App.utility(s: App, mut v: ui.View<Msg>, side: f32, mut occupied: Vec<ui.Rect>) {
+// Timers, markers, the bomb and clickable names share the same occupied
+// space. Keep a normal match on the stack without dropping any rectangles
+// on a crowded server. Only name rectangles carry a player ID.
+@derive(Copy)
+struct PlayerLabel { rect: ui.Rect, id: u64 = 0 }
+
+struct MarkerLayout {
+    local: [PlayerLabel; 64] = [PlayerLabel { rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0) }; 64]
+    used: u64 = 0
+    overflow: Vec<PlayerLabel> = []
+}
+
+fn MarkerLayout.add(mut m: MarkerLayout, rect: ui.Rect, id: u64 = 0) {
+    let label = PlayerLabel { rect, id }
+    if m.used < m.local.len() {
+        m.local[m.used] = label
+    } else {
+        if m.used == m.local.len() {
+            m.overflow = Vec.with_capacity(m.used * 2)
+            for entry in m.local { m.overflow.push(entry) }
+        }
+        m.overflow.push(label)
+    }
+    m.used += 1
+}
+
+fn MarkerLayout.entries(m: MarkerLayout) -> [PlayerLabel] {
+    if m.used <= m.local.len() { m.local[0..m.used] } else { m.overflow.view_of() }
+}
+
+fn App.utility(s: App, mut v: ui.View<Msg>, side: f32, mut occupied: MarkerLayout) {
     let view = s.radar.view
     let r = s.review
     v.col("utility", ui.Box.fill()) { mut v =>
@@ -131,14 +161,14 @@ fn App.utility(s: App, mut v: ui.View<Msg>, side: f32, mut occupied: Vec<ui.Rect
             let left = std.f64.ceil((e.end - r.tick).to_f64() / r.summary.rate).to_i32()
             if left > 0 && radius >= 12.0 {
                 let timer = ui.Rect { x: p.x - 12.0, y: p.y - 8.0, w: 24.0, h: 16.0 }
-                occupied.push(timer)
+                occupied.add(timer)
                 mark_text(mut v, "${left}s", timer.x, timer.y, timer.w, timer.h, 11.0, if smoke { RAIL } else { INK })
             }
         }
     }
 }
 
-fn MapView.label_rect(m: MapView, p: ui.canvas.Pt, radius: f32, width: f32, side: f32, occupied: [ui.Rect]) -> Option<ui.Rect> {
+fn MapView.label_rect(m: MapView, p: ui.canvas.Pt, radius: f32, width: f32, side: f32, occupied: [PlayerLabel]) -> Option<ui.Rect> {
     let gap = radius + 5.0
     let left = std.num.clamp(p.x - width * 0.5, 1.0, side - width - 1.0)
     for (x, y) in [(left, p.y + gap), (left, p.y - gap - 17.0),
@@ -146,21 +176,18 @@ fn MapView.label_rect(m: MapView, p: ui.canvas.Pt, radius: f32, width: f32, side
         if x < 0.0 || y < 0.0 || x + width > side || y + 17.0 > m.height(side) { continue }
         let rect = ui.Rect { x: std.f32.round(x), y: std.f32.round(y), w: width, h: 17.0 }
         let ok = for other in occupied {
-            if overlaps(rect, other) { break false }
+            if overlaps(rect, other.rect) { break false }
         } else { true }
         if ok { return .Some(rect) }
     }
     .None
 }
 
-@derive(Copy)
-struct PlayerLabel { rect: ui.Rect, id: u64 }
-
 fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
-    mut occupied: Vec<ui.Rect>, mut labels: Vec<PlayerLabel>) {
+    mut occupied: MarkerLayout) {
     let r = s.review
     for a in r.frame.players {
-        if s.pos(a, side) is .Some(pt) { occupied.push(around(pt, base + 3.0)) }
+        if s.pos(a, side) is .Some(pt) { occupied.add(around(pt, base + 3.0)) }
     }
     let bomb = r.frame.bomb
     if bomb.has_pos && s.radar.view.transform.lower(bomb.z) == s.camera.lower
@@ -168,9 +195,9 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
         let p = s.radar.view.xy(bomb.x, bomb.y, side)
         let color = if bomb.state == "dropped" { T } else if bomb.state == "defused" { GOOD } else { DANGER }
         let box = ui.Rect { x: p.x - 12.0, y: p.y - 9.0, w: 24.0, h: 18.0 }
-        for obstacle in occupied {
-            if overlaps(box, obstacle) {
-                if s.radar.view.label_rect(p, base, 25.0, side, occupied.view_of()) is .Some(label) {
+        for obstacle in occupied.entries() {
+            if overlaps(box, obstacle.rect) {
+                if s.radar.view.label_rect(p, base, 25.0, side, occupied.entries()) is .Some(label) {
                     box = label
                     let cx = box.x + box.w * 0.5
                     let cy = box.y + box.h * 0.5
@@ -180,7 +207,7 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
                 break
             }
         }
-        occupied.push(box)
+        occupied.add(box)
         bordered(mut v, box, 4.0, rgb(color), 1.5, rgb(RAIL))
         mark_text(mut v, "C4", box.x, box.y, box.w, box.h, 11.0, RAIL)
     }
@@ -208,7 +235,7 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
                     let x = p.x + radius - 3.0
                     let y = p.y - radius - 7.0
                     let badge = ui.Rect { x, y, w: 19.0, h: 13.0 }
-                    occupied.push(badge)
+                    occupied.add(badge)
                     bordered(mut v, badge, 3.0, rgb(RAIL), 1.0, rgb(T))
                     mark_text(mut v, "C4", x, y, 19.0, 13.0, 9.5, T)
                 }
@@ -230,20 +257,29 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
         for a in r.frame.players {
             if (a.id == r.selected) != active || (!a.alive && !active) { continue }
             let .Some(p) = s.pos(a, side) else { continue }
-            let name = r.name(a.id)
+            let name: view str = r.display_name(a.id)
             let width = std.num.clamp(12.0 + v.measure_text(name, ui.Font.sized(10.5, ui.FACE_SEMIBOLD)), 24.0, 116.0)
-            let placement = s.radar.view.label_rect(p, base, width, side, occupied.view_of())
+            let placement = s.radar.view.label_rect(p, base, width, side, occupied.entries())
             if !active && placement.is_none() { continue }
             let rect = placement ?? ui.Rect { x: std.num.clamp(p.x - width * 0.5, 0.0, side - width),
                 y: std.num.clamp(p.y + base + 6.0, 0.0, s.radar.view.height(side) - 17.0), w: width, h: 17.0 }
-            occupied.push(rect)
-            labels.push(PlayerLabel { rect, id: a.id })
+            occupied.add(rect, a.id)
             let bg = lens_tag_bg(a.sample.side, active)
             let fg = lens_tag_ink(a.sample.side, active)
-            let border_w: f32 = if active { 1.5 } else { 0.0 }
-            let border_col = if active { rgb(INK) } else { ui.Color.clear() }
-            bordered(mut v, rect, 3.5, rgb(bg), border_w, border_col)
-            mark_text(mut v, name, rect.x, rect.y, rect.w, rect.h, 10.5, fg)
+            if active {
+                bordered(mut v, rect, 3.5, rgb(bg), 1.5, rgb(INK))
+                mark_text(mut v, name, rect.x, rect.y, rect.w, rect.h, 10.5, fg)
+            } else {
+                // Give the text renderer the actual light tag surface for
+                // dark ink coverage, independent of the map behind it.
+                let pad = ui.Insets { left: rect.x, top: rect.y }
+                v.stack_at("player", a.id, ui.Box { h: .Fill, pad }) { mut v =>
+                    let style = v.style(ui.Style { bg: .Some(rgb(bg)), radius: 3.5 })
+                    v.stack("tag", ui.Box { w: px(rect.w), h: px(rect.h), style }) { mut v =>
+                        mark_text(mut v, name, 0.0, 0.0, rect.w, rect.h, 10.5, fg)
+                    }
+                }
+            }
         }
     }
 }
@@ -254,7 +290,7 @@ fn stage_input(mut v: ui.View<Msg>, label: str, labels: [PlayerLabel]) {
         // The visible name can be farther from its player than a nearby
         // marker. Use the exact painted rectangle instead of a larger radius.
         let player = for hit in labels {
-            if hit.rect.contains(d.x - d.rect.x, d.y - d.rect.y) { break hit.id }
+            if hit.id != 0 && hit.rect.contains(d.x - d.rect.x, d.y - d.rect.y) { break hit.id }
         } else { 0u64 }
         .Some(Msg.Drag { event: d, player })
     }
@@ -275,18 +311,17 @@ fn App.radar_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
     let size = s.radar.view.dimensions(layout)
     let side = size.w
     let radius = std.num.clamp(layout.side * 0.017, 9.0, 13.0)
-    let style = v.style(ui.Style { clip_children: true, bg: .Some(rgb(LENS_BG)) })
+    let style = v.style(ui.Style { clip_children: true })
     let tex = if !s.radar.mono_id.is_none() { s.radar.mono_id } else { s.radar.id }
     v.stack("radar", ui.Box { w: px(side), h: px(size.h), style }) { mut v =>
         v.image("art", size, tex)
         if s.layer != .Plain { s.layer_view(mut v, side) }
         if s.prefs.arcs { v.canvas("arcs", size) { mut c, _ => s.grenades(mut c, side) } }
-        let occupied: Vec<ui.Rect> = []
+        let occupied = MarkerLayout {}
         s.utility(mut v, side, mut occupied)
         v.canvas("facing", size) { mut c, _ => s.direction(mut c, side, radius) }
-        let labels: Vec<PlayerLabel> = []
-        v.col("markers", ui.Box.fill()) { mut v => s.markers(mut v, side, radius, mut occupied, mut labels) }
+        v.stack("markers", ui.Box.fill()) { mut v => s.markers(mut v, side, radius, mut occupied) }
         if s.layer.aggregate() { s.group_pin(mut v, side) }
-        stage_input(mut v, "Radar. Select a marker or name, or drag to pan.", labels.view_of())
+        stage_input(mut v, "Radar. Select a marker or name, or drag to pan.", occupied.entries())
     }
 }

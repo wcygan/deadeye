@@ -54,14 +54,49 @@ pub fn cleanup_job(root: str, job: str) needs { std.sys.Fs } {
     let _ = discard_file(path)
 }
 
+// One-use answers for an exclusive CLI batch. Interactive imports are
+// discovered after startup and let the child check at dispatch time.
+pub struct CacheScan {
+    active: bool = false
+    absent: Set<str> = Set.new()
+}
+
+pub fn CacheScan.expect(mut s: CacheScan, size: u64) {
+    if size == 0 || s.active { return }
+    let _ = s.absent.insert(std.text.fmt_hex_u64(size, 16))
+}
+
+// Only the first request of each length may skip a cache lookup. All
+// subsequent requests must check the full key, including concurrent copies.
+pub fn CacheScan.claim(mut s: CacheScan, size: u64) -> Option<u64> {
+    if !s.active { return .None }
+    if s.absent.remove(std.text.fmt_hex_u64(size, 16)) { .Some(size) } else { .Some(0) }
+}
+
 /// An abrupt process termination may preempt cleanup_job. Reclaim only stale
 /// staging files or expired import reports, never demos or complete caches.
-pub fn recover(root: str) needs { std.sys.Fs, std.sys.Clock } {
-    if root.is_empty() { return }
+/// A CLI batch can also ask which input lengths had no cache at startup.
+/// Read the directory once, including orphaned files. An unreadable directory
+/// proves nothing, so fall back to fingerprinting first.
+pub fn CacheScan.recover(mut s: CacheScan, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    s.active = !s.absent.is_empty()
+    if root.is_empty() { s.absent.clear(); return }
     let cutoff = std.sys.Clock.wall().ns / 1_000_000_000 - 86400
     for leaf in ["jobs", "cache"] {
         let dir = std.path.join(root, leaf)
-        for file in files(dir) {
+        if !directory(dir) {
+            if leaf == "cache" && (std.sys.Fs.exists(dir) ?? true) { s.absent.clear() }
+            continue
+        }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else {
+            if leaf == "cache" { s.absent.clear() }
+            continue
+        }
+        for file in entries {
+            if leaf == "cache" && !s.absent.is_empty() && file.name.len() == 52 && file.name.ends_with(".bhc") &&
+                file.name.is_char_boundary(16) {
+                let _ = s.absent.remove(file.name[0..16])
+            }
             if file.kind != .File { continue }
             let temp = staging(file.name, leaf == "cache").is_some()
             if !temp && (leaf != "jobs" || !file.name.ends_with(".json")) { continue }

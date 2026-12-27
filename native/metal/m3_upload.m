@@ -79,8 +79,10 @@ static BOOL m3_format_is_hdr_or_float(uint32_t fmt) {
            fmt == DEYE_M3_TEX_R32_FLOAT;
 }
 
-// 64 MB staging ceiling per async upload batch (bounds peak load RAM while eliminating 1,100+ GPU syncs).
-static const size_t kM3UploadFlushBytes = 64u * 1024u * 1024u;
+// Submit decoded assets sooner so the GPU can release transient copies as
+// subsequent meshes and textures are prepared. Mapped packs rarely need staging.
+static const size_t kM3CopiedFlushBytes = 8u * 1024u * 1024u;
+static const size_t kM3MappedFlushBytes = 64u * 1024u * 1024u;
 // 128 MB zero-copy blit pipeline ceiling (pipelines GPU DMA with CPU encoding on 1-2 GB maps).
 static const size_t kM3ZeroCopyFlushBytes = 128u * 1024u * 1024u;
 // 64 MB private MTLHeap slab size for bindless map 2D textures (useHeaps: O(slabs) vs O(textures)).
@@ -264,7 +266,8 @@ static id<MTLBuffer> m3_stage_or_nocopy(DYE3Context *ctx,
 }
 
 static void m3_maybe_flush_uploads(DYE3Context *ctx) {
-    if (ctx->uploadStagingBytes >= kM3UploadFlushBytes || ctx->uploadBlitBytes >= kM3ZeroCopyFlushBytes) {
+    const size_t limit = ctx->zeroCopyUpload ? kM3MappedFlushBytes : kM3CopiedFlushBytes;
+    if (ctx->uploadStagingBytes >= limit || ctx->uploadBlitBytes >= kM3ZeroCopyFlushBytes) {
         deye_m3_flush_uploads(ctx, NO);
     }
 }

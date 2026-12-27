@@ -1,5 +1,11 @@
 namespace deadeye.ingest
 
+// Fixtures need only the decoded match. Use the same checked load as playback.
+pub fn load(root: str, key: str) -> bloodhound.datasets.MatchData needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let (m, _) = load_profiled(root, key)?
+    move m
+}
+
 priv fn sample_round(number: i32) -> bloodhound.datasets.Round {
     let start = number * 100
     bloodhound.datasets.Round {
@@ -36,6 +42,71 @@ test "non-contiguous or missing round boundaries request one-segment extraction"
     assert !continuous(two)
 }
 
+test "only a terminal surrender may end before freeze time without a serial retry" {
+    for (reason, winner) in [(17i32, 3i32), (18, 2)] {
+        let rounds: Vec<bloodhound.datasets.Round> = [sample_round(1), sample_round(2)]
+        rounds[1].freeze_end_tick = .None
+        rounds[1].official_end_tick = .None
+        rounds[1].reason = reason
+        rounds[1].winner = winner
+        assert continuous(rounds)
+        rounds[1].winner = 0
+        assert !continuous(rounds)
+        rounds[1].winner = winner
+        rounds[1].start_tick = .Some(300)
+        assert !continuous(rounds)
+        rounds[1].start_tick = .Some(200)
+        rounds.push(sample_round(3))
+        assert !continuous(rounds)
+    }
+}
+
+// The real collection gate decodes each replay anyway. Compare the complete
+// scoreboard (including credited events and missing data) to the projection
+// used on duplicate import. Keep both values local, even on failure.
+pub fn verify_mapped_summary(root: str, key: str, full: deadeye.game.Summary)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { bloodhound.error.Error }
+{
+    let cache = open_cache(root, key)?
+    let (mapping, body, _) = verify_record(move cache)?
+    let source = bloodhound.cache.CacheView.from_mapping(move mapping, body)?
+    defer close_view(move source)?
+    let events = source.decode_events()?
+    let (projected, _, _) = deadeye.game.describe_cached(events, source)?
+    assert projected.map == full.map && projected.rate == full.rate && projected.partial == full.partial
+    assert projected.teams == full.teams && projected.scores == full.scores
+    assert projected.rounds.len() == full.rounds.len() && projected.players.len() == full.players.len()
+    for i in 0..full.rounds.len() {
+        let a = projected.rounds[i]
+        let b = full.rounds[i]
+        assert a.source == b.source && a.number == b.number && a.start == b.start && a.live == b.live
+        assert a.freeze_surrender == b.freeze_surrender && a.end == b.end && a.last == b.last
+        assert a.ct == b.ct && a.confirmed == b.confirmed && a.winner == b.winner && a.before == b.before
+        assert a.reason == b.reason && a.ct_buy == b.ct_buy && a.t_buy == b.t_buy
+        assert a.ct_value == b.ct_value && a.t_value == b.t_value
+    }
+    for i in 0..full.players.len() {
+        let x = projected.players[i]
+        let y = full.players[i]
+        assert x.id == y.id && x.name == y.name && x.team == y.team
+        assert x.stats.is_some() == y.stats.is_some()
+        if x.stats is .Some(a) && y.stats is .Some(b) {
+            assert a.steamid == b.steamid && a.name == b.name && a.rounds_played == b.rounds_played
+            assert a.kills == b.kills && a.deaths == b.deaths && a.assists == b.assists
+            assert a.flash_assists == b.flash_assists && a.headshot_kills == b.headshot_kills && a.headshot_pct == b.headshot_pct
+            assert a.opening_kills == b.opening_kills && a.opening_deaths == b.opening_deaths && a.traded_deaths == b.traded_deaths
+            assert a.multikill_2k == b.multikill_2k && a.multikill_3k == b.multikill_3k
+            assert a.multikill_4k == b.multikill_4k && a.multikill_5k == b.multikill_5k
+            assert a.kast == b.kast && a.adr == b.adr && a.utility_damage == b.utility_damage
+            assert a.clutches_played == b.clutches_played && a.clutches_won == b.clutches_won
+            assert a.clutch_1v1 == b.clutch_1v1 && a.clutch_1v2 == b.clutch_1v2 && a.clutch_1v3 == b.clutch_1v3
+            assert a.clutch_1v4 == b.clutch_1v4 && a.clutch_1v5 == b.clutch_1v5
+            assert a.flashes_thrown == b.flashes_thrown && a.enemies_flashed == b.enemies_flashed
+            assert a.flash_duration_dealt == b.flash_duration_dealt
+        }
+    }
+}
+
 test "local match identity covers all file bytes and rejects path-like keys" {
     provide { std.tasks.PoolTasks } {
         let key = fingerprint(b"same data")
@@ -66,14 +137,14 @@ test "cache roundtrip rejects incomplete, modified, foreign and stale records" {
         let bytes = encode(game, key, timers)
         let filename = cache_path(root, key)
         publish(filename, bytes, true)?
-        let (_, actual) = read_record(root, key)?
+        let (_, actual, _) = read_record(root, key)?
         assert actual == timers
         let loaded = load(root, key)?
         assert loaded.map_name == game.map_name
         assert loaded.rounds.len() == 2
         assert loaded.rounds[1].start_tick == .Some(200)
-        assert (try checked(bytes, fingerprint(b"two"))).is_err()
-        assert (try checked(bytes.view_of()[0..bytes.len() - 1], key)).is_err()
+        assert (try tagged_body(bytes, fingerprint(b"two"))).is_err()
+        assert (try tagged_body(bytes.view_of()[0..bytes.len() - 1], key)).is_err()
 
         // Simulate cancellation between staging and the atomic rename.
         let f = std.sys.AtomicFile.create(filename, 384)?
@@ -96,7 +167,7 @@ test "cache roundtrip rejects incomplete, modified, foreign and stale records" {
         bytes.truncate(end)
         let sum = std.hash.xxh64(bytes, 0)
         bytes.push_u64_le(sum)
-        assert (try checked(bytes, key)).is_err()
+        assert (try tagged_body(bytes, key)).is_err()
         assert remove_cache(root, key)
         assert !std.sys.Fs.exists(filename)?
         assert !remove_cache(root, "../../other")
@@ -104,7 +175,7 @@ test "cache roundtrip rejects incomplete, modified, foreign and stale records" {
 }
 
 test "missing invalid and truncated recordings report actionable errors without writes to the demos" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, WorkerHost } {
         let root = "/review"
         let file = "/input.dem"
         assert run(root, "missing", file) == 1
@@ -127,6 +198,26 @@ test "missing invalid and truncated recordings report actionable errors without 
         assert std.sys.Fs.stat(file)? == before
         assert std.sys.Fs.read_text(file)? == partial
         assert !std.sys.Fs.exists("/review/cache")?
+    }
+}
+
+test "a persistent receipt stays readable when the worker trace exceeds the recovery limit" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/review/jobs")?
+        let r = Report { path: "/input.dem", key: fingerprint(b"match"), pid: 79, success: true,
+            complete: true, progress: 100, rounds: 17, players: "catalog-only" }
+        for i in 0..2048u64 {
+            r.worker_spans.push(deadeye.telemetry.WorkerSpanRecord { seg_idx: i.to_u32(), dur_ns: 987654 })
+        }
+        let status = worker_status(r)
+        assert status.len() < 1024 && !status.contains("catalog-only")
+        assert !status.contains("worker_spans") && !status.contains("profile")
+        publish("/review/jobs/large.json", status, false)?
+        let restored = read_job("/review", "large") ?? Report {}
+        assert restored.complete && restored.success && restored.pid == r.pid
+        assert restored.key == r.key && restored.rounds == 17 && restored.path == r.path
+        assert r.worker_spans.len() == 2048
+        assert std.json.encode(r).len() > 262144
     }
 }
 
@@ -165,6 +256,25 @@ test "unsupported and missing clock data stay unknown" {
     assert setting(vars, "timer", 1.0) == 0
 }
 
+test "batch cache lookup keeps sizes conservative when the cache directory is unavailable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/review")?
+        let interactive = CacheScan {}
+        interactive.recover("/review")
+        assert interactive.claim(2).is_none()
+        let empty = CacheScan {}
+        empty.expect(2)
+        empty.recover("/review")
+        assert empty.claim(2) == .Some(2) && empty.claim(2) == .Some(0)
+        std.sys.write_text("/review/cache", "occupied")?
+        let blocked = CacheScan {}
+        blocked.expect(2)
+        blocked.recover("/review")
+        assert blocked.claim(2) == .Some(0)
+        assert std.sys.Fs.read_text("/review/cache")? == "occupied"
+    }
+}
+
 test "cancellation and stale job cleanup only touch matching Deadeye files" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
         let root = "/review"
@@ -187,10 +297,16 @@ test "cancellation and stale job cleanup only touch matching Deadeye files" {
         assert !std.sys.Fs.exists(pending)?
         assert std.sys.Fs.exists(other)?
         assert read_job(root, "second").is_some()
-        recover(root)
+        let scan = CacheScan {}
+        scan.expect(3)
+        scan.expect(4)
+        scan.recover(root)
+        assert scan.claim(3) == .Some(0)
+        assert scan.claim(4) == .Some(4)
+        assert scan.claim(4) == .Some(0)
         assert std.sys.Fs.exists(other)?
         std.sys.Clock.Test.advance(std.time.seconds(86410))
-        recover(root)
+        scan.recover(root)
         assert !std.sys.Fs.exists(other)?
         assert read_job(root, "second").is_none()
         assert std.sys.Fs.exists(done)?
@@ -201,7 +317,7 @@ test "cancellation and stale job cleanup only touch matching Deadeye files" {
 
 // Optional. DEADEYE_TEST_DEMO should point to a finalized local match.
 test "real demo survives import, cache reuse, corruption and recovery" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WorkerHost } {
         let lock = std.sys.Fs.read_text("package.lock")?
         assert lock.contains("commit: \"$REVISION\"")
         if std.sys.Env.var("DEADEYE_TEST_DEMO") is .Some(source) {
@@ -316,7 +432,7 @@ test "a changed source fails the final consistency check" {
 }
 
 test "worker output cannot replace its own source" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, WorkerHost } {
         let root = "/review"
         std.sys.Fs.make_dir_all("/review/jobs")?
         let path = report_path(root, "existing")
@@ -327,7 +443,7 @@ test "worker output cannot replace its own source" {
 }
 
 test "a failed forced import leaves a previously published file intact" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, WorkerHost } {
         let root = "/review"
         std.sys.Fs.make_dir_all("/review/cache")?
         let input = "PBDEMS2\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -337,5 +453,68 @@ test "a failed forced import leaves a previously published file intact" {
         std.sys.write_text(prior, "previous")?
         assert run(root, "retry", "/source.dem", .Rebuild(key.clone())) == 1
         assert std.sys.Fs.read_text(prior)? == "previous"
+    }
+}
+
+test "brief jobs publish the cache owner before staging even inside the progress throttle" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/review/jobs")?
+        let path = report_path("/review", "brief")
+        let r = Report { path: "input.dem", pid: 19, players: "Only in the final receipt" }
+        let last: u64 = 0
+        stage(mut r, path, 1, "Checking", mut last)?
+        let first = read_job("/review", "brief") ?? Report {}
+        assert first.progress == 1 && first.pid == 19 && first.path == r.path
+        assert first.key.is_empty() && !first.complete && first.players.is_empty()
+        r.key = "0123456789abcdef0123456789abcdef0123456789abcdef"
+        last = std.perf.now_ns()
+        stage(mut r, path, 80, "Encoding", mut last)?
+        let next = read_job("/review", "brief") ?? Report {}
+        assert next.progress == 80 && next.key == r.key && next.pid == 19 && !next.complete
+        assert next.players.is_empty() && r.stages.len() == 2 && r.profile.stage_bytes < 512
+        assert !std.sys.Fs.read_text(path)?.contains("worker_spans")
+    }
+}
+
+test "a source change during cache staging preserves the previous replay and discards the temporary file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = Report { path: "/input.dem" }
+        std.sys.write_text(r.path, "recording")?
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(r.path))?
+        std.sys.Fs.make_dir_all("/review/cache")?
+        let path = cache_path("/review", fingerprint(b"recording"))
+        std.sys.write_text(path, "previous")?
+        let file = stage_checked(path, b"new replay")?
+        let replaced = try std.sys.write_text(r.path, "different recording")
+        let changed = try commit_replay(move file, r, stat)
+        assert replaced.is_ok() && changed.is_err()
+        assert std.sys.Fs.read_text(path)? == "previous"
+        assert std.sys.Fs.list("/review/cache")?.len() == 1
+        let other = stage_checked(path, b"new replay")?
+        let removed = try std.sys.Fs.remove(r.path)
+        let missing = try commit_replay(move other, r, stat)
+        assert removed.is_ok() && missing.is_err()
+        assert std.sys.Fs.read_text(path)? == "previous"
+        assert std.sys.Fs.list("/review/cache")?.len() == 1
+    }
+}
+
+test "dataset mask defaults to DS_ALL and preserves opt-in u32 flags across worker requests" {
+    assert effective_datasets(0) == bloodhound.datasets.DS_ALL
+    let extended: u32 = bloodhound.datasets.DS_ALL | bloodhound.datasets.DS_SHOT_CONTEXT | bloodhound.datasets.DS_PAWN_OBSERVATIONS
+    assert effective_datasets(extended) == extended
+    let req_default: WorkerRequest = std.json.decode("{\"job\":\"j1\",\"path\":\"/demo.dem\"}")?
+    assert req_default.datasets == bloodhound.datasets.DS_ALL
+    assert effective_datasets(req_default.datasets) == bloodhound.datasets.DS_ALL
+    let req_zero: WorkerRequest = std.json.decode("{\"job\":\"j2\",\"path\":\"/demo.dem\",\"datasets\":0}")?
+    assert req_zero.datasets == 0
+    assert effective_datasets(req_zero.datasets) == bloodhound.datasets.DS_ALL
+    let req_ext = WorkerRequest { job: "j3", path: "/demo.dem", datasets: extended }
+    let decoded: WorkerRequest = std.json.decode(std.json.encode(req_ext))?
+    assert decoded.datasets == extended
+    assert effective_datasets(decoded.datasets) == extended
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, WorkerHost } {
+        assert run("/review", "mask-default", "/missing.dem") == 1
+        assert run("/review", "mask-ext", "/missing.dem", .Import, extended) == 1
     }
 }

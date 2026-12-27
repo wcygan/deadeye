@@ -31,6 +31,8 @@ struct SessionState {
 struct DevCommand {
     id: u64 = 0
     action: str = "state"
+    control: str = ""
+    text: str = ""
     page: str = ""
     key: str = ""
     round: u64 = 0
@@ -44,6 +46,7 @@ struct DevCommand {
 
 @derive(std.Json)
 struct DevAck {
+    view_ready: bool = false
     id: u64 = 0
     ok: bool = true
     message: str = ""
@@ -53,7 +56,8 @@ struct DevAck {
 
 fn page_slug(p: Page) -> str {
     match p {
-        .Library | .Saved | .Imports => "library"
+        .Library | .Imports => "library"
+        .Saved => "saved"
         .Settings => "settings"
         .Overview => "overview"
         .Radar => "radar"
@@ -64,6 +68,7 @@ fn page_slug(p: Page) -> str {
 fn parse_page_slug(raw: str) -> Option<Page> {
     match raw {
         "library" => .Some(.Library)
+        "saved" | "bookmarks" => .Some(.Saved)
         "settings" => .Some(.Settings)
         "overview" => .Some(.Overview)
         "radar" | "replay" | "2d" => .Some(.Radar)
@@ -139,8 +144,40 @@ fn App.snapshot_session(s: App, win_w: f32, win_h: f32, now_ns: u64) -> SessionS
     st
 }
 
-fn session_signature(st: SessionState) -> str {
-    "${st.page}|${st.key}|${st.round}|${st.tick}|${st.player}|${st.camera}|${st.running}|${st.xray}|${st.world_dock_shown}|${st.window_w.to_i32()}x${st.window_h.to_i32()}"
+// Keep the successful snapshot. A visual frame can advance without changing
+// the saved tick, and a paused free camera can move without advancing it.
+struct SessionWriter {
+    saved: SessionState = SessionState {}
+    retry_ns: u64 = 0
+}
+
+fn SessionWriter.due(writer: SessionWriter, s: App, width: f32, height: f32, now: u64, dragging: bool = false) -> bool {
+    if now < writer.retry_ns { return false }
+    let last: view SessionState = writer.saved
+    if last.updated_ns == 0 || last.page != page_slug(s.page) ||
+        last.camera != camera_slug(s.world.mode) || last.running != s.review.running ||
+        last.xray != s.prefs.xray || last.world_dock_shown != s.world_dock_shown ||
+        last.window_w != std.num.clamp(width, 1080.0, 4096.0) ||
+        last.window_h != std.num.clamp(height, 700.0, 2304.0) { return true }
+    let ready = s.review.ready()
+    if ready != (last.round > 0) { return true }
+    if ready && (last.key != s.review.key || last.map != s.review.summary.map ||
+        last.round != s.review.round + 1 || last.player != s.review.selected) { return true }
+    let interval = now >= last.updated_ns && now - last.updated_ns >= 250_000_000
+    if ready && last.tick != s.review.tick { return (!s.review.running && !dragging) || interval }
+    interval && s.world.mode == .Free && (last.free_seeded != s.world.seeded ||
+        last.free_x != s.world.position[0] || last.free_y != s.world.position[1] ||
+        last.free_z != s.world.position[2] || last.free_yaw != s.world.yaw || last.free_pitch != s.world.pitch)
+}
+
+fn SessionWriter.save(mut writer: SessionWriter, root: str, move snapshot: SessionState) -> bool needs { std.sys.Fs } {
+    if !write_session_atomic(root, snapshot) {
+        writer.retry_ns = snapshot.updated_ns + 1_000_000_000
+        return false
+    }
+    writer.saved = move snapshot
+    writer.retry_ns = 0
+    true
 }
 
 priv fn write_json_atomic(path: str, json: str) -> bool needs { std.sys.Fs } {
@@ -309,7 +346,9 @@ fn App.execute_dev_command(mut s: App, j: Lanes, cmd: DevCommand) -> DevOutcome 
                     return out
                 }
             }
-            if s.page == .World { let _ = s.review.ensure_pose(s.world.mode == .Eyes) }
+            if s.page == .World && cmd.tick < 0 && cmd.slot == 0 && cmd.player == 0 && cmd.round > 0 {
+                let _ = s.review.ensure_pose(s.world.mode == .Eyes)
+            }
             s.selection_dirty = true
             s.review.changed = true
             out.changed = true

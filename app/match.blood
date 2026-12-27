@@ -23,7 +23,9 @@ pub struct Round {
     pub source: u64 = 0
     pub number: i32 = 1
     pub start: i32
+    // Navigation falls back to the start when no freeze end was recorded.
     pub live: i32
+    pub freeze_surrender: bool = false
     pub end: i32
     pub last: i32
     pub ct: u64
@@ -57,10 +59,14 @@ pub fn Summary.round_at(s: Summary, tick: i32) -> Option<u64> {
     if lo == 0 || tick > s.rounds[lo - 1].last { .None } else { .Some(lo - 1) }
 }
 
+pub fn Round.includes_live_tick(r: Round, tick: i32) -> bool {
+    !r.freeze_surrender && tick >= r.live && tick <= r.last
+}
+
 /// Deaths and other combat events during the buy phase do not count.
 pub fn Summary.live_at(s: Summary, tick: i32) -> Option<u64> {
     let .Some(i) = s.round_at(tick) else { return .None }
-    if tick >= s.rounds[i].live { .Some(i) } else { .None }
+    if s.rounds[i].includes_live_tick(tick) { .Some(i) } else { .None }
 }
 
 /// Match Bloodhound's attacker-credit rule when building a player's kill list.
@@ -93,9 +99,8 @@ priv fn economy(mut r: Round, m: bloodhound.datasets.MatchData) {
 
 // A recording can end between two sampled player frames. Exact event ticks
 // are evidence of play. An estimated grenade or smoke expiration is not.
-priv fn final_tick(m: bloodhound.datasets.MatchData, end: i32) -> i32 {
-    let last = end
-    if m.snapshots.len() > 0 { last = std.num.max(last, m.snapshots.tick[m.snapshots.len() - 1]) }
+priv fn final_tick(m: bloodhound.datasets.MatchData, end: i32, sampled: Option<i32>) -> i32 {
+    let last = std.num.max(end, sampled ?? end)
     for k in m.kills { last = std.num.max(last, k.tick) }
     for d in m.damages { last = std.num.max(last, d.tick) }
     for shot in m.shots { last = std.num.max(last, shot.tick) }
@@ -108,9 +113,9 @@ priv fn final_tick(m: bloodhound.datasets.MatchData, end: i32) -> i32 {
     last
 }
 
-priv fn periods(mut s: Summary, m: bloodhound.datasets.MatchData) {
+priv fn periods(mut s: Summary, m: bloodhound.datasets.MatchData, sampled: Option<i32>) {
     let coverage = bloodhound.demo.round_coverage(m.rounds.view_of())
-    if coverage.first_round_num != .Some(1) || m.snapshots.len() == 0 { s.partial = true }
+    if coverage.first_round_num != .Some(1) || sampled.is_none() { s.partial = true }
     for i in 0..m.rounds.len() {
         let raw = m.rounds[i]
         if raw.is_knife_round || raw.round_num <= 0 { continue }
@@ -138,12 +143,13 @@ priv fn periods(mut s: Summary, m: bloodhound.datasets.MatchData) {
             }
         } else if official <= end {
             // The final point can be awarded while the demo is still rolling.
-            last = final_tick(m, end)
+            last = final_tick(m, end, sampled)
         }
         let winner: u8 = if raw.winner == 2 || raw.winner == 3 { raw.winner.to_u8() } else { 0 }
         if winner == 0 { s.partial = true }
         let r = Round {
             source: i, number: raw.round_num, start, live, end, last: std.num.max(last, end),
+            freeze_surrender: bloodhound.datasets.is_terminal_freeze_surrender(m.rounds.view_of(), i),
             ct: 0, winner, reason: raw.reason_name.clone()
         }
         economy(mut r, m)
@@ -179,6 +185,10 @@ priv fn observations(s: Summary, m: bloodhound.datasets.MatchData) -> Vec<Map<u6
         }
         groups.push(move roster)
     }
+    groups
+}
+
+priv fn observed_events(mut groups: Vec<Map<u64, u8>>, s: Summary, m: bloodhound.datasets.MatchData) {
     for k in m.kills {
         let .Some(i) = s.live_at(k.tick) else { continue }
         observe(mut groups[i], k.attacker_steamid ?? 0, side_code(k.attacker_side))
@@ -194,7 +204,6 @@ priv fn observations(s: Summary, m: bloodhound.datasets.MatchData) -> Vec<Map<u6
         observe(mut groups[i], d.attacker_steamid ?? 0, side_code(d.attacker_side))
         observe(mut groups[i], d.victim_steamid ?? 0, side_code(d.victim_side))
     }
-    groups
 }
 
 /// Compare each round with all players already assigned to a team. Keep the
@@ -259,37 +268,42 @@ priv fn team_name(s: Summary, m: bloodhound.datasets.MatchData, team: u64) -> st
     fallback
 }
 
-// Bloodhound excludes warmup and freeze time. For a restarted or incomplete
-// match, also exclude discarded intervals that no longer belong to a round.
-priv fn statistics(s: Summary, m: bloodhound.datasets.MatchData) -> Vec<bloodhound.stats.PlayerStats> {
+// Bloodhound's `player_stats_selected` applies live-interval selection before
+// trade pairing so discarded events never consume a live revenge kill and
+// unchanged event tables are never copied.
+priv fn statistics(s: Summary, m: bloodhound.datasets.MatchData, mut stats_start: u64) -> Vec<bloodhound.stats.PlayerStats> {
     if s.rounds.is_empty() { return [] }
-    let tail = s.rounds[s.rounds.len() - 1]
-    let closed = (m.rounds[tail.source].official_end_tick ?? tail.end) > tail.end
-    let gaps = s.partial || closed || s.rounds.len() != m.rounds.len()
-    for i in 1..s.rounds.len() {
-        if s.rounds[i].start - 1 != s.rounds[i - 1].last { gaps = true }
+    let same_rounds = s.rounds.len() == m.rounds.len()
+    if same_rounds {
+        for i in 0..s.rounds.len() {
+            if s.rounds[i].source != i { same_rounds = false; break }
+        }
     }
-    // Bloodhound matches trades before filtering its freeze windows. A
-    // discarded death must never count as a revenge kill for a live one.
-    for k in m.kills {
-        if s.live_at(k.tick).is_none() { gaps = true; break }
+    let intervals: Vec<bloodhound.stats.TickInterval> = Vec.with_capacity(s.rounds.len())
+    for r in s.rounds {
+        if !r.freeze_surrender && r.live <= r.last {
+            intervals.push(bloodhound.stats.TickInterval { start_tick: r.live, end_tick: r.last })
+        }
     }
     let rate = s.rate.to_f32()
     let trades = bloodhound.datasets.trade_ticks(rate)
-    if !gaps {
-        return bloodhound.stats.player_stats(m.kills, m.damages, m.blinds, m.shots, m.rounds, trades, true, rate)
+    if same_rounds {
+        stats_start = std.perf.now_ns()
+        let selected = bloodhound.stats.player_stats_selected(
+            m.kills, m.damages, m.blinds, m.shots, m.rounds, trades, true, rate, .Some(intervals.view_of())
+        )
+        return move selected.players
     }
-    let rounds: Vec<bloodhound.datasets.Round> = []
+    let rounds: Vec<bloodhound.datasets.Round> = Vec.with_capacity(s.rounds.len())
     for r in s.rounds { rounds.push(m.rounds[r.source].clone()) }
-    let eliminations = m.kills.filter { k => s.live_at(k.tick).is_some() }
-    let damage = m.damages.filter { d => s.live_at(d.tick).is_some() }
-    let blinds = m.blinds.filter { b => s.live_at(b.tick).is_some() }
-    let shots = m.shots.filter { shot => s.live_at(shot.tick).is_some() }
-    bloodhound.stats.player_stats(eliminations, damage, blinds, shots, rounds, trades, true, rate)
+    stats_start = std.perf.now_ns()
+    let selected = bloodhound.stats.player_stats_selected(
+        m.kills, m.damages, m.blinds, m.shots, rounds.view_of(), trades, true, rate, .Some(intervals.view_of())
+    )
+    move selected.players
 }
 
-priv fn players(mut s: Summary, m: bloodhound.datasets.MatchData, original: Map<u64, u8>) {
-    let stats = statistics(s, m)
+priv fn players(mut s: Summary, m: bloodhound.datasets.MatchData, original: Map<u64, u8>, stats: [bloodhound.stats.PlayerStats]) {
     for id in original.keys_view() {
         let team: u64 = if original.lookup(id) == .Some(3) { 0 } else { 1 }
         let p = Player { id, team, name: "" }
@@ -306,25 +320,18 @@ priv fn players(mut s: Summary, m: bloodhound.datasets.MatchData, original: Map<
                 break
             }
         }
-        if p.name.is_empty() {
-            let rows = m.snapshots.view_of()
-            for i in 0..rows.tick.len() {
-                if rows.has_steamid[i] && rows.steamid[i] == id {
-                    let index = rows.name_idx[i].to_u64()
-                    if index < m.player_names.len() {
-                        p.name = m.player_names[index].trim()
-                        if !p.name.is_empty() { break }
-                    }
-                }
-            }
-        }
-        if p.name.is_empty() { p.name = "Unknown" }
         s.players.push(move p)
     }
     s.players.sort_by { a, b =>
         if a.team != b.team { a.team.cmp(b.team) }
         else if kills(a) != kills(b) { kills(b).cmp(kills(a)) }
         else { a.id.cmp(b.id) }
+    }
+}
+
+priv fn complete_names(mut s: Summary, m: bloodhound.datasets.MatchData) {
+    for i in 0..s.players.len() {
+        if s.players[i].name.is_empty() { s.players[i].name = "Unknown" }
     }
     let a = team_name(s, m, 0)
     let b = team_name(s, m, 1)
@@ -344,15 +351,94 @@ priv fn finished(s: Summary) -> bool {
     high >= 16 && (high - 13) % 3 == 0 && high - low >= 2 && high - low <= 4
 }
 
-pub fn describe(m: bloodhound.datasets.MatchData) -> Summary {
+priv fn timeline(m: bloodhound.datasets.MatchData, sampled: Option<i32>) -> Summary {
     let s = Summary { map: m.map_name.clone() }
     if std.f32.is_finite(m.tickrate) && m.tickrate > 0.0 && m.tickrate <= 1024.0 {
         s.rate = m.tickrate.to_f64()
     } else { s.partial = true }
-    periods(mut s, m)
-    let groups = observations(s, m)
+    periods(mut s, m, sampled)
+    move s
+}
+
+/// Report just the player_stats call. Filtering incomplete rounds and
+/// organizing players are work performed by the host.
+priv fn scoreboard(mut s: Summary, m: bloodhound.datasets.MatchData, mut groups: Vec<Map<u64, u8>>) -> (u64, u64) {
+    observed_events(mut groups, s, m)
     let original = assign(mut s, groups)
-    players(mut s, m, original)
+    let stats_start: u64 = 0
+    let stats = statistics(s, m, mut stats_start)
+    let elapsed = if stats_start > 0 { std.perf.now_ns() - stats_start } else { 0 }
+    players(mut s, m, original, stats.view_of())
     if !finished(s) { s.partial = true }
-    s
+    (stats_start, elapsed)
+}
+
+priv fn snapshot_name(m: bloodhound.datasets.MatchData, index: u16) -> str {
+    if index == 0xFFFF || index.to_u64() >= m.player_names.len() { return "" }
+    m.player_names[index.to_u64()].trim()
+}
+
+pub fn describe_profiled(m: bloodhound.datasets.MatchData) -> (Summary, u64, u64) {
+    let rows = m.snapshots.view_of()
+    let sampled: Option<i32> = if rows.tick.is_empty() { .None } else { .Some(rows.tick[rows.tick.len() - 1]) }
+    let s = timeline(m, sampled)
+    let groups = observations(s, m)
+    let (start, elapsed) = scoreboard(mut s, m, mut groups)
+    for j in 0..s.players.len() {
+        if !s.players[j].name.is_empty() { continue }
+        let id = s.players[j].id
+        for i in 0..rows.tick.len() {
+            if rows.has_steamid[i] && rows.steamid[i] == id {
+                s.players[j].name = snapshot_name(m, rows.name_idx[i])
+                if !s.players[j].name.is_empty() { break }
+            }
+        }
+    }
+    complete_names(mut s, m)
+    (move s, start, elapsed)
+}
+
+/// Events have no snapshot columns. Read the same first live sides and
+/// dictionary fallbacks directly from the checked BHND mapping.
+pub fn describe_cached(m: bloodhound.datasets.MatchData, source: bloodhound.cache.CacheView)
+    -> (Summary, u64, u64) fails { bloodhound.error.Error } {
+    let n = source.snapshot_count()
+    let sampled: Option<i32> = if n == 0 { .None } else { .Some(source.snapshot_at(n - 1)?.tick) }
+    let s = timeline(m, sampled)
+    let groups: Vec<Map<u64, u8>> = []
+    let i: u64 = 0
+    for r in s.rounds {
+        let hi = n
+        while i < hi {
+            let mid = i + (hi - i) / 2
+            if source.snapshot_at(mid)?.tick < r.live { i = mid + 1 } else { hi = mid }
+        }
+        let roster: Map<u64, u8> = Map.new()
+        while i < n {
+            let row = source.snapshot_at(i)?
+            if row.tick > r.end { break }
+            if row.has_steamid { observe(mut roster, row.steamid, row.side) }
+            i += 1
+        }
+        groups.push(move roster)
+    }
+    let (start, elapsed) = scoreboard(mut s, m, mut groups)
+    for j in 0..s.players.len() {
+        if !s.players[j].name.is_empty() { continue }
+        let id = s.players[j].id
+        for k in 0..n {
+            let row = source.snapshot_at(k)?
+            if row.has_steamid && row.steamid == id {
+                s.players[j].name = snapshot_name(m, row.name_idx)
+                if !s.players[j].name.is_empty() { break }
+            }
+        }
+    }
+    complete_names(mut s, m)
+    (move s, start, elapsed)
+}
+
+pub fn describe(m: bloodhound.datasets.MatchData) -> Summary {
+    let (s, _, _) = describe_profiled(m)
+    move s
 }

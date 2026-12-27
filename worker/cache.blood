@@ -54,9 +54,32 @@ priv fn publish(path: str, bytes: [u8], durable: bool) needs { std.sys.Fs } fail
     }
 }
 
-priv const REVISION: str = "e3a8a9cf4f37d09999045bb850428c8c5d54157f"
+// Hash the immutable BHND body on the pool while this lane stages the
+// same borrowed bytes. Join before writing the trailer checksum and rename.
+priv fn stage_checked(path: str, body: [u8]) -> std.sys.AtomicFile needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    let (written, checksum) = scope {
+        let hash = fork { std.hash.xxh64(body, 0) }
+        let result = try file.write_all(body)
+        (move result, std.tasks.Task.join_ok(move hash))
+    }
+    if written is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    let tail: [u8; 8] = [0; 8]
+    for i in 0..8 { tail[i] = ((checksum >> (i * 8)) & 255).to_u8() }
+    if (try file.write_all(tail)) is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    move file
+}
+
+priv const REVISION: str = "790b7b4372351542081811e4990ef3b8fd76e5cf"
 priv const SCHEMA: u32 = 2
 priv const SAMPLE_TICKS: i32 = 4
+pub const DEFAULT_DATASETS: u32 = bloodhound.datasets.DS_ALL
 
 @derive(Copy, Eq)
 priv struct Clocks {
@@ -65,14 +88,16 @@ priv struct Clocks {
 }
 
 // The Bloodhound cache stays intact, with a small Deadeye trailer. A single
-// rename publishes both. Including the key detects cross-linked cache files.
-priv fn stamp(key: str) -> str {
-    "Deadeye/$SCHEMA/$REVISION/${bloodhound.datasets.DS_ALL}/$SAMPLE_TICKS/$key"
+// rename publishes both. Including the dataset mask and key prevents
+// cross-linked caches and never serves a DS_ALL cache for an opt-in mask.
+priv fn stamp(key: str, datasets: u32 = DEFAULT_DATASETS) -> str {
+    "Deadeye/$SCHEMA/$REVISION/$datasets/$SAMPLE_TICKS/$key"
 }
 
-priv fn encode(m: bloodhound.datasets.MatchData, key: str, timers: Clocks) -> Vec<u8> {
+priv fn encode(m: bloodhound.datasets.MatchData, key: str, timers: Clocks,
+    datasets: u32 = DEFAULT_DATASETS) -> Vec<u8> {
     let bytes = bloodhound.cache.encode_match(m)
-    bytes.push_str(stamp(key))
+    bytes.push_str(stamp(key, datasets))
     bytes.push_u32_le(timers.round_seconds.to_u32())
     bytes.push_u32_le(timers.bomb_seconds.to_u32())
     let checksum = std.hash.xxh64(bytes, 0)
@@ -80,41 +105,83 @@ priv fn encode(m: bloodhound.datasets.MatchData, key: str, timers: Clocks) -> Ve
     bytes
 }
 
-priv fn encode_profiled(m: bloodhound.datasets.MatchData, key: str, timers: Clocks)
-    -> (Vec<u8>, bloodhound.profile.CacheProfile)
-{
-    let (bytes, cp) = bloodhound.cache.encode_match_profiled(m)
-    bytes.push_str(stamp(key))
-    bytes.push_u32_le(timers.round_seconds.to_u32())
-    bytes.push_u32_le(timers.bomb_seconds.to_u32())
-    let checksum = std.hash.xxh64(bytes, 0)
-    bytes.push_u64_le(checksum)
-    cp.total_bytes = bytes.len()
-    (bytes, cp)
+// One schema and one output buffer per child. The output stays borrowed
+// through stage_checked, so a later request can only reuse it after join.
+// Track prefix_mask so unchanged masks fast-path with zero allocation while
+// switching masks recomputes the cached stamp prefix cleanly.
+priv fn default_prefix() -> str {
+    "Deadeye/$SCHEMA/$REVISION/$DEFAULT_DATASETS/$SAMPLE_TICKS/"
 }
 
-priv fn checked(data: [u8], key: str) -> (u64, Clocks) fails { bloodhound.error.Error } {
-    let tag = stamp(key)
+priv struct WorkerState {
+    schema: bloodhound.batch.SchemaCache = bloodhound.batch.SchemaCache.new()
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    prefix: str = default_prefix()
+    prefix_mask: u32 = DEFAULT_DATASETS
+}
+
+priv fn encode_body(mut worker: WorkerState, m: bloodhound.datasets.MatchData,
+    key: str, timers: Clocks, datasets: u32 = DEFAULT_DATASETS) -> bloodhound.profile.CacheProfile {
+    if worker.prefix_mask != datasets {
+        worker.prefix = stamp("", datasets)
+        worker.prefix_mask = datasets
+    }
+    let cp = bloodhound.cache.encode_match_into_profiled(m, mut worker.bytes)
+    worker.bytes.push_str(worker.prefix)
+    worker.bytes.push_str(key)
+    worker.bytes.push_u32_le(timers.round_seconds.to_u32())
+    worker.bytes.push_u32_le(timers.bomb_seconds.to_u32())
+    cp.total_bytes = worker.bytes.view_of().len() + 8
+    move cp
+}
+
+priv fn tagged_body(data: [u8], key: str, datasets: u32 = DEFAULT_DATASETS) -> u64
+    fails { bloodhound.error.Error }
+{
+    if !valid_key(key) {
+        fail bloodhound.error.parse_err("Cache key is invalid. Rebuild it from the demo.")
+    }
+    let tag = stamp(key, datasets)
+    let tag_len = tag.len()
     let n = data.len()
-    if n < tag.len() + 16 {
+    // Require a non-empty BHND payload plus the exact Deadeye trailer
+    // (stamp + 8-byte clocks + 8-byte xxh64). Guard against underflow/overflow.
+    if n <= 16 || tag_len > n - 17 {
         fail bloodhound.error.parse_err("Cache is incomplete. Rebuild it from the demo.")
     }
-    let body = n - 16 - tag.len()
-    if !std.bytes.eq(data[body..n - 16], tag) {
+    let clocks_at = n - 16
+    let body = clocks_at - tag_len
+    if body == 0 || body >= clocks_at || clocks_at > n - 8 {
+        fail bloodhound.error.parse_err("Cache is incomplete. Rebuild it from the demo.")
+    }
+    if !std.bytes.eq(data[body..clocks_at], tag) {
         fail bloodhound.error.parse_err("Cache is out of date. Rebuild it from the demo.")
     }
+    body
+}
+
+// Only open_cache can construct this after checking the exact fingerprint,
+// cache version, dataset mask and parser revision. The checksum is still mandatory.
+priv linear struct TaggedCache {
+    mapping: std.ReadMap
+    body: u64
+}
+
+priv fn verified_clocks(data: [u8]) -> Clocks fails { bloodhound.error.Error } {
+    let n = data.len()
     // Check before asking the parser to interpret offsets or allocate columns.
-    if std.hash.xxh64(data[0..n - 8], 0) != std.bytes.load_u64_le(data, n - 8) {
+    if n < 16 || std.hash.xxh64(data[0..n - 8], 0) != std.bytes.load_u64_le(data, n - 8) {
         fail bloodhound.error.parse_err("Cache is damaged. Rebuild it from the demo.")
     }
-    let timers = Clocks {
+    Clocks {
         round_seconds: std.bytes.load_u32_le(data, n - 16).to_i32()
         bomb_seconds: std.bytes.load_u32_le(data, n - 12).to_i32()
     }
-    (body, timers)
 }
 
-priv fn open_cache(root: str, key: str) -> std.ReadMap needs { std.sys.Fs } fails { bloodhound.error.Error } {
+priv fn open_cache(root: str, key: str, datasets: u32 = DEFAULT_DATASETS) -> TaggedCache
+    needs { std.sys.Fs } fails { bloodhound.error.Error }
+{
     let path = cache_path(root, key)
     if path.is_empty() || !directory(std.path.join(root, "cache")) {
         fail bloodhound.error.parse_err("No matching cache. Rebuild it from the demo.")
@@ -123,8 +190,15 @@ priv fn open_cache(root: str, key: str) -> std.ReadMap needs { std.sys.Fs } fail
         std.sys.IoError { .. } => fail bloodhound.error.Error.Io { detail: "Cache is missing or unreadable." }
     }
     defer std.sys.Fs.close_quiet(move fd)
-    try { std.sys.Fs.mmap_ro_fd(fd)? } catch {
+    let mapping = try { std.sys.Fs.mmap_ro_fd(fd)? } catch {
         std.sys.IoError { .. } => fail bloodhound.error.Error.Io { detail: "Cannot read cache." }
+    }
+    match (try tagged_body(mapping.view_of(), key, datasets)) {
+        .Err(e) => {
+            unmap(move mapping)?
+            fail e
+        }
+        .Ok(body) => TaggedCache { mapping: move mapping, body }
     }
 }
 
@@ -134,17 +208,59 @@ priv fn unmap(move mapping: std.ReadMap) fails { bloodhound.error.Error } {
     }
 }
 
-priv fn read_record(root: str, key: str) -> (bloodhound.datasets.MatchData, Clocks)
-    needs { std.sys.Fs } fails { bloodhound.error.Error }
+// Nothing below this boundary can interpret offsets or allocate columns
+// until the full tagged body has passed the checksum and trailer bounds check.
+priv fn verify_record(move cache: TaggedCache) -> (std.ReadMap, u64, Clocks)
+    fails { bloodhound.error.Error }
 {
-    let mapping = open_cache(root, key)?
-    defer unmap(move mapping)?
-    let bytes = mapping.view_of()
-    let (body, timers) = checked(bytes, key)?
-    (bloodhound.cache.decode_match(bytes[0..body])?, timers)
+    let TaggedCache { mapping, body } = move cache
+    let total = mapping.view_of().len()
+    if body == 0 || total <= 16 || body > total - 16 {
+        unmap(move mapping)?
+        fail bloodhound.error.parse_err("Cache is incomplete. Rebuild it from the demo.")
+    }
+    match (try verified_clocks(mapping.view_of())) {
+        .Ok(timers) => (move mapping, body, timers)
+        .Err(e) => {
+            unmap(move mapping)?
+            fail e
+        }
+    }
 }
 
-pub fn load(root: str, key: str) -> bloodhound.datasets.MatchData needs { std.sys.Fs } fails { bloodhound.error.Error } {
-    let (m, _) = read_record(root, key)?
-    move m
+priv fn close_view(move source: bloodhound.cache.CacheView) fails { bloodhound.error.Error } {
+    if (try bloodhound.cache.CacheView.close(move source)) is .Err(_) {
+        fail .Io { detail: "Could not release a cache mapping." }
+    }
+}
+
+priv fn missing_opt_in_stream(data: bloodhound.datasets.MatchData, datasets: u32) -> Option<str> {
+    if (datasets & bloodhound.datasets.DS_C4_ARMING) != 0 && data.c4_arming_status == .NotDecoded {
+        return .Some("c4_arming")
+    }
+    if (datasets & bloodhound.datasets.DS_PAWN_OBSERVATIONS) != 0 && data.pawn_observations.is_none() {
+        return .Some("pawn_observations")
+    }
+    .None
+}
+
+priv fn read_record(root: str, key: str, datasets: u32 = DEFAULT_DATASETS) -> (bloodhound.datasets.MatchData, Clocks, deadeye.telemetry.StageSpan)
+    needs { std.sys.Fs } fails { bloodhound.error.Error }
+{
+    let cache = open_cache(root, key, datasets)?
+    let (mapping, body, timers) = verify_record(move cache)?
+    defer unmap(move mapping)?
+    let start = std.perf.now_ns()
+    let data = bloodhound.cache.decode_match(mapping.view_of()[0..body])?
+    if missing_opt_in_stream(data, datasets) is .Some(stream) {
+        fail bloodhound.error.parse_err("Cache is missing requested $stream stream. Rebuild it from the demo.")
+    }
+    (move data, timers, deadeye.telemetry.StageSpan.since(start))
+}
+
+pub fn load_profiled(root: str, key: str, datasets: u32 = DEFAULT_DATASETS) -> (bloodhound.datasets.MatchData, deadeye.telemetry.StageSpan)
+    needs { std.sys.Fs } fails { bloodhound.error.Error }
+{
+    let (m, _, decode) = read_record(root, key, datasets)?
+    (move m, decode)
 }

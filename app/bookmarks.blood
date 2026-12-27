@@ -1,0 +1,77 @@
+namespace deadeye
+
+fn App.bookmark_dialog(s: App, mut v: ui.View<Msg>) {
+    let remove = s.dialog == .DeleteNote
+    dialog_header(mut v, if remove { "Delete bookmark?" } else if s.note_id > 0 { "Edit bookmark" } else { "Bookmark this moment" })
+    let who = if s.note_player_name.is_empty() { "" } else { "   ·   ${s.note_player_name}" }
+    fit_cell(mut v, "position", "Round ${s.note_round}   ·   Tick ${s.note_tick}$who", 484.0, 13.0, SUB, ui.FACE_MEDIUM)
+    if remove {
+        if !s.note.is_empty() { fit_cell(mut v, "text", s.note, 484.0, 14.0, INK, ui.FACE_MEDIUM) }
+        caption(mut v, "warning", "The bookmark and its note will be permanently deleted.")
+        dialog_action(mut v, "Delete", .Danger, .Confirm)
+    } else {
+        v.field("note", "Add a note (optional)", s.note, ui.FieldSpec { w: .Fill, h: px(36.0), style: input_style(mut v) }) {
+            move text => .NoteText(move text)
+        }
+        v.on_key(.Enter, ui.Mods {}, .Confirm)
+        dialog_action(mut v, if s.note_id > 0 { "Save changes" } else { "Save bookmark" }, .Primary, .Confirm)
+    }
+}
+
+priv fn App.bookmark_row(s: App, mut v: ui.View<Msg>, n: deadeye.library.Note, i: u64) {
+    let .Some(idx) = s.catalog.find(n.key) else { return }
+    let entry = s.catalog.entries[idx]
+    let map = map_name(entry.map)
+    let player = s.bookmark_player(n)
+    // Exclude page/row insets, the two icon buttons, badge, match column,
+    // play icon, five gaps and room for a scrollbar.
+    let detail_w = v.width() - 2.0 * page_pad(v.width()) - 24.0 - 60.0 - 34.0 - 228.0 - 16.0 - 54.0 - 16.0
+    let position = "Round ${n.round}   ·   Tick ${n.tick}"
+    v.row("note-${n.id}", ui.Box { h: px(68.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0),
+        style: band(mut v, false, i) }) { mut v =>
+        v.row("open", ui.Box { h: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+            v.on_click(.Request(.Open { key: n.key.clone(), page: .Radar, bookmark: n.id }))
+            v.describe(0, "Open $map   $position   $player   ${n.text}")
+            badge(mut v, s, entry.map, 34.0)
+            v.col("match", ui.Box { w: px(228.0), gap: 3.0 }) { mut v =>
+                fit_cell(mut v, "map", map, 228.0, 14.0, INK, ui.FACE_SEMIBOLD)
+                fit_cell(mut v, "teams", "${entry.left}  vs  ${entry.right}", 228.0, 12.0, SUB, ui.FACE_MEDIUM)
+            }
+            v.col("detail", ui.Box { gap: 3.0 }) { mut v =>
+                fit_cell(mut v, "text", if n.text.is_empty() { "Bookmark" } else { n.text }, detail_w, 14.0, INK, ui.FACE_SEMIBOLD)
+                v.row("info", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+                    text(mut v, "position", position, 12.0, SUB, ui.FACE_TABULAR_MONO)
+                    fit_cell(mut v, "player", player, detail_w - 14.0 - v.measure_text(position, ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)), 12.0, SUB, ui.FACE_MEDIUM)
+                }
+            }
+            symbol(mut v, "play", "play.fill", 13.0, SUB)
+        }
+        icon_button(mut v, "edit", "pencil", "Edit bookmark", .Bare, .EditNote(n.id))
+        icon_button(mut v, "delete", "trash", "Delete bookmark", .Bare, .Delete(n.id))
+    }
+}
+
+fn App.bookmarks_view(s: App, mut v: ui.View<Msg>) {
+    let n = s.catalog.notes.len()
+    let first = s.saved_offset
+    v.col("bookmarks", ui.Box { h: .Fill, pad: ui.Insets.xy(page_pad(v.width()), 0.0) }) { mut v =>
+        v.row("heading", ui.Box { h: px(68.0), align: .Center, gap: 12.0 }) { mut v =>
+            icon_button(mut v, "back", "chevron.left", "Back to library", .Bare, .Go(.Library))
+            title(mut v, "Bookmarks")
+            if n > 0 { caption(mut v, "count", if n == 1 { "1 moment" } else { "$n moments" }) }
+        }
+        if n == 0 {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                symbol(mut v, "mark", "bookmark", 28.0, SUB)
+                text(mut v, "hint", "Press B during replay to save a moment here.", 15.0, INK, ui.FACE_MEDIUM)
+                action(mut v, "library", "Open match library", .Button, .Go(.Library))
+            }
+        } else {
+            line(mut v, "rule")
+            v.scroll("list$first", ui.Box.fill()) { mut v =>
+                for i in first..std.num.min(n, first + BATCH_SIZE) { s.bookmark_row(mut v, s.catalog.notes[i], i) }
+            }
+            page_bar(mut v, first, n, "Select a bookmark to open 2D replay paused at its saved tick.")
+        }
+    }
+}

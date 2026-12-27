@@ -4,7 +4,7 @@ namespace deadeye
 enum Page { Library, Saved, Imports, Settings, Overview, Radar, World }
 
 @derive(Copy, Eq)
-enum Dialog { None, Note, Shortcuts, Storage, DeleteNote, Remove, Clear, Assets, Metrics, Economy, Log, Compare, Maps, Sort }
+enum Dialog { None, Moments, Note, Shortcuts, Storage, DeleteNote, Remove, Clear, Assets, Metrics, Economy, Log, Compare, Maps, Sort }
 
 @derive(Copy, Eq)
 enum Layer { Plain, Sight, Trades, Vision, Reach, Trails, Opening, Deaths, Duels, Smokes }
@@ -19,6 +19,7 @@ struct Row {
     id: u64
     path: str
     file: str
+    source_bytes: u64 = 0
     auto_open: bool = false
     rebuilding: str = ""
     status: Status = .Waiting
@@ -66,6 +67,7 @@ enum Msg {
     Help
     Quit
     Fullscreen
+    TogglePerf
     Search(str)
     FocusSearch
     FilterMap(str)
@@ -90,6 +92,8 @@ enum Msg {
     Round(u64)
     ChangeRound(i32)
     Player(u64)
+    PlayerEvents(u64)
+    PlayPlayer(u64)
     StartRoute(u64)
     Feed(Feed)
     LogEffects(bool)
@@ -157,12 +161,12 @@ struct Queue {
     cursor: u64 = 0
     busy: bool = false
     active: Vec<u64> = []
-    last_dispatch_ns: u64 = 0
     scans: u64 = 0
     cancel_scans: u64 = 0
     cancel_active: bool = false
     revision: u64 = 0
     batch: bool = false
+    cache_scan: deadeye.ingest.CacheScan = deadeye.ingest.CacheScan {}
     diagnostics: Vec<str> = []
 }
 
@@ -185,6 +189,7 @@ struct InstalledMap {
 }
 
 struct AssetStatus {
+    checked: bool = false
     depot_available: bool = false
     local_cs2: bool = false
     has_players: bool = false
@@ -285,6 +290,7 @@ struct App {
     pack_state: PackState = PackState {}
     assets: AssetStatus = AssetStatus {}
     world3d: deadeye.render3d.World = deadeye.render3d.World.empty()
+    overlay: deadeye.render3d.RenderOverlay = deadeye.render3d.RenderOverlay {}
     world3d_cache: deadeye.render3d.WorldCache = deadeye.render3d.WorldCache.empty()
     world3d_attempted: bool = false
     world3d_active: bool = false
@@ -314,12 +320,26 @@ struct App {
     last_save_ns: u64 = 0
     dev_mode: bool = false
     restore_session: Option<SessionState> = .None
+    hud: deadeye.telemetry.PerfHud = deadeye.telemetry.PerfHud.off()
+    scrub_start_ns: u64 = 0
+    scrub_start_tick: i32 = 0
+    analysis_visibility_ns: u64 = 0
+    seek_trace: Vec<deadeye.telemetry.FrameSample> = []
     frame_ring: deadeye.telemetry.FrameRing = deadeye.telemetry.FrameRing.new()
     sqlite_tracker: deadeye.telemetry.SqliteTracker = deadeye.telemetry.SqliteTracker {}
     import_profiles: Vec<deadeye.telemetry.ImportProfile> = []
     import_traces: Vec<deadeye.telemetry.ImportTraceItem> = []
     import_wall_start_ns: u64 = 0
+    import_ready_ns: u64 = 0
+    library_open: deadeye.telemetry.StageSpan = deadeye.telemetry.StageSpan { start_ns: 0, dur_ns: 0 }
+    replay_open: deadeye.telemetry.ReplayOpen = deadeye.telemetry.ReplayOpen {}
     first_frame_ns: u64 = 0
+    playback_ready_ns: u64 = 0
+    measured_width: u32 = 0
+    measured_height: u32 = 0
+    measured_ticks: u64 = 0
+    excluded_seeks: u64 = 0
+    camera_subject_changes: u64 = 0
     bench_seek_submit: Vec<u64> = []
     bench_seek_complete: Vec<u64> = []
     bench_play_submit: Vec<u64> = []
@@ -373,7 +393,12 @@ fn App.navigate(mut s: App, page: Page) {
         }
         if page.playback() { s.review.changed = true }
         if page == .World {
-            let _ = s.review.ensure_pose(s.world.mode == .Eyes)
+            // Only a fresh Overview with no recorded players should seek a
+            // starting pose. Switching views must preserve the tick and subject
+            // even when the selected player just died or has no usable pose.
+            if s.page == .Overview && s.review.reference < 0 && s.review.frame.players.is_empty() {
+                let _ = s.review.ensure_pose(s.world.mode == .Eyes)
+            }
             if !s.world_loaded { s.world_attempted = false }
             if !s.world3d.ready && !s.world3d_loading { s.world3d_attempted = false }
         }
@@ -398,6 +423,7 @@ fn App.back(mut s: App) {
         if dest == .Overview && s.overview_position is .Some(pos) && pos.key == s.review.key {
             s.review.feed = pos.feed
             s.review.select(pos.player)
+            s.review.rebuild_events()
             if pos.first < s.review.events.len() { s.review.event_page = pos.first }
             s.selection_dirty = true
         }
@@ -445,9 +471,9 @@ fn App.use_note(mut s: App, id: i64, remove: bool) {
 }
 
 fn App.choose(mut s: App, id: u64) {
+    if s.page == .Overview { s.review.feed = .Deaths }
     s.review.select(id)
     s.selection_dirty = true
-    if s.page == .Overview { s.review.feed = .Deaths; s.review.rebuild_events() }
 }
 
 fn App.watch(mut s: App, round: u64, tick: i32, id: u64, exact: bool) {
@@ -469,6 +495,10 @@ fn App.round(mut s: App, i: u64) {
 
 fn App.scrub(mut s: App, drag: ui.DragEvent) {
     if !s.review.ready() { return }
+    if s.hud.enabled && s.scrub_start_ns == 0 {
+        s.scrub_start_ns = std.perf.now_ns()
+        s.scrub_start_tick = s.review.tick
+    }
     if drag.kind == .Start {
         s.review.scrub_moved = false
         s.review.scrub_resume = s.review.running
@@ -614,6 +644,7 @@ fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let next = s.queue.rows.len()
             s.queue.rows[i].retry_at = .Some(next)
             s.enqueue([path], false)
+            s.queue.rows[next].source_bytes = s.queue.rows[i].source_bytes
             s.queue.rows[next].rebuilding = move key
             s.show_job(next)
         }
@@ -649,6 +680,10 @@ fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Xray => s.change_pref(.Xray)
         .Mute => s.change_pref(.Audio)
+        .TogglePerf => {
+            if s.hud.enabled { s.hud.enabled = false; s.scrub_start_ns = 0 }
+            else { s.enable_hud() }
+        }
         .AudioVolume(v) => {
             s.prefs.audio_volume = std.f32.clamp(v, 0.0, 1.0)
             if s.prefs.audio_volume > 0.0 { s.prefs.audio_muted = false }
@@ -661,6 +696,13 @@ fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Round(i) => s.round(i)
         .ChangeRound(by) => s.round(shifted(s.review.round, by, s.review.summary.rounds.len()))
         .Player(id) => s.choose(id)
+        .PlayerEvents(id) => {
+            s.choose(id)
+            s.review.feed = .Deaths
+            s.review.rebuild_events()
+            s.dialog = .Moments
+        }
+        .PlayPlayer(id) => { s.choose(id); s.navigate(.Radar) }
         .StartRoute(id) => { let round = s.review.round; s.review.goto_round(round, false); s.choose(id) }
         .LogEffects(show) => s.log_effects = show
         .Feed(feed) => { s.review.feed = feed; s.review.rebuild_events() }

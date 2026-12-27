@@ -1,0 +1,346 @@
+namespace deadeye.game
+
+priv fn pawn_obs_test_summary() -> Summary {
+    // Team 0 starts CT in round 1 (ticks 100..200) and switches to T in round 2 (ticks 300..400).
+    // Round 3 (ticks 500..600) is unconfirmed.
+    let rounds: Vec<Round> = [
+        Round {
+            source: 0, number: 1, start: 100, live: 110, end: 180, last: 200,
+            ct: 0, confirmed: true, winner: 3,
+        },
+        Round {
+            source: 1, number: 2, start: 300, live: 310, end: 380, last: 400,
+            ct: 1, confirmed: true, winner: 2,
+        },
+        Round {
+            source: 2, number: 3, start: 500, live: 510, end: 580, last: 600,
+            ct: 0, confirmed: false, winner: 0,
+        },
+    ]
+    let players: Vec<Player> = [
+        Player { id: 1001, name: "Alpha", team: 0 },
+        Player { id: 1002, name: "Beta", team: 1 },
+    ]
+    Summary { map: "de_mirage", rate: 64.0, rounds, players, partial: false }
+}
+
+priv fn ctrl(entity_id: i32, entity_serial: u32, steamid: Option<u64>) -> Option<bloodhound.datasets.PawnController> {
+    .Some(bloodhound.datasets.PawnController { entity_id, entity_serial, steamid })
+}
+
+test "pawn observation dataset mask is strictly opt-in and preserves defaults" {
+    let base = bloodhound.datasets.DS_ALL
+    assert !has_pawn_obs(base)
+    assert !has_pawn_obs(pawn_obs_mask(base, false))
+    assert pawn_obs_mask(base, false) == base
+    assert default_dataset_mask(false).bits == base
+    assert !default_dataset_mask(false).has(bloodhound.datasets.DS_PAWN_OBSERVATIONS)
+
+    let enabled = pawn_obs_mask(base, true)
+    assert has_pawn_obs(enabled)
+    assert (enabled & base) == base
+    assert default_dataset_mask(true).has(bloodhound.datasets.DS_PAWN_OBSERVATIONS)
+    assert pawn_obs_mask(enabled, false) == base
+}
+
+test "unrequested None dataset stays distinct from present empty table" {
+    let s = pawn_obs_test_summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    assert m.pawn_observations.is_none()
+    assert lookup_match_pawn_obs(m, s, 18, 120) == .DatasetAbsent
+    assert lookup_pawn_obs_exact_lifetime(m.pawn_observations, s, 18, 4, 120) == .DatasetAbsent
+    assert observations_at_tick(m.pawn_observations, s, 120).is_none()
+
+    let empty = bloodhound.datasets.PawnObservations { place_names: [], runs: [] }
+    m.pawn_observations = .Some(move empty)
+    assert lookup_match_pawn_obs(m, s, 18, 120) == .NotCovered
+    assert lookup_pawn_obs_exact_lifetime(m.pawn_observations, s, 18, 4, 120) == .NotCovered
+    let .Some(rows) = observations_at_tick(m.pawn_observations, s, 120) else {
+        assert false
+        return
+    }
+    assert rows.is_empty()
+}
+
+test "at_tick preserves inclusive run bounds and never fills across gaps or lifetime edges" {
+    let s = pawn_obs_test_summary()
+    let obs = bloodhound.datasets.PawnObservations {
+        place_names: ["", "A Site"],
+        runs: [
+            bloodhound.datasets.PawnObservation {
+                tick: 110, end_tick: 115, pawn_id: 18, pawn_serial: 4,
+                controller: ctrl(1, 10, .Some(1001)),
+                place_idx: .Some(1), spotted: .Some(false),
+                spotted_by_low: .Some(0), spotted_by_high: .Some(0),
+            },
+            // Gap at tick 116..=119 before the next run starts at 120.
+            bloodhound.datasets.PawnObservation {
+                tick: 120, end_tick: 125, pawn_id: 18, pawn_serial: 4,
+                controller: ctrl(1, 10, .Some(1001)),
+                place_idx: .Some(0), spotted: .Some(true),
+                spotted_by_low: .Some(1), spotted_by_high: .Some(0),
+            },
+        ],
+    }
+    let maybe: Option<bloodhound.datasets.PawnObservations> = .Some(move obs)
+
+    // Before first tick, interior gap, and after last tick are never filled.
+    assert lookup_pawn_obs(maybe, s, 18, 109) == .NotCovered
+    assert lookup_pawn_obs(maybe, s, 18, 116) == .NotCovered
+    assert lookup_pawn_obs(maybe, s, 18, 119) == .NotCovered
+    assert lookup_pawn_obs(maybe, s, 18, 126) == .NotCovered
+    assert lookup_pawn_obs(maybe, s, 19, 112) == .NotCovered
+    assert lookup_pawn_obs(maybe, s, -1, 112) == .NotCovered
+
+    // First, interior, and last ticks match their exact run bounds.
+    let .Found(first) = lookup_pawn_obs(maybe, s, 18, 110) else { assert false; return }
+    assert first.tick == 110 && first.run_start_tick == 110 && first.run_end_tick == 115
+    assert first.place == .Named("A Site")
+
+    let .Found(mid) = lookup_pawn_obs(maybe, s, 18, 113) else { assert false; return }
+    assert mid.tick == 113 && mid.run_start_tick == 110 && mid.run_end_tick == 115
+
+    let .Found(last) = lookup_pawn_obs(maybe, s, 18, 115) else { assert false; return }
+    assert last.tick == 115 && last.run_start_tick == 110 && last.run_end_tick == 115
+
+    let .Found(after_gap) = lookup_pawn_obs(maybe, s, 18, 120) else { assert false; return }
+    assert after_gap.tick == 120 && after_gap.run_start_tick == 120 && after_gap.run_end_tick == 125
+    assert after_gap.place == .Empty
+}
+
+test "missing, empty, known-zero and positive place and spotting fields stay distinct" {
+    let s = pawn_obs_test_summary()
+    let obs = bloodhound.datasets.PawnObservations {
+        place_names: ["", "Connector"],
+        runs: [
+            // Run 1: place missing, spotted missing, low missing, high missing.
+            bloodhound.datasets.PawnObservation {
+                tick: 110, end_tick: 110, pawn_id: 7, pawn_serial: 1,
+                controller: .None,
+                place_idx: .None, spotted: .None,
+                spotted_by_low: .None, spotted_by_high: .None,
+            },
+            // Run 2: place explicitly empty "", spotted false, low known zero, high missing.
+            bloodhound.datasets.PawnObservation {
+                tick: 111, end_tick: 111, pawn_id: 7, pawn_serial: 1,
+                controller: .None,
+                place_idx: .Some(0), spotted: .Some(false),
+                spotted_by_low: .Some(0), spotted_by_high: .None,
+            },
+            // Run 3: place named, spotted true, low missing, high positive (bit 63).
+            bloodhound.datasets.PawnObservation {
+                tick: 112, end_tick: 112, pawn_id: 7, pawn_serial: 1,
+                controller: .None,
+                place_idx: .Some(1), spotted: .Some(true),
+                spotted_by_low: .None, spotted_by_high: .Some(0x8000_0000),
+            },
+            // Run 4: place out-of-range index treated as Missing, both mask words observed.
+            bloodhound.datasets.PawnObservation {
+                tick: 113, end_tick: 113, pawn_id: 7, pawn_serial: 1,
+                controller: .None,
+                place_idx: .Some(99), spotted: .Some(true),
+                spotted_by_low: .Some(0x8000_0001), spotted_by_high: .Some(0),
+            },
+        ],
+    }
+    let maybe: Option<bloodhound.datasets.PawnObservations> = .Some(move obs)
+
+    let .Found(r1) = lookup_pawn_obs(maybe, s, 7, 110) else { assert false; return }
+    assert r1.place == .Missing && r1.place.as_raw_str().is_none()
+    assert r1.spotting.spotted.is_none()
+    assert r1.spotting.low == .Missing && r1.spotting.high == .Missing
+    assert !r1.spotting.has_complete_mask()
+    assert r1.spotting.raw_mask_pair().is_none()
+    assert r1.spotting.raw_bit(0).is_none()
+    assert r1.spotting.raw_bit(32).is_none()
+
+    let .Found(r2) = lookup_pawn_obs(maybe, s, 7, 111) else { assert false; return }
+    assert r2.place == .Empty && r2.place.as_raw_str() == .Some("")
+    assert r2.spotting.spotted == .Some(false)
+    assert r2.spotting.low == .Zero && r2.spotting.high == .Missing
+    assert !r2.spotting.has_complete_mask()
+    assert r2.spotting.raw_mask_pair().is_none()
+    assert r2.spotting.raw_bit(0) == .Some(false)
+    assert r2.spotting.raw_bit(31) == .Some(false)
+    assert r2.spotting.raw_bit(32).is_none()
+    assert r2.spotting.raw_bit(63).is_none()
+
+    let .Found(r3) = lookup_pawn_obs(maybe, s, 7, 112) else { assert false; return }
+    assert r3.place == .Named("Connector") && r3.place.as_raw_str() == .Some("Connector")
+    assert r3.spotting.spotted == .Some(true)
+    assert r3.spotting.low == .Missing && r3.spotting.high == .Positive(0x8000_0000)
+    assert !r3.spotting.has_complete_mask()
+    assert r3.spotting.raw_mask_pair().is_none()
+    assert r3.spotting.raw_bit(0).is_none()
+    assert r3.spotting.raw_bit(62) == .Some(false)
+    assert r3.spotting.raw_bit(63) == .Some(true)
+    assert r3.spotting.raw_bit(64).is_none()
+
+    let .Found(r4) = lookup_pawn_obs(maybe, s, 7, 113) else { assert false; return }
+    assert r4.place == .Missing
+    assert r4.spotting.has_complete_mask()
+    assert r4.spotting.raw_mask_pair() == .Some((0x8000_0001, 0))
+    assert r4.spotting.raw_bit(0) == .Some(true)
+    assert r4.spotting.raw_bit(1) == .Some(false)
+    assert r4.spotting.raw_bit(31) == .Some(true)
+    assert r4.spotting.raw_bit(32) == .Some(false)
+}
+
+test "handle reuse and controller substitutions stay separated without leaking side" {
+    let s = pawn_obs_test_summary()
+    let obs = bloodhound.datasets.PawnObservations {
+        place_names: ["Mid"],
+        runs: [
+            // Original pawn lifetime (serial 4) controlled by Alpha (team 0 -> CT in round 1).
+            bloodhound.datasets.PawnObservation {
+                tick: 120, end_tick: 129, pawn_id: 18, pawn_serial: 4,
+                controller: ctrl(1, 10, .Some(1001)),
+                place_idx: .Some(0), spotted: .Some(false),
+                spotted_by_low: .Some(0), spotted_by_high: .Some(0),
+            },
+            // Same pawn_id & pawn_serial, but controller substituted to Beta (team 1 -> T in round 1).
+            bloodhound.datasets.PawnObservation {
+                tick: 130, end_tick: 135, pawn_id: 18, pawn_serial: 4,
+                controller: ctrl(2, 20, .Some(1002)),
+                place_idx: .Some(0), spotted: .Some(false),
+                spotted_by_low: .Some(0), spotted_by_high: .Some(0),
+            },
+            // Pawn slot 18 reused with a new pawn_serial (5) and controller without steamid.
+            bloodhound.datasets.PawnObservation {
+                tick: 136, end_tick: 140, pawn_id: 18, pawn_serial: 5,
+                controller: ctrl(3, 30, .None),
+                place_idx: .Some(0), spotted: .Some(false),
+                spotted_by_low: .Some(0), spotted_by_high: .Some(0),
+            },
+        ],
+    }
+    let maybe: Option<bloodhound.datasets.PawnObservations> = .Some(move obs)
+
+    let .Found(orig) = lookup_pawn_obs(maybe, s, 18, 129) else { assert false; return }
+    let .Found(sub) = lookup_pawn_obs(maybe, s, 18, 130) else { assert false; return }
+    let .Found(reused) = lookup_pawn_obs(maybe, s, 18, 136) else { assert false; return }
+
+    assert same_pawn_lifetime(orig, sub)
+    assert !same_controller(orig, sub)
+    assert orig.side == .Ct && orig.side.code() == 3
+    assert sub.side == .T && sub.side.code() == 2
+
+    assert !same_pawn_lifetime(orig, reused)
+    assert reused.pawn_serial == 5
+    assert reused.controller == ctrl(3, 30, .None)
+    assert reused.side == .Unknown && reused.side.code() == 0
+
+    // Exact-lifetime lookup refuses to return the reused slot under the old serial.
+    assert lookup_pawn_obs_exact_lifetime(maybe, s, 18, 4, 136) == .NotCovered
+    let .Found(ok_new) = lookup_pawn_obs_exact_lifetime(maybe, s, 18, 5, 136) else {
+        assert false
+        return
+    }
+    assert ok_new.pawn_serial == 5
+}
+
+test "side resolution follows observation tick across side switch, gaps and unconfirmed rounds" {
+    let s = pawn_obs_test_summary()
+    // Alpha (team 0): CT in round 1, T in round 2, Unknown outside confirmed rounds.
+    assert side_at_tick(s, .Some(1001), 99) == .Unknown
+    assert side_at_tick(s, .Some(1001), 100) == .Ct
+    assert side_at_tick(s, .Some(1001), 200) == .Ct
+    assert side_at_tick(s, .Some(1001), 250) == .Unknown
+    assert side_at_tick(s, .Some(1001), 300) == .T
+    assert side_at_tick(s, .Some(1001), 400) == .T
+    assert side_at_tick(s, .Some(1001), 450) == .Unknown
+    assert side_at_tick(s, .Some(1001), 520) == .Unknown
+
+    // Beta (team 1): T in round 1, CT in round 2.
+    assert side_at_tick(s, .Some(1002), 120) == .T
+    assert side_at_tick(s, .Some(1002), 320) == .Ct
+
+    // Missing, zero, or unknown steamid never receives a guessed side.
+    assert side_at_tick(s, .None, 120) == .Unknown
+    assert side_at_tick(s, .Some(0), 120) == .Unknown
+    assert side_at_tick(s, .Some(9999), 120) == .Unknown
+}
+
+test "observations_at_tick includes earlier long-lived runs and skips ended runs" {
+    let s = pawn_obs_test_summary()
+    let obs = bloodhound.datasets.PawnObservations {
+        place_names: ["A", "B"],
+        runs: [
+            bloodhound.datasets.PawnObservation {
+                tick: 100, end_tick: 150, pawn_id: 10, pawn_serial: 1,
+                controller: ctrl(1, 11, .Some(1001)),
+                place_idx: .Some(0), spotted: .Some(false),
+                spotted_by_low: .Some(0), spotted_by_high: .Some(0),
+            },
+            bloodhound.datasets.PawnObservation {
+                tick: 110, end_tick: 120, pawn_id: 11, pawn_serial: 2,
+                controller: ctrl(2, 12, .Some(1002)),
+                place_idx: .Some(1), spotted: .Some(true),
+                spotted_by_low: .Some(2), spotted_by_high: .Some(0),
+            },
+            bloodhound.datasets.PawnObservation {
+                tick: 130, end_tick: 135, pawn_id: 11, pawn_serial: 3,
+                controller: ctrl(2, 12, .Some(1002)),
+                place_idx: .None, spotted: .None,
+                spotted_by_low: .None, spotted_by_high: .None,
+            },
+        ],
+    }
+    let maybe: Option<bloodhound.datasets.PawnObservations> = .Some(move obs)
+
+    let .Some(at_120) = observations_at_tick(maybe, s, 120) else { assert false; return }
+    assert at_120.len() == 2
+    assert at_120[0].pawn_id == 10 && at_120[0].side == .Ct
+    assert at_120[1].pawn_id == 11 && at_120[1].side == .T
+
+    let .Some(at_125) = observations_at_tick(maybe, s, 125) else { assert false; return }
+    assert at_125.len() == 1
+    assert at_125[0].pawn_id == 10 && at_125[0].pawn_serial == 1
+
+    let .Some(at_132) = observations_at_tick(maybe, s, 132) else { assert false; return }
+    assert at_132.len() == 2
+    assert at_132[1].pawn_id == 11 && at_132[1].pawn_serial == 3 && at_132[1].place == .Missing
+
+    let .Some(at_160) = observations_at_tick(maybe, s, 160) else { assert false; return }
+    assert at_160.is_empty()
+}
+
+test "BHND cache roundtrip preserves independent pawn observation fields and side switches" {
+    let s = pawn_obs_test_summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    m.pawn_observations = .Some(bloodhound.datasets.PawnObservations {
+        place_names: ["", "Tunnel"],
+        runs: [
+            bloodhound.datasets.PawnObservation {
+                tick: 150, end_tick: 155, pawn_id: 18, pawn_serial: 7,
+                controller: ctrl(1, 10, .Some(1001)),
+                place_idx: .Some(0), spotted: .Some(false),
+                spotted_by_low: .Some(0), spotted_by_high: .None,
+            },
+            bloodhound.datasets.PawnObservation {
+                tick: 350, end_tick: 355, pawn_id: 18, pawn_serial: 7,
+                controller: ctrl(1, 10, .Some(1001)),
+                place_idx: .Some(1), spotted: .Some(true),
+                spotted_by_low: .None, spotted_by_high: .Some(4),
+            },
+        ],
+    })
+    let encoded = bloodhound.cache.encode_match(m)
+    let decoded = bloodhound.cache.decode_match(encoded)?
+
+    let .Found(r1) = lookup_match_pawn_obs(decoded, s, 18, 150) else { assert false; return }
+    assert r1.side == .Ct
+    assert r1.place == .Empty
+    assert r1.spotting.spotted == .Some(false)
+    assert r1.spotting.low == .Zero && r1.spotting.high == .Missing
+
+    assert lookup_match_pawn_obs(decoded, s, 18, 250) == .NotCovered
+
+    let .Found(r2) = lookup_match_pawn_obs(decoded, s, 18, 355) else { assert false; return }
+    assert r2.side == .T
+    assert r2.place == .Named("Tunnel")
+    assert r2.spotting.spotted == .Some(true)
+    assert r2.spotting.low == .Missing && r2.spotting.high == .Positive(4)
+    assert r2.spotting.raw_bit(2).is_none()
+    assert r2.spotting.raw_bit(34) == .Some(true)
+}

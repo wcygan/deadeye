@@ -6,7 +6,8 @@ const CONTESTED: u32 = 0xDCABFE
 fn sight_ink(line: deadeye.spatial.Sight) -> u32 {
     if line.clear.is_none() { return DIM }
     if line.clear == .Some(false) { return DANGER }
-    if line.smoked { return T }
+    if line.smoke_evidence == .UnknownUnsupported { return DIM }
+    if line.smoke_evidence == .ValidatedBlocked || line.smoked { return T }
     if !line.fov_known || !line.in_fov { return SUB }
     GOOD
 }
@@ -43,38 +44,52 @@ fn App.sight_map(s: App, mut c: ui.canvas.Ctx, side: f32) {
         c.line(p, q, ui.canvas.StrokeStyle { width: if clean { 2.0 } else { 1.45 }, ink: ui.Color.from_rgb(ink, 0.91),
             dash_period: if clean { 0.0 } else { 8.0 }, dash_duty: if clean { 1.0 } else { 0.52 } })
     }
-    for j in 1..a.route.len() {
-        let from = a.route[j - 1]
-        let to = a.route[j]
-        if view.transform.lower(from[2]) != s.camera.lower || view.transform.lower(to[2]) != s.camera.lower { continue }
-        c.line(view.xy(from[0], from[1], side), view.xy(to[0], to[1], side),
-            ui.canvas.StrokeStyle { width: 2.4, ink: rgb(COMPARISON), dash_period: 7.0, dash_duty: 0.7 })
+    if a.route.seconds.is_some() && !a.route.areas.is_empty() {
+        for j in 1..a.route.points.len() {
+            let from = a.route.points[j - 1]
+            let to = a.route.points[j]
+            if view.transform.lower(from[2]) != s.camera.lower || view.transform.lower(to[2]) != s.camera.lower { continue }
+            c.line(view.xy(from[0], from[1], side), view.xy(to[0], to[1], side),
+                ui.canvas.StrokeStyle { width: 2.4, ink: rgb(COMPARISON), dash_period: 7.0, dash_duty: 0.7 })
+        }
     }
+}
+
+priv fn area_color(value: u32) -> ui.engine.TriInst {
+    let ink = ui.Color.from_rgb(value, 0.51)
+    ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ink, 1.0, ui.engine.NO_CLIP, 0)
 }
 
 fn App.control_map(s: App, mut v: ui.View<Msg>, side: f32) {
     let .Some(result) = s.analysis.control else { return }
     let areas = s.spatial.nav.areas
     let view = s.radar.view
-    let tris: Vec<ui.engine.TriInst> = Vec.with_capacity(areas.len() * 2)
-    for i in 0..std.num.min(areas.len(), result.areas.len()) {
-        let item = result.areas[i]
-        let area = areas[i]
-        if area.area_id != item.area_id || view.transform.lower(area.centroid[2]) != s.camera.lower { continue }
-        if area.corners.len() < 3 || item.control == .Neutral { continue }
-        let color = match item.control { .Ct => CT, .T => T, .Contested => CONTESTED, .Neutral => DIM }
-        let ink = ui.Color.from_rgb(color, 0.51)
-        let origin = area.corners[0]
-        let p = view.xy(origin[0], origin[1], side)
-        for j in 2..area.corners.len() {
-            let b = area.corners[j - 1]
-            let d = area.corners[j]
-            let q = view.xy(b[0], b[1], side)
-            let r = view.xy(d[0], d[1], side)
-            tris.push(ui.engine.tri_inst(p.x, p.y, q.x, q.y, r.x, r.y, ink, ink, ink, 1.0, ui.engine.NO_CLIP, 0))
+    // Premultiply each ink once, then fill in the vertices in nav order.
+    let ct = area_color(CT)
+    let t = area_color(T)
+    let contested = area_color(CONTESTED)
+    v.col("control", ui.Box.fill()) { mut v =>
+        for i in 0..std.num.min(areas.len(), result.areas.len()) {
+            let item = result.areas[i]
+            let area = areas[i]
+            if area.area_id != item.area_id || view.transform.lower(area.centroid[2]) != s.camera.lower { continue }
+            if area.corners.len() < 3 { continue }
+            let tri = match item.control { .Ct => ct, .T => t, .Contested => contested, .Neutral => continue }
+            let origin = area.corners[0]
+            let edge = area.corners[1]
+            let p = view.xy(origin[0], origin[1], side)
+            let q = view.xy(edge[0], edge[1], side)
+            tri.a = std.simd.f32x2.from_array([p.x, p.y])
+            tri.b = std.simd.f32x2.from_array([q.x, q.y])
+            for j in 2..area.corners.len() {
+                let d = area.corners[j]
+                let r = view.xy(d[0], d[1], side)
+                tri.c = std.simd.f32x2.from_array([r.x, r.y])
+                v.tri(tri)
+                tri.b = tri.c
+            }
         }
     }
-    v.col("control", ui.Box.fill()) { mut v => v.tris(tris.view_of()) }
 }
 
 fn App.route_map(s: App, mut v: ui.View<Msg>, side: f32, paths: [deadeye.study.Route], other: bool) {
@@ -110,8 +125,10 @@ fn App.route_map(s: App, mut v: ui.View<Msg>, side: f32, paths: [deadeye.study.R
     }
 }
 
+// Smoke circles on the radar are geometric display estimates only,
+// distinct from validated recorded voxel occupancy in deadeye.spatial.
 fn heat_radius(group: deadeye.study.Group, map: MapView, side: f32, smoke: bool) -> f32 {
-    if smoke { return map.radius(deadeye.spatial.SMOKE_RADIUS, side) }
+    if smoke { return map.radius(deadeye.spatial.DISPLAY_SMOKE_RADIUS, side) }
     let units = std.num.clamp(60.0 + std.f32.sqrt(group.samples.len().to_f32()) * 30.0, 62.0, 215.0)
     std.num.max(7.5, map.radius(units, side))
 }

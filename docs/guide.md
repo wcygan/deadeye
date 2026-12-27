@@ -6,9 +6,14 @@ Open **Deadeye.app** on an Apple Silicon Mac. If you have the source checkout, f
 
 1. Drop one recording into the **Library** window or press **⌘O** to choose it. In Finder you can also use **Open With → Deadeye**.
 2. In **Match Overview**, inspect the final score, half splits, round win strip (`01–24`), and side-by-side CT/T stat tables with player Steam profile pictures (cached locally when online; clean monogram fallback offline).
-3. Click any player's play arrow, any round number, or **Open Replay →** (or press **Space**) to enter **2D Replay**.
+3. Select a player’s name in **Match Overview** and choose an entry under **Deaths** or **Kills**. The replay starts up to five seconds before the event, within the recorded round. Press **Space** to play, **R** to return to the lead-in or **G** to pause on the exact event tick. The play arrow beside a name opens replay directly.
 4. In **2D Replay**, scrub the single-line timeline, click any round (`01–24`), click a floating kill-feed row to jump five seconds before an elimination, or select any player on the monochrome radar or floating CT/T HP pills.
 5. Press **V** (or switch to **3D** in the segmented control) to jump into the **Fullscreen 3D Broadcast HUD** at the exact same tick and focused player. Move the pointer to the bottom edge or press **H** to reveal the auto-hiding floating playback & camera dock (`Follow`, `Eyes`, `Free`, `X-ray`, speed, mute).
+6. Press **B** to bookmark the current tick. Add an optional note and choose **Save bookmark**. After reopening Deadeye, press **⌘B** and select the bookmark. The radar opens paused at the saved tick with the saved player selected when available. The pencil edits the note. Deleting a bookmark requires confirmation.
+
+## Replay performance
+
+Press **P** during replay to show or hide the performance overlay. It shows frame rate, p95 frame interval, hitch count, resident memory and the most recent hitch. The hitch detail separates time spent in the app from UI thread CPU time and, when available, the 3D GPU pass. **Jobs** measures time spent handling requests and worker results, including imports. **Draw** includes time waiting for a drawable. A dash means there was no measurable work in that category. The command-line option `--perf-hud` starts with the overlay enabled. See [performance checks](performance.md#replay-timing) for the measurement boundaries.
 
 ## Organize recordings
 
@@ -57,6 +62,9 @@ Use assets you are licensed to use, from a trusted local source matching the gam
 | **⌘O**, **⌘F**, **⌘,**, **⌘/** | Import, search, settings, shortcut guide |
 | **⌘1** through **⌘4** | Library, Overview, 2D Replay, 3D View |
 | **Tab**, **Shift Tab**, **Return**, **Esc** | Focus next or previous control, activate, close or go back |
+| **B**, **⌘B** | Bookmark the current tick, open saved bookmarks |
+| **R**, **G** | Return to the lead-in or exact tick for the selected event |
+| **P** | Toggle replay performance overlay |
 | **1–9**, **0** | Focus slots 1 through 10 |
 | **Space**, **←**, **→** | Play or pause, move five seconds within the round |
 | **Shift ←**, **Shift →** or **,**, **.** | Step to the previous or next player sample |

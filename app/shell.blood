@@ -12,6 +12,7 @@ fn shortcuts(mut v: ui.View<Msg>, s: App) {
     if s.dialog != .None || !s.loading.is_empty() { return }
     v.key(.Char { ch: 'o' }, cmd, .Request(.Browse))
     v.key(.Char { ch: 'f' }, cmd, .FocusSearch)
+    v.key(.Char { ch: 'b' }, cmd, .Go(.Saved))
     v.key(.Char { ch: '1' }, cmd, .Go(.Library))
     v.key(.Char { ch: ',' }, cmd, .Go(.Settings))
     v.key(.Char { ch: '/' }, cmd, .Help)
@@ -31,6 +32,11 @@ fn shortcuts(mut v: ui.View<Msg>, s: App) {
     if !s.page.playback() { return }
     let shift = ui.Mods { shift: true }
     v.key(.Space, plain, .Play)
+    v.key(.Char { ch: 'b' }, plain, .Mark)
+    if s.review.reference >= 0 {
+        v.key(.Char { ch: 'r' }, plain, .Reference(false))
+        v.key(.Char { ch: 'g' }, plain, .Reference(true))
+    }
     v.key(.Left, plain, .Shift(-5))
     v.key(.Right, plain, .Shift(5))
     v.key(.Left, shift, .Step(false))
@@ -46,6 +52,7 @@ fn shortcuts(mut v: ui.View<Msg>, s: App) {
     v.key(.Char { ch: 'c' }, plain, .Center)
     v.key(.Char { ch: 'n' }, plain, .Names)
     v.key(.Char { ch: 'm' }, plain, .Mute)
+    v.key(.Char { ch: 'p' }, plain, .TogglePerf)
     if s.page == .World {
         v.key(.Char { ch: 'x' }, plain, .Xray)
         v.key(.Char { ch: 'h' }, plain, .WorldDock(!s.world_dock_shown))
@@ -60,11 +67,19 @@ fn shortcuts(mut v: ui.View<Msg>, s: App) {
     }
 }
 
+fn App.has_radar_field(s: App) -> bool {
+    s.page == .Radar && s.review.ready() && !s.radar.bars.is_none() && !s.radar.backdrop.is_none()
+}
+
+fn App.replay_bar(s: App, mut v: ui.View<Msg>) -> ui.StyleId {
+    if s.has_radar_field() { ui.StyleId.none() }
+    else { color_box(mut v, if s.page == .Radar { LENS_BAR } else { RAIL }) }
+}
+
 fn App.header(s: App, mut v: ui.View<Msg>) {
     let h = HEADER_H - 1.0
-    let bg = if s.page == .Radar { LENS_BAR } else { RAIL }
     v.row("header", ui.Box { h: px(h), pad: ui.Insets.xy(14.0, 0.0), align: .Center, gap: 8.0,
-        style: color_box(mut v, bg) }) { mut v =>
+        style: s.replay_bar(mut v) }) { mut v =>
         v.spacer("traffic", px(66.0), px(1.0))
         if s.page.match_view() && s.review.ready() {
             v.row("back", ui.Box { w: .Hug, h: px(28.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0),
@@ -86,6 +101,7 @@ fn App.header(s: App, mut v: ui.View<Msg>) {
                 seg_button(mut v, "world", "3D", s.page == .World, .Go(.World))
             }
             v.space()
+            if s.page == .Radar { icon_button(mut v, "bookmark", "bookmark", "Bookmark this tick (B)", .Bare, .Mark) }
             icon_button(mut v, "keys", "keyboard", "Keyboard shortcuts", .Bare, .Help)
             icon_button(mut v, "settings", "gearshape", "Settings", if s.page == .Settings { .Selected } else { .Bare }, .Go(.Settings))
         } else {
@@ -129,17 +145,32 @@ fn App.overlay(s: App, mut v: ui.View<Msg>) {
 impl ui.App<Msg> for App {
     fn draw(s: App, mut v: ui.View<Msg>) {
         let fullscreen_3d = s.page == .World && s.review.ready()
-        v.stack("root", ui.Box { h: .Fill, style: color_box(mut v, if s.page == .Radar { LENS_BG } else { CANVAS }) }) { mut v =>
+        // The radar covers the stage and its bars. A ready world texture
+        // also covers the full viewport. Only paint exposed backgrounds.
+        let covered = (fullscreen_3d && s.world_ok) || (s.page == .Radar && s.review.ready())
+        let bg = if fullscreen_3d { SHADE } else if s.page == .Radar { LENS_BG } else { CANVAS }
+        let root = if covered { ui.Box.fill() } else { ui.Box { h: .Fill, style: color_box(mut v, bg) } }
+        v.stack("root", root) { mut v =>
             shortcuts(mut v, s)
+            if s.has_radar_field() {
+                let layout = stage(v.width(), v.height())
+                v.col("background", ui.Box.fill()) { mut v =>
+                    v.image("head", ui.Size { w: layout.width, h: HEADER_H }, s.radar.bars)
+                    v.image("field", ui.Size { w: layout.width, h: layout.height }, s.radar.backdrop)
+                    v.image("base", ui.Size { w: layout.width, h: ROUNDS_H + BUTTONS_H }, s.radar.bars)
+                }
+            }
             v.col("content", ui.Box.fill()) { mut v =>
                 if !fullscreen_3d { s.header(mut v) }
                 match s.page {
-                    .Library | .Saved | .Imports => s.library_view(mut v)
+                    .Library | .Imports => s.library_view(mut v)
+                    .Saved => s.bookmarks_view(mut v)
                     .Settings => s.settings_view(mut v)
                     .Overview => s.overview(mut v)
                     .Radar | .World => s.replay(mut v)
                 }
             }
+            if s.hud.enabled && s.page.playback() && s.review.ready() { s.perf_overlay(mut v) }
             if s.dropping || !s.loading.is_empty() || s.dialog != .None { s.overlay(mut v) }
             else if s.page == .Radar && s.review.ready() && s.preview.is_some() { s.hover_track(mut v) }
             if !s.notice.is_empty() && !s.dropping && s.loading.is_empty() {
@@ -157,4 +188,27 @@ impl ui.App<Msg> for App {
     }
 
     fn on(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) { s.handle(msg, mut cmds) }
+}
+
+fn App.enable_hud(mut s: App) {
+    s.hud = deadeye.telemetry.PerfHud.open()
+    s.hud.update(s.frame_ring, std.perf.now_ns(), ((std.perf.rss_bytes() ?? 0) / 1_048_576).to_u32())
+}
+
+priv fn App.perf_overlay(s: App, mut v: ui.View<Msg>) {
+    let top = if s.page == .World { if v.width() < 1260.0 { 230.0 } else { 270.0 } } else { 62.0 }
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101217, 0.95)), radius: 7.0,
+        border: .Some(rgb(STROKE)), border_w: 1.0 })
+    v.col("perf-hud", ui.Box { h: .Fill, pad: ui.Insets { left: 14.0, top }, align: .Start }) { mut v =>
+        v.col("stats", ui.Box { w: .Hug, gap: 4.0, pad: ui.Insets.xy(11.0, 8.0), style: bg }) { mut v =>
+            text(mut v, "cadence", s.hud.cadence, 12.0, INK, ui.FACE_TABULAR_MONO)
+            text(mut v, "memory", s.hud.resources, 11.0, SUB, ui.FACE_TABULAR_MONO)
+            if !s.hud.last.is_empty() {
+                text(mut v, "hitch", s.hud.last, 11.0, DANGER, ui.FACE_TABULAR_MONO)
+                text(mut v, "timing", s.hud.timing, 11.0, SUB, ui.FACE_TABULAR_MONO)
+                text(mut v, "wall", s.hud.breakdown, 11.0, SUB, ui.FACE_TABULAR_MONO)
+                text(mut v, "effects", s.hud.effects, 11.0, SUB, ui.FACE_TABULAR_MONO)
+            }
+        }
+    }
 }

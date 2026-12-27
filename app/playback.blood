@@ -42,7 +42,29 @@ pub struct Frame {
     pub players: Vec<Actor> = []
     pub bomb: Bomb = Bomb {}
     pub utility: Vec<Effect> = []
+    // Empty path buffers from the previous frame. None of their points
+    // are visible until the authoritative tick is resolved again.
+    spare_paths: Vec<Vec<[f32; 3]>> = []
     pub kills: Vec<u64> = [] // MatchData.kills indices from this round, oldest first.
+}
+
+/// Prepare the one interactive frame at match load. Ten simultaneous
+/// trajectories with up to 676 points occurred in a competitive review.
+/// Bound initial storage even for unusual recordings. These are capacity
+/// hints only, and longer paths or larger rosters still grow normally.
+pub fn Frame.reserved(idx: Index, players: u64) -> Frame {
+    let n = std.num.min(16u64, idx.flights.len())
+    let paths = Vec.with_capacity<Vec<[f32; 3]>>(n)
+    let longest: u64 = 0
+    for flight in idx.flights { longest = std.num.max(longest, flight.rows.len()) }
+    let points = std.num.min(2048u64, longest)
+    for _ in 0..n { paths.push(Vec.with_capacity(points)) }
+    Frame {
+        players: Vec.with_capacity(std.num.min(64u64, players)),
+        kills: Vec.with_capacity(16),
+        utility: Vec.with_capacity(32),
+        spare_paths: move paths,
+    }
 }
 
 @derive(Copy)
@@ -63,6 +85,7 @@ priv struct Flight {
 pub struct Index {
     cues: Vec<Cue> = []
     flights: Vec<Flight> = []
+    pub he_dets: Vec<deadeye.smoke_sim.HeDetonation> = []
 }
 
 // Keep this in sync with the interval in the versioned import cache.
@@ -71,8 +94,16 @@ priv const SAMPLE_TICKS: i64 = 4
 // During tournament resets the server may emit ten "world" deaths at
 // once. These belong to a discarded warmup, not to the in-round kill feed.
 priv fn in_freeze(rounds: [bloodhound.datasets.Round], tick: i32) -> bool {
-    for r in rounds {
-        if r.start_tick is .Some(a) && r.freeze_end_tick is .Some(b) && tick >= a && tick < b { return true }
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        let .Some(start) = r.start_tick else { continue }
+        if tick < start { continue }
+        if r.freeze_end_tick is .Some(live) {
+            if tick < live { return true }
+        } else if bloodhound.datasets.is_terminal_freeze_surrender(rounds, i) {
+            // Post-result self-deaths are still in the raw event table.
+            return true
+        }
     }
     false
 }
@@ -119,6 +150,17 @@ pub fn index(m: bloodhound.datasets.MatchData) -> Index {
             idx.flights.push(Flight { rows: [i] })
         }
     }
+    // Use each flight's final recorded position. A map can be reused by
+    // different recordings, so this index belongs to the match.
+    for flight in idx.flights {
+        let g = m.grenades[flight.rows[flight.rows.len() - 1]]
+        if g.grenade_type != "he" && g.grenade_type != "hegrenade" { continue }
+        if !std.f32.is_finite(g.x) || !std.f32.is_finite(g.y) || !std.f32.is_finite(g.z) { continue }
+        idx.he_dets.push(deadeye.smoke_sim.HeDetonation {
+            tick: std.num.max(g.end_tick, g.tick), x: g.x, y: g.y, z: g.z,
+        })
+    }
+    idx.he_dets.sort_by { a, b => a.tick.cmp(b.tick) }
     idx.cues.sort_by { a, b =>
         if a.tick == b.tick { a.order.cmp(b.order) } else { a.tick.cmp(b.tick) }
     }
@@ -133,6 +175,17 @@ priv fn Index.first_at(idx: Index, tick: i32) -> u64 {
         if idx.cues[mid].tick < tick { lo = mid + 1 } else { hi = mid }
     }
     lo
+}
+
+/// Visit the first sample of each projectile launched in (previous, tick].
+/// Flight cues are already sorted, including interleaved entity lifetimes.
+pub fn Index.for_each_throw(idx: Index, previous: i32, tick: i32, visit: |u64| -> () from { visit }) {
+    if previous >= tick { return }
+    for i in idx.first_at(previous + 1)..idx.cues.len() {
+        let cue = idx.cues[i]
+        if cue.tick > tick { break }
+        if cue.kind is .Flight { visit(idx.flights[cue.row].rows[0]) }
+    }
 }
 
 priv fn rate_or_default(rate: f64) -> f64 {
@@ -195,21 +248,19 @@ priv fn actor(s: bloodhound.datasets.PlayerTickSoAView, i: u64) -> Actor {
     Actor { id: sample.steamid, alive: sample.health > 0, sample }
 }
 
-priv fn players(m: bloodhound.datasets.MatchData, start: i32, tick: i32) -> Vec<Actor> {
+priv fn players_into(mut result: Vec<Actor>, m: bloodhound.datasets.MatchData, start: i32, tick: i32) {
     let s = m.snapshots.view_of()
     let hi = bloodhound.datasets.partition_point_i32(s.tick, tick)
-    if hi == 0 { return [] }
+    if hi == 0 { return }
     let sample = s.tick[hi - 1]
     // A full missing sample interval is unknown, not a stationary player.
-    if sample < start || tick.to_i64() - sample.to_i64() >= SAMPLE_TICKS { return [] }
+    if sample < start || tick.to_i64() - sample.to_i64() >= SAMPLE_TICKS { return }
     let lo = hi - 1
     while lo > 0 && s.tick[lo - 1] == sample { lo -= 1 }
-    let result: Vec<Actor> = Vec.with_capacity(hi - lo)
     for i in lo..hi {
         if !s.has_steamid[i] || s.steamid[i] == 0 || (s.side[i] != 2 && s.side[i] != 3) { continue }
         if find(result, s.steamid[i]).is_none() { result.push(actor(s, i)) }
     }
-    result
 }
 
 pub fn find(actors: [Actor], id: u64) -> Option<u64> {
@@ -320,31 +371,43 @@ priv fn locate_bomb(mut bomb: Bomb, mut actors: Vec<Actor>, tick: i32) {
     }
 }
 
-priv fn projectile(mut effects: Vec<Effect>, m: bloodhound.datasets.MatchData, flight: Flight, tick: i32) {
+priv fn projectile(mut result: Frame, m: bloodhound.datasets.MatchData, flight: Flight, tick: i32) {
     let rows = flight.rows.view_of()
     let first = m.grenades[rows[0]]
     let last = m.grenades[rows[rows.len() - 1]].tick
     // Source can retain a stationary projectile for many seconds after
     // detonation. Use the last motion sample, not entity deletion, for flight.
     if tick < first.tick || tick > last { return }
-    let path: Vec<[f32; 3]> = Vec.with_capacity(rows.len())
+    let path = result.spare_paths.pop() ?? Vec.with_capacity<[f32; 3]>(rows.len())
     for n in rows {
         let g = m.grenades[n]
         if g.tick > tick { break }
         if valid(g.x, g.y, g.z) { path.push([g.x, g.y, g.z]) }
     }
-    if path.is_empty() { return }
+    if path.is_empty() { result.spare_paths.push(move path); return }
     let point = path[path.len() - 1]
-    effects.push(Effect {
+    result.utility.push(Effect {
         kind: first.grenade_type.clone(), id: first.thrower_steamid ?? 0,
-        start: first.start_tick, end: last, x: point[0], y: point[1], z: point[2], path,
+        start: first.start_tick, end: last, x: point[0], y: point[1], z: point[2], path: move path,
     })
 }
 
 /// Exact paused/analysis frame. start includes the round's buy phase.
-pub fn frame(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32) -> Frame {
-    if tick < start { return Frame {} }
-    let result = Frame { players: players(m, start, tick) }
+/// Reuse storage only. A backward seek, missing sample or new round must
+/// never inherit an effect, kill, player, or bomb from the previous frame.
+pub fn frame_into(mut result: Frame, m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32) {
+    result.players.clear()
+    result.kills.clear()
+    result.bomb = Bomb {}
+    while !result.utility.is_empty() {
+        let .Ok(e) = try result.utility.pop() else { break }
+        if !e.path.is_empty() {
+            e.path.clear()
+            result.spare_paths.push(move e.path)
+        }
+    }
+    if tick < start { return }
+    players_into(mut result.players, m, start, tick)
     let rate = rate_or_default(m.tickrate.to_f64())
     for i in idx.first_at(start)..idx.cues.len() {
         let cue = idx.cues[i]
@@ -366,7 +429,7 @@ pub fn frame(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32
                 bomb_event(mut result.bomb, b.tick, b.event, b.steamid ?? 0, b.x, b.y, b.z, b.bombsite)
             }
             .RoundEnd => round_end(mut result.bomb, m.rounds[n])
-            .Flight => projectile(mut result.utility, m, idx.flights[n], tick)
+            .Flight => projectile(mut result, m, idx.flights[n], tick)
             .Smoke => {
                 let s = m.smokes[n]
                 if tick < s.end_tick && valid(s.x, s.y, s.z) {
@@ -388,41 +451,43 @@ pub fn frame(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32
         }
     }
     locate_bomb(mut result.bomb, mut result.players, tick)
-    result
 }
 
-priv fn died_before(m: bloodhound.datasets.MatchData, idx: Index, id: u64, tick: i32, next: i32) -> bool {
+/// Earliest recorded death or lethal hit in an inclusive interval. Trail
+/// breaks and pose interpolation use the same ordered, live event index.
+pub fn Index.first_death(idx: Index, m: bloodhound.datasets.MatchData, id: u64, tick: i32, next: i32) -> Option<i32> {
     for i in idx.first_at(tick)..idx.cues.len() {
         let c = idx.cues[i]
         if c.tick > next { break }
         match c.kind {
-            .Kill => if m.kills[c.row].victim_steamid == .Some(id) { return true }
-            .Damage => if m.damages[c.row].victim_steamid == .Some(id) && m.damages[c.row].health_post <= 0 { return true }
+            .Kill => if m.kills[c.row].victim_steamid == .Some(id) { return .Some(c.tick) }
+            .Damage => if m.damages[c.row].victim_steamid == .Some(id) && m.damages[c.row].health_post <= 0 { return .Some(c.tick) }
             _ => {}
         }
     }
-    false
+    .None
 }
 
 /// Presentation only. Smoothly interpolates between sampled ticks using integer `tick`
 /// plus optional fractional `subtick` in `[0, 1)` for judder-free 120 Hz / slow-motion playback.
 /// The authoritative tick, equipment, deaths, and event times remain exact.
-pub fn smooth(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32, last: i32, subtick: f32 = 0.0) -> Frame {
-    let result = frame(m, idx, start, tick)
+pub fn smooth_into(mut result: Frame, m: bloodhound.datasets.MatchData, idx: Index,
+    start: i32, tick: i32, last: i32, subtick: f32) {
+    frame_into(mut result, m, idx, start, tick)
     let s = m.snapshots.view_of()
     let next = bloodhound.datasets.partition_point_i32(s.tick, tick)
-    if next == 0 || next == s.tick.len() || s.tick[next] > last { return result }
+    if next == 0 || next == s.tick.len() || s.tick[next] > last { return }
     let from = s.tick[next - 1]
     let to = s.tick[next]
     let frac = std.f32.clamp(subtick, 0.0, 0.999)
-    if from < start || (from == tick && frac == 0.0) || to.to_i64() - from.to_i64() > SAMPLE_TICKS { return result }
+    if from < start || (from == tick && frac == 0.0) || to.to_i64() - from.to_i64() > SAMPLE_TICKS { return }
     let factor = std.f32.clamp(((tick - from).to_f32() + frac) / (to - from).to_f32(), 0.0, 1.0)
     for n in next..s.tick.len() {
         if s.tick[n] != to { break }
         if !s.has_pos[n] || !s.has_steamid[n] || s.health[n] <= 0 || !valid(s.x[n], s.y[n], s.z[n]) { continue }
         let .Some(i) = find(result.players, s.steamid[n]) else { continue }
         let a = result.players[i]
-        if !a.alive || !a.sample.has_pos || a.sample.side != s.side[n] || died_before(m, idx, a.id, tick, to) { continue }
+        if !a.alive || !a.sample.has_pos || a.sample.side != s.side[n] || idx.first_death(m, a.id, tick, to).is_some() { continue }
         let dx = s.x[n] - a.sample.x
         let dy = s.y[n] - a.sample.y
         let dz = s.z[n] - a.sample.z
@@ -446,7 +511,6 @@ pub fn smooth(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i3
         }
     }
     locate_bomb(mut result.bomb, mut result.players, tick)
-    result
 }
 
 pub fn weapon(id: u8) -> str {

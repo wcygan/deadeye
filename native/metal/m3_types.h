@@ -545,7 +545,11 @@ typedef struct DeyeM3Timings {
     double gpu_ms;
     uint32_t archive_hit;        // 1 if loaded pipelines from MTLBinaryArchive cache
     uint32_t pipeline_count;
+    uint32_t hiz_culled;
+    uint32_t hiz_tested;
+    uint64_t gpu_start_ns;
 } DeyeM3Timings;
+_Static_assert(sizeof(DeyeM3Timings) == 40, "DeyeM3Timings size mismatch");
 
 // Static layout verification (exact 16-byte GPU alignment).
 _Static_assert(sizeof(DeyeM3Slot) == 208, "DeyeM3Slot size mismatch");
@@ -705,6 +709,7 @@ uint64_t deye_m3_draw(uint64_t host, const DeyeM3DrawParams *params);
 void     deye_m3_set_pov_fx(uint64_t host, float flash_alpha, float scope_amount, float scope_zoom_blur);
 
 // Diagnostics & verification helpers.
+uint64_t deye_m3_device_bytes(void);
 uint64_t deye_m3_last_timings(uint64_t host, DeyeM3Timings *out_timings);
 uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len,
                                 uint32_t *out_w, uint32_t *out_h);
@@ -791,6 +796,9 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     // Forward PBR map [msaaIndex: 0=1x, 1=4x][stage: 0=opaque,1=mask,2=blend,3=additive]
     id<MTLRenderPipelineState> mapPipe[2][4];
     id<MTLRenderPipelineState> mapMaskA2CPipe; // 4x MSAA mask with A2C + alphaToOne (for High TBDR HSR)
+
+    // Depth-only opaque occluder PSO for cut-frame two-phase Hi-Z [msaaIndex: 0=1x, 1=4x]
+    id<MTLRenderPipelineState> depthOnlyPipe[2];
 
     // Post-opaque transparent & refractive (always 1x HDR): water, glass, effects, effects_additive
     id<MTLRenderPipelineState> waterPipe;
@@ -960,7 +968,9 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     // GPU Hi-Z indirect draw buffers (triple-ringed, zero stall).
     id<MTLBuffer> dynHizVis[DEYE_M3_OUTPUT_RING_SIZE];
     id<MTLBuffer> dynIndirectArgs[DEYE_M3_OUTPUT_RING_SIZE];
-    id<MTLBuffer> hizStatsBuf;
+    id<MTLBuffer> hizStatsBuf[DEYE_M3_OUTPUT_RING_SIZE];
+    uint32_t lastHizCulled;
+    uint32_t lastHizTested;
     uint32_t *hizVisScratch;
     size_t hizVisScratchCap;
 
@@ -1059,6 +1069,7 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     // Last frame telemetry.
     double lastCpuEncodeMs;
     double lastGpuMs;
+    uint64_t lastGpuStartNs;
     double pendingStartWallMs;
 }
 @end

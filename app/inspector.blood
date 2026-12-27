@@ -130,7 +130,7 @@ fn App.sight_panel(s: App, mut v: ui.View<Msg>) {
     if a.teammate > 0 {
         subhead(mut v, "nearest", "Nearest teammate")
         evidence(mut v, "distance", r.name(a.teammate), "${rounded(a.distance)} units", INK)
-        let value = if a.seconds is .Some(t) { "~${decimal(t.to_f32())} s" } else { "Unavailable" }
+        let value = if a.route.seconds is .Some(t) { "~${decimal(t.to_f32())} s" } else { "Unavailable" }
         evidence(mut v, "route", "Path to focus", value, COMPARISON)
         line(mut v, "route-line")
     }

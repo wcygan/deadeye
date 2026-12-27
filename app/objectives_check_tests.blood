@@ -1,0 +1,189 @@
+namespace deadeye.objectives_tests
+
+priv fn make_round(
+    round_num: i32,
+    start_tick: i32,
+    freeze_end: Option<i32>,
+    end_tick: i32,
+    is_knife: bool,
+) -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num,
+        start_tick: .Some(start_tick),
+        freeze_end_tick: freeze_end,
+        end_tick,
+        official_end_tick: .Some(end_tick),
+        winner: 2,
+        winner_side: "CT",
+        reason: 1,
+        reason_name: "bomb_defused",
+        is_knife_round: is_knife,
+    }
+}
+
+priv fn make_bomb(
+    tick: i32,
+    event: str,
+    steamid: Option<u64>,
+    entity_id: Option<i32> = .None,
+    entity_serial: Option<u32> = .None,
+) -> bloodhound.datasets.BombEvent {
+    bloodhound.datasets.BombEvent {
+        tick,
+        event: event.clone(),
+        entity_id,
+        entity_serial,
+        steamid,
+        name: .None,
+        bombsite: .Some("A"),
+        x: .Some(10.0),
+        y: .Some(20.0),
+        z: .Some(0.0),
+    }
+}
+
+priv fn make_run(
+    tick: i32,
+    end_tick: i32,
+    entity_id: i32,
+    entity_serial: u32,
+    started_arming: bool,
+    previous: Option<bloodhound.datasets.C4ArmingSample>,
+) -> bloodhound.datasets.C4ArmingRun {
+    bloodhound.datasets.C4ArmingRun {
+        tick,
+        end_tick,
+        entity_id,
+        entity_serial,
+        started_arming,
+        previous,
+    }
+}
+
+test "native and legacy bomb aliases reconcile without double counting" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds = [
+        make_round(1, 0, .Some(50), 300, false),
+        make_round(2, 301, .Some(350), 700, false),
+    ]
+    m.bomb = [
+        // Round 1: legacy + native duplicate at same tick, plus starts/aborts.
+        make_bomb(120, "bomb_beginplant", .Some(101)),
+        make_bomb(140, "bomb_abortplant", .Some(101)),
+        make_bomb(200, "finish_plant", .Some(101)),
+        make_bomb(200, "bomb_planted", .Some(101)),
+        make_bomb(250, "defuse", .Some(202)),
+        make_bomb(250, "bomb_defused", .Some(202)),
+        // Round 2: alternate aliases and non-live tick (before freeze_end 350).
+        make_bomb(330, "planted", .Some(103)),
+        make_bomb(600, "defused", .Some(204)),
+    ]
+
+    let c = deadeye.objectives.reconcile_objectives(m)
+    assert c.raw_plants == 2
+    assert c.raw_defuses == 2
+    assert c.duplicate_raw_keys == 2
+    // Live-phase denominator excludes tick 330 (pre-freeze_end).
+    assert c.live_plants == 1
+    assert c.live_defuses == 2
+    assert c.matched_moment_plants == 2
+    assert c.matched_moment_defuses == 2
+    assert c.matched_spatial_plants == 2
+    assert c.matched_spatial_defuses == 2
+    assert c.unmatched_raw_plants == 0
+    assert c.unmatched_raw_defuses == 0
+    assert c.actor_mismatches == 0
+}
+
+test "default import without DS_C4_ARMING still resolves recorded completions" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds = [make_round(1, 0, .Some(20), 300, false)]
+    m.bomb = [
+        make_bomb(120, "bomb_planted", .Some(11)),
+        make_bomb(180, "bomb_defused", .Some(22)),
+    ]
+    assert m.c4_arming_status == .NotDecoded
+
+    let (status, obs) = deadeye.objectives.classify_c4_arming(m)
+    assert status == .NotDecoded && obs.is_empty()
+
+    let c = deadeye.objectives.reconcile_objectives(m)
+    assert c.raw_plants == 1 && c.raw_defuses == 1
+    assert c.unmatched_raw_plants == 0 && c.unmatched_raw_defuses == 0
+
+    let (keys, arming) = deadeye.objectives.resolve_at_tick(m, 120)
+    assert keys.len() == 1 && keys[0].action == .Plant && keys[0].tick == 120
+    assert arming.is_empty()
+}
+
+test "missing stream, missing field, unknown prior, stopped attempt, and confirmed completion stay distinct" {
+    // MissingField stays distinct from NotDecoded and Available.
+    let mf = bloodhound.datasets.MatchData.empty()
+    mf.c4_arming_status = .MissingField
+    let (mf_status, mf_obs) = deadeye.objectives.classify_c4_arming(mf)
+    assert mf_status == .MissingField && mf_obs.is_empty()
+
+    // Available stream with:
+    // - long run starting with no predecessor (UnknownPrior, never inferred complete)
+    // - simultaneous C4 A: false -> true -> false WITHOUT completion (StoppedAttempt)
+    // - simultaneous C4 B: false -> true -> false WITH completion (ConfirmedCompletion)
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds = [make_round(1, 0, .Some(10), 400, false)]
+    m.c4_arming_status = .Available
+    m.c4_arming = [
+        // Entity 100 (no predecessor, long duration 50..250): UnknownPrior.
+        make_run(50, 250, 100, 1, true, .None),
+        // Entity 200 (stopped attempt): false@99 -> true@100..120 -> false@121.
+        make_run(99, 99, 200, 2, false, .None),
+        make_run(100, 120, 200, 2, true, .Some(bloodhound.datasets.C4ArmingSample { tick: 99, started_arming: false })),
+        make_run(121, 130, 200, 2, false, .Some(bloodhound.datasets.C4ArmingSample { tick: 120, started_arming: true })),
+        // Entity 300 (simultaneous confirmed plant): false@99 -> true@100..120 -> false@121.
+        make_run(99, 99, 300, 3, false, .None),
+        make_run(100, 120, 300, 3, true, .Some(bloodhound.datasets.C4ArmingSample { tick: 99, started_arming: false })),
+        make_run(121, 130, 300, 3, false, .Some(bloodhound.datasets.C4ArmingSample { tick: 120, started_arming: true })),
+    ]
+    // Completion belongs ONLY to entity 300/3 at tick 120.
+    m.bomb = [make_bomb(120, "bomb_planted", .Some(77), .Some(300), .Some(3))]
+
+    let (status, obs) = deadeye.objectives.classify_c4_arming(m)
+    assert status == .Available
+
+    let saw_unknown_prior = false
+    let saw_stopped_200 = false
+    let saw_confirmed_300 = false
+    for o in obs {
+        if o.entity_id == 100 {
+            assert o.outcome == .UnknownPrior && !o.has_previous && o.completion_tick.is_none()
+            saw_unknown_prior = true
+        }
+        if o.entity_id == 200 && o.outcome == .StoppedAttempt {
+            assert o.tick == 121 && o.completion_tick.is_none()
+            saw_stopped_200 = true
+        }
+        if o.entity_id == 300 && o.outcome == .ConfirmedCompletion {
+            assert o.tick == 120 && o.completion_tick == .Some(120)
+            saw_confirmed_300 = true
+        }
+    }
+    assert saw_unknown_prior && saw_stopped_200 && saw_confirmed_300
+
+    // Cache roundtrip preserves completed plant and stopped attempt at their own ticks.
+    let encoded = bloodhound.cache.encode_match(m)
+    let decoded = bloodhound.cache.decode_match(encoded) catch {
+        e => {
+            assert false
+            return
+        }
+    }
+    let (keys_before, obs_before_120) = deadeye.objectives.resolve_at_tick(m, 120)
+    let (keys_after, obs_after_120) = deadeye.objectives.resolve_at_tick(decoded, 120)
+    assert keys_before == keys_after && keys_after.len() == 1 && keys_after[0].action == .Plant
+    assert obs_before_120 == obs_after_120
+    assert obs_after_120.len() == 1 && obs_after_120[0].outcome == .ConfirmedCompletion
+    assert obs_after_120[0].entity_id == 300
+
+    let (keys_121, obs_after_121) = deadeye.objectives.resolve_at_tick(decoded, 121)
+    assert keys_121.is_empty()
+    assert obs_after_121.len() == 1 && obs_after_121[0].outcome == .StoppedAttempt
+    assert obs_after_121[0].entity_id == 200
+}

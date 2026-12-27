@@ -2,8 +2,130 @@
 // AppKit delivers file drops to a registered ancestor of the hit view.
 #import <AppKit/AppKit.h>
 #include <sys/file.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
+#include <time.h>
+
+// Narrow, PII-free resource snapshot aligned with the process CPU clock.
+// Bit flags in valid_mask explicitly mark which counters the OS populated.
+typedef struct {
+    uint64_t user_cpu_ns;
+    uint64_t sys_cpu_ns;
+    uint64_t process_cpu_ns;
+    uint64_t minor_faults;
+    uint64_t major_faults;
+    uint64_t inblock_ops;
+    uint64_t oublock_ops;
+    uint64_t voluntary_ctx_switches;
+    uint64_t involuntary_ctx_switches;
+    uint64_t max_rss_bytes;
+    uint32_t valid_mask;
+    uint32_t reserved;
+} DeyeResourceSnapshot;
+
+uint32_t deye_resource_snapshot(DeyeResourceSnapshot *out) {
+    if (!out) return 0;
+    *out = (DeyeResourceSnapshot){0};
+    uint32_t mask = 0;
+
+    struct timespec t;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0) {
+        out->process_cpu_ns = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+        mask |= (1u << 0);
+    }
+
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        out->user_cpu_ns = (uint64_t)ru.ru_utime.tv_sec * 1000000000ull + (uint64_t)ru.ru_utime.tv_usec * 1000ull;
+        out->sys_cpu_ns = (uint64_t)ru.ru_stime.tv_sec * 1000000000ull + (uint64_t)ru.ru_stime.tv_usec * 1000ull;
+        mask |= (1u << 1);
+        out->minor_faults = (uint64_t)(ru.ru_minflt >= 0 ? ru.ru_minflt : 0);
+        mask |= (1u << 2);
+        out->major_faults = (uint64_t)(ru.ru_majflt >= 0 ? ru.ru_majflt : 0);
+        mask |= (1u << 3);
+        out->inblock_ops = (uint64_t)(ru.ru_inblock >= 0 ? ru.ru_inblock : 0);
+        mask |= (1u << 4);
+        out->oublock_ops = (uint64_t)(ru.ru_oublock >= 0 ? ru.ru_oublock : 0);
+        mask |= (1u << 5);
+        out->voluntary_ctx_switches = (uint64_t)(ru.ru_nvcsw >= 0 ? ru.ru_nvcsw : 0);
+        mask |= (1u << 6);
+        out->involuntary_ctx_switches = (uint64_t)(ru.ru_nivcsw >= 0 ? ru.ru_nivcsw : 0);
+        mask |= (1u << 7);
+#ifdef __APPLE__
+        out->max_rss_bytes = (uint64_t)(ru.ru_maxrss >= 0 ? ru.ru_maxrss : 0);
+#else
+        out->max_rss_bytes = (uint64_t)(ru.ru_maxrss >= 0 ? ru.ru_maxrss : 0) * 1024ull;
+#endif
+        mask |= (1u << 8);
+    }
+
+    out->valid_mask = mask;
+    return mask;
+}
+
+// AppKit presentation can block on the display for an entire refresh.
+// Preserve wall latency separately from CPU consumed by the UI thread.
+uint64_t deye_thread_cpu_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return 0;
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+uint64_t deye_process_cpu_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) != 0) return 0;
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+// Only the CPU brand is queried. Blood checks the exact family and suffix
+// before any text can enter a report.
+uint64_t deye_cpu_brand(uint8_t *out, size_t capacity) {
+    size_t n = capacity;
+    if (!out || !n || sysctlbyname("machdep.cpu.brand_string", out, &n, NULL, 0) ||
+        n == 0 || n > capacity || out[n - 1] != 0) return 0;
+    return n - 1;
+}
+
+// The caller owns this read-only file mapping. A best-effort hint never
+// changes what is hashed or whether an import may proceed.
+static void advise_pages(int32_t fd, const uint8_t *data, size_t start, size_t end) {
+    const size_t window = 8u * 1024u * 1024u;
+    for (size_t pos = start; pos < end;) {
+        size_t n = MIN(end - pos, window);
+        struct radvisory adv = { .ra_offset = (off_t)pos, .ra_count = (int)n };
+        if (fcntl(fd, F_RDADVISE, &adv) < 0) {
+            (void)madvise((void *)(data + pos), end - pos, MADV_WILLNEED);
+            return;
+        }
+        pos += n;
+    }
+}
+
+// Probe seven interior pages. On a miss, prefetch a bounded prefix
+// before the hash and parser streams start. Return zero when done.
+uint64_t deye_mmap_begin(int32_t fd, const uint8_t *data, size_t length) {
+    const size_t page = (size_t)getpagesize();
+    if (length < 8 * page || (uintptr_t)data % page != 0) return 0;
+    const size_t pages = length / page;
+    for (size_t i = 1; i < 8; ++i) {
+        char state = 0;
+        if (mincore((void *)(data + (i * pages / 8) * page), page, &state) ||
+            !(state & MINCORE_INCORE)) {
+            const size_t head = MIN(length, 48u * 1024u * 1024u);
+            advise_pages(fd, data, 0, head);
+            return head < length ? head : 0;
+        }
+    }
+    return 0;
+}
+
+void deye_mmap_finish(int32_t fd, const uint8_t *data, size_t length, uint64_t offset) {
+    advise_pages(fd, data, offset, length);
+}
 
 extern void *blood_mac_nswindow(uint64_t host);
 

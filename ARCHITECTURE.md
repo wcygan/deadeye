@@ -1,6 +1,6 @@
 # Deadeye architecture
 
-Deadeye is one native Blood executable. The main process owns the window and the SQLite catalog. A child of that executable handles a recording. The [manifest](package.blood) uses Bloodhound’s public library at commit `e3a8a9cf4f37d09999045bb850428c8c5d54157f`. The [lockfile](package.lock) records the source commits and package hashes. No sibling checkout participates in a build.
+Deadeye is one native Blood executable. The main process owns the window and the SQLite catalog. A child of that executable handles a recording. The [manifest](package.blood) uses Bloodhound’s public library at commit `7c81bba306a2623f00f946efa74e04d62940cc0c`. The [lockfile](package.lock) records the source commits and package hashes. No sibling checkout participates in a build.
 
 ```text
 Finder, picker, drop, command line
@@ -31,7 +31,7 @@ Only the main process commits a successful child report to the catalog. All arro
 | Task | Input and output | Lifetime |
 | --- | --- | --- |
 | Discovery | Expand files and folders or measure cache storage. Return paths, problems or totals. | Check cancellation during traversal. Skip hidden children and directory links. |
-| Import | Run up to four concurrent `--ingest` or `--rebuild` child processes (pooled in `app/jobs.blood` and `--import`), relay progress and return final status. | A cancellation targets a job ID. A crash or an incomplete job report cannot complete the library entry. |
+| Import | Up to four `--ingest-worker` children handle one request at a time. Each reuses a schema cache and an encoder buffer. The parent divides its thread budget across active lanes. | Cancel by job ID. Retry a lost worker once in a new process. The main process commits ready receipts in one transaction per drain. It applies the affected catalog rows and refreshes the library once after commit. |
 | Open | Decode the match, load radar images, discover local `.pack` files read-only and read spatial layers concurrently. Validate alignment against the recording. | Each result carries its request number. The window discards stale results after cancellation, source changes or removal. A comparison reuses the active map. |
 | World3D | Prepare uncached 3D map packs on the background `world3d_work` lane and stash outgoing maps in the 3-entry VRAM LRU cache. | Results carry their request order so stale loads are discarded; cached maps reactivate directly on the main thread. |
 | Pack | Run explicit `--install-depot-downloader` and `--fetch-map` child processes only on explicit user click (3D View onboarding card, 2D empty state, Assets dialog, or Settings → 3D Assets) or explicit CLI invocation (never on launch or open). | Streams structured `FetchEvent` JSON progress lines over stdout (`spawn_io`), aborts the child process group immediately on cancel (preserving `.deadeye-fetching` for `-validate` resume), hot-reloads 3D/2D/audio on completion, and short-circuits verified packs in ~47 ms with zero network calls. |
@@ -43,7 +43,7 @@ The separate parser process gives imports their own memory lifetime and allows c
 ## Recording, catalog and identity
 
 1. The [worker](worker/ingest.blood) reads source bytes through a read-only mapping. It requests all datasets and four-tick player sampling from Bloodhound. A suspect round sequence triggers a single-worker parse through the same library.
-2. The [cache](worker/cache.blood) contains Bloodhound’s binary match plus the content key, parser revision, schema, dataset mask, sampling interval, timers and integrity check. A rename publishes the result. A cache can be replaced independently of its user metadata. Bump the revision string with the pin and advance the cache schema when its interpretation changes.
+2. The [cache](worker/cache.blood) contains Bloodhound’s binary match plus the content key, parser revision, schema, dataset mask, sampling interval, timers and integrity check. A rename publishes the result. On a cache hit the import worker decodes the events and reads roster observations through a bounded `CacheView`. Opening a review loads the full match. Replacing a cache preserves user metadata. Bump the revision string with the pin and advance the cache schema when its interpretation changes.
 3. The [catalog](app/library.blood) stores small match rows, review positions, settings and notes. A successful reimport updates the location and derived metadata while retaining user data. A note uses a recording key, exact tick, player ID and round. A display name is only a label. See [storage and migrations](docs/storage.md) for the database schema and backup procedure.
 4. The UI keeps a searchable catalog, the active review and at most one comparison review. Opening another review can transiently retain both the previous model and an incoming model. The current match stays usable until a replacement succeeds. Only the current map needs a set of graphics resources.
 
@@ -55,10 +55,13 @@ Cross-match analytics, scouting, and multi-demo rollups (tracked in `wcygan/dead
 | --- | --- | --- |
 | `library.sqlite3` (`bsqlite`, WAL) | Durable source of truth for human and catalog state (`matches`, `notes`, `settings`, plus planned `saved_lineups`, `playbook_labels`, `rosters`, and `analytics_schema_ver`). Backed up by users; never wiped on Bloodhound upgrades. | Main process writes (WAL safe for concurrent reads/external inspection). |
 | `analytics.duckdb` (narrow `native/` C bridge) | Disposable, rebuildable columnar store (~150–300 MB per 1,000 matches) holding only derived Bloodhound Layer-2 tables (`shot_outcomes`, `kill_credits`, `death_responses`, `round_buys`, `team_round_buys`, `drop_edges`, `utility_effects`, `pairwise_matrix`, `spatial_role_features`, `utility_sequences`, `site_timings`). | Main process owns the sole write connection; attaches `library.sqlite3` read-only (`ATTACH ... TYPE SQLITE, READ_ONLY`) for zero-glue joins between user notes/labels and derived analytics. |
-| `cache/` (BHND v3 `.bhc`, `.pack`, `.blnav`/`.blmesh`/`.blpvs`) | Immutable content-addressed binary replay and spatial caches. | Read directly by Bloodhound / renderers for 60–120 fps playback (`CacheView` `0.091 ms`) and map-level sandbox simulation; never queried through SQL inside a frame loop. |
+| `cache/` (BHND v3 `.bhc`, `.pack`, `.blnav`/`.blmesh`/`.blpvs`) | Immutable content-addressed binary replay and spatial caches. | Bloodhound and the renderer read these files directly. Playback uses in-memory match data and spatial handles without querying SQL each frame. |
 
-**Ingest & compaction flow:**
-1. The existing 4-worker `--ingest` child pool (`worker/ingest.blood`) parses each demo once via Bloodhound (bumped to `ad48cc5`+ with BHND v3 and Tier 1–4 primitives) and writes immutable `cache/<fingerprint>.bhc` plus a staged per-match columnar file under `staging/<fingerprint>/` — acquiring zero database locks.
+**Planned analytical import**
+
+The current import writes the replay cache and commits the SQLite catalog. Analytical staging and DuckDB timings remain unavailable until the following work lands.
+
+1. Extend the existing `--ingest-worker` handoff with immutable per-match column files under `staging/`. Only the parent opens either database.
 2. On child success, the main process bulk-appends the staged files into `analytics.duckdb` (ordered by `(map_name, match_mtime, match_fingerprint)` so row-group zonemaps prune scans to 1–5 ms across 1,000 matches and avoid opening thousands of small files), removes the staging directory, and commits the match row (`analytics_schema_ver`) in `library.sqlite3`.
 3. Every derived table is append-only / delete-by-`match_fingerprint`, keyed by `(match_fingerprint, map_name, round_num, tick)`, and stores raw counts/sums rather than pre-averaged percentages. Single-match views filter `WHERE match_fingerprint = ?`; multi-match views `GROUP BY` over the exact same tables; every row links straight back to `(match_fingerprint, round_num, tick)` in the 2D/3D replayer.
 4. When Bloodhound upgrades a schema or calibration curve, Deadeye bumps `analytics_schema_ver` and rebuilds only outdated matches into `analytics.duckdb` from `cache/` or original `.dem` files without risking any user data in `library.sqlite3`.

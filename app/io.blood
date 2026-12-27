@@ -1,6 +1,11 @@
 namespace deadeye
 
 fn App.read_config(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+    s.read_preferences()
+    s.refresh_assets()
+}
+
+fn App.read_preferences(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     let values = s.catalog.settings
     s.prefs.freeze = values.lookup("freeze") == .Some("on")
     s.prefs.names = values.lookup("names") != .Some("off")
@@ -29,7 +34,6 @@ fn App.read_config(mut s: App) needs { std.sys.Env, std.sys.Fs } {
             if std.sys.Fs.exists(path) ?? false { s.prefs.maps = path.clone(); break }
         }
     }
-    s.refresh_assets()
 }
 
 priv fn push_shared_candidate(mut dirs: Vec<str>, move dir: str) {
@@ -37,11 +41,14 @@ priv fn push_shared_candidate(mut dirs: Vec<str>, move dir: str) {
     dirs.push(move dir)
 }
 
-fn App.refresh_assets(mut s: App) needs { std.sys.Env, std.sys.Fs } {
-    let status = AssetStatus {}
-    status.depot_available = deadeye.source2.resolve_depot_downloader(s.root).is_some()
+fn AssetStatus.locate_tools(mut status: AssetStatus, root: str) needs { std.sys.Env, std.sys.Fs } {
+    status.depot_available = deadeye.source2.resolve_depot_downloader(root).is_some()
     status.local_cs2 = deadeye.source2.discover_local_cs2().is_some()
+}
 
+fn App.refresh_assets(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+    let status = AssetStatus { checked: true }
+    status.locate_tools(s.root)
     let shared_dirs: Vec<str> = []
     push_shared_candidate(mut shared_dirs, s.shared_dir.clone())
     if !s.root.is_empty() {
@@ -107,9 +114,21 @@ fn App.refresh_assets(mut s: App) needs { std.sys.Env, std.sys.Fs } {
 
 fn App.refresh_catalog(mut s: App) needs { std.sys.Fs } fails { deadeye.library.Error } {
     let t0 = std.perf.now_ns()
-    s.catalog = deadeye.library.load(s.root)?
-    s.sqlite_tracker.catalog_load_ns = std.perf.now_ns() - t0
+    let catalog = deadeye.library.load(s.root)?
+    s.install_catalog(move catalog, std.perf.now_ns() - t0)
+}
+
+fn App.install_catalog(mut s: App, move catalog: deadeye.library.Catalog, load_ns: u64) needs { std.sys.Fs } {
+    s.catalog = move catalog
+    s.catalog_refreshed(load_ns, true)
+}
+
+priv fn App.catalog_refreshed(mut s: App, load_ns: u64, changed: bool) needs { std.sys.Fs } {
+    s.sqlite_tracker.catalog_load_ns = load_ns
     s.sqlite_tracker.wal_bytes = deadeye.library.wal_bytes(s.root)
+    // An identical reimport still has a durable receipt, but leaves the
+    // visible rows, ordering and filters unchanged.
+    if !changed { return }
     s.library.maps.clear()
     for e in s.catalog.entries {
         if !s.library.maps.contains(e.map) { s.library.maps.push(e.map.clone()) }
@@ -133,30 +152,53 @@ priv fn active_duty_list() -> Vec<str> {
     ]
 }
 
-fn App.load_badges(mut s: App, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
-    if s.prefs.maps.is_empty() { return }
+fn active_duty_maps(extra: [str]) -> Vec<str> {
     let maps = active_duty_list()
-    for map in s.library.maps {
+    for map in extra {
         if !maps.contains(map) { maps.push(map.clone()) }
     }
+    maps
+}
+
+struct MapArt {
+    map: str
+    pic: image.Image
+}
+
+fn map_art(dir: str, maps: [str], existing: Map<str, ui.ImageId>, banner: bool) -> Vec<MapArt> needs { std.sys.Fs } {
+    let art: Vec<MapArt> = []
+    if dir.is_empty() { return art }
     for map in maps {
-        if !deadeye.spatial.valid_map(map) { continue }
-        if !s.library.badges.contains(map) && s.library.badges.len() < 48 {
-            let image_id = artwork(mut sh, "${s.prefs.maps}/$map/badge.webp", 104)
-            s.library.badges.insert(map.clone(), image_id)
-        }
-        if !s.library.map_banners.contains(map) && s.library.map_banners.len() < 48 {
-            let banner_id = banner_thumb(mut sh, "${s.prefs.maps}/$map/banner.webp", 384)
-            s.library.map_banners.insert(map.clone(), banner_id)
-        }
+        if existing.len() + art.len() >= 48 { break }
+        if !deadeye.spatial.valid_map(map) || existing.contains(map) { continue }
+        // Bound both dimensions while the pixels wait for the window.
+        let pic = if banner { thumbnail("$dir/$map/banner.webp", 384, 1024) }
+            else { thumbnail("$dir/$map/badge.webp", 104, 1024) }
+        art.push(MapArt { map: map.clone(), pic: move pic })
+    }
+    art
+}
+
+fn App.install_badges(mut s: App, mut sh: ui.Window, move badges: Vec<MapArt>, move banners: Vec<MapArt>) needs { ui.WindowHost } {
+    for item in move badges {
+        s.library.badges.insert(move item.map, upload_artwork(mut sh, item.pic))
+    }
+    for item in move banners {
+        s.library.map_banners.insert(move item.map, upload_banner_crop(mut sh, item.pic))
     }
 }
 
+fn App.load_badges(mut s: App, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+    if s.prefs.maps.is_empty() { return }
+    let maps = active_duty_maps(s.library.maps.view_of())
+    let badges = map_art(s.prefs.maps, maps.view_of(), s.library.badges, false)
+    let banners = map_art(s.prefs.maps, maps.view_of(), s.library.map_banners, true)
+    s.install_badges(mut sh, move badges, move banners)
+}
+
 fn App.forget_images(mut s: App, mut sh: ui.Window) needs { ui.WindowHost } {
-    if !s.radar.id.is_none() { sh.release_image(s.radar.id) }
-    if !s.radar.mono_id.is_none() { sh.release_image(s.radar.mono_id) }
+    s.radar.release(mut sh)
     if !s.banner.is_none() { sh.release_image(s.banner) }
-    s.radar = Radar {}
     s.banner = ui.ImageId.none()
     s.world_ok = false
     s.world_attempted = false
@@ -212,7 +254,7 @@ fn App.persist(mut s: App) needs { std.sys.Fs } fails { deadeye.library.Error } 
 }
 
 fn App.show_loaded(mut s: App, move result: Loaded, mut sh: ui.Window)
-    needs { std.sys.Fs, ui.WindowHost, deadeye.perspective.Metal } {
+    needs { std.sys.Env, std.sys.Fs, ui.WindowHost, deadeye.perspective.Metal } {
     if result.order != s.order { return }
     s.loading = ""
     if !result.error.is_empty() {
@@ -238,6 +280,8 @@ fn App.show_loaded(mut s: App, move result: Loaded, mut sh: ui.Window)
         s.dialog = .None
         return
     }
+    s.replay_open.load = result.timing
+    let install = std.perf.now_ns()
     if s.world_loaded { deadeye.perspective.close(mut sh) }
     s.forget_images(mut sh)
     s.stale = ""
@@ -245,6 +289,11 @@ fn App.show_loaded(mut s: App, move result: Loaded, mut sh: ui.Window)
     s.spatial = move result.spatial
     s.pack_path = move result.pack_path
     s.shared_dir = move result.shared_dir
+    // Settings explicitly verifies installed assets. During review only the
+    // missing-map card needs inventory. The renderer validates the packs it
+    // actually opens, including the shared files for the selected map.
+    if !s.assets.checked && s.pack_path.is_empty() && !s.spatial.has_mesh() { s.refresh_assets() }
+    s.audio.attempted = false
     s.radar = Radar { images: move result.radar }
     s.world = deadeye.perspective.Camera {}
     s.camera = Camera2D { manual_floor: !s.prefs.auto_floor }
@@ -258,15 +307,16 @@ fn App.show_loaded(mut s: App, move result: Loaded, mut sh: ui.Window)
         s.banner = banner_file(mut sh, "${s.prefs.maps}/${s.review.summary.map}/banner.webp")
     }
     let page = s.destination
-    if s.target_note > 0 {
-        let note = s.target_note
-        s.restore_note(note)
-    } else if s.prefs.freeze && s.catalog.find(s.review.key) is .Some(x) && s.catalog.entries[x].reviewed == 0 {
+    let note = s.target_note
+    s.target_note = 0
+    if note == 0 && s.prefs.freeze && s.catalog.find(s.review.key) is .Some(x) && s.catalog.entries[x].reviewed == 0 {
         s.review.goto_round(0, true)
         let _ = s.review.ensure_pose(false)
         s.review.mark_dirty = false
     }
     s.enter_recording(page)
+    if note > 0 { s.restore_note(note) }
+    s.replay_open.install = deadeye.telemetry.StageSpan.since(install)
 }
 
 fn App.enter_recording(mut s: App, page: Page) {
@@ -278,6 +328,8 @@ fn App.enter_recording(mut s: App, page: Page) {
 // Use the identical restore path when the match is already in memory and
 // when it came from disk. Never silently substitute a different moment.
 fn App.restore_note(mut s: App, id: i64) {
+    // Entering replay starts playback. A bookmark always opens paused.
+    s.review.pause()
     for n in s.catalog.notes {
         if n.id != id || n.key != s.review.key { continue }
         let .Some(round) = s.review.summary.round_at(n.tick) else {
@@ -303,8 +355,8 @@ fn App.start_open(mut s: App, j: Lanes, key: str, page: Page, bookmark: i64, com
     if !s.loading.is_empty() { return }
     s.review.pause()
     if !compare && s.stale != key && s.review.key == key && s.review.ready() {
-        if bookmark > 0 { s.restore_note(bookmark) }
         s.enter_recording(page)
+        if bookmark > 0 { s.restore_note(bookmark) }
         return
     }
     s.notice = ""
@@ -320,20 +372,44 @@ fn App.start_open(mut s: App, j: Lanes, key: str, page: Page, bookmark: i64, com
 }
 
 fn App.enqueue(mut s: App, paths: [str], auto: bool) {
+    let files = Vec.with_capacity<ImportSource>(paths.len())
+    for path in paths { files.push(ImportSource { path: path.clone() }) }
+    s.enqueue_files(files.view_of(), auto)
+}
+
+fn App.enqueue_files(mut s: App, files: [ImportSource], auto: bool) {
+    if files.is_empty() { return }
     let first = s.queue.rows.len()
-    if s.import_wall_start_ns == 0 && !paths.is_empty() {
-        s.import_wall_start_ns = std.perf.now_ns()
-    }
-    for path in paths {
-        let file = std.path.file_name(path) ?? "Recording"
+    if s.import_wall_start_ns == 0 { s.import_wall_start_ns = std.perf.now_ns() }
+    for source in files {
+        let file = std.path.file_name(source.path) ?? "Recording"
         let id = s.queue.rows.len() + 1
-        s.queue.rows.push(Row { id, path: path.clone(), file, auto_open: auto && paths.len() == 1 })
+        s.queue.rows.push(Row {
+            id, path: source.path.clone(), file, source_bytes: source.size,
+            auto_open: auto && files.len() == 1,
+        })
     }
-    if !paths.is_empty() {
-        if s.queue.cursor >= first { s.imports_offset = page_start(first) }
-        s.notice = ""
-        if paths.len() > 1 && s.page == .Library { s.navigate(.Imports) }
+    if s.queue.cursor >= first { s.imports_offset = page_start(first) }
+    s.notice = ""
+    if files.len() > 1 && s.page == .Library { s.navigate(.Imports) }
+}
+
+// Two copies in one scan can otherwise both miss the cache and publish to
+// the same path. Length only controls scheduling. Each child still hashes
+// every byte, so two different recordings of equal length stay distinct.
+fn Queue.next_waiting(q: Queue) -> Option<u64> {
+    for i in q.cursor..q.rows.len() {
+        if q.rows[i].status != .Waiting { continue }
+        let size = q.rows[i].source_bytes
+        let busy = false
+        if size > 0 {
+            for a in q.active {
+                if q.rows[a].source_bytes == size { busy = true; break }
+            }
+        }
+        if !busy { return .Some(i) }
     }
+    .None
 }
 
 fn Queue.advance_cursor(mut q: Queue) {
@@ -410,17 +486,33 @@ fn App.scan(mut s: App, j: Lanes, move paths: Vec<str>) {
     else { s.post("Folder scan unavailable. Restart Deadeye and try again.", true) }
 }
 
-fn App.process_import(mut s: App, j: Lanes, receipt: Receipt, mut sh: ui.Window)
-    needs { std.sys.Fs, ui.WindowHost } fails { deadeye.library.Error } {
+priv struct ImportCompletion {
+    row: u64
+    duplicate: bool
+    profile: deadeye.telemetry.ImportProfile
+    spans: Vec<deadeye.telemetry.WorkerSpanRecord>
+    stages: Vec<deadeye.telemetry.StageSpan>
+}
+
+priv struct ImportDrain {
+    entries: Vec<deadeye.library.Entry> = []
+    completions: Vec<ImportCompletion> = []
+}
+
+// Progress, failed and canceled receipts never reach SQLite. Hold ready
+// notifications until the complete transaction has committed.
+priv fn App.collect_import(mut s: App, move receipt: Receipt, mut drain: ImportDrain) {
     let .Some(i) = s.queue.find_row_by_id(receipt.id) else { return }
     if receipt.complete {
         s.queue.remove_active(i)
     }
-    if receipt.canceled || s.queue.rows[i].status == .Canceled {
+    if receipt.canceled { s.queue.rows[i].status = .Canceled }
+    if s.queue.rows[i].status == .Canceled {
         if receipt.complete { s.queue.advance_cursor() }
         return
     }
-    let report = receipt.report
+    if s.queue.rows[i].status != .Importing { return }
+    let report = move receipt.report
     s.queue.rows[i].progress = report.progress
     s.queue.rows[i].details = report.message.clone()
     if !receipt.complete { return }
@@ -439,29 +531,64 @@ fn App.process_import(mut s: App, j: Lanes, receipt: Receipt, mut sh: ui.Window)
         return
     }
     let duplicate = s.catalog.find(report.key).is_some()
-    let entry = deadeye.library.Entry.from_report(report)
+    for prior in drain.entries {
+        if prior.key == report.key { duplicate = true; break }
+    }
+    drain.entries.push(deadeye.library.Entry.from_report(report))
+    drain.completions.push(ImportCompletion {
+        row: i, duplicate, profile: report.profile, spans: move report.worker_spans, stages: move report.stages,
+    })
     s.queue.rows[i].status = .Failed
     s.queue.rows[i].details = "The recording parsed but the library could not be updated."
-    let t_sql0 = std.perf.now_ns()
-    deadeye.library.upsert(s.root, entry)?
-    s.refresh_catalog()?
-    let sql_ns = std.perf.now_ns() - t_sql0
+}
+
+priv fn App.commit_imports(mut s: App, j: Lanes, move drain: ImportDrain,
+    mut connection: deadeye.library.Connection) -> bool
+    needs { std.sys.Fs } fails { deadeye.library.Error } {
+    if drain.entries.is_empty() { return false }
+    let started = std.perf.now_ns()
+    let batch = connection.upsert_batch(drain.entries.view_of())?
+    let committed = std.perf.now_ns()
+    let load_start = batch.load_start_ns
+    let load_ns = batch.load_ns
+    let sql_ns = committed - started - load_ns
     s.sqlite_tracker.record_commit(sql_ns, 0)
-    let prof = report.profile
-    prof.sqlite_commit_ns = sql_ns
-    prof.total_import_ns += sql_ns
-    s.import_profiles.push(prof)
-    s.import_traces.push(deadeye.telemetry.ImportTraceItem { profile: prof, spans: report.worker_spans.clone() })
-    s.load_badges(mut sh)
-    s.queue.rows[i].key = report.key.clone()
+    let changed = s.catalog.apply_batch(move batch)
+    s.catalog_refreshed(load_ns, changed)
+    let ready = std.perf.now_ns()
+    s.import_ready_ns = ready
+    let index: u64 = 0
+    for item in move drain.completions {
+        let prof = item.profile
+        // Every receipt waited for this transaction. Emit it only once in
+        // the storage trace and count one sample in SqliteTracker.
+        prof.sqlite_commit_ns = sql_ns
+        prof.total_import_ns += ready - started
+        if index == 0 {
+            prof.sqlite_start_ns = started
+            prof.catalog_start_ns = load_start
+            prof.catalog_load_ns = load_ns
+        }
+        s.import_profiles.push(prof)
+        s.import_traces.push(deadeye.telemetry.ImportTraceItem {
+            profile: prof, spans: move item.spans, stages: move item.stages, publish_ns: ready - started,
+        })
+        s.finish_import(j, item.row, drain.entries[index], item.duplicate)
+        index += 1
+    }
+    changed
+}
+
+priv fn App.finish_import(mut s: App, j: Lanes, i: u64, entry: deadeye.library.Entry, duplicate: bool) needs { std.sys.Fs } {
+    let rebuilding = !s.queue.rows[i].rebuilding.is_empty()
+    s.queue.rows[i].key = entry.key.clone()
     s.queue.rows[i].status = if duplicate && !rebuilding { .Duplicate } else { .Ready }
     let label = "${map_name(entry.map)}    ${entry.score_left} – ${entry.score_right}"
     s.queue.rows[i].details = label.clone()
-    s.queue.advance_cursor()
     if rebuilding && entry.key == s.review.key { s.stale = entry.key.clone() }
     if rebuilding && entry.key == s.comparison.key { s.reset_comparison() }
     if s.queue.rows[i].auto_open && (s.page == .Library || s.page == .Imports) && s.dialog == .None && s.loading.is_empty() {
-        s.persist()?
+        if (try s.persist()) is .Err(e) { s.post(e.message, true); return }
         s.start_open(j, entry.key, .Overview, 0, false)
     }
     if rebuilding { s.post("Replay cache rebuilt.", false) }
@@ -469,7 +596,88 @@ fn App.process_import(mut s: App, j: Lanes, receipt: Receipt, mut sh: ui.Window)
     else if s.queue.rows[i].auto_open && s.loading.is_empty() { s.post("$label added to the library.", false) }
 }
 
-fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
+fn App.import_queue(mut s: App, j: Lanes, batch: Discovered)
+    needs { std.sys.Fs, std.sys.Process } fails { deadeye.library.Error } {
+    let opened = std.perf.now_ns()
+    let checked = deadeye.library.CheckedLibrary.open(s.root)?
+    let fresh = checked.empty()
+    s.queue.batch = true
+    // The first workers need only the files and the private cache. While
+    // SQLite creates the schema, their replies wait on the receipt channel.
+    // An existing library must finish migration and load before dispatch.
+    if fresh {
+        s.enqueue_files(batch.files.view_of(), false)
+        let _ = s.dispatch_imports(j)
+    }
+    let connection = deadeye.library.CheckedLibrary.finish(move checked)?
+    defer deadeye.library.Connection.close(move connection)
+    let catalog = connection.load()?
+    s.library_open = deadeye.telemetry.StageSpan { start_ns: opened, dur_ns: std.perf.now_ns() - opened }
+    s.install_catalog(move catalog, s.library_open.dur_ns)
+    if !fresh { s.enqueue_files(batch.files.view_of(), false) }
+    while s.queue.pending() {
+        let _ = s.pump_imports(j, true, mut connection)
+    }
+}
+
+// Batch mode waits on the channel. Interactive playback drains only
+// ready messages. Both paths share cancellation, dispatch and storage.
+fn App.pump_imports(mut s: App, j: Lanes, wait: bool, mut connection: deadeye.library.Connection) -> (bool, bool)
+    needs { std.sys.Fs, std.sys.Process } {
+    let changed = false
+    let drain = ImportDrain {}
+    if wait && !s.queue.active.is_empty() {
+        if (try j.receipts.recv()) is .Ok(receipt) {
+            if receipt.complete { j.retire_job(receipt.id) }
+            s.collect_import(move receipt, mut drain)
+            changed = true
+        }
+    }
+    while true {
+        let .Ok(receipt) = j.receipts.try_recv() else { break }
+        changed = true
+        if receipt.complete { j.retire_job(receipt.id) }
+        s.collect_import(move receipt, mut drain)
+    }
+    // Refill idle children before this drain's disk sync.
+    if s.dispatch_imports(j) { changed = true }
+    let refresh = match (try s.commit_imports(j, move drain, mut connection)) {
+        .Ok(updated) => updated
+        .Err(e) => {
+            if deadeye.telemetry.is_sqlite_busy_error(e.message) {
+                s.sqlite_tracker.record_busy_failure()
+            }
+            s.post(e.message, true)
+            false
+        }
+    }
+    (changed, refresh)
+}
+
+priv fn App.dispatch_imports(mut s: App, j: Lanes) -> bool needs { std.sys.Process } {
+    s.queue.advance_cursor()
+    let changed = false
+    while s.queue.active.len() < j.workers {
+        let .Some(i) = s.queue.next_waiting() else { break }
+        let id = s.queue.rows[i].id
+        let job = "dem-${std.sys.Process.pid()}-${std.perf.now_ns()}-$id"
+        let rebuilding = s.queue.rows[i].rebuilding.clone()
+        let absent_bytes = s.queue.cache_scan.claim(s.queue.rows[i].source_bytes)
+        if j.imports.try_send(Import { id, path: s.queue.rows[i].path.clone(), job, rebuilding: move rebuilding, absent_bytes }).is_ok() {
+            s.queue.active.push(i)
+            s.queue.busy = true
+            s.queue.cancel_active = false
+            s.queue.rows[i].status = .Importing
+            s.queue.rows[i].details = "Starting import"
+            changed = true
+        } else {
+            break
+        }
+    }
+    changed
+}
+
+fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window, mut connection: deadeye.library.Connection) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, deadeye.perspective.Metal } {
     let changed = false
     while true {
@@ -479,45 +687,16 @@ fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
         let .Demos(batch) = result else { continue }
         if s.queue.scans > 0 { s.queue.scans -= 1 }
         if s.queue.cancel_scans > 0 { s.queue.cancel_scans -= 1; continue }
-        s.enqueue(batch.paths.view_of(), !s.queue.batch)
+        if !s.queue.pending() { batch.balance(j.workers) }
+        s.enqueue_files(batch.files.view_of(), !s.queue.batch)
         if !batch.problems.is_empty() {
             s.post(batch.problems[0], true)
             for message in batch.problems { s.queue.diagnostics.push(message.clone()) }
         }
     }
-    while true {
-        let .Ok(receipt) = j.receipts.try_recv() else { break }
-        changed = true
-        if (try s.process_import(j, receipt, mut sh)) is .Err(e) { s.post(e.message, true) }
-    }
-    s.queue.advance_cursor()
-    let now_ns = std.perf.now_ns()
-    // Dispatch up to IMPORT_WORKERS (4) concurrent `--ingest` child processes.
-    // Brief 40ms stagger after worker #1 preserves single-job observability for interruption recovery tests.
-    while s.queue.active.len() < IMPORT_WORKERS {
-        if s.queue.active.len() == 1 && now_ns > s.queue.last_dispatch_ns && now_ns - s.queue.last_dispatch_ns < 40_000_000u64 {
-            break
-        }
-        let next_idx: Option<u64> = .None
-        for k in s.queue.cursor..s.queue.rows.len() {
-            if s.queue.rows[k].status == .Waiting { next_idx = .Some(k); break }
-        }
-        let .Some(i) = next_idx else { break }
-        let id = s.queue.rows[i].id
-        let job = "dem-${std.sys.Process.pid()}-${std.perf.now_ns()}-$id"
-        let rebuilding = s.queue.rows[i].rebuilding.clone()
-        if j.imports.try_send(Import { id, path: s.queue.rows[i].path.clone(), job, rebuilding: move rebuilding }).is_ok() {
-            s.queue.active.push(i)
-            s.queue.busy = true
-            s.queue.cancel_active = false
-            s.queue.last_dispatch_ns = now_ns
-            s.queue.rows[i].status = .Importing
-            s.queue.rows[i].details = "Starting import"
-            changed = true
-        } else {
-            break
-        }
-    }
+    let (imported, refresh) = s.pump_imports(j, false, mut connection)
+    if imported { changed = true }
+    if refresh { s.load_badges(mut sh) }
     if j.loaded.try_recv() is .Ok(result) {
         let was_compare = result.compare
         let ok_order = result.order == s.order
@@ -588,6 +767,7 @@ fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
             if !upd.pack_path.is_empty() {
                 s.pack_path = upd.pack_path.clone()
                 s.shared_dir = upd.shared_dir.clone()
+                s.audio.attempted = false
                 if !s.spatial.has_mesh() {
                     if (try deadeye.pack.Pack.open(s.pack_path)) is .Ok(pack) {
                         defer deadeye.pack.Pack.close(move pack)
@@ -606,8 +786,7 @@ fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
                 let art = read_radar(maps_dir, upd.map, false)
                 if art.upper.w > 0 {
                     art.validate(s.review.data)
-                    if !s.radar.id.is_none() { sh.release_image(s.radar.id) }
-                    if !s.radar.mono_id.is_none() { sh.release_image(s.radar.mono_id) }
+                    s.radar.release(mut sh)
                     s.radar = Radar { images: move art }
                     s.camera = Camera2D { manual_floor: !s.prefs.auto_floor }
                     s.selection_dirty = true
