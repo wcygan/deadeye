@@ -2962,6 +2962,67 @@ priv fn ensure_smoke_collider(mut w: World) needs { std.sys.Fs } {
     w.smoke_collider = bloodhound.geometry.VisibilityMesh.build(smoke_col_mesh)
 }
 
+/// Selects `(idle_idx, shoot_idx, reload_idx, draw_idx)` from a weapon's compiled clip names.
+pub fn select_viewmodel_clip_indices(names: [str]) -> (u64, Option<u64>, Option<u64>, Option<u64>) {
+    let idle_pref: Option<u64> = .None
+    let idle_fb: Option<u64> = .None
+    let shoot_pref: Option<u64> = .None
+    let shoot_fb: Option<u64> = .None
+    let reload_pref: Option<u64> = .None
+    let reload_fb1: Option<u64> = .None
+    let reload_fb2: Option<u64> = .None
+    let draw_pref: Option<u64> = .None
+    let draw_fb: Option<u64> = .None
+
+    for i in 0..names.len() {
+        let cname = names[i]
+
+        if idle_pref.is_none() && cname.starts_with("idle") && !cname.contains("slide_back") {
+            idle_pref = .Some(i)
+        } else if idle_fb.is_none() && cname.contains("idle") {
+            idle_fb = .Some(i)
+        }
+
+        if cname.starts_with("shoot") || cname.starts_with("fire") || cname.starts_with("light_miss") {
+            if shoot_pref.is_none() && !cname.contains("empty") {
+                shoot_pref = .Some(i)
+            } else if shoot_fb.is_none() {
+                shoot_fb = .Some(i)
+            }
+        }
+
+        if cname.starts_with("reload") {
+            if reload_pref.is_none() && !cname.contains("silent") && !cname.contains("empty") {
+                reload_pref = .Some(i)
+            } else if reload_fb1.is_none() && !cname.contains("silent") {
+                reload_fb1 = .Some(i)
+            } else if reload_fb2.is_none() {
+                reload_fb2 = .Some(i)
+            }
+        }
+
+        if cname.starts_with("draw") || cname.starts_with("deploy") {
+            if draw_pref.is_none() && !cname.contains("lookat") {
+                draw_pref = .Some(i)
+            } else if draw_fb.is_none() {
+                draw_fb = .Some(i)
+            }
+        }
+    }
+
+    let idle_idx = idle_pref ?? (idle_fb ?? 0)
+    let shoot_idx = if shoot_pref.is_some() { shoot_pref } else { shoot_fb }
+    let reload_idx = if reload_pref.is_some() {
+        reload_pref
+    } else if reload_fb1.is_some() {
+        reload_fb1
+    } else {
+        reload_fb2
+    }
+    let draw_idx = if draw_pref.is_some() { draw_pref } else { draw_fb }
+    (idle_idx, shoot_idx, reload_idx, draw_idx)
+}
+
 /// Lazily decodes and uploads a single weapon's first-person viewmodel mesh, atlas, and animation clips on demand.
 priv fn ensure_viewmodel_uploaded(host: u64, mut w: World, wkey: str) -> bool needs { std.sys.Fs, Metal3 } {
     if wkey.is_empty() { return false }
@@ -3051,32 +3112,13 @@ priv fn ensure_viewmodel_uploaded(host: u64, mut w: World, wkey: str) -> bool ne
     let arm_joints = compile_vm_joints(arms)
     let item_joints = compile_vm_joints(item_model)
     let clips: Vec<VmClipCompiled> = []
-    let idle_idx: u64 = 0
-    let has_idle = false
-    let has_idle_fallback = false
-    let shoot_idx: Option<u64> = .None
-    let reload_idx: Option<u64> = .None
-    let draw_idx: Option<u64> = .None
+    let clip_names: Vec<str> = []
     for cl in raw_clips {
         if cl.frames() == 0 || cl.bones.is_empty() { continue }
-        let ci = clips.len()
-        let cname = cl.name
-        if !has_idle && cname.starts_with("idle") && !cname.contains("slide_back") {
-            idle_idx = ci; has_idle = true
-        } else if !has_idle && !has_idle_fallback && cname.contains("idle") {
-            idle_idx = ci; has_idle_fallback = true
-        }
-        if shoot_idx.is_none() && (cname.starts_with("shoot") || cname.starts_with("fire") || cname.starts_with("light_miss")) {
-            shoot_idx = .Some(ci)
-        }
-        if reload_idx.is_none() && cname.starts_with("reload") {
-            reload_idx = .Some(ci)
-        }
-        if draw_idx.is_none() && (cname.starts_with("draw") || cname.starts_with("deploy")) {
-            draw_idx = .Some(ci)
-        }
+        clip_names.push(cl.name.clone())
         clips.push(compile_vm_clip(cl, arm_joints.view_of(), item_joints.view_of()))
     }
+    let (idle_idx, shoot_idx, reload_idx, draw_idx) = select_viewmodel_clip_indices(clip_names.view_of())
     w.shared.viewmodels.items.insert(wkey.clone(), VmEntry {
         mesh_id: mid,
         texture_id: tid,
@@ -5586,4 +5628,67 @@ priv fn readback_bgra8(host: u64, mut dst: [u8]) -> Option<(u32, u32)> needs { M
     let w = [0u32]
     let h = [0u32]
     if Metal3.readback_bgra8(host, mut dst, mut w, mut h) != 0 { .Some((w[0], h[0])) } else { .None }
+}
+
+test "select_viewmodel_clip_indices selects preferred CS2 clips and fallbacks" {
+    let glock: Vec<str> = [
+        "draw_glock",
+        "idle_glock",
+        "idle_slide_back_glock",
+        "reload_empty_glock",
+        "reload_glock",
+        "reload_silent_glock",
+        "shoot1_glock",
+        "shoot_empty_glock",
+    ]
+    let (g_idle, g_shoot, g_reload, g_draw) = select_viewmodel_clip_indices(glock.view_of())
+    assert g_idle == 1
+    assert g_shoot == .Some(6)
+    assert g_reload == .Some(4)
+    assert g_draw == .Some(0)
+
+    let ak47: Vec<str> = [
+        "draw_ak",
+        "idle_ak",
+        "reload_ak",
+        "reload_silent_ak",
+        "shoot1_ak",
+    ]
+    let (a_idle, a_shoot, a_reload, a_draw) = select_viewmodel_clip_indices(ak47.view_of())
+    assert a_idle == 1
+    assert a_shoot == .Some(4)
+    assert a_reload == .Some(2)
+    assert a_draw == .Some(0)
+
+    let knife: Vec<str> = [
+        "draw_knife",
+        "idle_knife",
+        "light_miss1_knife",
+    ]
+    let (k_idle, k_shoot, k_reload, k_draw) = select_viewmodel_clip_indices(knife.view_of())
+    assert k_idle == 1
+    assert k_shoot == .Some(2)
+    assert k_reload == .None
+    assert k_draw == .Some(0)
+
+    // Fallback preferences when preferred clips are absent or appear after fallbacks.
+    let fallbacks: Vec<str> = [
+        "draw_lookat_test",
+        "idle_slide_back_test",
+        "shoot_empty_test",
+        "reload_silent_test",
+        "reload_empty_test",
+    ]
+    let (f_idle, f_shoot, f_reload, f_draw) = select_viewmodel_clip_indices(fallbacks.view_of())
+    assert f_idle == 1
+    assert f_shoot == .Some(2)
+    assert f_reload == .Some(4)
+    assert f_draw == .Some(0)
+
+    let empty: Vec<str> = []
+    let (e_idle, e_shoot, e_reload, e_draw) = select_viewmodel_clip_indices(empty.view_of())
+    assert e_idle == 0
+    assert e_shoot == .None
+    assert e_reload == .None
+    assert e_draw == .None
 }

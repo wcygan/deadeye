@@ -1,0 +1,660 @@
+namespace deadeye.source2
+
+// ============================================================================
+// Pure-Blood CS2 `.vsnd_c` Audio Extractor (`shared/cues-v2.pack`)
+// ============================================================================
+
+priv const MAX_CUE_SECONDS: u64 = 6
+priv const MAX_CUE_SAMPLES: u64 = 44100 * MAX_CUE_SECONDS
+
+/// Returns all 52 verified CS2 `(cue_name, vpk_path)` pairs extracted from `pak01_dir.vpk`.
+pub fn audio_cue_specs() -> Vec<(str, str)> {
+    [
+        // Weapons (36)
+        ("ak47", "sounds/weapons/ak47/ak47_01.vsnd_c"),
+        ("aug", "sounds/weapons/aug/aug_01.vsnd_c"),
+        ("awp", "sounds/weapons/awp/awp_01.vsnd_c"),
+        ("bizon", "sounds/weapons/bizon/bizon_01.vsnd_c"),
+        ("cz75a", "sounds/weapons/cz75a/cz75_01.vsnd_c"),
+        ("deagle", "sounds/weapons/deagle/deagle_01.vsnd_c"),
+        ("elite", "sounds/weapons/elite/elites_01.vsnd_c"),
+        ("famas", "sounds/weapons/famas/famas_01.vsnd_c"),
+        ("fiveseven", "sounds/weapons/fiveseven/fiveseven_01.vsnd_c"),
+        ("g3sg1", "sounds/weapons/g3sg1/g3sg1_01.vsnd_c"),
+        ("galilar", "sounds/weapons/galilar/galil_01.vsnd_c"),
+        ("glock", "sounds/weapons/glock18/glock_01.vsnd_c"),
+        ("hkp2000", "sounds/weapons/hkp2000/hkp2000_01.vsnd_c"),
+        ("m249", "sounds/weapons/m249/m249_01.vsnd_c"),
+        ("m4a1", "sounds/weapons/m4a1/m4a1_01.vsnd_c"),
+        ("m4a1_silencer", "sounds/weapons/m4a1/m4a1_silencer_01.vsnd_c"),
+        ("mac10", "sounds/weapons/mac10/mac10_01.vsnd_c"),
+        ("mag7", "sounds/weapons/mag7/mag7_01.vsnd_c"),
+        ("mp5sd", "sounds/weapons/mp5/mp5_01.vsnd_c"),
+        ("mp7", "sounds/weapons/mp7/mp7_01.vsnd_c"),
+        ("mp9", "sounds/weapons/mp9/mp9_01.vsnd_c"),
+        ("negev", "sounds/weapons/negev/negev_01.vsnd_c"),
+        ("nova", "sounds/weapons/nova/nova-1.vsnd_c"),
+        ("p250", "sounds/weapons/p250/p250_01.vsnd_c"),
+        ("p90", "sounds/weapons/p90/p90_01.vsnd_c"),
+        ("revolver", "sounds/weapons/revolver/revolver-1_01.vsnd_c"),
+        ("sawedoff", "sounds/weapons/sawedoff/sawedoff-1_01.vsnd_c"),
+        ("scar20", "sounds/weapons/scar20/scar20_01.vsnd_c"),
+        ("sg556", "sounds/weapons/sg556/sg556_01.vsnd_c"),
+        ("ssg08", "sounds/weapons/ssg08/ssg08_01.vsnd_c"),
+        ("taser", "sounds/weapons/taser/taser_shoot.vsnd_c"),
+        ("tec9", "sounds/weapons/tec9/tec9_02.vsnd_c"),
+        ("ump45", "sounds/weapons/ump45/ump45_02.vsnd_c"),
+        ("usp_silencer", "sounds/weapons/usp/usp_01.vsnd_c"),
+        ("xm1014", "sounds/weapons/xm1014/xm1014-1.vsnd_c"),
+        ("knife", "sounds/weapons/knife/knife_slash1.vsnd_c"),
+        // Grenades (6)
+        ("throw", "sounds/weapons/smokegrenade/grenade_throw.vsnd_c"),
+        ("throw_fire", "sounds/weapons/molotov/grenade_throw.vsnd_c"),
+        ("he", "sounds/weapons/hegrenade/hegrenade_detonate_02.vsnd_c"),
+        ("smoke", "sounds/weapons/smokegrenade/smoke_emit.vsnd_c"),
+        ("fire", "sounds/weapons/molotov/molotov_detonate_1.vsnd_c"),
+        ("flash", "sounds/weapons/flashbang/flashbang_explode1.vsnd_c"),
+        // Bomb / C4 (7)
+        ("objective_start", "sounds/weapons/c4/c4_initiate.vsnd_c"),
+        ("objective_set", "sounds/weapons/c4/c4_plant.vsnd_c"),
+        ("objective_interact", "sounds/weapons/c4/c4_disarmstart.vsnd_c"),
+        ("objective_done", "sounds/weapons/c4/c4_disarmfinish.vsnd_c"),
+        ("objective_end", "sounds/weapons/c4/c4_explode1.vsnd_c"),
+        ("pulse_a", "sounds/weapons/c4/c4_beep2.vsnd_c"),
+        ("pulse_a_late", "sounds/weapons/c4/c4_beep2_10sec.vsnd_c"),
+        // Footsteps (3)
+        ("step1", "sounds/player/footsteps/concrete_ct_01.vsnd_c"),
+        ("step2", "sounds/player/footsteps/concrete_ct_02.vsnd_c"),
+        ("step3", "sounds/player/footsteps/concrete_ct_03.vsnd_c"),
+    ]
+}
+
+@derive(Copy, Eq)
+priv enum VsndCodec {
+    Pcm16
+    Pcm8
+    Mp3
+    Adpcm
+}
+
+priv fn parse_vsnd_codec_u32(code: u32) -> VsndCodec fails { Error } {
+    match code {
+        0 => .Pcm16
+        1 => .Pcm8
+        2 => .Mp3
+        3 => .Adpcm
+        _ => fail .Corrupt { message: "unsupported vsnd codec code $code" }
+    }
+}
+
+priv fn parse_vsnd_codec_kv3(val: Kv3Value) -> VsndCodec fails { Error } {
+    if val.as_str() is .Some(s) {
+        if eq_ascii_ci(s, "PCM16") { return .Pcm16 }
+        if eq_ascii_ci(s, "PCM8") { return .Pcm8 }
+        if eq_ascii_ci(s, "MP3") { return .Mp3 }
+        if eq_ascii_ci(s, "ADPCM") { return .Adpcm }
+        fail .Corrupt { message: "unsupported vsnd codec '$s'" }
+    }
+    if val.as_u32_lossy() is .Some(code) {
+        return parse_vsnd_codec_u32(code)?
+    }
+    fail .Corrupt { message: "invalid vsnd m_nFormat value" }
+}
+
+priv fn clamp_i16(v: i32) -> i16 {
+    if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v.to_i16() }
+}
+
+priv fn validate_audio_params(sample_rate: u32, channels: u32) fails { Error } {
+    if sample_rate < 4000 || sample_rate > 192000 {
+        fail .Corrupt { message: "invalid vsnd sample rate $sample_rate" }
+    }
+    if channels < 1 || channels > 8 {
+        fail .Corrupt { message: "invalid vsnd channel count $channels" }
+    }
+}
+
+priv fn max_input_frames_for_rate(sample_rate: u32) -> u64 {
+    // Allow 6 seconds at input rate plus 2 frames for linear interpolation edge.
+    sample_rate.to_u64() * MAX_CUE_SECONDS + 2
+}
+
+priv fn decode_pcm16_mono(payload: [u8], channels: u32, sample_count: u32, max_frames: u64) -> Vec<i16> {
+    let ch = channels.to_u64()
+    let frame_bytes = ch * 2
+    let avail_frames = payload.len() / frame_bytes
+    let target = if sample_count > 0 && sample_count.to_u64() < avail_frames {
+        sample_count.to_u64()
+    } else {
+        avail_frames
+    }
+    let count = if target > max_frames { max_frames } else { target }
+    let out = Vec.with_capacity<i16>(count)
+    let ch_i = channels.to_i32()
+    for i in 0..count {
+        let base = i * frame_bytes
+        if ch == 1 {
+            out.push(std.bytes.load_i16_le(payload, base))
+        } else {
+            let sum: i32 = 0
+            for c in 0..ch {
+                sum += std.bytes.load_i16_le(payload, base + c * 2).to_i32()
+            }
+            out.push(clamp_i16(sum / ch_i))
+        }
+    }
+    out
+}
+
+priv fn decode_pcm8_mono(payload: [u8], channels: u32, sample_count: u32, max_frames: u64) -> Vec<i16> {
+    let ch = channels.to_u64()
+    let avail_frames = payload.len() / ch
+    let target = if sample_count > 0 && sample_count.to_u64() < avail_frames {
+        sample_count.to_u64()
+    } else {
+        avail_frames
+    }
+    let count = if target > max_frames { max_frames } else { target }
+    let out = Vec.with_capacity<i16>(count)
+    let ch_i = channels.to_i32()
+    for i in 0..count {
+        let base = i * ch
+        if ch == 1 {
+            let s = (payload[base].to_i32() - 128) * 256
+            out.push(clamp_i16(s))
+        } else {
+            let sum: i32 = 0
+            for c in 0..ch {
+                sum += (payload[base + c].to_i32() - 128) * 256
+            }
+            out.push(clamp_i16(sum / ch_i))
+        }
+    }
+    out
+}
+
+// --- IMA ADPCM & WAV-wrapped ADPCM decoders ---
+
+priv const IMA_INDEX_TABLE: [i32; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+]
+
+priv const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+priv const MS_ADPCM_ADAPT_TABLE: [i32; 16] = [
+    230, 230, 230, 230, 307, 409, 512, 614,
+    768, 614, 512, 409, 307, 230, 230, 230,
+]
+
+priv const MS_ADPCM_COEFF1: [i32; 7] = [256, 512, 0, 192, 240, 460, 392]
+priv const MS_ADPCM_COEFF2: [i32; 7] = [0, -256, 0, 64, 0, -208, -232]
+
+@derive(Copy)
+priv struct ImaState {
+    predictor: i32
+    step_index: i32
+}
+
+priv fn ImaState.step_nibble(mut st: ImaState, nibble: u8) -> i16 {
+    let idx = if st.step_index < 0 { 0 } else if st.step_index > 88 { 88 } else { st.step_index }
+    let step = IMA_STEP_TABLE[idx.to_u64()]
+    let diff = step >> 3
+    if (nibble & 1) != 0 { diff += step >> 2 }
+    if (nibble & 2) != 0 { diff += step >> 1 }
+    if (nibble & 4) != 0 { diff += step }
+    if (nibble & 8) != 0 {
+        st.predictor -= diff
+    } else {
+        st.predictor += diff
+    }
+    if st.predictor < -32768 { st.predictor = -32768 }
+    if st.predictor > 32767 { st.predictor = 32767 }
+    let next_idx = idx + IMA_INDEX_TABLE[(nibble & 15).to_u64()]
+    st.step_index = if next_idx < 0 { 0 } else if next_idx > 88 { 88 } else { next_idx }
+    st.predictor.to_i16()
+}
+
+priv fn decode_ima_adpcm_raw(payload: [u8], channels: u32, max_frames: u64) -> Vec<i16> {
+    let ch = channels.to_u64()
+    let ch_i = channels.to_i32()
+    let states: [ImaState; 8] = [ImaState { predictor: 0, step_index: 0 }; 8]
+    let out: Vec<i16> = []
+    if ch == 1 {
+        for b in payload {
+            if out.len() >= max_frames { break }
+            out.push(states[0].step_nibble(b & 0x0F))
+            if out.len() >= max_frames { break }
+            out.push(states[0].step_nibble((b >> 4) & 0x0F))
+        }
+        return out
+    }
+    let pos: u64 = 0
+    while pos + ch <= payload.len() && out.len() < max_frames {
+        let sum0: i32 = 0
+        let sum1: i32 = 0
+        for c in 0..ch {
+            let b = payload[pos + c]
+            let s0 = states[c].step_nibble(b & 0x0F).to_i32()
+            let s1 = states[c].step_nibble((b >> 4) & 0x0F).to_i32()
+            sum0 += s0
+            sum1 += s1
+        }
+        out.push(clamp_i16(sum0 / ch_i))
+        if out.len() < max_frames {
+            out.push(clamp_i16(sum1 / ch_i))
+        }
+        pos += ch
+    }
+    out
+}
+
+priv fn decode_wav_ima_adpcm(
+    data: [u8],
+    channels: u32,
+    block_align: u64,
+    max_frames: u64,
+) -> Vec<i16> fails { Error } {
+    let ch = channels.to_u64()
+    let ch_i = channels.to_i32()
+    let header_bytes = ch * 4
+    if block_align < header_bytes {
+        fail .Corrupt { message: "WAV IMA ADPCM block_align $block_align too small for $channels channels" }
+    }
+    let out: Vec<i16> = []
+    let pos: u64 = 0
+    while pos + header_bytes <= data.len() && out.len() < max_frames {
+        let blk_end = if pos + block_align <= data.len() { pos + block_align } else { data.len() }
+        let states: [ImaState; 8] = [ImaState { predictor: 0, step_index: 0 }; 8]
+        let init_sum: i32 = 0
+        for c in 0..ch {
+            let h = pos + c * 4
+            let pred = std.bytes.load_i16_le(data, h).to_i32()
+            let raw_idx = data[h + 2].to_i32()
+            let idx = if raw_idx > 88 { 88 } else { raw_idx }
+            states[c] = ImaState { predictor: pred, step_index: idx }
+            init_sum += pred
+        }
+        out.push(clamp_i16(init_sum / ch_i))
+
+        let p = pos + header_bytes
+        let group_bytes = ch * 4
+        while p + group_bytes <= blk_end && out.len() < max_frames {
+            let frame_sums: [i32; 8] = [0; 8]
+            for c in 0..ch {
+                let cbase = p + c * 4
+                for bi in 0..4u64 {
+                    let b = data[cbase + bi]
+                    frame_sums[bi * 2] += states[c].step_nibble(b & 0x0F).to_i32()
+                    frame_sums[bi * 2 + 1] += states[c].step_nibble((b >> 4) & 0x0F).to_i32()
+                }
+            }
+            for k in 0..8u64 {
+                if out.len() >= max_frames { break }
+                out.push(clamp_i16(frame_sums[k] / ch_i))
+            }
+            p += group_bytes
+        }
+        pos = blk_end
+    }
+    out
+}
+
+priv fn decode_wav_ms_adpcm(
+    data: [u8],
+    fmt_chunk: [u8],
+    channels: u32,
+    block_align: u64,
+    max_frames: u64,
+) -> Vec<i16> fails { Error } {
+    let ch = channels.to_u64()
+    let ch_i = channels.to_i32()
+    let header_bytes = ch * 7
+    if block_align < header_bytes {
+        fail .Corrupt { message: "WAV MS ADPCM block_align $block_align too small for $channels channels" }
+    }
+
+    let c1: Vec<i32> = [MS_ADPCM_COEFF1[i] for i in 0..7]
+    let c2: Vec<i32> = [MS_ADPCM_COEFF2[i] for i in 0..7]
+    if fmt_chunk.len() >= 22 {
+        let num_coef = std.bytes.load_u16_le(fmt_chunk, 20).to_u64()
+        if num_coef > 0 && num_coef <= 64 && 22 + num_coef * 4 <= fmt_chunk.len() {
+            c1.clear()
+            c2.clear()
+            for k in 0..num_coef {
+                let off = 22 + k * 4
+                c1.push(std.bytes.load_i16_le(fmt_chunk, off).to_i32())
+                c2.push(std.bytes.load_i16_le(fmt_chunk, off + 2).to_i32())
+            }
+        }
+    }
+
+    let out: Vec<i16> = []
+    let pos: u64 = 0
+    while pos + header_bytes <= data.len() && out.len() < max_frames {
+        let blk_end = if pos + block_align <= data.len() { pos + block_align } else { data.len() }
+        let pred_idx: [u64; 8] = [0; 8]
+        let delta: [i32; 8] = [16; 8]
+        let samp1: [i32; 8] = [0; 8]
+        let samp2: [i32; 8] = [0; 8]
+
+        let cur = pos
+        for c in 0..ch {
+            let pi = data[cur].to_u64()
+            pred_idx[c] = if pi < c1.len() { pi } else { 0 }
+            cur += 1
+        }
+        for c in 0..ch {
+            delta[c] = std.bytes.load_i16_le(data, cur).to_i32()
+            cur += 2
+        }
+        for c in 0..ch {
+            samp1[c] = std.bytes.load_i16_le(data, cur).to_i32()
+            cur += 2
+        }
+        for c in 0..ch {
+            samp2[c] = std.bytes.load_i16_le(data, cur).to_i32()
+            cur += 2
+        }
+
+        let sum2: i32 = 0
+        let sum1: i32 = 0
+        for c in 0..ch {
+            sum2 += samp2[c]
+            sum1 += samp1[c]
+        }
+        out.push(clamp_i16(sum2 / ch_i))
+        if out.len() < max_frames {
+            out.push(clamp_i16(sum1 / ch_i))
+        }
+
+        let ch_acc: i32 = 0
+        let ch_cur: u64 = 0
+        while cur < blk_end && out.len() < max_frames {
+            let byte = data[cur]
+            cur += 1
+            for shift_idx in 0..2u32 {
+                if out.len() >= max_frames { break }
+                let nib: u8 = if shift_idx == 0 { (byte >> 4) & 0x0F } else { byte & 0x0F }
+                let signed_nib: i32 = if nib >= 8 { nib.to_i32() - 16 } else { nib.to_i32() }
+                let k = pred_idx[ch_cur]
+                let predicted = (samp1[ch_cur] * c1[k] + samp2[ch_cur] * c2[k]) / 256 + signed_nib * delta[ch_cur]
+                let clamped = if predicted < -32768 { -32768 } else if predicted > 32767 { 32767 } else { predicted }
+                samp2[ch_cur] = samp1[ch_cur]
+                samp1[ch_cur] = clamped
+                let next_delta = (delta[ch_cur] * MS_ADPCM_ADAPT_TABLE[nib.to_u64()]) / 256
+                delta[ch_cur] = if next_delta < 16 { 16 } else { next_delta }
+                ch_acc += clamped
+                ch_cur += 1
+                if ch_cur == ch {
+                    out.push(clamp_i16(ch_acc / ch_i))
+                    ch_acc = 0
+                    ch_cur = 0
+                }
+            }
+        }
+        pos = blk_end
+    }
+    out
+}
+
+priv fn has_riff_wave_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 12
+        && bytes[0] == 82 && bytes[1] == 73 && bytes[2] == 70 && bytes[3] == 70
+        && bytes[8] == 87 && bytes[9] == 65 && bytes[10] == 86 && bytes[11] == 69
+}
+
+priv fn decode_wav_payload(payload: [u8]) -> (Vec<i16>, u32) fails { Error } {
+    let pos: u64 = 12
+    let fmt_start: u64 = 0
+    let fmt_len: u64 = 0
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+    let has_fmt = false
+    let has_data = false
+
+    while pos + 8 <= payload.len() {
+        let id0 = payload[pos]
+        let id1 = payload[pos + 1]
+        let id2 = payload[pos + 2]
+        let id3 = payload[pos + 3]
+        let chunk_len = std.bytes.load_u32_le(payload, pos + 4).to_u64()
+        let body = pos + 8
+        let end = checked_add_u64(body, chunk_len, "WAV chunk")?
+        let clamped_end = if end > payload.len() { payload.len() } else { end }
+
+        if id0 == 102 && id1 == 109 && id2 == 116 && id3 == 32 {
+            // "fmt "
+            fmt_start = body
+            fmt_len = clamped_end - body
+            has_fmt = true
+        } else if id0 == 100 && id1 == 97 && id2 == 116 && id3 == 97 {
+            // "data"
+            data_start = body
+            data_len = clamped_end - body
+            has_data = true
+        }
+        let padded = chunk_len + (chunk_len & 1)
+        pos = checked_add_u64(body, padded, "WAV next chunk")?
+    }
+
+    if !has_fmt || fmt_len < 16 {
+        fail .Corrupt { message: "WAV payload missing valid fmt chunk" }
+    }
+    if !has_data {
+        fail .Corrupt { message: "WAV payload missing data chunk" }
+    }
+
+    let fmt = payload[fmt_start..fmt_start + fmt_len]
+    let data = payload[data_start..data_start + data_len]
+    let format_tag = std.bytes.load_u16_le(fmt, 0)
+    let wav_channels = std.bytes.load_u16_le(fmt, 2).to_u32()
+    let wav_rate = std.bytes.load_u32_le(fmt, 4)
+    let block_align = std.bytes.load_u16_le(fmt, 12).to_u64()
+    let bits_per_sample = std.bytes.load_u16_le(fmt, 14)
+
+    validate_audio_params(wav_rate, wav_channels)?
+    let max_frames = max_input_frames_for_rate(wav_rate)
+
+    let samples: Vec<i16> = match format_tag {
+        1 => {
+            if bits_per_sample == 16 {
+                decode_pcm16_mono(data, wav_channels, 0, max_frames)
+            } else if bits_per_sample == 8 {
+                decode_pcm8_mono(data, wav_channels, 0, max_frames)
+            } else {
+                fail .Corrupt { message: "unsupported WAV PCM bit depth $bits_per_sample" }
+            }
+        }
+        0x0011 => decode_wav_ima_adpcm(data, wav_channels, block_align, max_frames)?
+        0x0002 => decode_wav_ms_adpcm(data, fmt, wav_channels, block_align, max_frames)?
+        _ => fail .Corrupt { message: "unsupported WAV format tag $format_tag" }
+    }
+    (move samples, wav_rate)
+}
+
+priv fn resample_mono_linear(move samples: Vec<i16>, src_rate: u32, dst_rate: u32) -> Vec<i16> {
+    if samples.is_empty() { return [] }
+    if src_rate == dst_rate {
+        if samples.len() <= MAX_CUE_SAMPLES { return samples }
+        return samples.slice(0, MAX_CUE_SAMPLES)
+    }
+    let ratio = src_rate.to_f64() / dst_rate.to_f64()
+    let raw_out = (samples.len().to_f64() * dst_rate.to_f64() / src_rate.to_f64()).round()
+    let out_len = if raw_out < 1.0 {
+        1u64
+    } else if raw_out > MAX_CUE_SAMPLES.to_f64() {
+        MAX_CUE_SAMPLES
+    } else {
+        raw_out.to_u64()
+    }
+    let last_idx = samples.len() - 1
+    let out = Vec.with_capacity<i16>(out_len)
+    for i in 0..out_len {
+        let pos = i.to_f64() * ratio
+        let i0_raw = pos.floor().to_u64()
+        let i0 = if i0_raw > last_idx { last_idx } else { i0_raw }
+        let i1 = if i0 < last_idx { i0 + 1 } else { i0 }
+        let frac = pos - i0.to_f64()
+        let v = samples[i0].to_f64() * (1.0 - frac) + samples[i1].to_f64() * frac
+        let clamped = std.f64.clamp(v.round(), -32768.0, 32767.0)
+        out.push(clamped.to_i32().to_i16())
+    }
+    out
+}
+
+/// Decodes a CS2 compiled `.vsnd_c` resource (v4 DATA or v5 CTRL KV3) into 44100 Hz mono
+/// signed 16-bit little-endian PCM bytes, capped at 6 seconds (`529,200` bytes).
+pub fn decode_vsnd_pcm16_mono_44k(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let res = Resource.parse(bytes)?
+    let sample_rate: u32 = CUES_SAMPLE_RATE
+    let channels: u32 = 1
+    let codec: VsndCodec = .Pcm16
+    let sample_count: u32 = 0
+    let payload: [u8] = bytes[0..0]
+
+    if res.block(make_tag4("CTRL")) is .Some(ctrl_blk) {
+        // v5 format: CTRL block carries KV3 sound header (`m_vSound` or root).
+        let doc = res.decode_kv3_block(bytes, ctrl_blk)?
+        let snd = doc.root.get("m_vSound") ?? doc.root
+        if snd.get("m_nRate") is .Some(r) && r.as_u32_lossy() is .Some(rv) {
+            sample_rate = rv
+        }
+        if snd.get("m_nChannels") is .Some(c) && c.as_u32_lossy() is .Some(cv) {
+            channels = cv
+        }
+        if snd.get("m_nFormat") is .Some(f) {
+            codec = parse_vsnd_codec_kv3(f)?
+        }
+        if snd.get("m_nSampleCount") is .Some(sc) && sc.as_u32_lossy() is .Some(scv) {
+            sample_count = scv
+        }
+        let streaming_size: u64 = if snd.get("m_nStreamingSize") is .Some(ss) && ss.as_u32_lossy() is .Some(ssv) {
+            ssv.to_u64()
+        } else {
+            0
+        }
+        if streaming_size > 0 && streaming_size <= bytes.len() {
+            payload = bytes[bytes.len() - streaming_size..bytes.len()]
+        } else {
+            let start = checked_add_u64(ctrl_blk.offset, ctrl_blk.size, "vsnd v5 payload start")?
+            if start > bytes.len() { fail .Truncated { context: "vsnd v5 audio payload" } }
+            payload = bytes[start..bytes.len()]
+        }
+    } else {
+        // v4 format: fixed 32-byte DATA header followed by streaming payload.
+        let .Some(data_blk) = res.block(make_tag4("DATA")) else {
+            fail .Missing { path: "vsnd DATA block" }
+        }
+        let data = res.slice(bytes, data_blk)
+        if data.len() < 32 {
+            fail .Truncated { context: "vsnd v4 DATA header" }
+        }
+        sample_rate = read_u16_at(data, 0, "vsnd v4 sample_rate")?.to_u32()
+        codec = parse_vsnd_codec_u32(read_u8_at(data, 2, "vsnd v4 format")?.to_u32())?
+        channels = read_u8_at(data, 3, "vsnd v4 channels")?.to_u32()
+        sample_count = read_u32_at(data, 8, "vsnd v4 sample_count")?
+        let streaming_size = read_u32_at(data, 28, "vsnd v4 streaming_size")?.to_u64()
+
+        let start = checked_add_u64(data_blk.offset, data_blk.size, "vsnd v4 payload start")?
+        if start > bytes.len() { fail .Truncated { context: "vsnd v4 audio payload" } }
+        let avail = bytes.len() - start
+        let take = if streaming_size > 0 && streaming_size <= avail { streaming_size } else { avail }
+        payload = bytes[start..start + take]
+    }
+
+    validate_audio_params(sample_rate, channels)?
+
+    let mono: Vec<i16> = []
+    let effective_rate = sample_rate
+    match codec {
+        .Pcm16 => {
+            if has_riff_wave_magic(payload) {
+                let (wav_s, wav_r) = decode_wav_payload(payload)?
+                mono = move wav_s
+                effective_rate = wav_r
+            } else {
+                mono = decode_pcm16_mono(payload, channels, sample_count, max_input_frames_for_rate(sample_rate))
+            }
+        }
+        .Pcm8 => {
+            if has_riff_wave_magic(payload) {
+                let (wav_s, wav_r) = decode_wav_payload(payload)?
+                mono = move wav_s
+                effective_rate = wav_r
+            } else {
+                mono = decode_pcm8_mono(payload, channels, sample_count, max_input_frames_for_rate(sample_rate))
+            }
+        }
+        .Adpcm => {
+            if has_riff_wave_magic(payload) {
+                let (wav_s, wav_r) = decode_wav_payload(payload)?
+                mono = move wav_s
+                effective_rate = wav_r
+            } else {
+                mono = decode_ima_adpcm_raw(payload, channels, max_input_frames_for_rate(sample_rate))
+            }
+        }
+        .Mp3 => fail .Corrupt { message: "unsupported MP3 vsnd codec" }
+    }
+
+    if mono.is_empty() {
+        fail .Corrupt { message: "vsnd decoded 0 audio samples" }
+    }
+
+    let resampled = resample_mono_linear(move mono, effective_rate, CUES_SAMPLE_RATE)
+    let count = if resampled.len() > MAX_CUE_SAMPLES { MAX_CUE_SAMPLES } else { resampled.len() }
+    let out = std.bytes.Bytes.with_capacity(count * 2)
+    for i in 0..count {
+        out.push_u16_le(resampled[i].to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Extracts all locally available verified CS2 sound cues from `pak01_dir.vpk`.
+/// Individual missing or undecodable entries are skipped cleanly; fails `.Missing` only when 0 cues succeed.
+pub fn build_cues_from_vpk(pak: Vpk) -> AudioCueBank needs { std.sys.Fs } fails { Error } {
+    let specs = audio_cue_specs()
+    let samples = Vec.with_capacity<AudioSample>(specs.len())
+    for spec in specs {
+        let (name, vpk_path) = spec
+        if !pak.has_local_entry(vpk_path) { continue }
+        let .Ok(raw) = try pak.read_checked(vpk_path) else { continue }
+        let .Ok(pcm) = try decode_vsnd_pcm16_mono_44k(raw.view_of()) else { continue }
+        if pcm.is_empty() { continue }
+        samples.push(AudioSample { name: name.clone(), pcm_i16_le: move pcm })
+    }
+    if samples.is_empty() {
+        fail .Missing { path: "audio cues in pak01_dir.vpk" }
+    }
+    AudioCueBank { samples: move samples, tracks: [] }
+}
+
+/// Returns `true` iff `<path>` opens cleanly via `open_cues_pack` and contains at least one sample.
+pub fn verify_cues_pack(path: str) -> bool needs { std.sys.Fs } {
+    if (try open_cues_pack(path)) is .Ok(bank) {
+        !bank.samples.is_empty()
+    } else {
+        false
+    }
+}
+
+/// Atomically writes and verifies `<out_dir>/shared/cues-v2.pack` (POSIX `0600`).
+pub fn write_cues_pack(out_dir: str, bank: AudioCueBank) -> (str, u64) needs { std.sys.Fs } fails { Error } {
+    let bytes = bank.encode()
+    let path = shared_pack_file(out_dir, "cues-v2.pack")
+    let len = bytes.len()
+    publish_atomic_0600(path, bytes.view_of())?
+    let _rt = open_cues_pack(path)?
+    (move path, len)
+}

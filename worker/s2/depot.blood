@@ -146,6 +146,10 @@ pub struct FetchConfig {
     pub local_cs2_override: str
     /// Compact VPK-linked mode when packing from a local CS2 installation.
     pub compact: bool
+    /// Optional destination root for 2D radar extraction (`<maps_dir>/<map>/`; empty = skip radar).
+    pub maps_dir: str = ""
+    /// Also fetch & pack all 4 shared packs (`players-v1`, `viewmodel`, `effects`, `cues-v2`).
+    pub include_shared: bool = false
 }
 
 pub struct FetchOutcome {
@@ -241,16 +245,50 @@ pub fn DepotFetcher.new(depot_bin: str, stage_dir: str, manifest: str) -> DepotF
     }
 }
 
-/// Fetches any missing or interrupted files in `requested` via `DepotDownloader`,
-/// maintaining `.deadeye-fetching`, passing `-validate` ONLY when resuming an interrupted journal
-/// or re-fetching an existing file, and NEVER invoking `DepotDownloader` with an empty `-filelist`.
-pub fn DepotFetcher.fetch(
+priv const DEPOT_DIAG_TAIL_MAX: u64 = 16
+priv const DEPOT_READ_POLL_NS: u64 = 50_000_000
+
+priv fn push_tail_line(mut tail: Vec<str>, line: str) {
+    if tail.len() >= DEPOT_DIAG_TAIL_MAX {
+        let kept = Vec.with_capacity<str>(DEPOT_DIAG_TAIL_MAX)
+        for i in 1..tail.len() {
+            kept.push(tail[i].clone())
+        }
+        tail = move kept
+    }
+    tail.push(line.clone())
+}
+
+priv fn format_tail_diag(tail: Vec<str>) -> str {
+    if tail.is_empty() { return "" }
+    let start = if tail.len() > 6 { tail.len() - 6 } else { 0 }
+    let last: Vec<str> = []
+    for i in start..tail.len() {
+        last.push(tail[i].clone())
+    }
+    std.text.join(last, " | ")
+}
+
+priv fn maybe_capture_manifest(mut df: DepotFetcher, line: str) {
+    if !df.manifest.is_empty() { return }
+    if parse_depot_stdout_line(line) is .Some(upd) {
+        if !upd.manifest.is_empty() && is_ascii_digits(upd.manifest) {
+            df.manifest = upd.manifest.clone()
+        }
+    }
+}
+
+/// Fetches any missing or interrupted files in `requested` via `DepotDownloader`, streaming
+/// stdout/stderr lines incrementally to `on_line` and aborting immediately on `cancel`.
+/// Maintains `.deadeye-fetching`, passes `-validate` ONLY when resuming an interrupted journal
+/// or re-fetching an existing file, and NEVER invokes `DepotDownloader` with an empty `-filelist`.
+pub fn DepotFetcher.fetch_streaming(
     mut df: DepotFetcher,
     label: str,
     requested: Vec<str>,
     cancel: std.sync.Atomic<u64>,
-    on_progress: |str| -> (),
-) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    on_line: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     check_cancelled(cancel)?
 
     let unfinished = read_fetch_journal(df.stage_dir)
@@ -330,24 +368,136 @@ pub fn DepotFetcher.fetch(
     args.push("-dir")
     args.push(move abs_dir)
 
-    on_progress("$label (${to_fetch.len()} files)")
     df.invocations += 1
     let cmd = std.sys.Command {
         program: df.depot_bin.clone(),
         args: move args,
         cwd: df.stage_dir.clone(),
         stdout: .Capture,
-        stderr: .Capture,
+        stderr: .MergeStdout,
         timeout_ns: 0,
     }
-    let _out = try { std.sys.Process.run(cmd)? } catch {
-        std.sys.IoError { .. } => fail .Depot { message: "failed launching DepotDownloader at ${df.depot_bin}" }
-        std.sys.Nonzero { .. } => fail .Depot { message: "DepotDownloader exited with non-zero status" }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => fail .Depot { message: "failed launching DepotDownloader ($label) at ${df.depot_bin}" }
     }
 
-    // Clear journal only after successful completion.
-    try { std.sys.Fs.remove(journal_path)? } catch {
-        std.sys.IoError { .. } => on_progress("Warning: could not remove fetch journal")
+    let read_buf = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    let tail: Vec<str> = []
+    let cancelled = false
+    let eof = false
+
+    while !eof {
+        if cancel.load(.Acquire) != 0 {
+            cancelled = true
+            break
+        }
+        read_buf.clear()
+        match (try child.read_stdout_within(mut read_buf, DEPOT_READ_POLL_NS)) {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                } else {
+                    let slice = read_buf.view_of()
+                    for i in 0..slice.len() {
+                        let b = slice[i]
+                        if b == 10 || b == 13 {
+                            if !pending.is_empty() {
+                                let line = std.text.from_utf8_lossy(pending.view_of()).trim()
+                                pending.clear()
+                                if !line.is_empty() {
+                                    push_tail_line(mut tail, line)
+                                    maybe_capture_manifest(mut df, line)
+                                    on_line(line)
+                                    if cancel.load(.Acquire) != 0 {
+                                        cancelled = true
+                                        break
+                                    }
+                                }
+                            }
+                        } else if pending.len() < 8192 {
+                            pending.push_byte(b)
+                        }
+                    }
+                    if cancelled { break }
+                }
+            }
+            .Err(e) => {
+                if e.kind == .TimedOut {
+                    // Normal 50ms poll interval; re-check `cancel` on next iteration.
+                } else if e.kind == .WouldBlock {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                } else {
+                    if cancel.load(.Acquire) != 0 {
+                        cancelled = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    if cancelled || cancel.load(.Acquire) != 0 {
+        // Leave `.deadeye-fetching` journal intact on disk for resumable `-validate` retry.
+        std.sys.IoChild.abort(move child)
+        fail .Cancelled
+    }
+
+    if !pending.is_empty() {
+        let line = std.text.from_utf8_lossy(pending.view_of()).trim()
+        pending.clear()
+        if !line.is_empty() {
+            push_tail_line(mut tail, line)
+            maybe_capture_manifest(mut df, line)
+            on_line(line)
+        }
+    }
+
+    let exit_status = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { .. } => fail .Depot { message: "failed waiting for DepotDownloader ($label)" }
+    }
+    match exit_status {
+        .Code { code: 0 } => {}
+        .Code { code } => {
+            let diag = format_tail_diag(tail)
+            let msg = if diag.is_empty() {
+                "DepotDownloader exited with code $code ($label)"
+            } else {
+                "DepotDownloader exited with code $code: $diag"
+            }
+            fail .Depot { message: move msg }
+        }
+        .Signal { number } => {
+            let diag = format_tail_diag(tail)
+            let msg = if diag.is_empty() {
+                "DepotDownloader terminated by signal $number ($label)"
+            } else {
+                "DepotDownloader terminated by signal $number: $diag"
+            }
+            fail .Depot { message: move msg }
+        }
+        .Unknown => {
+            let diag = format_tail_diag(tail)
+            let msg = if diag.is_empty() {
+                "DepotDownloader exited abnormally ($label)"
+            } else {
+                "DepotDownloader exited abnormally: $diag"
+            }
+            fail .Depot { message: move msg }
+        }
+    }
+
+    // Clear journal only after successful completion (exit 0).
+    if (try std.sys.Fs.remove(journal_path)) is .Err(e) {
+        on_line("Warning: could not remove fetch journal: ${e.path}")
     }
     if df.manifest.is_empty() {
         if discover_manifest_id(df.stage_dir) is .Some(m) { df.manifest = move m }
@@ -361,16 +511,29 @@ pub fn DepotFetcher.fetch(
     }
 }
 
+/// Fetches any missing or interrupted files in `requested` via `DepotDownloader`,
+/// maintaining `.deadeye-fetching`, passing `-validate` ONLY when resuming an interrupted journal
+/// or re-fetching an existing file, and NEVER invoking `DepotDownloader` with an empty `-filelist`.
+pub fn DepotFetcher.fetch(
+    mut df: DepotFetcher,
+    label: str,
+    requested: Vec<str>,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    df.fetch_streaming(label, requested, cancel, on_progress)?
+}
+
 /// Returns `true` if `path` has a Source 2 resource extension walked during depot discovery.
 priv fn is_walked_rerl_ext(path: str) -> bool {
     path.ends_with(".vmdl") || path.ends_with(".vmesh") || path.ends_with(".vmat")
         || path.ends_with(".vtex") || path.ends_with(".vpost") || path.ends_with(".vskel")
-        || path.ends_with(".vphys") || path.ends_with(".vagrp")
+        || path.ends_with(".vphys") || path.ends_with(".vnmskel")
 }
 
 priv fn is_traversable_compiled_ext(path: str) -> bool {
     path.ends_with(".vmdl_c") || path.ends_with(".vmesh_c") || path.ends_with(".vmat_c")
-        || path.ends_with(".vpost_c") || path.ends_with(".vagrp_c")
+        || path.ends_with(".vpost_c") || path.ends_with(".vnmclip_c")
 }
 
 /// Extracts `RERL` external references from a compiled resource into `wanted` (never failing on non-resources).
@@ -384,14 +547,126 @@ pub fn collect_rerl_references(bytes: [u8], mut wanted: Set<str>) {
     }
 }
 
+/// Extracts only the minimal `RERL` / material base-color references actually read by
+/// `build_players_from_vpk`, `build_viewmodels_from_vpk`, and `build_effects_from_vpk`.
+/// Skips `.vagrp`, `.vphys`, `.vskel`, `.vsnd`, and normal/roughness/AO textures to avoid pulling
+/// unrelated multi-gigabyte CS2 chunks.
+priv fn collect_shared_rerl_references(path: str, bytes: [u8], mut wanted: Set<str>) {
+    let .Ok(res) = try Resource.parse(bytes) else { return }
+    if path.ends_with(".vmat_c") {
+        if (try res.decode_data(bytes)) is .Ok(mdata) {
+            let mroot = mdata.root()
+            if mroot.get_array("m_textureParams") is .Some(params) {
+                let wanted_keys: [str; 3] = ["g_tColor", "g_tColorA", "g_tColor1"]
+                for wname in wanted_keys {
+                    for i in 0..params.len() {
+                        if params[i].get_str("m_name") is .Some(pn) && pn == wname {
+                            if params[i].get_str("m_pValue") is .Some(tp) && !tp.is_empty() {
+                                let _ = wanted.insert(compiled_asset_path(tp))
+                                return
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+        let .Ok(refs) = try res.external_references(bytes) else { return }
+        for r in refs {
+            if r.path.ends_with(".vtex") {
+                let _ = wanted.insert(compiled_asset_path(r.path))
+            }
+        }
+        return
+    }
+    let .Ok(refs) = try res.external_references(bytes) else { return }
+    if path.ends_with(".vnmclip_c") {
+        for r in refs {
+            if r.path.ends_with(".vnmskel") {
+                let _ = wanted.insert(compiled_asset_path(r.path))
+            }
+        }
+        return
+    }
+    if path.ends_with(".vmdl_c") || path.ends_with(".vmesh_c") {
+        for r in refs {
+            if r.path.ends_with(".vmat") || r.path.ends_with(".vmesh") {
+                let _ = wanted.insert(compiled_asset_path(r.path))
+            }
+        }
+    }
+}
+
+priv fn fetch_rerl_closure_streaming(
+    mut df: DepotFetcher,
+    pak: Vpk,
+    label_prefix: str,
+    move initial_wanted: Set<str>,
+    shared_minimal: bool,
+    cancel: std.sync.Atomic<u64>,
+    on_line: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let wanted = move initial_wanted
+    let seen = Set.new<str>()
+    for hop in 0..MAX_RERL_HOPS {
+        check_cancelled(cancel)?
+        let batch_paths: Vec<str> = []
+        for p in wanted.items_view() {
+            if seen.insert(p.clone()) && pak.has_entry(p) {
+                batch_paths.push(p.clone())
+            }
+        }
+        wanted = Set.new<str>()
+        if batch_paths.is_empty() {
+            return
+        }
+
+        let missing_archives = Set.new<u16>()
+        for p in batch_paths {
+            if pak.directory.find_index(p) is .Some(idx) {
+                let e = pak.directory.entries[idx]
+                if e.archive != VPK_IN_DIRECTORY && e.length > 0 {
+                    if !file_exists_nonempty(pak.archive_path(e.archive)) {
+                        let _ = missing_archives.insert(e.archive)
+                    }
+                }
+            }
+        }
+        let arch_files: Vec<str> = []
+        for a in missing_archives.items_view() {
+            arch_files.push("game/csgo/pak01_${format_archive_index(a)}.vpk")
+        }
+        arch_files.sort()
+        df.fetch_streaming("$label_prefix (hop ${hop + 1})", arch_files, cancel, on_line)?
+
+        for p in batch_paths {
+            if is_traversable_compiled_ext(p) {
+                let bytes = pak.read_checked(p)?
+                if shared_minimal {
+                    collect_shared_rerl_references(p, bytes.view_of(), mut wanted)
+                } else {
+                    collect_rerl_references(bytes.view_of(), mut wanted)
+                }
+            }
+        }
+    }
+
+    for p in wanted.items_view() {
+        if !seen.contains(p) && pak.has_entry(p) {
+            fail .Depot { message: "exceeded $MAX_RERL_HOPS RERL dependency hops for $label_prefix" }
+        }
+    }
+}
+
 /// Runs the 12-hop `RERL` dependency walker inside `df.stage_dir` to fetch only the exact `pak01_NNN.vpk`
-/// chunks required by `map_name` (and its 3D skybox prefab).
-pub fn fetch_map_dependencies(
+/// chunks required by `map_name`, its 3D skybox prefab, and its 2D radar overview assets, streaming
+/// `DepotDownloader` stdout lines to `on_line`.
+pub fn fetch_map_dependencies_streaming(
     mut df: DepotFetcher,
     map_name: str,
     cancel: std.sync.Atomic<u64>,
-    on_progress: |str| -> (),
-) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    on_line: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     if !validate_map_id(map_name) {
         fail .Corrupt { message: "invalid map id '$map_name'" }
     }
@@ -400,7 +675,7 @@ pub fn fetch_map_dependencies(
         "Fetching index and map VPK",
         [CS2_PAK_INDEX, CS2_GAMEINFO, CORE_GAMEINFO, CORE_PAK_INDEX, map_rel.clone()],
         cancel,
-        on_progress,
+        on_line,
     )?
 
     // Fetch core archives referenced by `game/core/pak01_dir.vpk`.
@@ -419,7 +694,7 @@ pub fn fetch_map_dependencies(
             core_files.push("game/core/pak01_${format_archive_index(p)}.vpk")
         }
         core_files.sort()
-        df.fetch("Fetching engine core archives", core_files, cancel, on_progress)?
+        df.fetch_streaming("Fetching engine core archives", core_files, cancel, on_line)?
     }
 
     let pak_path = std.path.join(df.stage_dir, CS2_PAK_INDEX)
@@ -428,6 +703,13 @@ pub fn fetch_map_dependencies(
 
     let levels: Vec<str> = [map_rel.clone()]
     let wanted = Set.new<str>()
+
+    // Include 2D radar overview & overhead texture paths present in `pak01_dir.vpk`.
+    for rp in radar_vpk_paths(map_name) {
+        if pak.has_entry(rp) {
+            let _ = wanted.insert(rp.clone())
+        }
+    }
 
     // Inspect map entities for skybox prefab, sky/fog materials, and post-processing volumes.
     let map_vpk_path = std.path.join(df.stage_dir, map_rel)
@@ -446,7 +728,7 @@ pub fn fetch_map_dependencies(
     let prefab_ents: Vec<Entity> = []
     if extract_skybox_ref(map_ents) is .Some(sbref) {
         let sb_rel = "game/csgo/maps/${sbref.prefab}.vpk"
-        df.fetch("Fetching 3D skybox prefab", [sb_rel.clone()], cancel, on_progress)?
+        df.fetch_streaming("Fetching 3D skybox prefab", [sb_rel.clone()], cancel, on_line)?
         let sb_full = std.path.join(df.stage_dir, sb_rel)
         if file_exists_nonempty(sb_full) {
             levels.push(move sb_rel)
@@ -491,77 +773,305 @@ pub fn fetch_map_dependencies(
         }
     }
 
-    // 12-hop transitive RERL traversal through `pak01_dir.vpk`.
-    let seen = Set.new<str>()
-    for hop in 0..MAX_RERL_HOPS {
-        check_cancelled(cancel)?
-        let batch_paths: Vec<str> = []
-        for p in wanted.items_view() {
-            if seen.insert(p.clone()) && pak.has_entry(p) {
-                batch_paths.push(p.clone())
-            }
-        }
-        wanted = Set.new<str>()
-        if batch_paths.is_empty() {
-            return
-        }
+    fetch_rerl_closure_streaming(mut df, pak, "Fetching map assets ($map_name)", move wanted, false, cancel, on_line)?
+}
 
-        let missing_archives = Set.new<u16>()
-        for p in batch_paths {
-            if pak.directory.find_index(p) is .Some(idx) {
-                let e = pak.directory.entries[idx]
-                if e.archive != VPK_IN_DIRECTORY && e.length > 0 {
-                    if !file_exists_nonempty(pak.archive_path(e.archive)) {
-                        let _ = missing_archives.insert(e.archive)
-                    }
-                }
-            }
-        }
-        let arch_files: Vec<str> = []
-        for a in missing_archives.items_view() {
-            arch_files.push("game/csgo/pak01_${format_archive_index(a)}.vpk")
-        }
-        arch_files.sort()
-        df.fetch("Fetching shared assets (hop ${hop + 1})", arch_files, cancel, on_progress)?
+/// Runs the 12-hop `RERL` dependency walker inside `df.stage_dir` to fetch only the exact `pak01_NNN.vpk`
+/// chunks required by `map_name` (its 3D skybox prefab and 2D radar overview assets).
+pub fn fetch_map_dependencies(
+    mut df: DepotFetcher,
+    map_name: str,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    fetch_map_dependencies_streaming(mut df, map_name, cancel, on_progress)?
+}
 
-        for p in batch_paths {
-            if is_traversable_compiled_ext(p) {
-                let bytes = pak.read_checked(p)?
-                collect_rerl_references(bytes.view_of(), mut wanted)
+priv fn fetch_radar_dependencies_streaming(
+    mut df: DepotFetcher,
+    map_name: str,
+    cancel: std.sync.Atomic<u64>,
+    on_line: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    df.fetch_streaming("Fetching CS2 index", [CS2_PAK_INDEX], cancel, on_line)?
+    let pak_path = std.path.join(df.stage_dir, CS2_PAK_INDEX)
+    let pak = Vpk.open(pak_path)?
+    defer Vpk.close(move pak)
+
+    let wanted = Set.new<str>()
+    for rp in radar_vpk_paths(map_name) {
+        if pak.has_entry(rp) {
+            let _ = wanted.insert(rp.clone())
+        }
+    }
+    fetch_rerl_closure_streaming(mut df, pak, "Fetching radar assets ($map_name)", move wanted, false, cancel, on_line)?
+}
+
+/// Fetches only the exact `pak01_NNN.vpk` chunks needed to build any missing/invalid shared
+/// packs (`players-v1.pack`, `viewmodel.pack`, `effects.pack`, `cues-v2.pack`).
+/// Short-circuits immediately (`0` invocations) when `all_shared_packs_valid(out_dir)` is true.
+pub fn fetch_shared_dependencies(
+    mut df: DepotFetcher,
+    out_dir: str,
+    cancel: std.sync.Atomic<u64>,
+    on_line: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    check_cancelled(cancel)?
+    if all_shared_packs_valid(out_dir) { return }
+
+    df.fetch_streaming("Fetching CS2 index", [CS2_PAK_INDEX], cancel, on_line)?
+    let pak_path = std.path.join(df.stage_dir, CS2_PAK_INDEX)
+    let pak = Vpk.open(pak_path)?
+    defer Vpk.close(move pak)
+
+    let wanted = Set.new<str>()
+
+    if !verify_players_pack(shared_pack_file(out_dir, "players-v1.pack")) {
+        let _ = wanted.insert("agents/models/ctm_sas/ctm_sas.vmdl_c")
+        let _ = wanted.insert("agents/models/tm_phoenix/tm_phoenix.vmdl_c")
+        for (file, _) in player_movement_files() {
+            let _ = wanted.insert(file.clone())
+        }
+    }
+
+    if !verify_viewmodel_pack(shared_pack_file(out_dir, "viewmodel.pack")) {
+        let _ = wanted.insert(VIEWMODEL_ARMS_PATH.clone())
+        for (_, gmodel) in viewmodel_gloves() {
+            let _ = wanted.insert("agents/models/shared/arms/$gmodel/$gmodel.vmdl_c")
+        }
+        let vm_folders = Set.new<str>()
+        for (_, imodel, folder) in viewmodel_items() {
+            let _ = wanted.insert("weapons/models/$imodel.vmdl_c")
+            let _ = vm_folders.insert(folder.clone())
+        }
+        let vm_prefix = "animation/anims/viewmodel/"
+        let vm_suffix = ".vnmclip_c"
+        for e in pak.directory.entries {
+            if !e.path.starts_with(vm_prefix) || !e.path.ends_with(vm_suffix) { continue }
+            let rest = e.path[vm_prefix.len()..e.path.len() - vm_suffix.len()].clone()
+            let slash: Option<u64> = .None
+            for i in 0..rest.len() {
+                if rest.byte(i) == 47 { slash = .Some(i) }
+            }
+            let .Some(sp) = slash else { continue }
+            let dir = rest[0..sp].clone()
+            let stem = rest[sp + 1..rest.len()].clone()
+            if vm_folders.contains(dir) && is_kept_viewmodel_clip(stem) {
+                let _ = wanted.insert(e.path.clone())
             }
         }
     }
 
-    if !wanted.items_view().is_empty() {
-        fail .Depot { message: "exceeded $MAX_RERL_HOPS RERL dependency hops for $map_name" }
+    if !verify_effects_pack(shared_pack_file(out_dir, "effects.pack")) {
+        let _ = wanted.insert(EFFECTS_NOISE_PATH.clone())
+        for (dir, fname) in effects_core_flipbooks() {
+            let _ = wanted.insert("$dir/$fname.vtex_c")
+        }
+        for (dir, fname) in effects_extra_flipbooks() {
+            let _ = wanted.insert("$dir/$fname.vtex_c")
+        }
+        for (_, vmdl) in grenade_model_specs() {
+            let _ = wanted.insert(vmdl.clone())
+        }
+    }
+
+    if !verify_cues_pack(shared_pack_file(out_dir, "cues-v2.pack")) {
+        for (_, vsnd_path) in audio_cue_specs() {
+            let _ = wanted.insert(vsnd_path.clone())
+        }
+    }
+
+    fetch_rerl_closure_streaming(mut df, pak, "Fetching shared assets", move wanted, true, cancel, on_line)?
+}
+
+// ============================================================================
+// 3. Structured 5-Step Progress Tracker & End-to-End Map Fetch Pipeline
+// ============================================================================
+
+priv struct FetchProgressTracker {
+    stage_dir: str
+    committed_bytes: u64
+    in_flight_bytes: u64
+    max_bytes_done: u64
+    max_percent: u32
+    last_step: u32
+    step_batch: u32
+}
+
+priv fn FetchProgressTracker.new(stage_dir: str) -> FetchProgressTracker {
+    FetchProgressTracker {
+        stage_dir: stage_dir.clone(),
+        committed_bytes: 0,
+        in_flight_bytes: 0,
+        max_bytes_done: 0,
+        max_percent: 0,
+        last_step: 0,
+        step_batch: 0,
     }
 }
 
-/// End-to-end strictly idempotent map fetch & pack pipeline for CLI `--fetch-map` and `app/jobs.blood`.
+priv fn staged_file_len_by_basename(stage_dir: str, basename: str) -> u64 needs { std.sys.Fs } {
+    if basename.is_empty() { return 0 }
+    let candidates: [str; 4] = [
+        std.path.join(stage_dir, "game/csgo/$basename"),
+        std.path.join(stage_dir, "game/csgo/maps/$basename"),
+        std.path.join(stage_dir, "game/core/$basename"),
+        std.path.join(stage_dir, basename),
+    ]
+    for c in candidates {
+        let sz = file_len(c)
+        if sz > 0 { return sz }
+    }
+    0
+}
+
+priv fn FetchProgressTracker.record_depot_line(
+    mut tr: FetchProgressTracker,
+    phase: str,
+    step: u32,
+    lo_pct: u32,
+    hi_pct: u32,
+    line: str,
+) -> Option<FetchEvent> needs { std.sys.Fs } {
+    if step != tr.last_step {
+        tr.last_step = step
+        tr.step_batch = 0
+    }
+    let .Some(upd) = parse_depot_stdout_line(line) else { return .None }
+    let batch_done = false
+    if upd.bytes_downloaded is .Some(n) {
+        tr.committed_bytes += n
+        tr.in_flight_bytes = 0
+        batch_done = true
+    } else if !upd.current_file.is_empty() {
+        let sz = staged_file_len_by_basename(tr.stage_dir, upd.current_file)
+        if sz > 0 {
+            let est = if upd.percent is .Some(p) {
+                (sz * p.to_u64()) / 100
+            } else {
+                0
+            }
+            if est > tr.in_flight_bytes {
+                tr.in_flight_bytes = est
+            }
+        }
+    }
+    let cur_bytes = tr.committed_bytes + tr.in_flight_bytes
+    if cur_bytes > tr.max_bytes_done {
+        tr.max_bytes_done = cur_bytes
+    }
+    let span = if hi_pct > lo_pct { hi_pct - lo_pct } else { 0 }
+    let buckets: u32 = if step == 1 { 1 } else { 4 }
+    let b = if tr.step_batch < buckets { tr.step_batch } else { buckets - 1 }
+    let sub_lo = lo_pct + (span * b) / buckets
+    let sub_hi = lo_pct + (span * (b + 1)) / buckets
+    let pct = if batch_done {
+        sub_hi
+    } else if upd.percent is .Some(p) {
+        sub_lo + ((sub_hi - sub_lo) * p) / 100
+    } else {
+        if tr.max_percent < sub_lo { sub_lo } else { tr.max_percent }
+    }
+    if batch_done {
+        tr.step_batch += 1
+    }
+    if pct > tr.max_percent {
+        tr.max_percent = pct
+    }
+    .Some(FetchEvent {
+        phase: phase.clone(),
+        step: step,
+        total_steps: 5,
+        percent: tr.max_percent,
+        bytes_done: tr.max_bytes_done,
+        bytes_total: 0,
+        detail: upd.detail.clone(),
+        error_kind: "",
+    })
+}
+
+priv fn FetchProgressTracker.sync_fetched_bytes(mut tr: FetchProgressTracker, fetched: Vec<str>) needs { std.sys.Fs } {
+    let total: u64 = 0
+    for f in fetched {
+        total += file_len(std.path.join(tr.stage_dir, f))
+    }
+    if total > tr.max_bytes_done {
+        tr.max_bytes_done = total
+    }
+}
+
+priv fn FetchProgressTracker.step_event(
+    mut tr: FetchProgressTracker,
+    phase: str,
+    step: u32,
+    pct: u32,
+    detail: str,
+) -> FetchEvent {
+    if pct > tr.max_percent {
+        tr.max_percent = pct
+    }
+    FetchEvent {
+        phase: phase.clone(),
+        step: step,
+        total_steps: 5,
+        percent: tr.max_percent,
+        bytes_done: tr.max_bytes_done,
+        bytes_total: 0,
+        detail: detail.clone(),
+        error_kind: "",
+    }
+}
+
+priv fn done_fetch_event(bytes_done: u64, detail: str) -> FetchEvent {
+    FetchEvent {
+        phase: "done",
+        step: 5,
+        total_steps: 5,
+        percent: 100,
+        bytes_done: bytes_done,
+        bytes_total: bytes_done,
+        detail: detail.clone(),
+        error_kind: "",
+    }
+}
+
+/// End-to-end strictly idempotent map fetch, shared-pack & 2D radar pipeline with structured
+/// 5-step `FetchEvent` reporting for CLI `--fetch-map` and `app/jobs.blood`.
 ///
-/// 1. Short-circuits immediately (0 network calls) if a valid `<map>.pack` already exists in `out_dir`
-///    or in any `read_only_dirs` (passes `Pack.open` + `Scene.validate` + optional manifest check).
+/// 1. Short-circuits immediately (0 network/subprocess calls) when `<map>.pack`, any requested
+///    shared packs (`include_shared`), and any requested 2D radar (`maps_dir`) are already valid.
 /// 2. Optionally packs read-only from a local Steam CS2 installation when `allow_local_steam` is enabled.
-/// 3. Otherwise runs manifest-keyed resumable `DepotDownloader` staging + 12-hop RERL walker,
-///    atomically publishes `0600` `<out_dir>/<map>.pack`, verifies it, and cleans staging only after verification.
-pub fn run_fetch_map_with_hooks(
+/// 3. Otherwise runs manifest-keyed resumable streaming `DepotDownloader` staging + 12-hop RERL walker
+///    across 5 structured progress steps, atomically publishes packs and 2D radar, verifies, and
+///    optionally cleans staging only after verification.
+pub fn run_fetch_map_with_events(
     cfg: FetchConfig,
     cancel: std.sync.Atomic<u64>,
-    on_progress: |str| -> (),
-) -> FetchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    on_event: |FetchEvent| -> (),
+) -> FetchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     if !validate_map_id(cfg.map_name) {
         fail .Corrupt { message: "invalid map id '${cfg.map_name}'" }
     }
     check_cancelled(cancel)?
 
-    // 1a. Pack-level short-circuit in `out_dir` (ZERO network/subprocess calls).
     let target_pack = deadeye.pack.map_pack_path(cfg.out_dir, cfg.map_name)
+    let out_manifest = ""
+    let map_pack_in_out = false
     if (try verify_pack_file(target_pack, cfg.map_name, cfg.expected_manifest)) is .Ok(contents) {
+        map_pack_in_out = true
+        out_manifest = contents.source.game_build.clone()
+    }
+    let shared_ready = !cfg.include_shared || all_shared_packs_valid(cfg.out_dir)
+    let radar_ready = cfg.maps_dir.is_empty() || verify_radar_dir(cfg.maps_dir, cfg.map_name)
+
+    // 1a. Pack-level short-circuit in `out_dir` (ZERO network/subprocess calls).
+    if map_pack_in_out && shared_ready && radar_ready {
         let pack_bytes = file_len(target_pack)
+        on_event(done_fetch_event(pack_bytes, "${cfg.map_name} already installed"))
         return FetchOutcome {
             status: .AlreadyInstalled,
             pack_path: move target_pack,
-            manifest: contents.source.game_build.clone(),
+            manifest: move out_manifest,
             depot_invocations: 0,
             files_fetched: [],
             bytes_written: pack_bytes,
@@ -569,18 +1079,26 @@ pub fn run_fetch_map_with_hooks(
     }
 
     // 1b. Pack-level short-circuit across configured external read-only pack directories.
-    for ro_dir in cfg.read_only_dirs {
-        if ro_dir.is_empty() { continue }
-        let ro_pack = deadeye.pack.map_pack_path(ro_dir, cfg.map_name)
-        if (try verify_pack_file(ro_pack, cfg.map_name, cfg.expected_manifest)) is .Ok(contents) {
-            let pack_bytes = file_len(ro_pack)
-            return FetchOutcome {
-                status: .AlreadyInstalled,
-                pack_path: move ro_pack,
-                manifest: contents.source.game_build.clone(),
-                depot_invocations: 0,
-                files_fetched: [],
-                bytes_written: pack_bytes,
+    if !map_pack_in_out {
+        for ro_dir in cfg.read_only_dirs {
+            if ro_dir.is_empty() { continue }
+            let ro_pack = deadeye.pack.map_pack_path(ro_dir, cfg.map_name)
+            if (try verify_pack_file(ro_pack, cfg.map_name, cfg.expected_manifest)) is .Ok(contents) {
+                let ro_shared_ready = !cfg.include_shared
+                    || all_shared_packs_valid(ro_dir)
+                    || all_shared_packs_valid(cfg.out_dir)
+                if ro_shared_ready && radar_ready {
+                    let pack_bytes = file_len(ro_pack)
+                    on_event(done_fetch_event(pack_bytes, "${cfg.map_name} already installed"))
+                    return FetchOutcome {
+                        status: .AlreadyInstalled,
+                        pack_path: move ro_pack,
+                        manifest: contents.source.game_build.clone(),
+                        depot_invocations: 0,
+                        files_fetched: [],
+                        bytes_written: pack_bytes,
+                    }
+                }
             }
         }
     }
@@ -593,64 +1111,232 @@ pub fn run_fetch_map_with_hooks(
             discover_local_cs2()
         }
         if local_game is .Some(gdir) && local_cs2_map_vpk(gdir, cfg.map_name).is_some() {
-            on_progress("Packing from local CS2 installation")
-            let pcfg = PackConfig {
-                map_name: cfg.map_name.clone(),
-                vpk_dir: gdir.clone(),
-                out_dir: cfg.out_dir.clone(),
-                game_build: "local-steam",
-                unpacked_dir: "",
-                compact: cfg.compact,
+            on_event(FetchEvent {
+                phase: "pack_map",
+                step: 4,
+                total_steps: 5,
+                percent: 75,
+                bytes_done: 0,
+                bytes_total: 0,
+                detail: "Packing ${cfg.map_name} from local CS2 installation",
+                error_kind: "",
+            })
+            let local_pack_path = target_pack.clone()
+            let local_manifest = out_manifest.clone()
+            let local_bytes: u64 = 0
+            if !map_pack_in_out {
+                let pcfg = PackConfig {
+                    map_name: cfg.map_name.clone(),
+                    vpk_dir: gdir.clone(),
+                    out_dir: cfg.out_dir.clone(),
+                    game_build: "local-steam",
+                    unpacked_dir: "",
+                    compact: cfg.compact,
+                }
+                let outcome = run_pack_map_with_hooks(pcfg, cancel, { msg =>
+                    on_event(FetchEvent {
+                        phase: "pack_map",
+                        step: 4,
+                        total_steps: 5,
+                        percent: 82,
+                        bytes_done: 0,
+                        bytes_total: 0,
+                        detail: msg.clone(),
+                        error_kind: "",
+                    })
+                })?
+                local_pack_path = move outcome.pack_path
+                local_manifest = move outcome.game_build
+                local_bytes = outcome.bytes_written
+            } else {
+                local_bytes = file_len(target_pack)
             }
-            let outcome = run_pack_map_with_hooks(pcfg, cancel, on_progress)?
-            let _shared = try_pack_missing_shared(gdir, cfg.out_dir, "local-steam", on_progress)
+            let _shared = try_pack_missing_shared(gdir, cfg.out_dir, "local-steam", { msg =>
+                on_event(FetchEvent {
+                    phase: "pack_shared",
+                    step: 4,
+                    total_steps: 5,
+                    percent: 88,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    detail: msg.clone(),
+                    error_kind: "",
+                })
+            })
+            if !cfg.maps_dir.is_empty() && !verify_radar_dir(cfg.maps_dir, cfg.map_name) {
+                on_event(FetchEvent {
+                    phase: "pack_radar",
+                    step: 4,
+                    total_steps: 5,
+                    percent: 93,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    detail: "Extracting ${cfg.map_name} 2D radar",
+                    error_kind: "",
+                })
+                if resolve_pak01_path(gdir) is .Some(pak_path) {
+                    if (try Vpk.open(pak_path)) is .Ok(pak) {
+                        defer Vpk.close(move pak)
+                        if (try extract_map_radar_from_vpk(pak, cfg.map_name, cfg.maps_dir, "local-steam")) is .Err(e) {
+                            on_event(FetchEvent {
+                                phase: "pack_radar",
+                                step: 4,
+                                total_steps: 5,
+                                percent: 94,
+                                bytes_done: 0,
+                                bytes_total: 0,
+                                detail: "Skipped 2D radar for ${cfg.map_name}: ${e.describe()}",
+                                error_kind: "",
+                            })
+                        }
+                    }
+                }
+            }
+            on_event(done_fetch_event(local_bytes, "${cfg.map_name} packed from local CS2"))
             return FetchOutcome {
                 status: .PackedFromLocal,
-                pack_path: move outcome.pack_path,
-                manifest: move outcome.game_build,
+                pack_path: move local_pack_path,
+                manifest: move local_manifest,
                 depot_invocations: 0,
                 files_fetched: [],
-                bytes_written: outcome.bytes_written,
+                bytes_written: local_bytes,
             }
         }
     }
 
-    // 3. Manifest-keyed resumable DepotDownloader staging.
+    // 3. Manifest-keyed resumable streaming DepotDownloader staging (5 steps).
     let stage_dir = staging_dir_for(cfg.staging_root, cfg.expected_manifest)
     let fetcher = DepotFetcher.new(cfg.depot_bin, stage_dir, cfg.expected_manifest)
-    fetch_map_dependencies(mut fetcher, cfg.map_name, cancel, on_progress)?
+    let tracker = FetchProgressTracker.new(stage_dir)
 
+    // Step 1 ("index", 0..15%): Fetching CS2 index & map VPK.
+    on_event(tracker.step_event("index", 1, 0, "Fetching CS2 index and map VPK"))
+    let map_rel = "game/csgo/maps/${cfg.map_name}.vpk"
+    let index_files: Vec<str> = if !map_pack_in_out {
+        [CS2_PAK_INDEX, CS2_GAMEINFO, CORE_GAMEINFO, CORE_PAK_INDEX, map_rel]
+    } else {
+        [CS2_PAK_INDEX]
+    }
+    fetcher.fetch_streaming("Fetching index and map VPK", index_files, cancel, { line =>
+        if tracker.record_depot_line("index", 1, 0, 15, line) is .Some(ev) {
+            on_event(ev)
+        }
+    })?
+    tracker.sync_fetched_bytes(fetcher.fetched)
+    on_event(tracker.step_event("index", 1, 15, "CS2 index ready"))
+
+    // Step 2 ("map_chunks", 15..45%): Downloading CS2 map & radar chunks.
+    if !map_pack_in_out {
+        on_event(tracker.step_event("map_chunks", 2, 15, "Downloading ${cfg.map_name} map & radar chunks"))
+        fetch_map_dependencies_streaming(mut fetcher, cfg.map_name, cancel, { line =>
+            if tracker.record_depot_line("map_chunks", 2, 15, 45, line) is .Some(ev) {
+                on_event(ev)
+            }
+        })?
+    } else if !radar_ready {
+        on_event(tracker.step_event("map_chunks", 2, 15, "Downloading ${cfg.map_name} radar chunks"))
+        fetch_radar_dependencies_streaming(mut fetcher, cfg.map_name, cancel, { line =>
+            if tracker.record_depot_line("map_chunks", 2, 15, 45, line) is .Some(ev) {
+                on_event(ev)
+            }
+        })?
+    }
+    tracker.sync_fetched_bytes(fetcher.fetched)
+    on_event(tracker.step_event("map_chunks", 2, 45, "Map & radar chunks ready"))
+
+    // Step 3 ("shared_chunks", 45..75%): Shared player, viewmodel, effects & audio chunks.
+    if cfg.include_shared && !all_shared_packs_valid(cfg.out_dir) {
+        on_event(tracker.step_event("shared_chunks", 3, 45, "Downloading CS2 shared asset chunks"))
+        fetch_shared_dependencies(mut fetcher, cfg.out_dir, cancel, { line =>
+            if tracker.record_depot_line("shared_chunks", 3, 45, 75, line) is .Some(ev) {
+                on_event(ev)
+            }
+        })?
+        tracker.sync_fetched_bytes(fetcher.fetched)
+        on_event(tracker.step_event("shared_chunks", 3, 75, "Shared asset chunks ready"))
+    } else {
+        on_event(tracker.step_event("shared_chunks", 3, 75, "Shared asset chunks ready"))
+    }
+
+    // Step 4 ("pack_map" / "pack_shared" / "pack_radar", 75..95%): Build & publish packs and 2D radar.
     let build_stamp = if !fetcher.manifest.is_empty() {
         "${CS2_DEPOT_ID}_${fetcher.manifest}"
     } else {
         "depot"
     }
-    let pcfg = PackConfig {
-        map_name: cfg.map_name.clone(),
-        vpk_dir: stage_dir.clone(),
-        out_dir: cfg.out_dir.clone(),
-        game_build: build_stamp.clone(),
-        unpacked_dir: "",
-        compact: false,
+    let final_pack_path = target_pack.clone()
+    let final_manifest = out_manifest.clone()
+    let final_bytes: u64 = 0
+    if !map_pack_in_out {
+        on_event(tracker.step_event("pack_map", 4, 75, "Packing ${cfg.map_name}"))
+        let pcfg = PackConfig {
+            map_name: cfg.map_name.clone(),
+            vpk_dir: stage_dir.clone(),
+            out_dir: cfg.out_dir.clone(),
+            game_build: build_stamp.clone(),
+            unpacked_dir: "",
+            compact: false,
+        }
+        let outcome = run_pack_map_with_hooks(pcfg, cancel, { msg =>
+            on_event(tracker.step_event("pack_map", 4, 82, msg))
+        })?
+        final_pack_path = move outcome.pack_path
+        final_manifest = build_stamp.clone()
+        final_bytes = outcome.bytes_written
+    } else {
+        final_bytes = file_len(target_pack)
     }
-    let outcome = run_pack_map_with_hooks(pcfg, cancel, on_progress)?
-    let _shared = try_pack_missing_shared(stage_dir, cfg.out_dir, build_stamp, on_progress)
 
-    // Post-verify staging cleanup: only reached after `run_pack_map_with_hooks` verified the published pack!
-    if cfg.clean_staging_after_verify {
-        try { std.sys.Fs.remove_tree(stage_dir)? } catch {
-            std.sys.IoError { .. } => on_progress("Warning: could not purge staging directory")
+    let _shared = try_pack_missing_shared(stage_dir, cfg.out_dir, build_stamp, { msg =>
+        on_event(tracker.step_event("pack_shared", 4, 88, msg))
+    })
+
+    if !cfg.maps_dir.is_empty() && !verify_radar_dir(cfg.maps_dir, cfg.map_name) {
+        on_event(tracker.step_event("pack_radar", 4, 92, "Extracting ${cfg.map_name} 2D radar"))
+        if resolve_pak01_path(stage_dir) is .Some(pak_path) {
+            if (try Vpk.open(pak_path)) is .Ok(pak) {
+                defer Vpk.close(move pak)
+                if (try extract_map_radar_from_vpk(pak, cfg.map_name, cfg.maps_dir, build_stamp)) is .Err(e) {
+                    on_event(tracker.step_event("pack_radar", 4, 94, "Skipped 2D radar for ${cfg.map_name}: ${e.describe()}"))
+                }
+            }
         }
     }
 
+    // Step 5 ("verify", 95..100%): Verify published map pack, clean staging if enabled, emit "done".
+    on_event(tracker.step_event("verify", 5, 95, "Verifying ${cfg.map_name} pack"))
+    let _verified = verify_pack_file(final_pack_path, cfg.map_name, "")?
+
+    if cfg.clean_staging_after_verify {
+        try { std.sys.Fs.remove_tree(stage_dir)? } catch {
+            std.sys.IoError { .. } => on_event(tracker.step_event("verify", 5, 98, "Warning: could not purge staging directory"))
+        }
+    }
+
+    let done_bytes = if tracker.max_bytes_done > 0 { tracker.max_bytes_done } else { final_bytes }
+    on_event(done_fetch_event(done_bytes, "${cfg.map_name} ready"))
+
     FetchOutcome {
         status: .FetchedAndPacked,
-        pack_path: move outcome.pack_path,
-        manifest: move build_stamp,
+        pack_path: move final_pack_path,
+        manifest: move final_manifest,
         depot_invocations: fetcher.invocations,
         files_fetched: move fetcher.fetched,
-        bytes_written: outcome.bytes_written,
+        bytes_written: final_bytes,
     }
+}
+
+/// End-to-end strictly idempotent map fetch & pack pipeline for CLI `--fetch-map` and `app/jobs.blood`.
+pub fn run_fetch_map_with_hooks(
+    cfg: FetchConfig,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |str| -> (),
+) -> FetchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    run_fetch_map_with_events(cfg, cancel, { ev =>
+        if !ev.detail.is_empty() {
+            on_progress(ev.detail)
+        }
+    })?
 }
 
 /// Clean entrypoint for CLI `--fetch-map` and `app/jobs.blood`.
@@ -660,7 +1346,7 @@ pub fn run_fetch_map(
     staging_root: str,
     read_only_dirs: Vec<str>,
     depot_bin: str,
-) -> FetchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+) -> FetchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     let cfg = FetchConfig {
         map_name: map_name.clone(),
         out_dir: out_dir.clone(),
@@ -674,5 +1360,5 @@ pub fn run_fetch_map(
         compact: false,
     }
     let no_cancel = std.sync.Atomic.new(0u64)
-    run_fetch_map_with_hooks(cfg, no_cancel, { _ => {} })?
+    run_fetch_map_with_events(cfg, no_cancel, { _ => {} })?
 }

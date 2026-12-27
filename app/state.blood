@@ -45,7 +45,10 @@ enum Request {
     Reveal { path: str }
     ChoosePath { spatial: bool, reset: bool = false }
     ChoosePacks { reset: bool = false }
-    FetchPack { map: str }
+    FetchPack { map: str, install_tool: bool = false }
+    CancelPack
+    DeleteMapPack { map: str }
+    RefreshAssets
     Settings
     Checkpoint
     Compare { key: str }
@@ -170,6 +173,53 @@ struct OverviewPosition {
     first: u64
 }
 
+struct InstalledMap {
+    map: str
+    bytes: u64
+    has_radar: bool = false
+}
+
+struct AssetStatus {
+    depot_available: bool = false
+    local_cs2: bool = false
+    has_players: bool = false
+    has_viewmodel: bool = false
+    has_effects: bool = false
+    has_cues: bool = false
+    installed_maps: Vec<InstalledMap> = []
+    total_pack_bytes: u64 = 0
+}
+
+fn AssetStatus.shared_ready(a: AssetStatus) -> bool {
+    a.has_players && a.has_viewmodel && a.has_effects && a.has_cues
+}
+
+fn AssetStatus.needs_tool(a: AssetStatus) -> bool {
+    !a.depot_available && !a.local_cs2
+}
+
+fn AssetStatus.find_map(a: AssetStatus, map: str) -> Option<u64> {
+    for i in 0..a.installed_maps.len() {
+        if a.installed_maps[i].map == map { return .Some(i) }
+    }
+    .None
+}
+
+struct PackState {
+    active: bool = false
+    map: str = ""
+    phase: str = ""
+    step: u32 = 0
+    total_steps: u32 = 5
+    percent: u32 = 0
+    bytes_done: u64 = 0
+    bytes_total: u64 = 0
+    detail: str = ""
+    last_error: str = ""
+    last_error_kind: str = ""
+    last_canceled: bool = false
+}
+
 struct App {
     root: str
     resources: str
@@ -216,11 +266,15 @@ struct App {
     world_w: u32 = 0
     world_h: u32 = 0
     cli_packs: str = ""
+    cli_no_external_packs: bool = false
+    env_no_external_packs: bool = false
     cli_quality: Option<u32> = .None
     cli_xray: bool = false
     pack_path: str = ""
     shared_dir: str = ""
     pack_job: str = ""
+    pack_state: PackState = PackState {}
+    assets: AssetStatus = AssetStatus {}
     world3d: deadeye.render3d.World = deadeye.render3d.World.empty()
     world3d_cache: deadeye.render3d.WorldCache = deadeye.render3d.WorldCache.empty()
     world3d_attempted: bool = false
@@ -259,6 +313,8 @@ fn LibraryView.refresh(mut l: LibraryView, c: deadeye.library.Catalog) {
     if l.offset >= l.rows.len() { l.offset = 0 }
 }
 
+fn App.no_external_packs(s: App) -> bool { s.cli_no_external_packs || s.env_no_external_packs }
+
 fn App.filters(mut s: App) {
     s.library.offset = 0
     s.library.refresh(s.catalog)
@@ -293,7 +349,7 @@ fn App.navigate(mut s: App, page: Page) {
         if page.playback() { s.review.changed = true }
         if page == .World && !s.world_loaded { s.world_attempted = false }
         if page == .World && !s.world3d.ready && !s.world3d_loading { s.world3d_attempted = false }
-        if page == .Settings { s.tasks.push(.Storage) }
+        if page == .Settings { s.tasks.push(.Storage); s.tasks.push(.RefreshAssets) }
         s.page = page
         s.keys = CameraKeys {}
         s.drag_world = .None
@@ -542,6 +598,7 @@ fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Dialog(dialog) => {
             s.review.pause()
             if dialog == .Economy { s.economy_jump = -1 }
+            if dialog == .Assets { s.tasks.push(.RefreshAssets) }
             s.dialog = dialog
         }
         .EconomyJump(i) => s.economy_jump = i

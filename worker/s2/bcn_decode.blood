@@ -1069,6 +1069,19 @@ pub fn decode_vtex_rgba8(bytes: [u8]) -> (u32, u32, Vec<u8>) fails { Error } {
             if mip0.len() < need { fail .Truncated { context: "RGBA8 mip 0" } }
             if mip0.len() == need { move mip0 } else { mip0.slice(0, need) }
         }
+        .Bgra8888 => {
+            let need = checked_mul_u64(checked_mul_u64(w.to_u64(), h.to_u64(), "BGRA8 pixels")?, 4, "BGRA8 bytes")?
+            if mip0.len() < need { fail .Truncated { context: "BGRA8 mip 0" } }
+            let out = if mip0.len() == need { move mip0 } else { mip0.slice(0, need) }
+            let i: u64 = 0
+            while i < need {
+                let b = out[i]
+                out[i] = out[i + 2]
+                out[i + 2] = b
+                i += 4
+            }
+            move out
+        }
         .Dxt1 => decode_bc1_rgba8(w, h, mip0.view_of())?
         .Dxt5 => decode_bc3_rgba8(w, h, mip0.view_of())?
         .Ati1n => decode_bc4_rgba8(w, h, mip0.view_of())?

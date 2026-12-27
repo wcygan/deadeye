@@ -17,6 +17,7 @@ pub enum VtexFormat {
     Dxt1
     Dxt5
     Rgba8888
+    Bgra8888
     Bc6h
     Bc7
     Ati2n
@@ -32,18 +33,19 @@ pub fn VtexFormat.from_byte(b: u8) -> VtexFormat fails { Error } {
         20 => .Bc7
         21 => .Ati2n
         27 => .Ati1n
+        28 => .Bgra8888
         _ => fail .Corrupt { message: "unsupported VTEX format byte $b" }
     }
 }
 
 pub fn VtexFormat.block_dim(f: VtexFormat) -> u32 {
-    if f == .Rgba8888 { 1 } else { 4 }
+    if f == .Rgba8888 || f == .Bgra8888 { 1 } else { 4 }
 }
 
 pub fn VtexFormat.block_bytes(f: VtexFormat) -> u64 {
     match f {
         .Dxt1 | .Ati1n => 8
-        .Rgba8888 => 4
+        .Rgba8888 | .Bgra8888 => 4
         .Dxt5 | .Bc6h | .Bc7 | .Ati2n => 16
     }
 }
@@ -52,7 +54,7 @@ pub fn VtexFormat.to_pack_format(f: VtexFormat) -> deadeye.pack.TextureFormat {
     match f {
         .Dxt1 => .Bc1
         .Dxt5 => .Bc3
-        .Rgba8888 => .Rgba8
+        .Rgba8888 | .Bgra8888 => .Rgba8
         .Bc6h => .Bc6h
         .Bc7 => .Bc7
         .Ati2n => .Bc5
@@ -62,7 +64,7 @@ pub fn VtexFormat.to_pack_format(f: VtexFormat) -> deadeye.pack.TextureFormat {
 
 pub fn VtexFormat.is_color(f: VtexFormat) -> bool {
     match f {
-        .Dxt1 | .Dxt5 | .Bc7 | .Rgba8888 => true
+        .Dxt1 | .Dxt5 | .Bc7 | .Rgba8888 | .Bgra8888 => true
         .Bc6h | .Ati1n | .Ati2n => false
     }
 }

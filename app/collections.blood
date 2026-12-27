@@ -216,6 +216,102 @@ fn quality_setting_view(mut v: ui.View<Msg>, current: u32) {
     line(mut v, "rule-3d-quality")
 }
 
+priv fn competitive_maps(installed: [InstalledMap]) -> Vec<str> {
+    let maps: Vec<str> = [
+        "de_dust2",
+        "de_mirage",
+        "de_inferno",
+        "de_nuke",
+        "de_ancient",
+        "de_anubis",
+        "de_overpass",
+        "de_vertigo",
+        "de_train",
+    ]
+    for item in installed {
+        if !maps.contains(item.map) { maps.push(item.map.clone()) }
+    }
+    maps
+}
+
+priv fn App.assets_section_view(s: App, mut v: ui.View<Msg>, width: f32) {
+    let usage_str = if s.assets.total_pack_bytes > 0 { file_size(s.assets.total_pack_bytes) } else { "0.0 MB" }
+    let tool_str = if s.assets.depot_available {
+        "DepotDownloader ready"
+    } else if s.assets.local_cs2 {
+        "Local CS2 detected"
+    } else {
+        "DepotDownloader installs on demand"
+    }
+    v.row("assets-3d-head", ui.Box { h: px(54.0), align: .Center, gap: 14.0 }) { mut v =>
+        text(mut v, "title", "3D Assets", 16.0, INK, ui.FACE_SEMIBOLD)
+        cell(mut v, "usage", usage_str, px(90.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Left)
+        v.space()
+        caption(mut v, "tool", tool_str)
+    }
+    v.row("shared-summary", ui.Box { h: px(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0),
+        style: color_box(mut v, SURFACE) }) { mut v =>
+        text(mut v, "label", "Shared assets", 13.0, INK, ui.FACE_SEMIBOLD)
+        v.space()
+        status_pill(mut v, "agents", "Agents", if s.assets.has_players { GOOD } else { DIM })
+        status_pill(mut v, "weapons", "Weapons", if s.assets.has_viewmodel { GOOD } else { DIM })
+        status_pill(mut v, "effects", "Effects", if s.assets.has_effects { GOOD } else { DIM })
+        status_pill(mut v, "audio", "Audio", if s.assets.has_cues { GOOD } else { DIM })
+    }
+    line(mut v, "rule-shared-summary")
+    if s.pack_state.active {
+        let step = if s.pack_state.step == 0 { 1u32 } else { s.pack_state.step }
+        let total = if s.pack_state.total_steps == 0 { 5u32 } else { s.pack_state.total_steps }
+        let pct = std.num.min(s.pack_state.percent, 100u32)
+        let bytes_str = pack_bytes_label(s.pack_state)
+        let detail_str = if s.pack_state.detail.is_empty() { "Working…" } else { s.pack_state.detail }
+        let bar_w = std.f32.max(120.0, width - 32.0)
+        v.col("assets-live", ui.Box { pad: ui.Insets.xy(16.0, 12.0), gap: 8.0,
+            style: color_box(mut v, SURFACE) }) { mut v =>
+            v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                cell(mut v, "title", "Preparing ${map_name(s.pack_state.map)}   ·   Step $step of $total · ${phase_label(s.pack_state.phase)}", .Fill, 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+                cell(mut v, "pct", "$pct%", px(42.0), 13.0, ACTION, ui.FACE_TABULAR_MONO, .Right)
+                small(mut v, "cancel", "Cancel", .Button, .Request(.CancelPack))
+            }
+            pack_progress_bar(mut v, "bar", s.pack_state, bar_w)
+            v.row("sub", ui.Box { h: px(18.0), gap: 10.0, align: .Center }) { mut v =>
+                cell(mut v, "detail", detail_str, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
+                if !bytes_str.is_empty() {
+                    cell(mut v, "bytes", bytes_str, px(140.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+                }
+            }
+        }
+        line(mut v, "rule-assets-live")
+    }
+    let maps = competitive_maps(s.assets.installed_maps.view_of())
+    let needs_tool = s.assets.needs_tool()
+    for i in 0..maps.len() {
+        let m = maps[i]
+        let installed = s.assets.find_map(m)
+        let busy_this = s.pack_state.active && s.pack_state.map == m
+        v.row("map-$m", ui.Box { h: px(46.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0),
+            style: band(mut v, busy_this, i + 1) }) { mut v =>
+            cell(mut v, "name", map_name(m), px(150.0), 14.0, INK, ui.FACE_SEMIBOLD, .Left)
+            if installed is .Some(idx) {
+                let inst = s.assets.installed_maps[idx]
+                let radar_tag = if inst.has_radar { "   ·   Radar" } else { "" }
+                cell(mut v, "status", "Installed   ·   ${file_size(inst.bytes)}$radar_tag", .Fill, 12.0, GOOD, ui.FACE_TABULAR_MONO, .Left)
+                if !s.pack_state.active {
+                    small(mut v, "delete", "Delete", .Quiet, .Request(.DeleteMapPack { map: m.clone() }))
+                }
+            } else {
+                let pct = std.num.min(s.pack_state.percent, 100u32)
+                let lbl = if busy_this { "Downloading ($pct%)" } else { "Not installed" }
+                cell(mut v, "status", lbl, .Fill, 12.0, if busy_this { ACTION } else { DIM }, ui.FACE_MEDIUM, .Left)
+                if !s.pack_state.active {
+                    small(mut v, "download", "Download", .Button, .Request(.FetchPack { map: m.clone(), install_tool: needs_tool }))
+                }
+            }
+        }
+        line(mut v, "rule-map-$m")
+    }
+}
+
 fn App.settings_view(s: App, mut v: ui.View<Msg>) {
     let width = std.num.min(950.0, v.width() - 96.0)
     v.col("settings", ui.Box { h: .Fill, align: .Center }) { mut v =>
@@ -241,6 +337,7 @@ fn App.settings_view(s: App, mut v: ui.View<Msg>) {
             path_setting_view(mut v, "Navigation and collision geometry", s.prefs.geometry, true)
             packs_setting_view(mut v, s.prefs.packs, s.prefs.discovered_packs)
             quality_setting_view(mut v, s.prefs.quality)
+            s.assets_section_view(mut v, width)
             v.row("storage", ui.Box { h: px(74.0), align: .Center, gap: 14.0 }) { mut v =>
                 v.col("location", ui.Box { gap: 3.0 }) { mut v =>
                     text(mut v, "data", s.usage_label(), 14.0, INK, ui.FACE_SEMIBOLD)

@@ -1132,9 +1132,20 @@ pub fn build_players_from_vpk(pak: Vpk) -> deadeye.pack.PlayersPack needs { std.
     pp
 }
 
-priv fn is_kept_viewmodel_clip(stem: str) -> bool {
-    if stem.contains("lookat") || stem.contains("inspect") { return false }
-    stem.contains("draw") || stem.contains("idle") || stem.contains("pullpin") || stem.contains("throw")
+/// Returns whether a viewmodel animation clip stem is retained when building `viewmodel.pack`.
+pub fn is_kept_viewmodel_clip(stem: str) -> bool {
+    let lower = ascii_lower(stem)
+    if lower.contains("lookat") || lower.contains("inspect") { return false }
+    lower.contains("draw")
+        || lower.contains("deploy")
+        || lower.contains("idle")
+        || lower.contains("pullpin")
+        || lower.contains("throw")
+        || lower.contains("shoot")
+        || lower.contains("fire")
+        || lower.contains("reload")
+        || lower.contains("silencer")
+        || lower.contains("light_miss")
 }
 
 /// Builds `ViewModels` (`arms`, available `gloves`, and available `items` with kept clips) from `pak01_dir.vpk`.
@@ -1199,4 +1210,22 @@ pub fn build_viewmodels_from_vpk(pak: Vpk) -> deadeye.pack.ViewModels needs { st
     }
     try { vm.validate()? } catch { e => fail from_pack_error(e) }
     vm
+}
+
+test "is_kept_viewmodel_clip keeps combat and utility clips and drops inspect/lookat" {
+    assert is_kept_viewmodel_clip("draw_ak")
+    assert is_kept_viewmodel_clip("idle_ak")
+    assert is_kept_viewmodel_clip("shoot1_ak")
+    assert is_kept_viewmodel_clip("fire_01")
+    assert is_kept_viewmodel_clip("reload_ak")
+    assert is_kept_viewmodel_clip("silencer_on_m4a1")
+    assert is_kept_viewmodel_clip("pullpin_smoke")
+    assert is_kept_viewmodel_clip("throw_overhand_smoke")
+    assert is_kept_viewmodel_clip("light_miss1_knife")
+    assert is_kept_viewmodel_clip("deploy_c4")
+    assert is_kept_viewmodel_clip("SHOOT1_AK")
+    assert !is_kept_viewmodel_clip("lookat01_ak")
+    assert !is_kept_viewmodel_clip("lookat01_draw_ak")
+    assert !is_kept_viewmodel_clip("inspect_ak")
+    assert !is_kept_viewmodel_clip("LookAt01_Draw_AK")
 }

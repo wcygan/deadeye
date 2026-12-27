@@ -159,11 +159,14 @@ pub fn verify_players_pack(path: str) -> bool needs { std.sys.Fs } {
     (try deadeye.pack.open_players_pack(path)).is_ok()
 }
 
-/// Returns `true` if `<path>` exists and decodes/validates cleanly via `Pack.view_models`.
+/// Returns `true` if `<path>` exists and validates cleanly via `Pack.view_model_index`.
 pub fn verify_viewmodel_pack(path: str) -> bool needs { std.sys.Fs } {
     let .Ok(pack) = try deadeye.pack.Pack.open(path) else { return false }
     defer deadeye.pack.Pack.close(move pack)
-    (try pack.view_models()).is_ok()
+    if (try pack.view_model_index()) is .Ok(idx) {
+        return !idx.items.keys_view().is_empty()
+    }
+    false
 }
 
 /// Returns `true` if `<path>` exists and decodes/validates cleanly via `Pack.effects`.
@@ -623,12 +626,15 @@ pub struct SharedPackOutcome {
     pub players_path: str
     pub viewmodel_path: str
     pub effects_path: str
+    pub cues_path: str
     pub players_built: bool
     pub viewmodel_built: bool
     pub effects_built: bool
+    pub cues_built: bool
     pub players_skipped: bool
     pub viewmodel_skipped: bool
     pub effects_skipped: bool
+    pub cues_skipped: bool
     pub bytes_written: u64
 }
 
@@ -637,14 +643,27 @@ pub fn SharedPackOutcome.empty(out_dir: str) -> SharedPackOutcome {
         players_path: shared_pack_file(out_dir, "players-v1.pack"),
         viewmodel_path: shared_pack_file(out_dir, "viewmodel.pack"),
         effects_path: shared_pack_file(out_dir, "effects.pack"),
+        cues_path: shared_pack_file(out_dir, "cues-v2.pack"),
         players_built: false,
         viewmodel_built: false,
         effects_built: false,
+        cues_built: false,
         players_skipped: false,
         viewmodel_skipped: false,
         effects_skipped: false,
+        cues_skipped: false,
         bytes_written: 0,
     }
+}
+
+/// Returns `true` iff all 4 shared packs (`players-v1.pack`, `viewmodel.pack`, `effects.pack`,
+/// and `cues-v2.pack`) exist under `<out_dir>/shared/` and pass read-back validation.
+pub fn all_shared_packs_valid(out_dir: str) -> bool needs { std.sys.Fs } {
+    if out_dir.is_empty() { return false }
+    verify_players_pack(shared_pack_file(out_dir, "players-v1.pack"))
+        && verify_viewmodel_pack(shared_pack_file(out_dir, "viewmodel.pack"))
+        && verify_effects_pack(shared_pack_file(out_dir, "effects.pack"))
+        && verify_cues_pack(shared_pack_file(out_dir, "cues-v2.pack"))
 }
 
 /// Resolves `pak01_dir.vpk` from a CS2 game root (`<dir>/game/csgo/pak01_dir.vpk`) or direct dir.
@@ -661,9 +680,9 @@ pub fn resolve_pak01_path(vpk_dir: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-/// Builds any missing/invalid shared packs (`players-v1.pack`, `viewmodel.pack`, `effects.pack`)
-/// from `pak01_dir.vpk` under `vpk_dir`. Strictly idempotent: any shared pack that already exists
-/// and passes full read-back validation is skipped untouched!
+/// Builds any missing/invalid shared packs (`players-v1.pack`, `viewmodel.pack`, `effects.pack`,
+/// `cues-v2.pack`) from `pak01_dir.vpk` under `vpk_dir`. Strictly idempotent: any shared pack
+/// that already exists and passes full read-back validation is skipped untouched!
 pub fn run_pack_shared(
     vpk_dir: str,
     out_dir: str,
@@ -674,11 +693,13 @@ pub fn run_pack_shared(
     let need_players = !verify_players_pack(outcome.players_path)
     let need_viewmodel = !verify_viewmodel_pack(outcome.viewmodel_path)
     let need_effects = !verify_effects_pack(outcome.effects_path)
+    let need_cues = !verify_cues_pack(outcome.cues_path)
     outcome.players_skipped = !need_players
     outcome.viewmodel_skipped = !need_viewmodel
     outcome.effects_skipped = !need_effects
+    outcome.cues_skipped = !need_cues
 
-    if !need_players && !need_viewmodel && !need_effects {
+    if !need_players && !need_viewmodel && !need_effects && !need_cues {
         return outcome
     }
 
@@ -708,12 +729,18 @@ pub fn run_pack_shared(
         outcome.effects_built = true
         outcome.bytes_written += written
     }
+    if need_cues {
+        let bank = build_cues_from_vpk(pak)?
+        let (_, written) = write_cues_pack(out_dir, bank)?
+        outcome.cues_built = true
+        outcome.bytes_written += written
+    }
     outcome
 }
 
-/// Best-effort idempotent shared-pack helper used by `run_fetch_map_with_hooks`:
+/// Best-effort idempotent shared-pack helper used by `run_fetch_map_with_events`:
 /// skips any shared pack that already exists & validates, and builds any missing ones
-/// whose required models/textures are present in `vpk_dir`'s `pak01_dir.vpk`.
+/// whose required models/textures/audio are present in `vpk_dir`'s `pak01_dir.vpk`.
 pub fn try_pack_missing_shared(
     vpk_dir: str,
     out_dir: str,
@@ -724,11 +751,13 @@ pub fn try_pack_missing_shared(
     let need_players = !verify_players_pack(outcome.players_path)
     let need_viewmodel = !verify_viewmodel_pack(outcome.viewmodel_path)
     let need_effects = !verify_effects_pack(outcome.effects_path)
+    let need_cues = !verify_cues_pack(outcome.cues_path)
     outcome.players_skipped = !need_players
     outcome.viewmodel_skipped = !need_viewmodel
     outcome.effects_skipped = !need_effects
+    outcome.cues_skipped = !need_cues
 
-    if !need_players && !need_viewmodel && !need_effects {
+    if !need_players && !need_viewmodel && !need_effects && !need_cues {
         return outcome
     }
     let .Some(pak_path) = resolve_pak01_path(vpk_dir) else {
@@ -764,6 +793,22 @@ pub fn try_pack_missing_shared(
             if (try write_effects_pack(out_dir, ef, build_str)) is .Ok((_, w)) {
                 outcome.effects_built = true
                 outcome.bytes_written += w
+            }
+        }
+    }
+    if need_cues {
+        let has_any_cue = for (_, path) in audio_cue_specs() {
+            if pak.has_local_entry(path) { break true }
+        } else {
+            false
+        }
+        if has_any_cue {
+            on_progress("Building shared/cues-v2.pack")
+            if (try build_cues_from_vpk(pak)) is .Ok(bank) {
+                if (try write_cues_pack(out_dir, bank)) is .Ok((_, w)) {
+                    outcome.cues_built = true
+                    outcome.bytes_written += w
+                }
             }
         }
     }

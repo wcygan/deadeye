@@ -1,0 +1,1198 @@
+namespace deadeye.source2
+
+pub const DEPOT_DOWNLOADER_VERSION: str = "3.4.0"
+pub const DEPOT_DOWNLOADER_URL_MACOS_ARM64: str = "https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-macos-arm64.zip"
+pub const DEPOT_DOWNLOADER_SHA256_MACOS_ARM64: str = "60e80c7c496f3f9a079cd3c62036b35d088c27bc0149baf38f009eb57a52f6a5"
+pub const DEPOT_DOWNLOADER_ARCHIVE_BYTES: u64 = 32245964
+
+// ============================================================================
+// 1. Structured JSON-Line Fetch Progress Protocol
+// ============================================================================
+
+/// Structured single-line progress event exchanged between fetch workers and UI.
+@derive(Eq)
+pub struct FetchEvent {
+    pub phase: str
+    pub step: u32
+    pub total_steps: u32
+    pub percent: u32
+    pub bytes_done: u64
+    pub bytes_total: u64
+    pub detail: str
+    pub error_kind: str
+}
+
+/// Serializes `ev` as one compact JSON line containing `"deadeye_progress":true`
+/// and all 8 fields, with RFC 8259 string escaping (never containing raw newlines).
+pub fn FetchEvent.to_json_line(ev: FetchEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"deadeye_progress\":true,\"phase\":")
+    std.json.push_str(mut out, ev.phase)
+    out.push_str(",\"step\":")
+    out.push_u64(ev.step.to_u64())
+    out.push_str(",\"total_steps\":")
+    out.push_u64(ev.total_steps.to_u64())
+    out.push_str(",\"percent\":")
+    out.push_u64(ev.percent.to_u64())
+    out.push_str(",\"bytes_done\":")
+    out.push_u64(ev.bytes_done)
+    out.push_str(",\"bytes_total\":")
+    out.push_u64(ev.bytes_total)
+    out.push_str(",\"detail\":")
+    std.json.push_str(mut out, ev.detail)
+    out.push_str(",\"error_kind\":")
+    std.json.push_str(mut out, ev.error_kind)
+    out.push_byte(125)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_doc_str_field(root: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(node) = root.get(key) else { return .Some("") }
+    node.as_str()
+}
+
+priv fn parse_doc_u32_field(root: std.json.DocNode, key: str) -> Option<u32> {
+    let .Some(node) = root.get(key) else { return .Some(0) }
+    let .Some(v) = node.as_u64() else { return .None }
+    if v > std.u32.MAX.to_u64() { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn parse_doc_u64_field(root: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(node) = root.get(key) else { return .Some(0) }
+    node.as_u64()
+}
+
+/// Parses a single JSON line into a `FetchEvent` only when `"deadeye_progress"` is `true`.
+/// Returns `.None` for non-progress lines, wrong field types, or malformed JSON (never panics).
+pub fn FetchEvent.parse_json_line(line: str) -> Option<FetchEvent> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") { return .None }
+    let .Ok(doc) = try std.json.Doc.parse(trimmed) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(flag_node) = root.get("deadeye_progress") else { return .None }
+    if flag_node.as_bool() != .Some(true) { return .None }
+
+    let .Some(phase) = parse_doc_str_field(root, "phase") else { return .None }
+    let .Some(step) = parse_doc_u32_field(root, "step") else { return .None }
+    let .Some(total_steps) = parse_doc_u32_field(root, "total_steps") else { return .None }
+    let .Some(percent) = parse_doc_u32_field(root, "percent") else { return .None }
+    let .Some(bytes_done) = parse_doc_u64_field(root, "bytes_done") else { return .None }
+    let .Some(bytes_total) = parse_doc_u64_field(root, "bytes_total") else { return .None }
+    let .Some(detail) = parse_doc_str_field(root, "detail") else { return .None }
+    let .Some(error_kind) = parse_doc_str_field(root, "error_kind") else { return .None }
+
+    .Some(FetchEvent {
+        phase: move phase,
+        step: step,
+        total_steps: total_steps,
+        percent: percent,
+        bytes_done: bytes_done,
+        bytes_total: bytes_total,
+        detail: move detail,
+        error_kind: move error_kind,
+    })
+}
+
+// ============================================================================
+// 2. DepotDownloader Stdout Line Parser & Error Classifier
+// ============================================================================
+
+/// Incremental progress update parsed from one `DepotDownloader` stdout line.
+@derive(Eq)
+pub struct DepotLineUpdate {
+    pub percent: Option<u32>
+    pub current_file: str
+    pub bytes_downloaded: Option<u64>
+    pub manifest: str
+    pub detail: str
+}
+
+priv fn is_ascii_digits_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn basename_of(path: str) -> str {
+    let t = path.trim()
+    if t.is_empty() { return "" }
+    let last_sep: Option<u64> = .None
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 47 || b == 92 {
+            last_sep = .Some(i)
+        }
+    }
+    if last_sep is .Some(idx) {
+        if idx + 1 < t.len() { t[idx + 1..t.len()].clone() } else { "" }
+    } else {
+        t
+    }
+}
+
+priv fn format_scaled_tenth(bytes: u64, unit: u64, suffix: str) -> str {
+    let whole = bytes / unit
+    let rem = bytes % unit
+    let frac = (rem * 10 + (unit / 2)) / unit
+    if frac >= 10 {
+        "${whole + 1}.0 $suffix"
+    } else {
+        "${whole}.${frac} $suffix"
+    }
+}
+
+priv fn format_bytes_human(bytes: u64) -> str {
+    let kb: u64 = 1024
+    let mb: u64 = 1024 * 1024
+    let gb: u64 = 1024 * 1024 * 1024
+    if bytes < kb {
+        "$bytes B"
+    } else if bytes < mb {
+        format_scaled_tenth(bytes, kb, "KB")
+    } else if bytes < gb {
+        format_scaled_tenth(bytes, mb, "MB")
+    } else {
+        format_scaled_tenth(bytes, gb, "GB")
+    }
+}
+
+priv fn parse_percent_line(trimmed: str) -> Option<DepotLineUpdate> {
+    let .Ok(pct_pos) = try trimmed.find("%") else { return .None }
+    if pct_pos == 0 || pct_pos > 8 { return .None }
+    let num_str = trimmed[0..pct_pos].trim()
+    if num_str.is_empty() { return .None }
+
+    let whole_str = if (try num_str.find(".")) is .Ok(dot_pos) {
+        let w = num_str[0..dot_pos].clone()
+        let f = num_str[dot_pos + 1..num_str.len()].clone()
+        if !is_ascii_digits_str(f) { return .None }
+        move w
+    } else {
+        num_str.clone()
+    }
+    if !is_ascii_digits_str(whole_str) { return .None }
+    let pct_opt: Option<u64> = try std.num.parse_u64(whole_str)
+    let .Some(pct_u64) = pct_opt else { return .None }
+    if pct_u64 > 100 { return .None }
+
+    let rest = trimmed[pct_pos + 1..trimmed.len()].trim()
+    let file = basename_of(rest)
+    let pct = pct_u64.to_u32()
+    let detail = if pct >= 100 {
+        if file.is_empty() { "Downloaded" } else { "Downloaded $file" }
+    } else {
+        if file.is_empty() { "Downloading" } else { "Downloading $file" }
+    }
+    .Some(DepotLineUpdate {
+        percent: .Some(pct),
+        current_file: move file,
+        bytes_downloaded: .None,
+        manifest: "",
+        detail: move detail,
+    })
+}
+
+/// Parses a single `DepotDownloader` 3.4.0 stdout line into a structured progress update.
+pub fn parse_depot_stdout_line(line: str) -> Option<DepotLineUpdate> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+
+    if trimmed.starts_with("Connecting to Steam3") {
+        return .Some(DepotLineUpdate {
+            percent: .None,
+            current_file: "",
+            bytes_downloaded: .None,
+            manifest: "",
+            detail: "Connecting to Steam…",
+        })
+    }
+
+    if trimmed.starts_with("Logging anonymously into Steam3") {
+        return .Some(DepotLineUpdate {
+            percent: .None,
+            current_file: "",
+            bytes_downloaded: .None,
+            manifest: "",
+            detail: "Signing into Steam anonymously…",
+        })
+    }
+
+    if trimmed.starts_with("Downloading depot ") && trimmed.contains("manifest") {
+        return .Some(DepotLineUpdate {
+            percent: .None,
+            current_file: "",
+            bytes_downloaded: .None,
+            manifest: "",
+            detail: "Fetching CS2 depot manifest…",
+        })
+    }
+
+    if trimmed.starts_with("Manifest ") {
+        let after = trimmed[9..trimmed.len()].trim()
+        let end: u64 = 0
+        while end < after.len() {
+            let b = after.byte(end)
+            if b >= 48 && b <= 57 {
+                end += 1
+            } else {
+                break
+            }
+        }
+        if end > 0 {
+            let id = after[0..end].clone()
+            return .Some(DepotLineUpdate {
+                percent: .None,
+                current_file: "",
+                bytes_downloaded: .None,
+                manifest: id.clone(),
+                detail: "Manifest $id",
+            })
+        }
+    }
+
+    if trimmed.starts_with("Pre-allocating ") {
+        let file = basename_of(trimmed[15..trimmed.len()].clone())
+        if !file.is_empty() {
+            return .Some(DepotLineUpdate {
+                percent: .None,
+                current_file: file.clone(),
+                bytes_downloaded: .None,
+                manifest: "",
+                detail: "Preparing $file",
+            })
+        }
+    }
+
+    if parse_percent_line(trimmed) is .Some(upd) {
+        return .Some(move upd)
+    }
+
+    if (try trimmed.find("Downloaded ")) is .Ok(dl_pos) {
+        let after = trimmed[dl_pos + 11..trimmed.len()].clone()
+        let end: u64 = 0
+        while end < after.len() {
+            let b = after.byte(end)
+            if b >= 48 && b <= 57 {
+                end += 1
+            } else {
+                break
+            }
+        }
+        if end > 0 && after[end..after.len()].starts_with(" bytes") {
+            let digits = after[0..end].clone()
+            let n_opt: Option<u64> = try std.num.parse_u64(digits)
+            if n_opt is .Some(n) {
+                return .Some(DepotLineUpdate {
+                    percent: .None,
+                    current_file: "",
+                    bytes_downloaded: .Some(n),
+                    manifest: "",
+                    detail: "Downloaded ${format_bytes_human(n)}",
+                })
+            }
+        }
+    }
+
+    .None
+}
+
+/// Classifies a `DepotDownloader` or bootstrap error string into a stable UI category.
+pub fn classify_depot_error(text: str) -> str {
+    let lower = ascii_lower(text)
+    if lower.contains("cancel") {
+        return "cancelled"
+    }
+    if lower.contains("checksum")
+        || lower.contains("sha-256")
+        || lower.contains("sha256")
+        || lower.contains("mismatch")
+    {
+        return "checksum"
+    }
+    if lower.contains("no space left")
+        || lower.contains("enospc")
+        || lower.contains("disk full")
+    {
+        return "disk_space"
+    }
+    if lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("not configured")
+        || (lower.contains("depotdownloader")
+            && (lower.contains("missing") || lower.contains("not installed")))
+    {
+        return "missing_tool"
+    }
+    if lower.contains("unable to connect")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("could not resolve")
+        || lower.contains("connection")
+        || lower.contains("network")
+        || lower.contains("offline")
+        || lower.contains("dns")
+        || lower.contains("curl")
+        || lower.contains("http")
+        || lower.contains("steam3")
+    {
+        return "network"
+    }
+    "other"
+}
+
+// ============================================================================
+// 3. Tool Resolver, SHA-256 & Binary Verification Helpers
+// ============================================================================
+
+/// Returns `<data_dir>/tools/DepotDownloader`, or `""` when `data_dir` is empty.
+pub fn managed_depot_downloader_path(data_dir: str) -> str {
+    if data_dir.is_empty() { return "" }
+    std.path.join(std.path.join(data_dir, "tools"), "DepotDownloader")
+}
+
+/// Returns `true` when `path` (following symlinks) is a non-empty regular file with any execute bit set.
+pub fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+    st.kind == .File && st.len > 0 && (st.mode & 0o111) != 0
+}
+
+/// Resolves an already-installed `DepotDownloader` binary without spawning processes or touching the network:
+/// 1. `DEADEYE_DEPOT_BIN` environment variable
+/// 2. `<data_dir>/tools/DepotDownloader`
+/// 3. `DepotDownloader` on `PATH`
+pub fn resolve_depot_downloader(data_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DEADEYE_DEPOT_BIN") is .Some(env_bin) {
+        if !env_bin.is_empty() && is_executable_file(env_bin) {
+            return .Some(move env_bin)
+        }
+    }
+
+    let managed = managed_depot_downloader_path(data_dir)
+    if !managed.is_empty() && is_executable_file(managed) {
+        return .Some(move managed)
+    }
+
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let cand = std.path.join(dir, "DepotDownloader")
+            if is_executable_file(cand) {
+                return .Some(move cand)
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex_nibble((b >> 4) & 0x0F))
+        out.push_byte(hex_nibble(b & 0x0F))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_hex_64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Verifies `bytes` against a 64-character hex SHA-256 digest (ASCII case-insensitive).
+pub fn verify_sha256_hex(bytes: [u8], expected_hex: str) -> bool {
+    if !is_hex_64(expected_hex) { return false }
+    let actual = sha256_hex(bytes)
+    eq_ascii_ci(actual, expected_hex)
+}
+
+/// Returns concise manual installation instructions for `DepotDownloader`.
+pub fn manual_depot_install_help(data_dir: str) -> str {
+    let target = if data_dir.is_empty() {
+        "<data_dir>/tools/DepotDownloader"
+    } else {
+        managed_depot_downloader_path(data_dir)
+    }
+    "Install DepotDownloader v${DEPOT_DOWNLOADER_VERSION} from https://github.com/SteamRE/DepotDownloader/releases to $target (chmod +x), or set DEADEYE_DEPOT_BIN."
+}
+
+/// Verifies that `bin_path --version` exits cleanly with status 0 within 10 seconds.
+pub fn verify_depot_downloader_binary(bin_path: str) -> bool needs { std.sys.Process } {
+    if bin_path.is_empty() { return false }
+    let cmd = std.sys.Command {
+        program: bin_path.clone(),
+        args: ["--version"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return false }
+    !out.timed_out && (out.status is .Code { code: 0 })
+}
+
+// ============================================================================
+// 4. Explicit Opt-In Pinned DepotDownloader Installer
+// ============================================================================
+
+priv fn bootstrap_event(
+    percent: u32,
+    bytes_done: u64,
+    bytes_total: u64,
+    detail: str,
+) -> FetchEvent {
+    FetchEvent {
+        phase: "bootstrap",
+        step: 1,
+        total_steps: 1,
+        percent: percent,
+        bytes_done: bytes_done,
+        bytes_total: bytes_total,
+        detail: detail.clone(),
+        error_kind: "",
+    }
+}
+
+priv fn staged_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return 0 }
+    if st.kind == .File { st.len } else { 0 }
+}
+
+priv fn download_percent_0_70(done: u64, total: u64) -> u32 {
+    if total == 0 || done == 0 { return 0 }
+    if done >= total { return 70 }
+    let pct = (done * 70) / total
+    if pct > 70 { 70 } else { pct.to_u32() }
+}
+
+priv fn cleanup_temp_path(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => true
+        .Err(e) => e.kind == .NotFound
+    }
+}
+
+/// Downloads, SHA-256 verifies, extracts, atomically publishes (`0700`), and verifies
+/// `DepotDownloader` from `url` into `<data_dir>/tools/DepotDownloader`.
+/// Short-circuits immediately with zero network calls if a working binary is already installed.
+pub fn install_depot_downloader_from_url(
+    data_dir: str,
+    url: str,
+    expected_sha256: str,
+    cancel: std.sync.Atomic<u64>,
+    on_event: |FetchEvent| -> (),
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    check_cancelled(cancel)?
+
+    let dst = managed_depot_downloader_path(data_dir)
+    if dst.is_empty() {
+        fail .Io { message: "cannot install DepotDownloader: data_dir is empty" }
+    }
+
+    if is_executable_file(dst) && verify_depot_downloader_binary(dst) {
+        on_event(bootstrap_event(
+            100,
+            0,
+            0,
+            "DepotDownloader ${DEPOT_DOWNLOADER_VERSION} ready",
+        ))
+        return dst
+    }
+
+    if url.is_empty() {
+        fail .Depot {
+            message: "DepotDownloader download URL is empty. ${manual_depot_install_help(data_dir)}",
+        }
+    }
+    if !is_hex_64(expected_sha256) {
+        fail .Depot {
+            message: "invalid expected SHA-256 checksum for DepotDownloader",
+        }
+    }
+
+    let tools_dir = std.path.join(data_dir, "tools")
+    try { std.sys.Fs.make_dir_all(tools_dir)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot create tools directory $tools_dir" }
+    }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("DepotDownloader")
+    let suffix = "${pid}.${nonce}"
+    let tmp_zip = std.path.join(tools_dir, ".DepotDownloader.zip.tmp.$suffix")
+    let tmp_extract = std.path.join(tools_dir, ".dd-extract.$suffix")
+    defer {
+        let _cleaned_zip = cleanup_temp_path(tmp_zip)
+        let _cleaned_extract = cleanup_temp_path(tmp_extract)
+    }
+
+    on_event(bootstrap_event(
+        0,
+        0,
+        DEPOT_DOWNLOADER_ARCHIVE_BYTES,
+        "Downloading DepotDownloader ${DEPOT_DOWNLOADER_VERSION}…",
+    ))
+
+    let curl_cmd = std.sys.Command {
+        program: "/usr/bin/curl",
+        args: [
+            "-fsSL",
+            "--retry", "2",
+            "--connect-timeout", "15",
+            "-o", tmp_zip.clone(),
+            url.clone(),
+        ],
+        cwd: "",
+        stdout: .Null,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let curl_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(curl_cmd, curl_opts)? } catch {
+        std.sys.IoError { .. } => fail .Depot {
+            message: "failed launching /usr/bin/curl to download DepotDownloader. ${manual_depot_install_help(data_dir)}",
+        }
+    }
+
+    let stderr_buf = std.bytes.Bytes.new()
+    let stderr_eof = false
+    let last_reported: u64 = 0
+    let stop_reason: u8 = 0
+    while stop_reason == 0 {
+        if cancel.load(.Acquire) != 0 {
+            stop_reason = 2
+            break
+        }
+        if !stderr_eof {
+            match (try child.read_stderr_within(mut stderr_buf, 0)) {
+                .Ok(n) => {
+                    if n == 0 { stderr_eof = true }
+                }
+                .Err(e) => {
+                    if e.kind != .TimedOut && e.kind != .WouldBlock {
+                        stderr_eof = true
+                    }
+                }
+            }
+        }
+        match (try child.try_wait()) {
+            .Ok(.Some(_)) => {
+                stop_reason = 1
+                break
+            }
+            .Ok(.None) => {}
+            .Err(_) => {
+                stop_reason = 3
+                break
+            }
+        }
+        let sz = staged_file_size(tmp_zip)
+        if sz > last_reported {
+            last_reported = sz
+            let pct = download_percent_0_70(sz, DEPOT_DOWNLOADER_ARCHIVE_BYTES)
+            on_event(bootstrap_event(
+                pct,
+                sz,
+                DEPOT_DOWNLOADER_ARCHIVE_BYTES,
+                "Downloading DepotDownloader ${DEPOT_DOWNLOADER_VERSION}…",
+            ))
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+
+    if stop_reason == 2 {
+        std.sys.IoChild.abort(move child)
+        fail .Cancelled
+    }
+    if stop_reason == 3 {
+        std.sys.IoChild.abort(move child)
+        fail .Depot {
+            message: "failed waiting for curl while downloading DepotDownloader. ${manual_depot_install_help(data_dir)}",
+        }
+    }
+
+    let curl_out = try { std.sys.IoChild.close(move child)? } catch {
+        std.sys.IoError { .. } => fail .Depot {
+            message: "failed finalizing curl download for DepotDownloader. ${manual_depot_install_help(data_dir)}",
+        }
+    }
+    if !(curl_out.status is .Code { code: 0 }) {
+        let pre_err = std.text.from_utf8_lossy(stderr_buf.view_of())
+        let combined = if pre_err.is_empty() {
+            curl_out.stderr.trim()
+        } else if curl_out.stderr.is_empty() {
+            pre_err.trim()
+        } else {
+            "${pre_err}${curl_out.stderr}".trim()
+        }
+        let err_detail = if combined.is_empty() {
+            "curl download failed"
+        } else {
+            "curl download failed: $combined"
+        }
+        fail .Depot {
+            message: "$err_detail. ${manual_depot_install_help(data_dir)}",
+        }
+    }
+
+    check_cancelled(cancel)?
+    let zip_bytes = try { std.sys.Fs.read(tmp_zip)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot read downloaded archive $tmp_zip" }
+    }
+    let archive_len = zip_bytes.len()
+
+    on_event(bootstrap_event(
+        75,
+        archive_len,
+        archive_len,
+        "Verifying SHA-256 checksum…",
+    ))
+    if !verify_sha256_hex(zip_bytes.view_of(), expected_sha256) {
+        let actual_sha = sha256_hex(zip_bytes.view_of())
+        fail .Depot {
+            message: "DepotDownloader SHA-256 checksum mismatch (expected $expected_sha256, got $actual_sha)",
+        }
+    }
+
+    check_cancelled(cancel)?
+    on_event(bootstrap_event(
+        85,
+        archive_len,
+        archive_len,
+        "Extracting DepotDownloader…",
+    ))
+    try { std.sys.Fs.make_dir_all(tmp_extract)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot create extract dir $tmp_extract" }
+    }
+    let unzip_cmd = std.sys.Command {
+        program: "/usr/bin/unzip",
+        args: ["-qo", tmp_zip.clone(), "DepotDownloader", "-d", tmp_extract.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000,
+    }
+    let _unzip_out = try { std.sys.Process.run(unzip_cmd)? } catch {
+        std.sys.IoError { .. } => fail .Depot {
+            message: "failed launching /usr/bin/unzip to extract DepotDownloader. ${manual_depot_install_help(data_dir)}",
+        }
+        std.sys.Nonzero { output } => {
+            let err_s = output.stderr.trim()
+            let detail_s = if err_s.is_empty() {
+                "failed extracting DepotDownloader from archive"
+            } else {
+                "failed extracting DepotDownloader: $err_s"
+            }
+            fail .Depot {
+                message: "$detail_s. ${manual_depot_install_help(data_dir)}",
+            }
+        }
+    }
+
+    let extracted_path = std.path.join(tmp_extract, "DepotDownloader")
+    let bin_bytes = try { std.sys.Fs.read(extracted_path)? } catch {
+        std.sys.IoError { .. } => fail .Depot {
+            message: "extracted DepotDownloader binary missing from archive. ${manual_depot_install_help(data_dir)}",
+        }
+    }
+    if bin_bytes.is_empty() {
+        fail .Depot {
+            message: "extracted DepotDownloader binary is empty. ${manual_depot_install_help(data_dir)}",
+        }
+    }
+
+    check_cancelled(cancel)?
+    let af = try { std.sys.AtomicFile.create(dst, 448)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot stage atomic file for $dst" }
+    }
+    if (try af.write_all(bin_bytes.view_of())) is .Err(_) {
+        std.sys.AtomicFile.abort(move af)
+        fail .Io { message: "failed writing staged bytes for $dst" }
+    }
+    try { std.sys.AtomicFile.commit_durable(move af, .Ordered)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed committing $dst" }
+    }
+
+    on_event(bootstrap_event(
+        95,
+        archive_len,
+        archive_len,
+        "Verifying DepotDownloader…",
+    ))
+    if !verify_depot_downloader_binary(dst) {
+        let rm_note = match (try std.sys.Fs.remove(dst)) {
+            .Ok(_) => ""
+            .Err(e) => " (cleanup failed for ${e.path})"
+        }
+        fail .Depot {
+            message: "installed DepotDownloader failed --version verification$rm_note. ${manual_depot_install_help(data_dir)}",
+        }
+    }
+
+    on_event(bootstrap_event(
+        100,
+        archive_len,
+        archive_len,
+        "DepotDownloader ${DEPOT_DOWNLOADER_VERSION} ready",
+    ))
+    dst
+}
+
+/// Explicit opt-in installer using the pinned macOS arm64 `DepotDownloader` 3.4.0 release URL and SHA-256.
+pub fn install_depot_downloader(
+    data_dir: str,
+    cancel: std.sync.Atomic<u64>,
+    on_event: |FetchEvent| -> (),
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    install_depot_downloader_from_url(
+        data_dir,
+        DEPOT_DOWNLOADER_URL_MACOS_ARM64,
+        DEPOT_DOWNLOADER_SHA256_MACOS_ARM64,
+        cancel,
+        on_event,
+    )?
+}
+
+// ============================================================================
+// 5. Unit Tests
+// ============================================================================
+
+priv fn write_executable_script(path: str, body: str) needs { std.sys.Fs } fails { Error } {
+    let af = try { std.sys.AtomicFile.create(path, 448)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot stage script $path" }
+    }
+    let raw = std.bytes.of_str(body)
+    if (try af.write_all(raw.view_of())) is .Err(_) {
+        std.sys.AtomicFile.abort(move af)
+        fail .Io { message: "cannot write script $path" }
+    }
+    try { std.sys.AtomicFile.commit_durable(move af, .Ordered)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot commit script $path" }
+    }
+}
+
+priv fn make_test_depot_zip(zip_path: str, work_dir: str, script_body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let bin_path = std.path.join(work_dir, "DepotDownloader")
+    write_executable_script(bin_path, script_body)?
+    let zip_cmd = std.sys.Command {
+        program: "/usr/bin/zip",
+        args: ["-q", "-j", zip_path.clone(), bin_path.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000,
+    }
+    let _ = try { std.sys.Process.run(zip_cmd)? } catch {
+        std.sys.IoError { .. } => fail .Depot { message: "zip io failed" }
+        std.sys.Nonzero { .. } => fail .Depot { message: "zip exited nonzero" }
+    }
+    let bytes = try { std.sys.Fs.read(zip_path)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot read $zip_path" }
+    }
+    sha256_hex(bytes.view_of())
+}
+
+test "bootstrap pinned constants and manual help" {
+    assert DEPOT_DOWNLOADER_VERSION == "3.4.0"
+    assert DEPOT_DOWNLOADER_URL_MACOS_ARM64.contains("DepotDownloader_3.4.0")
+    assert DEPOT_DOWNLOADER_URL_MACOS_ARM64.ends_with("DepotDownloader-macos-arm64.zip")
+    assert is_hex_64(DEPOT_DOWNLOADER_SHA256_MACOS_ARM64)
+    assert DEPOT_DOWNLOADER_ARCHIVE_BYTES == 32245964
+
+    assert managed_depot_downloader_path("") == ""
+    assert managed_depot_downloader_path("/tmp/deadeye") == "/tmp/deadeye/tools/DepotDownloader"
+
+    let help = manual_depot_install_help("/tmp/deadeye")
+    assert help.contains("DepotDownloader")
+    assert help.contains("3.4.0")
+    assert help.contains("SteamRE/DepotDownloader")
+    assert help.contains("/tmp/deadeye/tools/DepotDownloader")
+    assert help.contains("DEADEYE_DEPOT_BIN")
+
+    let empty_help = manual_depot_install_help("")
+    assert empty_help.contains("<data_dir>/tools/DepotDownloader")
+}
+
+test "bootstrap fetch event json line roundtrip escaping and rejection" {
+    let ev = FetchEvent {
+        phase: "download",
+        step: 2,
+        total_steps: 5,
+        percent: 48,
+        bytes_done: 123456789,
+        bytes_total: 256000000,
+        detail: "Downloading \"pak01_022.vpk\"\nline2\\tab\t…",
+        error_kind: "",
+    }
+    let line = ev.to_json_line()
+    assert line.contains("\"deadeye_progress\":true")
+    assert !line.contains("\n")
+    assert !line.contains("\r")
+
+    let parsed = FetchEvent.parse_json_line(line)
+    assert parsed == .Some(ev)
+
+    let err_ev = FetchEvent {
+        phase: "error",
+        step: 1,
+        total_steps: 4,
+        percent: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        detail: "Checksum mismatch",
+        error_kind: "checksum",
+    }
+    assert FetchEvent.parse_json_line("  ${err_ev.to_json_line()}  ") == .Some(err_ev)
+
+    // Non-progress lines, false flag, malformed JSON, wrong types, u32 overflow -> .None
+    assert FetchEvent.parse_json_line("") == .None
+    assert FetchEvent.parse_json_line("Connecting to Steam3... Done!") == .None
+    assert FetchEvent.parse_json_line("[]") == .None
+    assert FetchEvent.parse_json_line("{\"phase\":\"download\"}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":false,\"phase\":\"download\"}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":\"true\",\"phase\":\"download\"}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"phase\":") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"percent\":\"48\"}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"step\":-1}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"percent\":5000000000}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true} trailing") == .None
+}
+
+test "bootstrap parse depot stdout lines" {
+    let c = parse_depot_stdout_line("Connecting to Steam3... Done!")
+    assert c is .Some(u) && u.detail == "Connecting to Steam…" && u.percent == .None
+
+    let l = parse_depot_stdout_line("Logging anonymously into Steam3... Done!")
+    assert l is .Some(u) && u.detail == "Signing into Steam anonymously…"
+
+    let dm = parse_depot_stdout_line("Downloading depot 2347770 manifest")
+    assert dm is .Some(u) && u.detail == "Fetching CS2 depot manifest…"
+
+    let mf = parse_depot_stdout_line("Manifest 2937179926468589707 (12/17/2026 01:23:36)")
+    assert mf is .Some(u) && u.manifest == "2937179926468589707" && u.detail == "Manifest 2937179926468589707"
+
+    let pre = parse_depot_stdout_line("Pre-allocating /path/to/game/csgo/pak01_022.vpk")
+    assert pre is .Some(u) && u.current_file == "pak01_022.vpk" && u.detail == "Preparing pak01_022.vpk"
+
+    let p48 = parse_depot_stdout_line(" 48.14% /path/to/game/csgo/pak01_022.vpk")
+    assert p48 is .Some(u)
+        && u.percent == .Some(48)
+        && u.current_file == "pak01_022.vpk"
+        && u.detail == "Downloading pak01_022.vpk"
+
+    let p100 = parse_depot_stdout_line("100.00% /path/to/game/csgo/pak01_188.vpk")
+    assert p100 is .Some(u)
+        && u.percent == .Some(100)
+        && u.current_file == "pak01_188.vpk"
+        && u.detail == "Downloaded pak01_188.vpk"
+
+    let p0 = parse_depot_stdout_line("  0.00% C:\\cs2\\game\\csgo\\pak01_000.vpk")
+    assert p0 is .Some(u)
+        && u.percent == .Some(0)
+        && u.current_file == "pak01_000.vpk"
+        && u.detail == "Downloading pak01_000.vpk"
+
+    let dl = parse_depot_stdout_line("Depot 2347770 - Downloaded 210844528 bytes (235042139 bytes uncompressed)")
+    assert dl is .Some(u)
+        && u.bytes_downloaded == .Some(210844528)
+        && u.detail == "Downloaded 201.1 MB"
+
+    // Unrecognized / blank lines return .None
+    assert parse_depot_stdout_line("") == .None
+    assert parse_depot_stdout_line("   ") == .None
+    assert parse_depot_stdout_line("Using app branch: 'public'.") == .None
+    assert parse_depot_stdout_line("Got depot key for 2347770 result: OK") == .None
+    assert parse_depot_stdout_line("150.00% /bad/percent.vpk") == .None
+}
+
+test "bootstrap classify depot errors" {
+    assert classify_depot_error("DepotDownloader binary path not configured") == "missing_tool"
+    assert classify_depot_error("/usr/local/bin/DepotDownloader: No such file or directory") == "missing_tool"
+    assert classify_depot_error("DepotDownloader not found on PATH") == "missing_tool"
+    assert classify_depot_error("DepotDownloader is missing") == "missing_tool"
+
+    assert classify_depot_error("operation cancelled") == "cancelled"
+    assert classify_depot_error("DepotDownloader download CANCELLED by user") == "cancelled"
+
+    assert classify_depot_error("write failed: No space left on device") == "disk_space"
+    assert classify_depot_error("curl: ENOSPC while writing staging zip") == "disk_space"
+    assert classify_depot_error("Disk full in staging directory") == "disk_space"
+
+    assert classify_depot_error("DepotDownloader SHA-256 checksum mismatch (expected aaa, got bbb)") == "checksum"
+    assert classify_depot_error("SHA256 verification failed") == "checksum"
+    assert classify_depot_error("Invalid checksum on archive") == "checksum"
+
+    assert classify_depot_error("Unable to connect to Steam3 servers") == "network"
+    assert classify_depot_error("curl: (6) Could not resolve host: github.com") == "network"
+    assert classify_depot_error("Connection timed out after 15000ms") == "network"
+    assert classify_depot_error("HTTP 503 Service Unavailable") == "network"
+    assert classify_depot_error("Host appears offline (DNS lookup failed)") == "network"
+
+    assert classify_depot_error("unexpected exit status 42") == "other"
+    assert classify_depot_error("") == "other"
+}
+
+test "bootstrap sha256 hex and verification" {
+    let empty: [u8; 0] = []
+    let empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(empty) == empty_hash
+    assert verify_sha256_hex(empty, empty_hash)
+    assert verify_sha256_hex(empty, "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")
+
+    let abc = std.bytes.of_str("abc")
+    let abc_hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(abc.view_of()) == abc_hash
+    assert verify_sha256_hex(abc.view_of(), abc_hash)
+    assert !verify_sha256_hex(abc.view_of(), empty_hash)
+    assert !verify_sha256_hex(abc.view_of(), "ba7816bf")
+    assert !verify_sha256_hex(abc.view_of(), "zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "bootstrap resolver precedence executable checks and symlinks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-bootstrap-res-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let data_dir = std.path.join(td.path(), "data")
+        let tools_dir = std.path.join(data_dir, "tools")
+        let path_dir = std.path.join(td.path(), "bin")
+        let target_dir = std.path.join(td.path(), "cellar")
+        std.sys.Fs.make_dir_all(tools_dir)?
+        std.sys.Fs.make_dir_all(path_dir)?
+        std.sys.Fs.make_dir_all(target_dir)?
+
+        let env_bin = std.path.join(td.path(), "env_depot")
+        let managed_bin = managed_depot_downloader_path(data_dir)
+        let real_path_bin = std.path.join(target_dir, "DepotDownloader-real")
+        let symlink_path_bin = std.path.join(path_dir, "DepotDownloader")
+        let non_exec = std.path.join(td.path(), "not_exec")
+        let empty_exec = std.path.join(td.path(), "empty_exec")
+        let dir_cand = std.path.join(td.path(), "subdir")
+        std.sys.Fs.make_dir_all(dir_cand)?
+
+        write_executable_script(env_bin, "#!/bin/sh\nexit 0\n")?
+        write_executable_script(managed_bin, "#!/bin/sh\nexit 0\n")?
+        write_executable_script(real_path_bin, "#!/bin/sh\nexit 0\n")?
+        std.sys.Fs.symlink(real_path_bin, symlink_path_bin)?
+
+        // Non-executable (0600) and empty executable (0700, 0 bytes) and directory must be rejected
+        publish_atomic_0600(non_exec, std.bytes.of_str("echo hi").view_of())?
+        let empty_af = std.sys.AtomicFile.create(empty_exec, 448)?
+        std.sys.AtomicFile.commit_durable(move empty_af, .Ordered)?
+
+        assert is_executable_file(env_bin)
+        assert is_executable_file(symlink_path_bin)
+        assert !is_executable_file(non_exec)
+        assert !is_executable_file(empty_exec)
+        assert !is_executable_file(dir_cand)
+        assert !is_executable_file(std.path.join(td.path(), "does_not_exist"))
+        assert !is_executable_file("")
+
+        // Precedence 1: DEADEYE_DEPOT_BIN wins over managed and PATH
+        let map1 = std.sys.EnvMap.from([
+            ("DEADEYE_DEPOT_BIN", env_bin.clone()),
+            ("PATH", path_dir.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move map1) } {
+            assert resolve_depot_downloader(data_dir) == .Some(env_bin.clone())
+        }
+
+        // Precedence 2: non-executable DEADEYE_DEPOT_BIN falls through to managed binary
+        let map2 = std.sys.EnvMap.from([
+            ("DEADEYE_DEPOT_BIN", non_exec.clone()),
+            ("PATH", path_dir.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move map2) } {
+            assert resolve_depot_downloader(data_dir) == .Some(managed_bin.clone())
+        }
+
+        // Precedence 3: missing managed falls through to PATH (following symlink!)
+        let empty_data = std.path.join(td.path(), "empty_data")
+        let map3 = std.sys.EnvMap.from([
+            ("PATH", "/nonexistent:$path_dir"),
+        ])?
+        provide { std.sys.Env.Fixed(move map3) } {
+            assert resolve_depot_downloader(empty_data) == .Some(symlink_path_bin.clone())
+        }
+
+        // Precedence 4: absent everywhere -> .None
+        let map4 = std.sys.EnvMap.from([
+            ("PATH", "/nonexistent"),
+        ])?
+        provide { std.sys.Env.Fixed(move map4) } {
+            assert resolve_depot_downloader(empty_data) == .None
+        }
+    }
+}
+
+test "bootstrap installer offline file url verification idempotency checksum and cancel" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-bootstrap-inst-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let work_ok = std.path.join(td.path(), "work_ok")
+        let work_bad = std.path.join(td.path(), "work_bad")
+        std.sys.Fs.make_dir_all(work_ok)?
+        std.sys.Fs.make_dir_all(work_bad)?
+
+        let ok_zip = std.path.join(td.path(), "depot-ok.zip")
+        let ok_sha = make_test_depot_zip(
+            ok_zip,
+            work_ok,
+            "#!/bin/sh\nif [ \"$$1\" = \"--version\" ]; then echo 3.4.0; exit 0; fi\nexit 0\n",
+        )?
+        let ok_url = "file://$ok_zip"
+
+        let bad_zip = std.path.join(td.path(), "depot-bad.zip")
+        let bad_sha = make_test_depot_zip(
+            bad_zip,
+            work_bad,
+            "#!/bin/sh\nexit 1\n",
+        )?
+        let bad_url = "file://$bad_zip"
+
+        let cancel = std.sync.Atomic.new(0u64)
+
+        // (A) Pre-cancelled fails immediately with .Cancelled without creating tools dir
+        let cancel_on = std.sync.Atomic.new(1u64)
+        let data_cancel = std.path.join(td.path(), "data_cancel")
+        match (try install_depot_downloader_from_url(data_cancel, ok_url, ok_sha, cancel_on, { _ => {} })) {
+            .Err(.Cancelled) => {}
+            _ => assert false
+        }
+        assert (try std.sys.Fs.lstat(std.path.join(data_cancel, "tools"))).is_err()
+
+        // (B) Checksum mismatch fails with checksum error and leaves no binary or temp files
+        let data_sha = std.path.join(td.path(), "data_sha")
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        match (try install_depot_downloader_from_url(data_sha, ok_url, wrong_sha, cancel, { _ => {} })) {
+            .Err(.Depot { message }) => {
+                assert classify_depot_error(message) == "checksum"
+                assert message.contains(wrong_sha)
+                assert message.contains(ok_sha)
+            }
+            _ => assert false
+        }
+        assert !is_executable_file(managed_depot_downloader_path(data_sha))
+        let sha_tools_entries = std.sys.Fs.list(std.path.join(data_sha, "tools"))?
+        assert sha_tools_entries.is_empty()
+
+        // (C) Failing --version binary is rejected and removed cleanly
+        let data_bad_bin = std.path.join(td.path(), "data_bad_bin")
+        match (try install_depot_downloader_from_url(data_bad_bin, bad_url, bad_sha, cancel, { _ => {} })) {
+            .Err(.Depot { message }) => {
+                assert message.contains("--version")
+                assert message.contains("DEADEYE_DEPOT_BIN")
+            }
+            _ => assert false
+        }
+        assert !is_executable_file(managed_depot_downloader_path(data_bad_bin))
+        let bad_tools_entries = std.sys.Fs.list(std.path.join(data_bad_bin, "tools"))?
+        assert bad_tools_entries.is_empty()
+
+        // (D) Missing URL fails with curl error + manual install help
+        let data_missing = std.path.join(td.path(), "data_missing")
+        match (try install_depot_downloader_from_url(data_missing, "file:///nonexistent/depot.zip", ok_sha, cancel, { _ => {} })) {
+            .Err(.Depot { message }) => {
+                assert message.contains("SteamRE/DepotDownloader")
+                assert message.contains("DEADEYE_DEPOT_BIN")
+            }
+            _ => assert false
+        }
+
+        // (E) Full offline install succeeds: 0700 mode, --version passes, progress events emitted, no temp leftovers
+        let data_ok = std.path.join(td.path(), "data_ok")
+        let events: Vec<FetchEvent> = []
+        let installed = install_depot_downloader_from_url(
+            data_ok,
+            ok_url,
+            ok_sha,
+            cancel,
+            { ev => events.push(ev.clone()) },
+        )?
+        assert installed == managed_depot_downloader_path(data_ok)
+        assert is_executable_file(installed)
+        assert verify_depot_downloader_binary(installed)
+        let st = std.sys.Fs.lstat(installed)?
+        assert (st.mode & 0o777) == 0o700
+
+        let saw_0 = false
+        let saw_75 = false
+        let saw_85 = false
+        let saw_95 = false
+        let saw_100 = false
+        for ev in events {
+            assert ev.phase == "bootstrap"
+            if ev.percent == 0 { saw_0 = true }
+            if ev.percent == 75 { saw_75 = true }
+            if ev.percent == 85 { saw_85 = true }
+            if ev.percent == 95 { saw_95 = true }
+            if ev.percent == 100 { saw_100 = true }
+        }
+        assert saw_0 && saw_75 && saw_85 && saw_95 && saw_100
+
+        // Only `DepotDownloader` should exist under `<data_ok>/tools` (temp zip & extract dir cleaned up)
+        let ok_tools_entries = std.sys.Fs.list(std.path.join(data_ok, "tools"))?
+        assert ok_tools_entries.len() == 1 && ok_tools_entries[0].name == "DepotDownloader"
+
+        // (F) Idempotent fast-path: second call with unreachable URL returns immediately with 0 network calls!
+        let second_events: Vec<FetchEvent> = []
+        let installed2 = install_depot_downloader_from_url(
+            data_ok,
+            "file:///nonexistent/must-not-run-curl.zip",
+            wrong_sha,
+            cancel,
+            { ev => second_events.push(ev.clone()) },
+        )?
+        assert installed2 == installed
+        assert second_events.len() == 1 && second_events[0].percent == 100
+
+        // (G) Pinned `install_depot_downloader` also short-circuits with 0 network calls when already installed,
+        //     and immediately honors cancellation when not installed.
+        let pinned_events: Vec<FetchEvent> = []
+        let installed3 = install_depot_downloader(data_ok, cancel, { ev => pinned_events.push(ev.clone()) })?
+        assert installed3 == installed
+        assert pinned_events.len() == 1 && pinned_events[0].percent == 100
+
+        match (try install_depot_downloader(data_cancel, cancel_on, { _ => {} })) {
+            .Err(.Cancelled) => {}
+            _ => assert false
+        }
+
+        // (H) Progress percentage scaling helper bounds check
+        assert download_percent_0_70(0, DEPOT_DOWNLOADER_ARCHIVE_BYTES) == 0
+        assert download_percent_0_70(DEPOT_DOWNLOADER_ARCHIVE_BYTES / 2, DEPOT_DOWNLOADER_ARCHIVE_BYTES) == 35
+        assert download_percent_0_70(DEPOT_DOWNLOADER_ARCHIVE_BYTES, DEPOT_DOWNLOADER_ARCHIVE_BYTES) == 70
+        assert download_percent_0_70(DEPOT_DOWNLOADER_ARCHIVE_BYTES * 2, DEPOT_DOWNLOADER_ARCHIVE_BYTES) == 70
+
+        // (I) Human byte formatting across B / KB / MB / GB
+        assert format_bytes_human(512) == "512 B"
+        assert format_bytes_human(1536) == "1.5 KB"
+        assert format_bytes_human(210844528) == "201.1 MB"
+        assert format_bytes_human(2147483648) == "2.0 GB"
+    }
+}

@@ -23,9 +23,19 @@ open dist/Deadeye.app
 
 The script builds the optimized executable, creates the icon from the original mark and verifies an ad hoc signature. This is a local build. It has no Developer ID signature or notarization. A matching C23 Vulkan 1.3 backend plus 51 GLSL 4.60 shaders lives under [native/vulkan/](native/vulkan/README.md) (compile-checked on macOS; live Linux/Windows GPU execution and platform packaging remain to be verified on target hardware).
 
-### Bring local map files
+### Bring local map files (or download on demand)
 
-The repository contains no third-party map artwork, game geometry, `.pack` files or demos. The app can discover local AWPy assets and read-only `NADESPK` v5 3D map packs (`.pack`). In **Settings**, choose a calibrated radar directory, a 3D map packs folder (`DEADEYE_PACKS_DIR` or `--packs`), a 3D quality tier (`Low`, `Medium`, `High`, or `Ultra`), 3D X-ray outlines, 3D replay audio + volume, and optionally a directory of navigation or collision files. A missing radar leaves the scoreboard, timeline and event lists usable. Realistic 3D uses local `.pack` files (including `--compact` VPK-linked packs) when available and falls back automatically to collision geometry when no `.pack` exists. You can also build map and shared packs from a local CS2 installation (`--pack-map`, `--pack-shared`, `--dedup-textures`) or explicitly fetch a map pack on demand (`--fetch-map`, never triggered automatically on launch or open). See [supported file layouts](docs/guide.md#map-files).
+The repository contains no third-party map artwork, game geometry, `.pack` files or demos. A brand-new Apple Silicon Mac user with no CS2 installation or pre-installed tools can set up full 2D radar + Realistic Metal 3 3D replay directly inside Deadeye:
+
+1. Import any `.dem` and open **3D View** (or **2D Replay**, **Assets**, or **Settings → 3D Assets**).
+2. Click **Install DepotDownloader & Download** (explicit opt-in — Deadeye never downloads anything automatically on launch, open, or playback).
+3. Deadeye downloads the pinned official `SteamRE/DepotDownloader` `v3.4.0` macOS arm64 release (`30.8 MB`, SHA-256 verified, installed `0700` into `<data_dir>/tools/DepotDownloader`), then streams only the CS2 VPK chunks needed to pack:
+   - The map's 3D `NADESPK` v5 pack (`maps-v1/<map>.pack`, e.g. `de_dust2.pack` at `900 MB`)
+   - First-time shared packs (`maps-v1/shared/`: `players-v1.pack` `17 MB`, `viewmodel.pack` `269 MB` including shoot/reload/silencer animations, `effects.pack` `67 MB`, and `cues-v2.pack` `9.6 MB` with 51 spatial audio cues)
+   - Calibrated 2D radar artwork (`maps/<map>/manifest.json`, `radar_upper.webp`, optional `radar_lower.webp`, and `badge.webp`)
+4. Temporary Steam CDN staging files are purged automatically after pack verification, and the active 3D view and 2D radar hot-reload immediately without restarting. Re-running a fetch short-circuits in ~47 ms with zero network calls, and canceling mid-download preserves the `.deadeye-fetching` journal so retry resumes without re-downloading completed chunks.
+
+From the command line you can also run `--install-depot-downloader`, `--fetch-map <map> [--no-external-packs] [--progress-json]`, `--pack-map <map> --vpk-dir <dir> [--compact]`, `--pack-shared --vpk-dir <dir>`, or `--dedup-textures <packs_dir>`. Existing local AWPy assets and read-only `NADESPK` v5 pack folders (`DEADEYE_PACKS_DIR`, `--packs`, or **Settings → 3D map packs**) continue to work as before (pass `--no-external-packs` or `DEADEYE_NO_EXTERNAL_PACKS=1` to disable external folder discovery). See [supported file layouts](docs/guide.md#map-files).
 
 To include an existing, authorized directory of per-map overview artwork in a personal build, pass its parent directory to the packager.
 

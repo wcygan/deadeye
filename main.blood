@@ -445,7 +445,7 @@ fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u
                 if !s.review.running { std.sys.Stdio.eprintln("Playback measurement interrupted."); return 7 }
             }
             let into = std.buf.slice_mut(mut events, 0, capacity)
-            let delay: u64 = if active { 1 } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading { 8 } else { 80 }
+            let delay: u64 = if active { 1 } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading || s.pack_state.active { 8 } else { 80 }
             if w.quit || !s.poll(mut sh, mut w, delay, mut into) { break }
             continue
         }
@@ -485,6 +485,7 @@ fn window(root: str, opt: Start, j: Lanes, start: u64) -> u8 needs { std.sys.Hos
         cli_packs: opt.packs.clone(),
         cli_quality: if opt.quality_set { .Some(opt.quality) } else { .None },
         cli_xray: opt.xray,
+        cli_no_external_packs: opt.no_external_packs,
     }
     if (try s.refresh_catalog()) is .Err(e) { return opt.failed(e.message) }
     s.read_config()
@@ -508,25 +509,95 @@ fn window(root: str, opt: Start, j: Lanes, start: u64) -> u8 needs { std.sys.Hos
     code
 }
 
+priv fn emit_progress_json(ev: deadeye.source2.FetchEvent) needs { std.sys.Stdio } {
+    let line = "${ev.to_json_line()}\n"
+    try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Warning: progress stream closed")
+    }
+}
+
+fn cli_install_depot_downloader(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
+    let progress_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        match a {
+            "--progress-json" => progress_json = true
+            _ => {
+                std.sys.Stdio.eprintln("Usage: deadeye --install-depot-downloader [--progress-json]")
+                return 2
+            }
+        }
+    }
+    let root = app_root()
+    if root.is_empty() {
+        let msg = "Cannot resolve Deadeye data directory."
+        if progress_json {
+            emit_progress_json(deadeye.source2.FetchEvent {
+                phase: "error", step: 1, total_steps: 5, percent: 0,
+                bytes_done: 0, bytes_total: 0, detail: msg.clone(), error_kind: "other",
+            })
+        }
+        std.sys.Stdio.eprintln(msg)
+        return 1
+    }
+    let no_cancel = std.sync.Atomic.new(0u64)
+    let res = try deadeye.source2.install_depot_downloader(root, no_cancel, { ev =>
+        if progress_json {
+            emit_progress_json(ev)
+        } else if !ev.detail.is_empty() {
+            std.sys.Stdio.eprintln("[${ev.percent}%] ${ev.detail}")
+        }
+    })
+    match res {
+        .Ok(path) => {
+            std.sys.Stdio.eprintln("DepotDownloader ${deadeye.source2.DEPOT_DOWNLOADER_VERSION} ready at $path")
+            0
+        }
+        .Err(e) => {
+            let desc = e.describe()
+            let kind = deadeye.source2.classify_depot_error(desc)
+            if progress_json {
+                emit_progress_json(deadeye.source2.FetchEvent {
+                    phase: "error", step: 1, total_steps: 5, percent: 0,
+                    bytes_done: 0, bytes_total: 0, detail: desc.clone(), error_kind: move kind,
+                })
+            }
+            std.sys.Stdio.eprintln("Failed to install DepotDownloader: $desc")
+            std.sys.Stdio.eprintln(deadeye.source2.manual_depot_install_help(root))
+            1
+        }
+    }
+}
+
 fn cli_fetch_map(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
     if args.len() < 2 || args[1].starts_with("--") {
-        std.sys.Stdio.eprintln("Usage: deadeye --fetch-map <map> [--out <dir>] [--depot-dir <dir>] [--compact]")
+        std.sys.Stdio.eprintln("Usage: deadeye --fetch-map <map> [--out <dir>] [--maps-dir <dir>] [--depot-dir <dir>] [--compact] [--keep-staging] [--no-external-packs] [--progress-json]")
         return 2
     }
     let map = args[1].clone()
     let root = app_root()
     let out_dir = if !root.is_empty() { std.path.join(root, "maps-v1") } else { current_dir() }
+    let maps_dir = if !root.is_empty() { std.path.join(root, "maps") } else { "" }
     let depot_dir = if !root.is_empty() { std.path.join(root, "depot-staging") } else { std.path.join(current_dir(), "depot-staging") }
     let compact = false
+    let keep_staging = false
+    let progress_json = false
+    let no_external = false
     let i: u64 = 2
     while i < args.len() {
         let a = args[i]
         i += 1
         if a == "--compact" { compact = true; continue }
+        if a == "--keep-staging" { keep_staging = true; continue }
+        if a == "--progress-json" { progress_json = true; continue }
+        if a == "--no-external-packs" { no_external = true; continue }
         if i >= args.len() { std.sys.Stdio.eprintln("Missing value after $a."); return 2 }
         let v = args[i]; i += 1
         match a {
             "--out" => out_dir = path_from(current_dir(), v)
+            "--maps-dir" => maps_dir = path_from(current_dir(), v)
             "--depot-dir" => depot_dir = path_from(current_dir(), v)
             _ => { std.sys.Stdio.eprintln("Unknown --fetch-map option $a."); return 2 }
         }
@@ -534,36 +605,59 @@ fn cli_fetch_map(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
     let ro_dirs: Vec<str> = []
     if std.sys.Env.var("DEADEYE_PACKS_DIR") is .Some(p) && !p.is_empty() {
         ro_dirs.push(move p)
-    } else {
+    } else if external_packs_enabled(no_external) {
         for ext in discover_external_pack_dirs(std.sys.home_dir() ?? "") {
             ro_dirs.push(ext.clone())
         }
     }
-    let res = if compact {
-        let cfg = deadeye.source2.FetchConfig {
-            map_name: map.clone(),
-            out_dir: out_dir.clone(),
-            staging_root: depot_dir.clone(),
-            read_only_dirs: ro_dirs,
-            depot_bin: "DepotDownloader",
-            expected_manifest: "",
-            clean_staging_after_verify: true,
-            allow_local_steam: true,
-            local_cs2_override: "",
-            compact: true,
-        }
-        let no_cancel = std.sync.Atomic.new(0u64)
-        try deadeye.source2.run_fetch_map_with_hooks(cfg, no_cancel, { _ => {} })
+    let depot_bin = deadeye.source2.resolve_depot_downloader(root) ?? ""
+    let cfg = deadeye.source2.FetchConfig {
+        map_name: map.clone(),
+        out_dir: out_dir.clone(),
+        staging_root: depot_dir.clone(),
+        read_only_dirs: ro_dirs,
+        depot_bin: move depot_bin,
+        expected_manifest: "",
+        clean_staging_after_verify: !keep_staging,
+        allow_local_steam: true,
+        local_cs2_override: "",
+        compact,
+        maps_dir: maps_dir.clone(),
+        include_shared: true,
+    }
+    let no_cancel = std.sync.Atomic.new(0u64)
+    let res = if progress_json {
+        try deadeye.source2.run_fetch_map_with_events(cfg, no_cancel, { ev =>
+            emit_progress_json(ev)
+        })
     } else {
-        try deadeye.source2.run_fetch_map(map, out_dir, depot_dir, ro_dirs, "DepotDownloader")
+        try deadeye.source2.run_fetch_map_with_hooks(cfg, no_cancel, { msg =>
+            if !msg.is_empty() { std.sys.Stdio.eprintln(msg) }
+        })
     }
     match res {
         .Ok(outcome) => {
-            std.sys.Stdio.eprintln("Packed ${outcome.pack_path} (${outcome.bytes_written} bytes, manifest=${outcome.manifest})")
+            let status_str = match outcome.status {
+                .AlreadyInstalled => "AlreadyInstalled"
+                .PackedFromLocal => "PackedFromLocal"
+                .FetchedAndPacked => "FetchedAndPacked"
+            }
+            std.sys.Stdio.eprintln("Packed ${outcome.pack_path} (${outcome.bytes_written} bytes, status=$status_str, invocations=${outcome.depot_invocations}, manifest=${outcome.manifest})")
             0
         }
         .Err(e) => {
-            std.sys.Stdio.eprintln("Failed to fetch/pack $map: ${e.describe()}")
+            let desc = e.describe()
+            let kind = deadeye.source2.classify_depot_error(desc)
+            if progress_json {
+                emit_progress_json(deadeye.source2.FetchEvent {
+                    phase: "error", step: 0, total_steps: 5, percent: 0,
+                    bytes_done: 0, bytes_total: 0, detail: desc.clone(), error_kind: kind.clone(),
+                })
+            }
+            std.sys.Stdio.eprintln("Failed to fetch/pack $map: $desc")
+            if kind == "missing_tool" {
+                std.sys.Stdio.eprintln(deadeye.source2.manual_depot_install_help(root))
+            }
             1
         }
     }
@@ -649,7 +743,7 @@ fn cli_pack_shared(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
                     }
                 }
             }
-            std.sys.Stdio.eprintln("Shared packs ready in $out_dir (players=${o.players_built}, vm=${o.viewmodel_built}, fx=${o.effects_built}, bytes=${o.bytes_written})")
+            std.sys.Stdio.eprintln("Shared packs ready in $out_dir (players=${o.players_built}, vm=${o.viewmodel_built}, fx=${o.effects_built}, cues=${o.cues_built}, bytes=${o.bytes_written})")
             0
         }
         .Err(e) => {
@@ -698,6 +792,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         if args.len() == 5 && args[0] == "--rebuild" {
             return deadeye.ingest.run(args[1], args[2], args[3], .Rebuild(args[4].clone()))
         }
+        if !args.is_empty() && args[0] == "--install-depot-downloader" { return cli_install_depot_downloader(args.view_of()) }
         if !args.is_empty() && args[0] == "--fetch-map" { return cli_fetch_map(args.view_of()) }
         if !args.is_empty() && args[0] == "--pack-map" { return cli_pack_map(args.view_of()) }
         if !args.is_empty() && args[0] == "--pack-shared" { return cli_pack_shared(args.view_of()) }

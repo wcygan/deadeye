@@ -17,8 +17,9 @@ fn App.read_config(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     } else {
         std.sys.Env.var("DEADEYE_PACKS_DIR") ?? values.lookup("packs") ?? ""
     }
+    s.env_no_external_packs = !external_packs_enabled(false)
     s.prefs.discovered_packs = if s.prefs.packs.is_empty() {
-        discover_default_pack_dir(s.root, std.sys.home_dir() ?? "", s.resources)
+        discover_default_pack_dir(s.root, std.sys.home_dir() ?? "", s.resources, s.no_external_packs())
     } else { "" }
     let saved_q = deadeye.render3d.parse_quality(values.lookup("quality") ?? "high") ?? deadeye.render3d.QUALITY_HIGH
     s.prefs.quality = s.cli_quality ?? saved_q
@@ -28,6 +29,80 @@ fn App.read_config(mut s: App) needs { std.sys.Env, std.sys.Fs } {
             if std.sys.Fs.exists(path) ?? false { s.prefs.maps = path.clone(); break }
         }
     }
+    s.refresh_assets()
+}
+
+priv fn push_shared_candidate(mut dirs: Vec<str>, move dir: str) {
+    if dir.is_empty() || dirs.contains(dir) { return }
+    dirs.push(move dir)
+}
+
+fn App.refresh_assets(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+    let status = AssetStatus {}
+    status.depot_available = deadeye.source2.resolve_depot_downloader(s.root).is_some()
+    status.local_cs2 = deadeye.source2.discover_local_cs2().is_some()
+
+    let shared_dirs: Vec<str> = []
+    push_shared_candidate(mut shared_dirs, s.shared_dir.clone())
+    if !s.root.is_empty() {
+        push_shared_candidate(mut shared_dirs, std.path.join(std.path.join(s.root, "maps-v1"), "shared"))
+    }
+    if !s.prefs.packs.is_empty() {
+        push_shared_candidate(mut shared_dirs, std.path.join(s.prefs.packs, "shared"))
+    }
+    if !s.prefs.discovered_packs.is_empty() {
+        push_shared_candidate(mut shared_dirs, std.path.join(s.prefs.discovered_packs, "shared"))
+    }
+
+    for sd in shared_dirs {
+        if !(std.sys.Fs.exists(sd) ?? false) { continue }
+        if !status.has_players && deadeye.source2.verify_players_pack(std.path.join(sd, "players-v1.pack")) {
+            status.has_players = true
+        }
+        if !status.has_viewmodel && deadeye.source2.verify_viewmodel_pack(std.path.join(sd, "viewmodel.pack")) {
+            status.has_viewmodel = true
+        }
+        if !status.has_effects && deadeye.source2.verify_effects_pack(std.path.join(sd, "effects.pack")) {
+            status.has_effects = true
+        }
+        if !status.has_cues {
+            if deadeye.source2.verify_cues_pack(std.path.join(sd, "cues-v2.pack"))
+                || deadeye.source2.verify_cues_pack(std.path.join(sd, "cues-v1.pack")) {
+                status.has_cues = true
+            }
+        }
+    }
+
+    if !s.root.is_empty() {
+        let managed_dir = std.path.join(s.root, "maps-v1")
+        let maps_dir = std.path.join(s.root, "maps")
+        if (try std.sys.Fs.list(managed_dir)) is .Ok(entries) {
+            for e in entries {
+                if e.kind != .File || e.name.starts_with(".") || !e.name.ends_with(".pack") || e.name.len() <= 5 { continue }
+                let map = e.name[0..e.name.len() - 5].clone()
+                if !deadeye.spatial.valid_map(map) { continue }
+                let full = std.path.join(managed_dir, e.name)
+                let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+                if st.kind != .File { continue }
+                status.total_pack_bytes += st.len
+                let has_radar = deadeye.source2.verify_radar_dir(maps_dir, map)
+                status.installed_maps.push(InstalledMap { map: move map, bytes: st.len, has_radar })
+            }
+        }
+        status.installed_maps.sort_by { a, b => a.map.cmp(b.map) }
+        let managed_shared = std.path.join(managed_dir, "shared")
+        if (try std.sys.Fs.list(managed_shared)) is .Ok(entries) {
+            for e in entries {
+                if e.kind != .File || e.name.starts_with(".") || !e.name.ends_with(".pack") { continue }
+                let full = std.path.join(managed_shared, e.name)
+                if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
+                    status.total_pack_bytes += st.len
+                }
+            }
+        }
+    }
+
+    s.assets = move status
 }
 
 fn App.refresh_catalog(mut s: App) needs { std.sys.Fs } fails { deadeye.library.Error } {
@@ -186,7 +261,7 @@ fn App.start_open(mut s: App, j: Lanes, key: str, page: Page, bookmark: i64, com
     s.dialog = .None
     let request = OpenRequest { order: s.order, entry: s.catalog.entries[i].clone(), maps: s.prefs.maps.clone(),
         spatial: s.prefs.geometry.clone(), packs: s.prefs.packs.clone(), resources: s.resources.clone(),
-        discover_radar: s.prefs.automatic_maps, compare }
+        discover_radar: s.prefs.automatic_maps, compare, no_external: s.no_external_packs() }
     if j.opens.try_send(move request).is_err() { s.loading = ""; s.post("Finishing the last review. Try again in a moment.", true) }
 }
 
@@ -330,7 +405,7 @@ fn App.process_import(mut s: App, j: Lanes, receipt: Receipt, mut sh: ui.Window)
 }
 
 fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
-    needs { std.sys.Fs, std.sys.Process, ui.WindowHost, deadeye.perspective.Metal } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, deadeye.perspective.Metal } {
     let changed = false
     while true {
         let .Ok(result) = j.lists.try_recv() else { break }
@@ -401,18 +476,71 @@ fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
     while true {
         let .Ok(upd) = j.pack_updates.try_recv() else { break }
         changed = true
-        if upd.done {
-            if s.pack_job == upd.map { s.pack_job = "" }
-            if upd.ok && s.review.ready() && s.review.summary.map == upd.map && !upd.pack_path.is_empty() {
+        if !upd.done {
+            s.pack_state.active = true
+            if !upd.map.is_empty() { s.pack_state.map = upd.map.clone() }
+            if !upd.phase.is_empty() { s.pack_state.phase = upd.phase.clone() }
+            if upd.step > 0 { s.pack_state.step = upd.step }
+            if upd.total_steps > 0 { s.pack_state.total_steps = upd.total_steps }
+            s.pack_state.percent = std.num.min(upd.percent, 100u32)
+            if upd.bytes_done > 0 || upd.bytes_total > 0 {
+                s.pack_state.bytes_done = upd.bytes_done
+                s.pack_state.bytes_total = upd.bytes_total
+            }
+            if !upd.detail.is_empty() { s.pack_state.detail = upd.detail.clone() }
+            if !upd.error_kind.is_empty() { s.pack_state.last_error_kind = upd.error_kind.clone() }
+            continue
+        }
+        if s.pack_job == upd.map || s.pack_state.map == upd.map {
+            s.pack_job = ""
+            s.pack_state.active = false
+        }
+        s.pack_state.last_canceled = upd.canceled
+        s.pack_state.last_error_kind = upd.error_kind.clone()
+        s.pack_state.last_error = if !upd.ok && !upd.canceled { upd.message.clone() } else { "" }
+        if upd.ok {
+            s.pack_state.percent = 100
+            s.pack_state.phase = "done"
+            s.pack_state.detail = upd.message.clone()
+        }
+        if upd.ok && s.review.ready() && s.review.summary.map == upd.map {
+            if !upd.pack_path.is_empty() {
                 s.pack_path = upd.pack_path.clone()
                 s.shared_dir = upd.shared_dir.clone()
-                s.world3d_attempted = false
-                s.world3d_dirty = true
-                s.world3d_order += 1
-                s.review.changed = true
+                if !s.spatial.has_mesh() {
+                    if (try deadeye.pack.Pack.open(s.pack_path)) is .Ok(pack) {
+                        defer deadeye.pack.Pack.close(move pack)
+                        if (try pack.collider_mesh()) is .Ok(mesh) {
+                            s.spatial.set_pack_collider(move mesh, "Map pack collider")
+                            s.spatial.check_positions(s.review.data)
+                        }
+                    }
+                }
             }
-            if !upd.message.is_empty() { s.post(upd.message, !upd.ok) }
+            if !s.root.is_empty() && (upd.radar_ready || s.radar.id.is_none()) {
+                let maps_dir = std.path.join(s.root, "maps")
+                if s.prefs.automatic_maps && s.prefs.maps.is_empty() && (std.sys.Fs.exists(maps_dir) ?? false) {
+                    s.prefs.maps = maps_dir.clone()
+                }
+                let art = read_radar(maps_dir, upd.map, false)
+                if art.upper.w > 0 {
+                    art.validate(s.review.data)
+                    if !s.radar.id.is_none() { sh.release_image(s.radar.id) }
+                    s.radar = Radar { images: move art }
+                    s.camera = Camera2D { manual_floor: !s.prefs.auto_floor }
+                    s.selection_dirty = true
+                    let _ = s.library.badges.remove(upd.map)
+                    s.load_badges(mut sh)
+                }
+            }
+            s.audio.attempted = false
+            s.world3d_attempted = false
+            s.world3d_dirty = true
+            s.world3d_order += 1
+            s.review.changed = true
         }
+        s.refresh_assets()
+        if !upd.message.is_empty() { s.post(upd.message, !upd.ok && !upd.canceled) }
     }
     changed
 }
@@ -574,19 +702,72 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
         .Reveal { path } => if (try ui.desktop.reveal_file(path)).is_err() { s.post("The location is unavailable.", true) }
         .ChoosePath { spatial, reset } => s.path_setting(spatial, reset, mut sh)?
         .ChoosePacks { reset } => s.packs_setting(reset, mut sh)?
-        .FetchPack { map } => {
-            if !s.pack_job.is_empty() {
-                s.post("Already building a 3D map pack for ${s.pack_job}.", false)
+        .FetchPack { map, install_tool } => {
+            if !s.pack_job.is_empty() || s.pack_state.active {
+                s.post("Already preparing 3D assets for ${map_name(s.pack_job)}.", false)
                 return
             }
+            if !deadeye.spatial.valid_map(map) {
+                s.post("Invalid map name.", true)
+                return
+            }
+            j.pack_cancel.store(0, .Release)
             let out_dir = std.path.join(s.root, "maps-v1")
-            if j.pack_reqs.try_send(PackRequest { map: map.clone(), out_dir }).is_ok() {
+            let maps_dir = std.path.join(s.root, "maps")
+            let no_external = !external_packs_enabled(s.cli_no_external_packs)
+            let req = PackRequest { map: map.clone(), out_dir, maps_dir, install_tool, no_external }
+            if j.pack_reqs.try_send(move req).is_ok() {
                 s.pack_job = map.clone()
-                s.post("Building 3D map pack for $map in the background…", false)
+                s.pack_state = PackState {
+                    active: true,
+                    map: map.clone(),
+                    phase: if install_tool { "bootstrap" } else { "index" },
+                    step: 1,
+                    total_steps: 5,
+                    percent: 0,
+                    detail: if install_tool {
+                        "Installing DepotDownloader ${deadeye.source2.DEPOT_DOWNLOADER_VERSION}…"
+                    } else {
+                        "Starting download…"
+                    },
+                }
             } else {
                 s.post("Map pack worker is busy. Try again in a moment.", true)
             }
         }
+        .CancelPack => {
+            if s.pack_state.active || !s.pack_job.is_empty() {
+                j.pack_cancel.store(1, .Release)
+                s.pack_state.detail = "Canceling download…"
+            }
+        }
+        .DeleteMapPack { map } => {
+            if !deadeye.spatial.valid_map(map) { return }
+            if s.pack_state.active && s.pack_state.map == map {
+                s.post("Cancel the active download for ${map_name(map)} before deleting it.", true)
+                return
+            }
+            let managed_dir = std.path.join(s.root, "maps-v1")
+            let target = deadeye.pack.map_pack_path(managed_dir, map)
+            match (try std.sys.Fs.remove(target)) {
+                .Ok(_) => {}
+                .Err(e) => if e.kind != .NotFound {
+                    s.post("Could not delete ${map_name(map)} map pack. Check folder permissions.", true)
+                    return
+                }
+            }
+            if s.review.ready() && s.review.summary.map == map && s.pack_path == target {
+                s.pack_path = ""
+                s.world3d_dirty = true
+                s.world3d_attempted = false
+                s.world_ok = false
+                s.world3d_active = false
+                s.review.changed = true
+            }
+            s.refresh_assets()
+            s.post("Deleted 3D map pack for ${map_name(map)}.", false)
+        }
+        .RefreshAssets => s.refresh_assets()
         .Settings => {
             for (name, setting) in [("names", s.prefs.names), ("freeze", s.prefs.freeze), ("arcs", s.prefs.arcs), ("auto-floor", s.prefs.auto_floor), ("xray", s.prefs.xray), ("audio-muted", s.prefs.audio_muted)] {
                 let value = bool_pref(setting)

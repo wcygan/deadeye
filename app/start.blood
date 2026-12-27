@@ -25,6 +25,7 @@ struct Start {
     dialog: Dialog = .None
     camera: deadeye.perspective.Mode = .Follow
     packs: str = ""
+    no_external_packs: bool = false
     quality: u32 = deadeye.render3d.QUALITY_HIGH
     quality_set: bool = false
     xray: bool = false
@@ -53,6 +54,7 @@ fn start_options(args: [str]) -> Start needs { Desktop } {
         if arg == "--follow" { opt.follow = true; continue }
         if arg == "--import" { opt.batch = true; continue }
         if arg == "--xray" { opt.xray = true; continue }
+        if arg == "--no-external-packs" { opt.no_external_packs = true; continue }
         if arg.starts_with("-psn_") { continue }
         if !arg.starts_with("--") {
             opt.paths.push(path_from(current_dir(), arg))
@@ -206,7 +208,8 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  deadeye --capture NEW.png          Render a native offscreen frame")
     std.sys.Stdio.eprintln("  deadeye --benchmark N              Measure N timeline clicks and playback steps")
     std.sys.Stdio.eprintln("  deadeye --pace N [--during-import FILE]   Time N changed frames in a window")
-    std.sys.Stdio.eprintln("  deadeye --fetch-map MAP [--out DIR] [--depot-dir DIR] [--compact]  Fetch & pack a CS2 map")
+    std.sys.Stdio.eprintln("  deadeye --install-depot-downloader [--progress-json]               Install verified DepotDownloader")
+    std.sys.Stdio.eprintln("  deadeye --fetch-map MAP [--out DIR] [--maps-dir DIR] [--depot-dir DIR] [--compact] [--no-external-packs] [--progress-json]")
     std.sys.Stdio.eprintln("  deadeye --pack-map MAP --vpk-dir DIR [--out DIR] [--compact]       Pack a local CS2 map")
     std.sys.Stdio.eprintln("  deadeye --pack-shared --vpk-dir DIR [--out DIR] [--build STR]      Pack shared 3D assets")
     std.sys.Stdio.eprintln("  deadeye --dedup-textures PACKS_DIR [--build STR]                   Deduplicate shared textures")
@@ -214,7 +217,7 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --match KEY   --round N   --player N   --death N   --tick T   --follow")
     std.sys.Stdio.eprintln("  --layer sight|trades|vision|reach|trails|opening|deaths|duels|smokes")
     std.sys.Stdio.eprintln("  --compare KEY   --other-round N   --camera follow|eyes|free   --xray")
-    std.sys.Stdio.eprintln("  --packs DIR   --quality low|medium|high|ultra")
+    std.sys.Stdio.eprintln("  --packs DIR   --no-external-packs   --quality low|medium|high|ultra")
     std.sys.Stdio.eprintln("  --dialog note|help|assets|metrics|economy|log|compare")
     std.sys.Stdio.eprintln("  --width POINTS   --height POINTS   --retina (offscreen)")
 }

@@ -1,0 +1,481 @@
+namespace deadeye
+
+priv fn onboarding_content_id() -> ui.Id { ui.key("root").child("content") }
+
+priv fn onboarding_show(mut w: ui.Scene<Msg>, mut s: App, mut sh: ui.Window)
+    needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+    s.prepare_scene(mut w, mut sh)
+    let _ = w.step(s, mut sh, ui.OutlineText {})
+}
+
+priv fn onboarding_assert_layout(mut w: ui.Scene<Msg>, mut s: App, mut sh: ui.Window, label: str)
+    needs { std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+    w.invalidate()
+    onboarding_show(mut w, mut s, mut sh)
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig { check_text_below_6pt: true })
+    for f in findings {
+        std.sys.Stdio.eprintln("$label   ${f.rule.slug()}   ${f.detail}   ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}")
+    }
+    assert findings.is_empty()
+}
+
+priv fn onboarding_click(mut w: ui.Scene<Msg>, mut s: App, id: ui.Id) {
+    let .Some(rect) = w.rect_of(id) else { assert false; return }
+    let size = w.vp()
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    assert rect.w > 0.0 && rect.h > 0.0
+    assert x > 0.0 && x < size.w && y > 0.0 && y < size.h
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+}
+
+priv fn onboarding_review() -> Review {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.map_name = "de_nuke"
+    m.tickrate = 64.0
+    m.rounds.push(bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(100), freeze_end_tick: .Some(200),
+        end_tick: 700, official_end_tick: .Some(800),
+        winner: 3, winner_side: "counter-terrorist", reason: 8, reason_name: "ct_win", is_knife_round: false
+    })
+    for i in 0..80 {
+        let tick = 100 + i.to_i32() * 4
+        for id in 1..=10 {
+            let p = deadeye.game.sample(tick, id, if id > 5 { 2 } else { 3 })
+            p.x = -1200.0 + i.to_f32() * 8.0
+            p.y = 400.0
+            p.z = 0.0
+            m.snapshots.push(p)
+        }
+    }
+    let summary = deadeye.game.describe(m)
+    let index = deadeye.playback.index(m)
+    let r = Review {
+        key: "onboarding-test-match-key",
+        data: move m,
+        summary: move summary,
+        index: move index,
+    }
+    r.goto_round(0, false)
+    r.select(1)
+    r
+}
+
+priv fn write_test_script(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let af = std.sys.AtomicFile.create(path, 448)?
+    let raw = std.bytes.of_str(body)
+    if (try af.write_all(raw.view_of())) is .Err(e) {
+        std.sys.AtomicFile.abort(move af)
+        fail e
+    }
+    std.sys.AtomicFile.commit_durable(move af, .Ordered)?
+}
+
+test "no-external-packs CLI flag and env var isolate pack discovery from external folders" {
+    provide { Desktop } {
+        assert !start_options([]).no_external_packs
+        assert start_options(["--no-external-packs"]).no_external_packs
+        assert start_options(["--no-external-packs", "--page", "world"]).page == .World
+    }
+
+    let env_default = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
+    provide { std.sys.Env.Fixed(move env_default) } {
+        assert external_packs_enabled(false)
+        assert !external_packs_enabled(true)
+    }
+
+    let env_disabled = std.sys.EnvMap.from([("DEADEYE_NO_EXTERNAL_PACKS", "1")])?
+    provide { std.sys.Env.Fixed(move env_disabled) } {
+        assert !external_packs_enabled(false)
+        assert !external_packs_enabled(true)
+    }
+
+    provide { std.sys.MemFs } {
+        let home = "/home"
+        let root = "/root"
+        let ext_packs = "/ext/packs"
+        let settings_dir = "/home/Library/Application Support/Striker"
+        std.sys.Fs.make_dir_all(settings_dir)?
+        std.sys.Fs.make_dir_all("$ext_packs/shared")?
+        std.sys.write_text("$ext_packs/de_dust2.pack", "ext")?
+        std.sys.write_text("$settings_dir/settings.json", "{\"packs\":\"$ext_packs\"}")?
+
+        let (p_ext, _) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), home: home.clone(), no_external: false })
+        assert p_ext == "$ext_packs/de_dust2.pack"
+        assert discover_default_pack_dir(root, home, "", false) == ext_packs
+
+        let (p_iso, s_iso) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), home: home.clone(), no_external: true })
+        assert p_iso.is_empty() && s_iso.is_empty()
+        assert discover_default_pack_dir(root, home, "", true).is_empty()
+
+        std.sys.Fs.make_dir_all("$root/maps-v1/shared")?
+        std.sys.write_text("$root/maps-v1/de_dust2.pack", "managed")?
+        let (p_man, s_man) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), home: home.clone(), no_external: true })
+        assert p_man == "$root/maps-v1/de_dust2.pack"
+        assert s_man == "$root/maps-v1/shared"
+        assert discover_default_pack_dir(root, home, "", true) == "$root/maps-v1"
+    }
+}
+
+test "pack_progress_from_event maps and clamps structured FetchEvent fields" {
+    let ev = deadeye.source2.FetchEvent {
+        phase: "download",
+        step: 2,
+        total_steps: 0,
+        percent: 135,
+        bytes_done: 50_000_000,
+        bytes_total: 100_000_000,
+        detail: "Downloading pak01_022.vpk",
+        error_kind: "",
+    }
+    let p = pack_progress_from_event("de_mirage", ev)
+    assert !p.done && !p.ok && !p.canceled
+    assert p.map == "de_mirage" && p.phase == "download"
+    assert p.step == 2 && p.total_steps == 5 && p.percent == 100
+    assert p.bytes_done == 50_000_000 && p.bytes_total == 100_000_000
+    assert p.detail == "Downloading pak01_022.vpk"
+}
+
+test "stream_pack_command streams live FetchEvent lines and aborts promptly on cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-stream-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let ev1 = deadeye.source2.FetchEvent {
+            phase: "download", step: 2, total_steps: 5, percent: 25,
+            bytes_done: 50_000_000, bytes_total: 200_000_000,
+            detail: "Downloading pak01_001.vpk", error_kind: "",
+        }.to_json_line()
+        let ev2 = deadeye.source2.FetchEvent {
+            phase: "pack", step: 4, total_steps: 5, percent: 80,
+            bytes_done: 200_000_000, bytes_total: 200_000_000,
+            detail: "Packing de_dust2.pack", error_kind: "",
+        }.to_json_line()
+
+        // 1. Live streaming + non-progress stdout noise ignored
+        let ok_script = std.path.join(td.path(), "emit_ok.sh")
+        write_test_script(ok_script, "#!/bin/sh\necho 'unrelated stdout line'\necho '$ev1'\necho '$ev2'\nexit 0\n")?
+
+        let updates1 = std.sync.Channel.unbounded<PackProgress>()
+        let cancel1 = std.sync.Atomic.new(0u64)
+        let cmd1 = std.sys.command("/bin/sh")
+        cmd1.args = [ok_script.clone()]
+        cmd1.stdout = .Capture
+        cmd1.stderr = .Inherit
+        let (ok1, canc1, ek1, ed1) = stream_pack_command("de_dust2", cmd1, cancel1, updates1)
+        assert ok1 && !canc1 && ek1.is_empty() && ed1.is_empty()
+        let got1: Vec<PackProgress> = []
+        while updates1.try_recv() is .Ok(u) { got1.push(move u) }
+        std.sync.Channel.release(move updates1)
+        assert got1.len() == 2
+        assert got1[0].phase == "download" && got1[0].percent == 25 && got1[0].step == 2
+        assert got1[1].phase == "pack" && got1[1].percent == 80 && got1[1].detail == "Packing de_dust2.pack"
+
+        // 2. Immediate cancellation mid-stream kills sleeping child promptly
+        let ev_live = deadeye.source2.FetchEvent {
+            phase: "download", step: 2, total_steps: 5, percent: 15,
+            bytes_done: 30_000_000, bytes_total: 200_000_000,
+            detail: "Streaming before sleep", error_kind: "",
+        }.to_json_line()
+        let slow_script = std.path.join(td.path(), "emit_slow.sh")
+        write_test_script(slow_script, "#!/bin/sh\necho '$ev_live'\nsleep 15\nexit 0\n")?
+
+        let updates2 = std.sync.Channel.unbounded<PackProgress>()
+        let cancel2 = std.sync.Atomic.new(0u64)
+        let cmd2 = std.sys.command("/bin/sh")
+        cmd2.args = [slow_script.clone()]
+        cmd2.stdout = .Capture
+        cmd2.stderr = .Inherit
+
+        let t0 = std.perf.now_ns()
+        let u2_bg = updates2
+        let c2_bg: view std.sync.Atomic<u64> = cancel2
+        let (ok2, canc2, ek2, _) = scope {
+            let worker = fork { stream_pack_command("de_dust2", cmd2, c2_bg, u2_bg) }
+            // Wait until the live 15% event arrives BEFORE the child exits!
+            let first = try updates2.recv()
+            assert first is .Ok(u) && u.percent == 15 && u.detail == "Streaming before sleep"
+            cancel2.store(1, .Release)
+            std.tasks.Task.join_ok(move worker)
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+        std.sync.Channel.release(move updates2)
+        assert !ok2 && canc2 && ek2 == "cancelled"
+        assert elapsed_ms < 4000
+
+        // 3. Error event extraction on nonzero exit
+        let ev_err = deadeye.source2.FetchEvent {
+            phase: "error", step: 2, total_steps: 5, percent: 0,
+            bytes_done: 0, bytes_total: 0,
+            detail: "Connection timed out", error_kind: "network",
+        }.to_json_line()
+        let err_script = std.path.join(td.path(), "emit_err.sh")
+        write_test_script(err_script, "#!/bin/sh\necho '$ev_err'\nexit 1\n")?
+
+        let updates3 = std.sync.Channel.unbounded<PackProgress>()
+        let cancel3 = std.sync.Atomic.new(0u64)
+        let cmd3 = std.sys.command("/bin/sh")
+        cmd3.args = [err_script.clone()]
+        cmd3.stdout = .Capture
+        cmd3.stderr = .Inherit
+        let (ok3, canc3, ek3, ed3) = stream_pack_command("de_dust2", cmd3, cancel3, updates3)
+        std.sync.Channel.release(move updates3)
+        assert !ok3 && !canc3 && ek3 == "network" && ed3 == "Connection timed out"
+    }
+}
+
+test "App FetchPack, live progress, CancelPack, hot-reload and DeleteMapPack transitions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-onboard-state-")?
+        defer std.r#test.TempDir.close(move td)?
+        let root = td.path()
+
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+
+        let s = App {
+            root: root.clone(),
+            resources: root.clone(),
+            page: .World,
+            review: onboarding_review(),
+            cli_no_external_packs: true,
+        }
+        s.read_config()
+        assert s.assets.installed_maps.is_empty() && s.assets.total_pack_bytes == 0
+
+        // 1. FetchPack queues PackRequest with maps_dir, install_tool, no_external
+        s.do_request(j, .FetchPack { map: "de_nuke", install_tool: true }, mut sh)?
+        assert s.pack_state.active && s.pack_job == "de_nuke" && s.pack_state.phase == "bootstrap"
+        let .Ok(req) = j.pack_reqs.try_recv() else { assert false; return }
+        assert req.map == "de_nuke" && req.install_tool && req.no_external
+        assert req.out_dir == std.path.join(root, "maps-v1")
+        assert req.maps_dir == std.path.join(root, "maps")
+
+        // 2. Live incremental PackProgress updates PackState
+        let _ = j.pack_updates.try_send(PackProgress {
+            map: "de_nuke", done: false, phase: "download", step: 2, total_steps: 5,
+            percent: 48, bytes_done: 120_000_000, bytes_total: 250_000_000,
+            detail: "Downloading pak01_022.vpk",
+        })
+        assert s.pump(j, mut sh)
+        assert s.pack_state.active && s.pack_state.percent == 48 && s.pack_state.step == 2
+        assert s.pack_state.bytes_done == 120_000_000 && s.pack_state.detail == "Downloading pak01_022.vpk"
+
+        // 3. CancelPack signals pack_cancel atomic and canceled completion clears active state
+        s.do_request(j, .CancelPack, mut sh)?
+        assert j.pack_cancel.load(.Acquire) == 1
+        assert s.pack_state.detail == "Canceling download…"
+        let _ = j.pack_updates.try_send(PackProgress {
+            map: "de_nuke", done: true, ok: false, canceled: true,
+            error_kind: "cancelled", message: "Download canceled. Click Resume to continue.",
+        })
+        assert s.pump(j, mut sh)
+        assert !s.pack_state.active && s.pack_job.is_empty()
+        assert s.pack_state.last_canceled && s.pack_state.last_error.is_empty() && !s.error
+
+        // 4. Seamless hot-reload on completion (map pack + 2D radar + shared audio cues)
+        let managed = std.path.join(root, "maps-v1")
+        std.sys.Fs.make_dir_all(managed)?
+        let pack_file = std.path.join(managed, "de_nuke.pack")
+        std.sys.write_text(pack_file, "synthetic-map-pack-payload")?
+
+        let bank = deadeye.source2.AudioCueBank {
+            samples: [deadeye.source2.AudioSample { name: "ak47", pcm_i16_le: [0, 0, 100, 0] }],
+            tracks: [],
+        }
+        let _ = deadeye.source2.write_cues_pack(managed, bank)?
+
+        let nuke_radar_dir = std.path.join(std.path.join(root, "maps"), "de_nuke")
+        std.sys.Fs.make_dir_all(nuke_radar_dir)?
+        let radar_img = image.Image { w: 128, h: 128, pixels: Vec.filled(128 * 128 * 4, 200) }
+        let radar_webp = image.webp_encode(radar_img)?
+        std.sys.Fs.write(std.path.join(nuke_radar_dir, "radar_upper.webp"), radar_webp)?
+        let manifest_json = "{\"map_name\":\"de_nuke\",\"pos_x\":-3453.0,\"pos_y\":2887.0,\"scale\":7.0,\"radar_ref_px\":1024,\"source\":{\"depot_hash\":\"test\"}}"
+        std.sys.write_text(std.path.join(nuke_radar_dir, "manifest.json"), manifest_json)?
+
+        s.pack_job = "de_nuke"
+        s.pack_state.active = true
+        s.pack_state.map = "de_nuke"
+        s.audio.attempted = true
+        s.world3d_attempted = true
+        s.prefs.automatic_maps = true
+        s.prefs.maps = ""
+        let order_before = s.world3d_order
+
+        let _ = j.pack_updates.try_send(PackProgress {
+            map: "de_nuke", done: true, ok: true,
+            pack_path: pack_file.clone(),
+            shared_dir: std.path.join(managed, "shared"),
+            radar_ready: true, percent: 100,
+            message: "3D assets ready for Nuke.",
+        })
+        assert s.pump(j, mut sh)
+        assert !s.pack_state.active && s.pack_job.is_empty()
+        assert s.pack_path == pack_file
+        assert s.shared_dir == std.path.join(managed, "shared")
+        assert s.prefs.maps == std.path.join(root, "maps")
+        assert s.radar.images.upper.w == 128 && !s.radar.images.rejected
+        assert !s.audio.attempted
+        assert !s.world3d_attempted && s.world3d_dirty && s.world3d_order == order_before + 1
+        assert s.assets.has_cues
+        assert s.assets.installed_maps.len() == 1
+        assert s.assets.installed_maps[0].map == "de_nuke" && s.assets.installed_maps[0].has_radar
+        assert s.assets.total_pack_bytes > 0
+
+        // 5. DeleteMapPack removes only managed <root>/maps-v1/<map>.pack and clears active pack state
+        let untouched = std.path.join(root, "external_keep.pack")
+        std.sys.write_text(untouched, "keep")?
+        s.do_request(j, .DeleteMapPack { map: "de_nuke" }, mut sh)?
+        assert !(std.sys.Fs.exists(pack_file) ?? true)
+        assert std.sys.Fs.exists(untouched) ?? false
+        assert s.pack_path.is_empty() && s.world3d_dirty && !s.world3d_attempted
+        assert s.assets.installed_maps.is_empty()
+
+        j.finish()
+    }
+}
+
+test "guided 3D onboarding, live progress bar, Assets dialog and Settings 3D Assets pass layout and clicks at 1080x700 and 1440x900" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+
+        for (width, height) in [(1080.0f32, 700.0f32), (1440.0, 900.0)] {
+            // A. Guided 3D onboarding card: tool missing
+            let s = App { root: "", resources: "", page: .World, review: onboarding_review() }
+            w.input(mut s, .Resize { width, height })
+            onboarding_assert_layout(mut w, mut s, mut sh, "world-onboarding-no-tool-${width}")
+            let card = onboarding_content_id().child("stage").child("center").child("onboarding").child("card")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, card.child("primary-actions").child("download"))
+            assert s.tasks.len() == 1
+            let .FetchPack { map, install_tool } = s.tasks[0] else { assert false; return }
+            assert map == "de_nuke" && install_tool
+
+            // B. Guided 3D onboarding card: tool ready + shared ready + canceled notice
+            s.assets.depot_available = true
+            s.assets.has_players = true
+            s.assets.has_viewmodel = true
+            s.assets.has_effects = true
+            s.assets.has_cues = true
+            s.pack_state.last_canceled = true
+            onboarding_assert_layout(mut w, mut s, mut sh, "world-onboarding-ready-${width}")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, card.child("primary-actions").child("download"))
+            assert s.tasks.len() == 1
+            let .FetchPack { map: m2, install_tool: it2 } = s.tasks[0] else { assert false; return }
+            assert m2 == "de_nuke" && !it2
+
+            // C. Live download progress bar card on 3D view (48%, Step 2 of 5)
+            s.pack_state = PackState {
+                active: true,
+                map: "de_nuke",
+                phase: "map_chunks",
+                step: 2,
+                total_steps: 5,
+                percent: 48,
+                bytes_done: 120_000_000,
+                bytes_total: 250_000_000,
+                detail: "Downloading pak01_022.vpk",
+            }
+            onboarding_assert_layout(mut w, mut s, mut sh, "world-progress-${width}")
+            if std.sys.Env.var("DEADEYE_CAPTURE_ONBOARDING_DIR") is .Some(cap_dir) && !cap_dir.is_empty() {
+                let rsh = ui.Window.open(width, height, "Deadeye", .Dark, .Headless { scale: .Retina2x })
+                if rsh.is_open() {
+                    defer rsh.close()
+                    let rw = ui.Scene.open<Msg>(1024, width, height)
+                    defer rw.close()
+                    rw.prefer(.Instant)
+                    let kind = rw.step_host(s, mut rsh)
+                    let _ = rsh.present_offscreen(mut rw, kind, false)
+                    let _ = capture(rsh, "$cap_dir/progress-${width.to_u32()}x${height.to_u32()}-2x.png")
+                }
+            }
+            let pcard = onboarding_content_id().child("stage").child("center").child("pack-progress").child("card")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, pcard.child("actions").child("cancel"))
+            assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
+
+            // D. 2D Radar empty state + active download progress card
+            s.navigate(.Radar)
+            s.pack_state.active = false
+            onboarding_assert_layout(mut w, mut s, mut sh, "radar-empty-${width}")
+            let rcard = onboarding_content_id().child("stage").child("center").child("radar-empty").child("card")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, rcard.child("actions").child("download-radar"))
+            assert s.tasks.len() == 1
+            let .FetchPack { map: rm, .. } = s.tasks[0] else { assert false; return }
+            assert rm == "de_nuke"
+
+            s.pack_state.active = true
+            onboarding_assert_layout(mut w, mut s, mut sh, "radar-progress-${width}")
+
+            // E. Assets dialog: active progress bar + idle CTA
+            s.dialog = .Assets
+            onboarding_assert_layout(mut w, mut s, mut sh, "assets-dialog-active-${width}")
+            let dlg = ui.key("root").child("overlay").child("dialog")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, dlg.child("pack-live").child("top").child("cancel"))
+            assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
+
+            s.pack_state.active = false
+            s.assets.depot_available = false
+            onboarding_assert_layout(mut w, mut s, mut sh, "assets-dialog-idle-${width}")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, dlg.child("settings").child("fetch-pack"))
+            assert s.tasks.len() == 1
+            let .FetchPack { map: dm, install_tool: dit } = s.tasks[0] else { assert false; return }
+            assert dm == "de_nuke" && dit
+
+            // F. Settings 3D Assets section: idle (with installed + uninstalled maps) and active progress
+            s.dialog = .None
+            s.assets.installed_maps = [
+                InstalledMap { map: "de_dust2", bytes: 327_500_000, has_radar: true },
+                InstalledMap { map: "de_cache", bytes: 210_000_000, has_radar: false },
+            ]
+            s.assets.total_pack_bytes = 537_500_000
+            s.navigate(.Settings)
+            onboarding_assert_layout(mut w, mut s, mut sh, "settings-assets-idle-${width}")
+            let list = onboarding_content_id().child("settings").child("list")
+            assert w.rect_of(list.child("assets-3d-head")).is_some()
+            assert w.rect_of(list.child("shared-summary")).is_some()
+            let .Some(del_r) = w.rect_of(list.child("map-de_dust2").child("delete")) else { assert false; return }
+            let .Some(dl_r) = w.rect_of(list.child("map-de_mirage").child("download")) else { assert false; return }
+            let .Some(extra_r) = w.rect_of(list.child("map-de_cache").child("delete")) else { assert false; return }
+            assert del_r.w > 0.0 && del_r.h > 0.0 && dl_r.w > 0.0 && dl_r.h > 0.0 && extra_r.w > 0.0 && extra_r.h > 0.0
+            let .Some(list_r) = w.rect_of(list) else { assert false; return }
+            // Scroll the Settings list so the 3D Assets rows are inside the visible viewport, then click them.
+            let scroll_dy = (dl_r.y - list_r.y) - list_r.h * 0.4
+            if scroll_dy > 0.0 {
+                w.input(mut s, .Wheel { x: list_r.x + list_r.w * 0.5, y: list_r.y + list_r.h * 0.5, dy: scroll_dy })
+                onboarding_show(mut w, mut s, mut sh)
+            }
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, list.child("map-de_dust2").child("delete"))
+            assert s.tasks.len() == 1
+            let .DeleteMapPack { map: del_m } = s.tasks[0] else { assert false; return }
+            assert del_m == "de_dust2"
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, list.child("map-de_mirage").child("download"))
+            assert s.tasks.len() == 1
+            let .FetchPack { map: dl_m, install_tool: dl_it } = s.tasks[0] else { assert false; return }
+            assert dl_m == "de_mirage" && dl_it
+
+            s.pack_state.active = true
+            s.pack_state.map = "de_mirage"
+            onboarding_assert_layout(mut w, mut s, mut sh, "settings-assets-active-${width}")
+            let .Some(canc_r) = w.rect_of(list.child("assets-live").child("top").child("cancel")) else { assert false; return }
+            assert canc_r.w > 0.0 && canc_r.h > 0.0
+            assert w.rect_of(list.child("map-de_mirage").child("download")).is_none()
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, list.child("assets-live").child("top").child("cancel"))
+            assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
+        }
+    }
+}

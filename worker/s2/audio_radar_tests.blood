@@ -1,0 +1,449 @@
+namespace deadeye.source2
+
+// ============================================================================
+// Audio & Radar Extractor Unit Tests
+// ============================================================================
+
+priv fn build_test_vsnd_resource(res_ver: u16, tag: str, block_bytes: Vec<u8>, trailing_audio: Vec<u8>) -> Vec<u8> {
+    let block_off: u64 = 28 // 16 header + 12 block entry
+    let total = block_off + block_bytes.len() + trailing_audio.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(total.to_u32())
+    out.push_u16_le(SOURCE2_HEADER_VERSION)
+    out.push_u16_le(res_ver)
+    out.push_u32_le(8) // block table offset relative to byte 8 -> 16
+    out.push_u32_le(1) // 1 block
+    out.push_bytes(make_tag4(tag))
+    out.push_u32_le((block_off - 20).to_u32()) // offset relative to entry + 4 (= 20)
+    out.push_u32_le(block_bytes.len().to_u32())
+    out.push_bytes(block_bytes.view_of())
+    out.push_bytes(trailing_audio.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_test_vsnd_v4(
+    sample_rate: u16,
+    format_byte: u8,
+    channels: u8,
+    sample_count: u32,
+    audio: Vec<u8>,
+) -> Vec<u8> {
+    let hdr = std.bytes.Bytes.with_capacity(32)
+    hdr.push_u16_le(sample_rate)
+    hdr.push_byte(format_byte)
+    hdr.push_byte(channels)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(sample_count)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(audio.len().to_u32())
+    build_test_vsnd_resource(4, "DATA", std.bytes.Bytes.into_vec(move hdr), audio)
+}
+
+priv fn build_test_vsnd_v5(
+    sample_rate: i64,
+    channels: i64,
+    move format_val: Kv3Value,
+    sample_count: i64,
+    audio: Vec<u8>,
+) -> Vec<u8> {
+    let sound_obj = kv_obj([
+        kv_f("m_nRate", kv_i64(sample_rate)),
+        kv_f("m_nChannels", kv_i64(channels)),
+        kv_f("m_nFormat", move format_val),
+        kv_f("m_nSampleCount", kv_i64(sample_count)),
+        kv_f("m_nStreamingSize", kv_i64(audio.len().to_i64())),
+    ])
+    let root = kv_obj([kv_f("m_vSound", move sound_obj)])
+    let ctrl = encode_kv3_v1(root, 0)
+    build_test_vsnd_resource(5, "CTRL", ctrl, audio)
+}
+
+test "audio_extract cue specs has 52 unique names and vsnd_c paths" {
+    let specs = audio_cue_specs()
+    assert specs.len() == 52
+    let names = Set.new<str>()
+    for spec in specs {
+        let (name, path) = spec
+        assert !name.is_empty()
+        assert path.starts_with("sounds/") && path.ends_with(".vsnd_c")
+        assert names.insert(name.clone())
+    }
+    assert names.len() == 52
+}
+
+test "audio_extract decodes v4 PCM16 PCM8 stereo downmix and MP3 rejection" {
+    // 1. v4 PCM16 mono 44100 Hz
+    let pcm16_raw = std.bytes.Bytes.new()
+    let expected: [i16; 4] = [0, 12000, -16000, 32767]
+    for s in expected { pcm16_raw.push_u16_le(s.to_u16()) }
+    let vsnd_mono = build_test_vsnd_v4(44100, 0, 1, 4, std.bytes.Bytes.into_vec(move pcm16_raw))
+    let dec_mono = decode_vsnd_pcm16_mono_44k(vsnd_mono.view_of())?
+    assert dec_mono.len() == 8
+    for i in 0..4u64 {
+        assert std.bytes.load_i16_le(dec_mono.view_of(), i * 2) == expected[i]
+    }
+
+    // 2. v4 PCM16 stereo downmix: L=[1000, -4000], R=[3000, -2000] -> mono=[2000, -3000]
+    let stereo_raw = std.bytes.Bytes.new()
+    stereo_raw.push_u16_le(1000i16.to_u16())
+    stereo_raw.push_u16_le(3000i16.to_u16())
+    stereo_raw.push_u16_le((-4000i16).to_u16())
+    stereo_raw.push_u16_le((-2000i16).to_u16())
+    let vsnd_stereo = build_test_vsnd_v4(44100, 0, 2, 2, std.bytes.Bytes.into_vec(move stereo_raw))
+    let dec_stereo = decode_vsnd_pcm16_mono_44k(vsnd_stereo.view_of())?
+    assert dec_stereo.len() == 4
+    assert std.bytes.load_i16_le(dec_stereo.view_of(), 0) == 2000
+    assert std.bytes.load_i16_le(dec_stereo.view_of(), 2) == -3000
+
+    // 3. v4 PCM8 mono 44100 Hz: [0, 128, 255] -> [-32768, 0, 32512]
+    let pcm8_raw: Vec<u8> = [0, 128, 255]
+    let vsnd_pcm8 = build_test_vsnd_v4(44100, 1, 1, 3, pcm8_raw)
+    let dec_pcm8 = decode_vsnd_pcm16_mono_44k(vsnd_pcm8.view_of())?
+    assert dec_pcm8.len() == 6
+    assert std.bytes.load_i16_le(dec_pcm8.view_of(), 0) == -32768
+    assert std.bytes.load_i16_le(dec_pcm8.view_of(), 2) == 0
+    assert std.bytes.load_i16_le(dec_pcm8.view_of(), 4) == 32512
+
+    // 4. v4 MP3 fails cleanly with .Corrupt
+    let vsnd_mp3 = build_test_vsnd_v4(44100, 2, 1, 16, [0xFF, 0xFB, 0x90, 0x00])
+    let mp3_res = try decode_vsnd_pcm16_mono_44k(vsnd_mp3.view_of())
+    assert mp3_res.is_err()
+}
+
+test "audio_extract decodes v5 KV3 CTRL PCM16 and resamples 22050 to 44100" {
+    // Ramp 0, 1000, 2000, 3000 at 22050 Hz -> 8 samples at 44100 Hz with linear midpoints
+    let raw = std.bytes.Bytes.new()
+    for s in [0i16, 1000, 2000, 3000] { raw.push_u16_le(s.to_u16()) }
+    let vsnd_v5 = build_test_vsnd_v5(22050, 1, kv_str("PCM16"), 4, std.bytes.Bytes.into_vec(move raw))
+    let dec = decode_vsnd_pcm16_mono_44k(vsnd_v5.view_of())?
+    assert dec.len() == 16
+    assert std.bytes.load_i16_le(dec.view_of(), 0) == 0
+    assert std.bytes.load_i16_le(dec.view_of(), 2) == 500
+    assert std.bytes.load_i16_le(dec.view_of(), 4) == 1000
+    assert std.bytes.load_i16_le(dec.view_of(), 6) == 1500
+    assert std.bytes.load_i16_le(dec.view_of(), 8) == 2000
+    assert std.bytes.load_i16_le(dec.view_of(), 10) == 2500
+    assert std.bytes.load_i16_le(dec.view_of(), 12) == 3000
+
+    // Also test integer m_nFormat = 0 in v5 CTRL
+    let raw2 = std.bytes.Bytes.new()
+    raw2.push_u16_le(4200i16.to_u16())
+    raw2.push_u16_le((-4200i16).to_u16())
+    let vsnd_v5_int = build_test_vsnd_v5(44100, 1, kv_i64(0), 2, std.bytes.Bytes.into_vec(move raw2))
+    let dec2 = decode_vsnd_pcm16_mono_44k(vsnd_v5_int.view_of())?
+    assert dec2.len() == 4
+    assert std.bytes.load_i16_le(dec2.view_of(), 0) == 4200
+    assert std.bytes.load_i16_le(dec2.view_of(), 2) == -4200
+}
+
+test "audio_extract decodes WAV-wrapped IMA ADPCM and caps at 6 seconds" {
+    // Construct a minimal mono WAV IMA ADPCM container (format tag 0x0011, 44100 Hz)
+    let wav = std.bytes.Bytes.new()
+    let block_align: u16 = 12 // 4-byte preamble + 8 bytes (16 nibbles)
+    let data_bytes: u32 = 12
+    wav.push_str("RIFF")
+    wav.push_u32_le(36 + data_bytes)
+    wav.push_str("WAVE")
+    wav.push_str("fmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(0x0011) // WAVE_FORMAT_IMA_ADPCM
+    wav.push_u16_le(1)      // mono
+    wav.push_u32_le(44100)
+    wav.push_u32_le(22050)
+    wav.push_u16_le(block_align)
+    wav.push_u16_le(4)
+    wav.push_str("data")
+    wav.push_u32_le(data_bytes)
+    // Preamble: predictor=1000, step_index=10, reserved=0
+    wav.push_u16_le(1000i16.to_u16())
+    wav.push_byte(10)
+    wav.push_byte(0)
+    // 8 bytes = 16 nibbles (all 0 -> +step/8)
+    for _ in 0..8 { wav.push_byte(0x00) }
+    let vsnd_adpcm = build_test_vsnd_v5(44100, 1, kv_str("ADPCM"), 17, std.bytes.Bytes.into_vec(move wav))
+    let dec_adpcm = decode_vsnd_pcm16_mono_44k(vsnd_adpcm.view_of())?
+    assert dec_adpcm.len() == 17 * 2
+    assert std.bytes.load_i16_le(dec_adpcm.view_of(), 0) == 1000
+
+    // Safety cap: 7 seconds of PCM8 at 44100 Hz must be truncated to exactly 6 seconds (529200 bytes)
+    let big_len = 44100u64 * 7
+    let big_pcm8 = Vec.with_capacity<u8>(big_len)
+    for _ in 0..big_len { big_pcm8.push(140) }
+    let vsnd_big = build_test_vsnd_v4(44100, 1, 1, big_len.to_u32(), big_pcm8)
+    let dec_big = decode_vsnd_pcm16_mono_44k(vsnd_big.view_of())?
+    assert dec_big.len() == 44100u64 * 6 * 2
+
+    // Raw IMA ADPCM (no RIFF header)
+    let raw_ima = build_test_vsnd_v5(44100, 1, kv_str("ADPCM"), 4, [0x12, 0x34])
+    let dec_ima = decode_vsnd_pcm16_mono_44k(raw_ima.view_of())?
+    assert dec_ima.len() == 8
+
+    // WAV MS ADPCM (format tag 0x0002, mono, 44100 Hz)
+    let mswav = std.bytes.Bytes.new()
+    let ms_block_align: u16 = 9 // 7-byte mono header + 2 bytes (4 nibbles)
+    mswav.push_str("RIFF")
+    mswav.push_u32_le(36 + ms_block_align.to_u32())
+    mswav.push_str("WAVE")
+    mswav.push_str("fmt ")
+    mswav.push_u32_le(16)
+    mswav.push_u16_le(0x0002) // WAVE_FORMAT_ADPCM
+    mswav.push_u16_le(1)
+    mswav.push_u32_le(44100)
+    mswav.push_u32_le(22050)
+    mswav.push_u16_le(ms_block_align)
+    mswav.push_u16_le(4)
+    mswav.push_str("data")
+    mswav.push_u32_le(ms_block_align.to_u32())
+    mswav.push_byte(0)                 // bPredictor = 0 -> (256, 0)
+    mswav.push_u16_le(16)              // iDelta = 16
+    mswav.push_u16_le(200i16.to_u16()) // iSamp1
+    mswav.push_u16_le(100i16.to_u16()) // iSamp2
+    mswav.push_byte(0x10)              // nibbles +1, 0
+    mswav.push_byte(0xF0)              // nibbles -1, 0
+    let vsnd_ms = build_test_vsnd_v5(44100, 1, kv_str("ADPCM"), 6, std.bytes.Bytes.into_vec(move mswav))
+    let dec_ms = decode_vsnd_pcm16_mono_44k(vsnd_ms.view_of())?
+    assert dec_ms.len() == 12
+    assert std.bytes.load_i16_le(dec_ms.view_of(), 0) == 100
+    assert std.bytes.load_i16_le(dec_ms.view_of(), 2) == 200
+
+    // Invalid rate & invalid channels rejected cleanly
+    let bad_rate = build_test_vsnd_v4(1000, 0, 1, 2, [0, 0, 0, 0])
+    assert (try decode_vsnd_pcm16_mono_44k(bad_rate.view_of())).is_err()
+    let bad_ch = build_test_vsnd_v4(44100, 0, 0, 2, [0, 0, 0, 0])
+    assert (try decode_vsnd_pcm16_mono_44k(bad_ch.view_of())).is_err()
+}
+
+test "audio_extract build_cues_from_vpk write_cues_pack and verify_cues_pack roundtrip" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-audio-ext-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        // Build synthetic pak01_dir.vpk containing ak47 (v5), step1 (v4), and an unsupported MP3 he cue
+        let ak_pcm = std.bytes.Bytes.new()
+        for s in [100i16, 200, -100, -200] { ak_pcm.push_u16_le(s.to_u16()) }
+        let ak_vsnd = build_test_vsnd_v5(44100, 1, kv_str("PCM16"), 4, std.bytes.Bytes.into_vec(move ak_pcm))
+
+        let step_pcm = std.bytes.Bytes.new()
+        for s in [500i16, -500] { step_pcm.push_u16_le(s.to_u16()) }
+        let step_vsnd = build_test_vsnd_v4(44100, 0, 1, 2, std.bytes.Bytes.into_vec(move step_pcm))
+
+        let bad_mp3 = build_test_vsnd_v4(44100, 2, 1, 4, [0xFF, 0xFB, 0x00, 0x00])
+
+        let files: Vec<SyntheticVpkFile> = [
+            syn_vpk_file("sounds/weapons/ak47/ak47_01.vsnd_c", move ak_vsnd, VPK_IN_DIRECTORY, 0),
+            syn_vpk_file("sounds/player/footsteps/concrete_ct_01.vsnd_c", move step_vsnd, VPK_IN_DIRECTORY, 0),
+            syn_vpk_file("sounds/weapons/hegrenade/hegrenade_detonate_02.vsnd_c", move bad_mp3, VPK_IN_DIRECTORY, 0),
+        ]
+        let (dir_bytes, _) = build_synthetic_vpk(files)
+        let pak_path = std.path.join(td.path(), "pak01_dir.vpk")
+        std.sys.Fs.write(pak_path, dir_bytes)?
+        let pak = Vpk.open(pak_path)?
+        defer Vpk.close(move pak)
+
+        let bank = build_cues_from_vpk(pak)?
+        // MP3 cue skipped cleanly; ak47 and step1 succeeded
+        assert bank.samples.len() == 2
+        assert bank.find_sample("ak47").is_some()
+        assert bank.find_sample("step1").is_some()
+        assert bank.find_sample("he").is_none()
+
+        let out_dir = std.path.join(td.path(), "packs")
+        let (pack_path, written) = write_cues_pack(out_dir, bank)?
+        assert written > 0
+        assert verify_cues_pack(pack_path)
+        assert !verify_cues_pack(std.path.join(td.path(), "missing-cues.pack"))
+
+        let rt = open_cues_pack(pack_path)?
+        assert rt.samples.len() == 2
+        if rt.find_sample("ak47") is .Some(ak_rt) {
+            assert ak_rt.len() == 8
+            assert std.bytes.load_i16_le(ak_rt, 0) == 100
+            assert std.bytes.load_i16_le(ak_rt, 6) == -200
+        } else {
+            assert false
+        }
+
+        // Empty VPK with 0 matching cues fails .Missing
+        let empty_files: Vec<SyntheticVpkFile> = []
+        let (empty_dir, _) = build_synthetic_vpk(empty_files)
+        let empty_path = std.path.join(td.path(), "empty_dir.vpk")
+        std.sys.Fs.write(empty_path, empty_dir)?
+        let empty_pak = Vpk.open(empty_path)?
+        defer Vpk.close(move empty_pak)
+        assert (try build_cues_from_vpk(empty_pak)).is_err()
+    }
+}
+
+priv fn build_test_vtex_rgba8(width: u32, height: u32, r0: u8, g0: u8, b0: u8) -> Vec<u8> {
+    let px_len = width.to_u64() * height.to_u64() * 4
+    let pixels = Vec.with_capacity<u8>(px_len)
+    for y in 0..height {
+        for x in 0..width {
+            pixels.push(((r0.to_u32() + x) & 0xFF).to_u8())
+            pixels.push(((g0.to_u32() + y) & 0xFF).to_u8())
+            pixels.push(b0)
+            pixels.push(255)
+        }
+    }
+    // Source 2 Resource v12 with 1 DATA block (40-byte VTEX v1 header, format 4 = RGBA8888, 1 mip)
+    let data_hdr_off: u64 = 28 // 16 header + 12 block table entry
+    let mip_start: u64 = data_hdr_off + 40
+    let out = std.bytes.Bytes.with_capacity(mip_start + px_len)
+    out.push_u32_le(mip_start.to_u32())     // data_start (file_size/data offset for VTEX)
+    out.push_u16_le(SOURCE2_HEADER_VERSION) // header_version = 12
+    out.push_u16_le(1)                      // resource_version
+    out.push_u32_le(8)                      // block table rel from byte 8 -> 16
+    out.push_u32_le(1)                      // 1 block
+    out.push_bytes(make_tag4("DATA"))
+    out.push_u32_le((data_hdr_off - 20).to_u32()) // rel from entry + 4 (= 20)
+    out.push_u32_le(40)
+    // 40-byte VTEX v1 DATA header
+    out.push_u16_le(1)                // version = 1
+    out.push_u16_le(0)                // flags = 2D
+    out.push_bytes([0u8; 16])         // reflectivity (4 f32)
+    out.push_u16_le(width.to_u16())   // width
+    out.push_u16_le(height.to_u16())  // height
+    out.push_u16_le(1)                // depth
+    out.push_byte(4)                  // format = 4 (Rgba8888)
+    out.push_byte(1)                  // mips = 1
+    out.push_u32_le(0)                // picmip0_res
+    out.push_u32_le(0)                // extra_rel
+    out.push_u32_le(0)                // extra_count = 0
+    out.push_bytes(pixels.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "radar_extract parses de_dust2 and de_nuke overview txt with comments and verticalsections" {
+    let dust2_txt = """
+// HLTV overview description file for de_dust2.bsp
+"de_dust2"
+{
+    "material"  "overviews/de_dust2"    // texture file
+    "pos_x"     "-2476"
+    "pos_y"     "3239"
+    "scale"     "4.4"
+    "rotate"    "1"
+    "zoom"      "1.1"
+    "CTSpawn_x" "0.62"
+}
+"""
+    let d2 = parse_overview_txt(dust2_txt, "de_dust2")?
+    assert d2.map_name == "de_dust2"
+    assert (d2.pos_x - (-2476.0)).abs() < 1e-6
+    assert (d2.pos_y - 3239.0).abs() < 1e-6
+    assert (d2.scale - 4.4).abs() < 1e-6
+    assert d2.z_split.is_none()
+
+    let nuke_txt = "// Nuke multi-level overview\r\n\"de_nuke\"\r\n{\r\n\t\"material\" \"overviews/de_nuke\"\r\n\t\"POS_X\" \"-3453\"\r\n\t\"pos_y\" \"2887\"\r\n\t\"Scale\" \"7\"\r\n\t\"verticalsections\"\r\n\t{\r\n\t\t\"default\"\r\n\t\t{\r\n\t\t\t\"AltitudeMax\" \"10000\"\r\n\t\t\t\"AltitudeMin\" \"-495\"\r\n\t\t}\r\n\t\t\"lower\"\r\n\t\t{\r\n\t\t\t\"altitudemax\" \"-495\"\r\n\t\t\t\"AltitudeMin\" \"-10000\"\r\n\t\t}\r\n\t}\r\n}\r\n"
+    let nuke = parse_overview_txt(nuke_txt, "de_nuke")?
+    assert nuke.map_name == "de_nuke"
+    assert (nuke.pos_x - (-3453.0)).abs() < 1e-6
+    assert (nuke.pos_y - 2887.0).abs() < 1e-6
+    assert (nuke.scale - 7.0).abs() < 1e-6
+    if nuke.z_split is .Some(z) {
+        assert (z - (-495.0)).abs() < 1e-6
+    } else {
+        assert false
+    }
+
+    // Invalid scale / missing fields must fail
+    let bad_scale = "\"de_bad\" { \"pos_x\" \"0\" \"pos_y\" \"0\" \"scale\" \"0\" }"
+    assert (try parse_overview_txt(bad_scale, "de_bad")).is_err()
+    let missing_y = "\"de_bad\" { \"pos_x\" \"0\" \"scale\" \"5\" }"
+    assert (try parse_overview_txt(missing_y, "de_bad")).is_err()
+
+    let paths = radar_vpk_paths("de_nuke")
+    assert paths.len() == 4
+    assert paths[0] == "resource/overviews/de_nuke.txt"
+    assert paths[1] == "panorama/images/overheadmaps/de_nuke_radar_psd.vtex_c"
+    assert paths[2] == "panorama/images/overheadmaps/de_nuke_radar_tga.vtex_c"
+    assert paths[3] == "panorama/images/overheadmaps/de_nuke_lower_radar_psd.vtex_c"
+}
+
+test "radar_extract synthetic VTEX to WebP manifest roundtrip single and dual floor" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-radar-ext-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let maps_root = std.path.join(td.path(), "maps")
+        let dust2_ov = "\"de_dust2\" { \"pos_x\" \"-2476\" \"pos_y\" \"3239\" \"scale\" \"4.4\" }\n"
+        let nuke_ov = "\"de_nuke\" { \"pos_x\" \"-3453\" \"pos_y\" \"2887\" \"scale\" \"7\" \"verticalsections\" { \"default\" { \"AltitudeMax\" \"10000\" \"AltitudeMin\" \"-495\" } \"lower\" { \"AltitudeMax\" \"-495\" \"AltitudeMin\" \"-10000\" } } }\n"
+        let vertigo_ov = "\"de_vertigo\" { \"pos_x\" \"-3168\" \"pos_y\" \"1762\" \"scale\" \"4.0\" \"verticalsections\" { \"lower\" { \"AltitudeMax\" \"11700\" \"AltitudeMin\" \"-10000\" } } }\n"
+
+        let files: Vec<SyntheticVpkFile> = [
+            syn_vpk_file("resource/overviews/de_dust2.txt", std.bytes.of_str(dust2_ov), VPK_IN_DIRECTORY, 0),
+            syn_vpk_file("panorama/images/overheadmaps/de_dust2_radar_psd.vtex_c", build_test_vtex_rgba8(128, 128, 40, 80, 120), VPK_IN_DIRECTORY, 0),
+            syn_vpk_file("resource/overviews/de_nuke.txt", std.bytes.of_str(nuke_ov), VPK_IN_DIRECTORY, 0),
+            syn_vpk_file("panorama/images/overheadmaps/de_nuke_radar_psd.vtex_c", build_test_vtex_rgba8(128, 128, 20, 60, 180), VPK_IN_DIRECTORY, 0),
+            syn_vpk_file("panorama/images/overheadmaps/de_nuke_lower_radar_psd.vtex_c", build_test_vtex_rgba8(128, 128, 150, 50, 30), VPK_IN_DIRECTORY, 0),
+            syn_vpk_file("resource/overviews/de_vertigo.txt", std.bytes.of_str(vertigo_ov), VPK_IN_DIRECTORY, 0),
+            // Vertigo intentionally uses _tga fallback and omits lower radar image
+            syn_vpk_file("panorama/images/overheadmaps/de_vertigo_radar_tga.vtex_c", build_test_vtex_rgba8(128, 128, 90, 90, 90), VPK_IN_DIRECTORY, 0),
+        ]
+        let (dir_bytes, _) = build_synthetic_vpk(files)
+        let pak_path = std.path.join(td.path(), "pak01_dir.vpk")
+        std.sys.Fs.write(pak_path, dir_bytes)?
+        let pak = Vpk.open(pak_path)?
+        defer Vpk.close(move pak)
+
+        // Empty maps_root returns false
+        assert !extract_map_radar_from_vpk(pak, "de_dust2", "", "hash0")?
+
+        // 1. Single-floor map (de_dust2)
+        assert !verify_radar_dir(maps_root, "de_dust2")
+        assert extract_map_radar_from_vpk(pak, "de_dust2", maps_root, "depot-abc123")?
+        assert verify_radar_dir(maps_root, "de_dust2")
+        // Second call is strictly idempotent
+        assert extract_map_radar_from_vpk(pak, "de_dust2", maps_root, "depot-abc123")?
+
+        // Verify manifest.json matches app/artwork.blood's manifest_transform schema exactly
+        let d2_man = std.sys.Fs.read(std.path.join(std.path.join(maps_root, "de_dust2"), "manifest.json"))?
+        let cur = std.json.Cursor.new(d2_man.view_of())
+        assert cur.field("map_name")?.as_str()? == "de_dust2"
+        assert (cur.field("pos_x")?.as_f64()? - (-2476.0)).abs() < 1e-6
+        assert (cur.field("pos_y")?.as_f64()? - 3239.0).abs() < 1e-6
+        assert (cur.field("scale")?.as_f64()? - 4.4).abs() < 1e-6
+        assert (cur.field("radar_ref_px")?.as_f64()? - 1024.0).abs() < 1e-6
+        assert cur.opt_f64("z_split")?.is_none()
+        assert cur.field("source")?.field("depot_hash")?.as_str()? == "depot-abc123"
+
+        // Verify radar_upper.webp and badge.webp decode back cleanly via image.decode
+        let upper_bytes = std.sys.Fs.read(std.path.join(std.path.join(maps_root, "de_dust2"), "radar_upper.webp"))?
+        let upper_dec = image.decode(upper_bytes.view_of(), image.Caps { max_pixels: 16_777_216 })?
+        assert upper_dec.w == 128 && upper_dec.h == 128
+        let badge_bytes = std.sys.Fs.read(std.path.join(std.path.join(maps_root, "de_dust2"), "badge.webp"))?
+        let badge_dec = image.decode(badge_bytes.view_of(), image.Caps { max_pixels: 16_777_216 })?
+        assert badge_dec.w == 104 && badge_dec.h == 104
+
+        // 2. Dual-floor map (de_nuke)
+        assert extract_map_radar_from_vpk(pak, "de_nuke", maps_root, "depot-nuke")?
+        assert verify_radar_dir(maps_root, "de_nuke")
+        let nuke_man = std.sys.Fs.read(std.path.join(std.path.join(maps_root, "de_nuke"), "manifest.json"))?
+        let ncur = std.json.Cursor.new(nuke_man.view_of())
+        assert ncur.field("map_name")?.as_str()? == "de_nuke"
+        if ncur.opt_f64("z_split")? is .Some(z) {
+            assert (z - (-495.0)).abs() < 1e-6
+        } else {
+            assert false
+        }
+        let lower_bytes = std.sys.Fs.read(std.path.join(std.path.join(maps_root, "de_nuke"), "radar_lower.webp"))?
+        let lower_dec = image.decode(lower_bytes.view_of(), image.Caps { max_pixels: 16_777_216 })?
+        assert lower_dec.w == 128 && lower_dec.h == 128
+
+        // 3. Fallback _tga + missing lower radar clears z_split so manifest remains valid
+        assert extract_map_radar_from_vpk(pak, "de_vertigo", maps_root, "depot-vertigo")?
+        assert verify_radar_dir(maps_root, "de_vertigo")
+        let vert_man = std.sys.Fs.read(std.path.join(std.path.join(maps_root, "de_vertigo"), "manifest.json"))?
+        let vcur = std.json.Cursor.new(vert_man.view_of())
+        assert vcur.opt_f64("z_split")?.is_none()
+
+        // 4. Invalid map id rejected and missing radar_lower.webp invalidates verify_radar_dir
+        assert !verify_radar_dir(maps_root, "../escape")
+        assert (try extract_map_radar_from_vpk(pak, "../escape", maps_root, "h")).is_err()
+        std.sys.Fs.remove(std.path.join(std.path.join(maps_root, "de_nuke"), "radar_lower.webp"))?
+        assert !verify_radar_dir(maps_root, "de_nuke")
+    }
+}

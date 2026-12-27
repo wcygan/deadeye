@@ -1,0 +1,470 @@
+namespace deadeye.source2
+
+// ============================================================================
+// Pure-Blood CS2 2D Radar Extractor (`manifest.json`, `radar_*.webp`, `badge.webp`)
+// ============================================================================
+
+priv const RADAR_REF_PX: u64 = 1024
+priv const BADGE_PX: u32 = 104
+
+/// Parsed Source 2 overview transform metadata from `resource/overviews/<map>.txt`.
+pub struct MapOverview {
+    pub map_name: str
+    pub pos_x: f64
+    pub pos_y: f64
+    pub scale: f64
+    pub z_split: Option<f64>
+}
+
+priv enum Kv1Token {
+    OpenBrace
+    CloseBrace
+    Text { value: str }
+}
+
+priv fn tokenize_kv1(text: str) -> Vec<Kv1Token> fails { Error } {
+    let tokens: Vec<Kv1Token> = []
+    let n = text.len()
+    let i: u64 = 0
+    // Skip optional UTF-8 BOM.
+    if n >= 3 && text.byte(0) == 0xEF && text.byte(1) == 0xBB && text.byte(2) == 0xBF {
+        i = 3
+    }
+    while i < n {
+        let b = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+            continue
+        }
+        // Line comment `// ...` outside quotes.
+        if b == 47 && i + 1 < n && text.byte(i + 1) == 47 {
+            i += 2
+            while i < n && text.byte(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        if b == 123 {
+            tokens.push(.OpenBrace)
+            i += 1
+            continue
+        }
+        if b == 125 {
+            tokens.push(.CloseBrace)
+            i += 1
+            continue
+        }
+        if b == 34 {
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = text.byte(i)
+                if c == 92 && i + 1 < n {
+                    let next = text.byte(i + 1)
+                    if next == 34 || next == 92 {
+                        buf.push_byte(next)
+                        i += 2
+                        continue
+                    } else if next == 110 {
+                        buf.push_byte(10)
+                        i += 2
+                        continue
+                    } else if next == 116 {
+                        buf.push_byte(9)
+                        i += 2
+                        continue
+                    }
+                }
+                if c == 34 {
+                    i += 1
+                    closed = true
+                    break
+                }
+                buf.push_byte(c)
+                i += 1
+            }
+            if !closed {
+                fail .Corrupt { message: "unterminated quoted string in overview KV1" }
+            }
+            let s = try { buf.to_str()? } catch {
+                std.Malformed { .. } => fail .Corrupt { message: "invalid UTF-8 in overview KV1 string" }
+            }
+            tokens.push(.Text { value: move s })
+            continue
+        }
+        // Unquoted token
+        let start = i
+        while i < n {
+            let c = text.byte(i)
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 123 || c == 125 || c == 34 {
+                break
+            }
+            if c == 47 && i + 1 < n && text.byte(i + 1) == 47 {
+                break
+            }
+            i += 1
+        }
+        tokens.push(.Text { value: text[start..i].clone() })
+    }
+    tokens
+}
+
+priv fn skip_kv1_block(tokens: [Kv1Token], start: u64) -> u64 fails { Error } {
+    // Assumes tokens[start] is .OpenBrace; returns index just after matching .CloseBrace.
+    if start >= tokens.len() || !(tokens[start] is .OpenBrace) {
+        fail .Corrupt { message: "expected '{' in overview KV1 block" }
+    }
+    let depth: u64 = 1
+    let i = start + 1
+    while i < tokens.len() && depth > 0 {
+        match tokens[i] {
+            .OpenBrace => depth += 1
+            .CloseBrace => depth -= 1
+            .Text { .. } => {}
+        }
+        i += 1
+    }
+    if depth != 0 {
+        fail .Corrupt { message: "unclosed '{' in overview KV1 block" }
+    }
+    i
+}
+
+priv fn parse_kv1_f64(raw: str, field_name: str) -> f64 fails { Error } {
+    let trimmed = raw.trim()
+    let val = try { std.num.parse_f64(trimmed)? } catch {
+        std.Malformed { .. } => fail .Corrupt { message: "invalid numeric $field_name '$trimmed' in overview" }
+    }
+    if !val.is_finite() {
+        fail .Corrupt { message: "non-finite $field_name in overview" }
+    }
+    val
+}
+
+/// Parses a Valve KeyValues v1 `resource/overviews/<map>.txt` file into `MapOverview`.
+pub fn parse_overview_txt(text: str, map_name: str) -> MapOverview fails { Error } {
+    let tokens = tokenize_kv1(text)?
+    let toks = tokens.view_of()
+    let i: u64 = 0
+
+    // Expect root block: `"<map>" { ... }` (or bare `{ ... }`).
+    if i < toks.len() && toks[i] is .Text { .. } {
+        i += 1
+    }
+    if i >= toks.len() || !(toks[i] is .OpenBrace) {
+        fail .Corrupt { message: "overview for $map_name missing root block" }
+    }
+    i += 1
+
+    let pos_x: Option<f64> = .None
+    let pos_y: Option<f64> = .None
+    let scale: Option<f64> = .None
+    let z_split: Option<f64> = .None
+    let closed_root = false
+
+    while i < toks.len() {
+        match toks[i] {
+            .CloseBrace => {
+                closed_root = true
+                i += 1
+                break
+            }
+            .OpenBrace => {
+                i = skip_kv1_block(toks, i)?
+            }
+            .Text { value } => {
+                let key = value.clone()
+                i += 1
+                if i >= toks.len() {
+                    fail .Corrupt { message: "unexpected end of overview after key '$key'" }
+                }
+                match toks[i] {
+                    .OpenBrace => {
+                        if eq_ascii_ci(key, "verticalsections") {
+                            i += 1
+                            let closed_vs = false
+                            while i < toks.len() {
+                                match toks[i] {
+                                    .CloseBrace => {
+                                        closed_vs = true
+                                        i += 1
+                                        break
+                                    }
+                                    .OpenBrace => {
+                                        i = skip_kv1_block(toks, i)?
+                                    }
+                                    .Text { value: sec_name } => {
+                                        let sec = sec_name.clone()
+                                        i += 1
+                                        if i >= toks.len() {
+                                            fail .Corrupt { message: "truncated verticalsections entry '$sec'" }
+                                        }
+                                        if toks[i] is .OpenBrace {
+                                            if eq_ascii_ci(sec, "lower") {
+                                                i += 1
+                                                let closed_lo = false
+                                                while i < toks.len() {
+                                                    match toks[i] {
+                                                        .CloseBrace => {
+                                                            closed_lo = true
+                                                            i += 1
+                                                            break
+                                                        }
+                                                        .OpenBrace => {
+                                                            i = skip_kv1_block(toks, i)?
+                                                        }
+                                                        .Text { value: lk } => {
+                                                            let lkey = lk.clone()
+                                                            i += 1
+                                                            if i >= toks.len() {
+                                                                fail .Corrupt { message: "truncated lower section key '$lkey'" }
+                                                            }
+                                                            match toks[i] {
+                                                                .Text { value: lv } => {
+                                                                    if eq_ascii_ci(lkey, "AltitudeMax") {
+                                                                        z_split = .Some(parse_kv1_f64(lv, "AltitudeMax")?)
+                                                                    }
+                                                                    i += 1
+                                                                }
+                                                                .OpenBrace => {
+                                                                    i = skip_kv1_block(toks, i)?
+                                                                }
+                                                                .CloseBrace => {
+                                                                    fail .Corrupt { message: "missing value for '$lkey' in lower section" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if !closed_lo {
+                                                    fail .Corrupt { message: "unclosed 'lower' block in overview" }
+                                                }
+                                            } else {
+                                                i = skip_kv1_block(toks, i)?
+                                            }
+                                        } else if toks[i] is .Text { .. } {
+                                            i += 1
+                                        } else {
+                                            fail .Corrupt { message: "unexpected '}' inside verticalsections" }
+                                        }
+                                    }
+                                }
+                            }
+                            if !closed_vs {
+                                fail .Corrupt { message: "unclosed 'verticalsections' block in overview" }
+                            }
+                        } else {
+                            i = skip_kv1_block(toks, i)?
+                        }
+                    }
+                    .Text { value: raw_val } => {
+                        if eq_ascii_ci(key, "pos_x") {
+                            pos_x = .Some(parse_kv1_f64(raw_val, "pos_x")?)
+                        } else if eq_ascii_ci(key, "pos_y") {
+                            pos_y = .Some(parse_kv1_f64(raw_val, "pos_y")?)
+                        } else if eq_ascii_ci(key, "scale") {
+                            scale = .Some(parse_kv1_f64(raw_val, "scale")?)
+                        }
+                        i += 1
+                    }
+                    .CloseBrace => {
+                        fail .Corrupt { message: "missing value for overview key '$key'" }
+                    }
+                }
+            }
+        }
+    }
+
+    if !closed_root {
+        fail .Corrupt { message: "unclosed root block in overview for $map_name" }
+    }
+    let .Some(px) = pos_x else {
+        fail .Corrupt { message: "overview for $map_name missing pos_x" }
+    }
+    let .Some(py) = pos_y else {
+        fail .Corrupt { message: "overview for $map_name missing pos_y" }
+    }
+    let .Some(sc) = scale else {
+        fail .Corrupt { message: "overview for $map_name missing scale" }
+    }
+    if !px.is_finite() || !py.is_finite() || !sc.is_finite() || sc <= 0.0 || sc >= 1000.0 {
+        fail .Corrupt { message: "overview for $map_name has out-of-range transform" }
+    }
+    if z_split is .Some(z) && !z.is_finite() {
+        fail .Corrupt { message: "overview for $map_name has non-finite z_split" }
+    }
+    MapOverview {
+        map_name: map_name.clone(),
+        pos_x: px,
+        pos_y: py,
+        scale: sc,
+        z_split: z_split,
+    }
+}
+
+/// Returns the CS2 `pak01_dir.vpk` entry paths used to extract a map's 2D radar and overview.
+pub fn radar_vpk_paths(map_name: str) -> Vec<str> {
+    [
+        "resource/overviews/$map_name.txt",
+        "panorama/images/overheadmaps/${map_name}_radar_psd.vtex_c",
+        "panorama/images/overheadmaps/${map_name}_radar_tga.vtex_c",
+        "panorama/images/overheadmaps/${map_name}_lower_radar_psd.vtex_c",
+    ]
+}
+
+/// Returns `true` iff `<maps_root>/<map_name>/manifest.json` and `radar_upper.webp` exist,
+/// are non-empty, validate cleanly, and `radar_lower.webp` also exists whenever `z_split` is set.
+pub fn verify_radar_dir(maps_root: str, map_name: str) -> bool needs { std.sys.Fs } {
+    if maps_root.is_empty() || !validate_map_id(map_name) { return false }
+    let map_dir = std.path.join(maps_root, map_name)
+    let manifest_path = std.path.join(map_dir, "manifest.json")
+    let upper_path = std.path.join(map_dir, "radar_upper.webp")
+    if !file_exists_nonempty(manifest_path) || !file_exists_nonempty(upper_path) {
+        return false
+    }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(manifest_path, 1_048_576) else {
+        return false
+    }
+    let parsed = try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let mname = root.field("map_name")?.as_str()?
+        let pos_x = root.field("pos_x")?.as_f64()?
+        let pos_y = root.field("pos_y")?.as_f64()?
+        let scale = root.field("scale")?.as_f64()?
+        let ref_px = root.field("radar_ref_px")?.as_f64()?
+        let z_split = root.opt_f64("z_split")?
+        (move mname, pos_x, pos_y, scale, ref_px, z_split)
+    }
+    let .Ok((mname, pos_x, pos_y, scale, ref_px, z_split)) = move parsed else {
+        return false
+    }
+    if mname != map_name { return false }
+    if !pos_x.is_finite() || !pos_y.is_finite() || !scale.is_finite() || !ref_px.is_finite() {
+        return false
+    }
+    if scale <= 0.0 || scale >= 1000.0 || ref_px <= 0.0 {
+        return false
+    }
+    let span = scale * ref_px
+    if !span.is_finite() || span < 100.0 || span > 100000.0 {
+        return false
+    }
+    if z_split is .Some(z) {
+        if !z.is_finite() { return false }
+        let lower_path = std.path.join(map_dir, "radar_lower.webp")
+        if !file_exists_nonempty(lower_path) { return false }
+    }
+    true
+}
+
+priv fn encode_radar_manifest_json(ov: MapOverview, z_split: Option<f64>, depot_hash: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("map_name", ov.map_name)
+    w.field_f64("pos_x", ov.pos_x)
+    w.field_f64("pos_y", ov.pos_y)
+    w.field_f64("scale", ov.scale)
+    w.field_u64("radar_ref_px", RADAR_REF_PX)
+    if z_split is .Some(z) {
+        w.field_f64("z_split", z)
+    }
+    w.key("source")
+    w.begin_object()
+    w.field_str("depot_hash", depot_hash)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_vtex_to_image(pak: Vpk, vpk_path: str) -> image.Image needs { std.sys.Fs } fails { Error } {
+    let raw = pak.read_checked(vpk_path)?
+    let (w, h, pixels) = decode_vtex_rgba8(raw.view_of())?
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+priv fn encode_image_webp(img: image.Image, label: str) -> Vec<u8> fails { Error } {
+    try { image.webp_encode(img)? } catch {
+        e => fail .Corrupt { message: "WebP encode failed for $label: ${std.text.show(e)}" }
+    }
+}
+
+/// Extracts `<maps_root>/<map_name>/manifest.json`, `radar_upper.webp`, `badge.webp`, and
+/// optional `radar_lower.webp` from `pak01_dir.vpk`. Strictly idempotent when already verified.
+pub fn extract_map_radar_from_vpk(
+    pak: Vpk,
+    map_name: str,
+    maps_root: str,
+    depot_hash: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !validate_map_id(map_name) {
+        fail .Corrupt { message: "invalid map id '$map_name'" }
+    }
+    if maps_root.is_empty() { return false }
+    if verify_radar_dir(maps_root, map_name) { return true }
+
+    let ov_path = "resource/overviews/$map_name.txt"
+    if !pak.has_local_entry(ov_path) {
+        fail .Missing { path: move ov_path }
+    }
+    let ov_bytes = pak.read_checked(ov_path)?
+    let ov_text = try { std.text.from_utf8(ov_bytes)? } catch {
+        std.Malformed { .. } => fail .Corrupt { message: "invalid UTF-8 in $ov_path" }
+    }
+    let ov = parse_overview_txt(ov_text, map_name)?
+
+    let upper_psd = "panorama/images/overheadmaps/${map_name}_radar_psd.vtex_c"
+    let upper_tga = "panorama/images/overheadmaps/${map_name}_radar_tga.vtex_c"
+    let upper_vpk_path = if pak.has_local_entry(upper_psd) {
+        move upper_psd
+    } else if pak.has_local_entry(upper_tga) {
+        move upper_tga
+    } else {
+        fail .Missing { path: move upper_psd }
+    }
+
+    let map_dir = std.path.join(maps_root, map_name)
+    let upper_img = decode_vtex_to_image(pak, upper_vpk_path)?
+    let upper_webp = encode_image_webp(upper_img, "$map_name radar_upper")?
+    publish_atomic_0600(std.path.join(map_dir, "radar_upper.webp"), upper_webp.view_of())?
+
+    // Best-effort 104x104 map badge thumbnail.
+    if (try image.resample(upper_img, BADGE_PX, BADGE_PX, .Lanczos)) is .Ok(badge_img) {
+        if (try image.webp_encode(badge_img)) is .Ok(badge_webp) {
+            let badge_path = std.path.join(map_dir, "badge.webp")
+            if (try publish_atomic_0600(badge_path, badge_webp.view_of())) is .Err(_) {
+                // Badge thumbnail is best-effort; radar_upper.webp and manifest.json remain authoritative.
+            }
+        }
+    }
+
+    let final_z_split = ov.z_split
+    if final_z_split.is_some() {
+        let lower_psd = "panorama/images/overheadmaps/${map_name}_lower_radar_psd.vtex_c"
+        let lower_tga = "panorama/images/overheadmaps/${map_name}_lower_radar_tga.vtex_c"
+        let lower_opt: Option<str> = if pak.has_local_entry(lower_psd) {
+            .Some(move lower_psd)
+        } else if pak.has_local_entry(lower_tga) {
+            .Some(move lower_tga)
+        } else {
+            .None
+        }
+        if lower_opt is .Some(lower_vpk_path) {
+            let lower_img = decode_vtex_to_image(pak, lower_vpk_path)?
+            let lower_webp = encode_image_webp(lower_img, "$map_name radar_lower")?
+            publish_atomic_0600(std.path.join(map_dir, "radar_lower.webp"), lower_webp.view_of())?
+        } else {
+            // Clear z_split so app/artwork.blood does not expect a missing radar_lower.webp.
+            final_z_split = .None
+        }
+    }
+
+    let manifest_json = encode_radar_manifest_json(ov, final_z_split, depot_hash)
+    let manifest_bytes = std.bytes.of_str(manifest_json)
+    publish_atomic_0600(std.path.join(map_dir, "manifest.json"), manifest_bytes.view_of())?
+
+    if !verify_radar_dir(maps_root, map_name) {
+        fail .Corrupt { message: "extracted radar directory for $map_name failed verification" }
+    }
+    true
+}

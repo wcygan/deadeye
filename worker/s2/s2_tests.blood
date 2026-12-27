@@ -1860,13 +1860,14 @@ priv fn build_synthetic_skinned_vmdl(mesh_name: str, extra_world_mesh: bool, mat
     if extra_world_mesh { em_list.push(syn_embedded_skinned_mesh("glove.worldmodel")) }
     let ctrl_kv = kv_obj([kv_f("embedded_meshes", kv_arr(move em_list))])
 
-    // Blocks: 0=DATA, 1=CTRL, 2=MDAT, 3=MVTX, 4=MIDX
+    // Blocks: 0=DATA, 1=CTRL, 2=MDAT, 3=MVTX, 4=MIDX, 5=RERL
     build_resource_v12([
         (make_tag4("DATA"), encode_kv3_v1(data_kv, 0)),
         (make_tag4("CTRL"), encode_kv3_v1(ctrl_kv, 0)),
         (make_tag4("MDAT"), encode_kv3_v1(mdat_kv, 0)),
         (make_tag4("MVTX"), std.bytes.Bytes.into_vec(move vb)),
         (make_tag4("MIDX"), std.bytes.Bytes.into_vec(move ib)),
+        (make_tag4("RERL"), build_rerl_block([mat_path.clone()])),
     ])
 }
 
@@ -1899,6 +1900,28 @@ priv fn build_synthetic_sheet_v8(frame_count: u32) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move buf)
 }
 
+priv fn build_syn_vsnd_pcm16_44k() -> Vec<u8> {
+    let audio = std.bytes.Bytes.new()
+    for s in [100i16, 200, -100, -200] { audio.push_u16_le(s.to_u16()) }
+    let audio_vec = std.bytes.Bytes.into_vec(move audio)
+    let hdr = std.bytes.Bytes.with_capacity(32)
+    hdr.push_u16_le(44100)
+    hdr.push_byte(0) // PCM16
+    hdr.push_byte(1) // mono
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(4)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(audio_vec.len().to_u32())
+    let res = build_resource_v12([(make_tag4("DATA"), std.bytes.Bytes.into_vec(move hdr))])
+    let out = std.bytes.Bytes.with_capacity(res.len() + audio_vec.len())
+    out.push_bytes(res.view_of())
+    out.push_bytes(audio_vec.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
 priv fn build_synthetic_shared_pak_files() -> Vec<SyntheticVpkFile> {
     // Shared albedo material + 4x4 BC1 texture
     let mat_kv = kv_obj([
@@ -1908,7 +1931,10 @@ priv fn build_synthetic_shared_pak_files() -> Vec<SyntheticVpkFile> {
             kv_obj([kv_f("m_name", kv_str("g_tColor")), kv_f("m_pValue", kv_res("materials/shared_unit.vtex"))]),
         ])),
     ])
-    let mat_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(mat_kv, 0))])
+    let mat_res = build_resource_v12([
+        (make_tag4("DATA"), encode_kv3_v1(mat_kv, 0)),
+        (make_tag4("RERL"), build_rerl_block(["materials/shared_unit.vtex"])),
+    ])
     let bc1_tex = build_raw_vtex_1mip(1, 4, 4, 1, 0, [0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xE4, 0xE4, 0xE4], .None, false)
 
     // AnimGraph2 skeleton + clip
@@ -1929,8 +1955,14 @@ priv fn build_synthetic_shared_pak_files() -> Vec<SyntheticVpkFile> {
             syn_nm_track(1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true, true),
         ])),
     ])
-    let idle_clip_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(clip_kv, 0))])
-    let draw_clip_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(clip_kv, 0))])
+    let idle_clip_res = build_resource_v12([
+        (make_tag4("DATA"), encode_kv3_v1(clip_kv, 0)),
+        (make_tag4("RERL"), build_rerl_block(["animation/skeletons/player.vnmskel"])),
+    ])
+    let draw_clip_res = build_resource_v12([
+        (make_tag4("DATA"), encode_kv3_v1(clip_kv, 0)),
+        (make_tag4("RERL"), build_rerl_block(["animation/skeletons/player.vnmskel"])),
+    ])
 
     // 128^3 RGBA8 smoke noise volume (R=100, G=40 -> R + 0.95*G = 138!), LZ4 compressed so it's tiny!
     let n_vox = deadeye.pack.NOISE_SIZE * deadeye.pack.NOISE_SIZE * deadeye.pack.NOISE_SIZE
@@ -1962,6 +1994,7 @@ priv fn build_synthetic_shared_pak_files() -> Vec<SyntheticVpkFile> {
         syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_b_desat.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_rgba.view_of(), .Some(sheet2.view_of()), false), VPK_IN_DIRECTORY, 1048576),
         syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_a_v02.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_opaque.view_of(), .Some(sheet2.view_of()), false), VPK_IN_DIRECTORY, 1048576),
         syn_vpk_file("weapons/models/grenade/hegrenade/weapon_hegrenade.vmdl_c", build_synthetic_skinned_vmdl("he", false, "materials/shared_unit.vmat"), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("sounds/weapons/ak47/ak47_01.vsnd_c", build_syn_vsnd_pcm16_44k(), VPK_IN_DIRECTORY, 1048576),
     ]
     files
 }
@@ -1980,9 +2013,10 @@ test "s2 shared packs synthetic generation and deadeye.pack readback" {
         std.sys.Fs.write(std.path.join(csgo_dir, "pak01_dir.vpk"), pak_bytes)?
 
         let outcome = run_pack_shared(cs2_dir, out_dir, "test-shared-1")?
-        assert outcome.players_built && outcome.viewmodel_built && outcome.effects_built
-        assert !outcome.players_skipped && !outcome.viewmodel_skipped && !outcome.effects_skipped
+        assert outcome.players_built && outcome.viewmodel_built && outcome.effects_built && outcome.cues_built
+        assert !outcome.players_skipped && !outcome.viewmodel_skipped && !outcome.effects_skipped && !outcome.cues_skipped
         assert outcome.bytes_written > 0
+        assert all_shared_packs_valid(out_dir)
 
         // 1. Read back players-v1.pack via deadeye.pack.open_players_pack
         let pp = deadeye.pack.open_players_pack(outcome.players_path)?
@@ -2014,10 +2048,14 @@ test "s2 shared packs synthetic generation and deadeye.pack readback" {
         assert ef.flipbooks[3].name == "fire_small_sim_a_v02" && ef.flipbooks[3].rgba[3] == 200
         assert ef.grenades.len() == 1 && ef.grenades[0].name == "hegrenade" && ef.grenades[0].parts.len() == 1
 
-        // 4. Re-running run_pack_shared is strictly idempotent (skips all 3, 0 bytes written!)
+        // 4. Read back cues-v2.pack via open_cues_pack
+        let cues = open_cues_pack(outcome.cues_path)?
+        assert cues.samples.len() == 1 && cues.find_sample("ak47").is_some()
+
+        // 5. Re-running run_pack_shared is strictly idempotent (skips all 4, 0 bytes written!)
         let second = run_pack_shared(cs2_dir, out_dir, "test-shared-1")?
-        assert !second.players_built && !second.viewmodel_built && !second.effects_built
-        assert second.players_skipped && second.viewmodel_skipped && second.effects_skipped
+        assert !second.players_built && !second.viewmodel_built && !second.effects_built && !second.cues_built
+        assert second.players_skipped && second.viewmodel_skipped && second.effects_skipped && second.cues_skipped
         assert second.bytes_written == 0
     }
 }
@@ -2239,10 +2277,12 @@ test "s2 run_fetch_map auto builds missing shared packs and skips valid ones" {
         assert verify_players_pack(shared_pack_file(out_dir, "players-v1.pack"))
         assert verify_viewmodel_pack(shared_pack_file(out_dir, "viewmodel.pack"))
         assert verify_effects_pack(shared_pack_file(out_dir, "effects.pack"))
+        assert verify_cues_pack(shared_pack_file(out_dir, "cues-v2.pack"))
+        assert all_shared_packs_valid(out_dir)
 
-        // Second fetch on a second map must skip all 3 already-valid shared packs!
+        // Second fetch on a second map must skip all 4 already-valid shared packs!
         let skip_check = try_pack_missing_shared(cs2_dir, out_dir, "local-steam", { _ => {} })
-        assert skip_check.players_skipped && skip_check.viewmodel_skipped && skip_check.effects_skipped
+        assert skip_check.players_skipped && skip_check.viewmodel_skipped && skip_check.effects_skipped && skip_check.cues_skipped
         assert skip_check.bytes_written == 0
 
         let cfg2 = FetchConfig {
@@ -2309,5 +2349,537 @@ test "s2 cues-v2 pack roundtrip sorted wire format fallback and legacy v1" {
         let v1 = AudioCueBank.decode(v1_bytes.view_of())?
         assert v1.samples.len() == 1 && v1.tracks.is_empty()
         assert v1.find_sample("draw_flash").is_some()
+    }
+}
+
+// ============================================================================
+// 19. Streaming DepotFetcher, Shared Chunk Fetch, 2D Radar & 5-Step Events
+// ============================================================================
+
+priv fn make_fixture_depot_script(
+    script_path: str,
+    fixture_dir: str,
+    log_path: str,
+    manifest_id: str,
+) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let lines: Vec<str> = [
+        "#!/bin/sh",
+        "printf '%s\\n' \"$$*\" >> \"$log_path\"",
+        "DIR=\"\"",
+        "LIST=\"\"",
+        "while [ $$# -gt 0 ]; do",
+        "  case \"$$1\" in",
+        "    -dir) DIR=\"$$2\"; shift 2 ;;",
+        "    -filelist) LIST=\"$$2\"; shift 2 ;;",
+        "    *) shift ;;",
+        "  esac",
+        "done",
+        "printf 'Connecting to Steam3... Done!\\n'",
+        "printf 'Logging anonymously into Steam3... Done!\\n'",
+        "printf 'Downloading depot 2347770 manifest\\n'",
+        "printf 'Manifest $manifest_id (12/17/2026 01:23:36)\\n'",
+        "mkdir -p \"$$DIR/.DepotDownloader\"",
+        "touch \"$$DIR/.DepotDownloader/2347770_${manifest_id}.manifest\"",
+        "TOTAL=0",
+        "if [ -n \"$$LIST\" ] && [ -f \"$$LIST\" ]; then",
+        "  while IFS= read -r rel; do",
+        "    [ -z \"$$rel\" ] && continue",
+        "    SRC=\"$fixture_dir/$$rel\"",
+        "    if [ ! -f \"$$SRC\" ]; then",
+        "      printf 'Missing fixture file: %s\\n' \"$$rel\" >&2",
+        "      exit 2",
+        "    fi",
+        "    mkdir -p \"$$DIR/$$(dirname \"$$rel\")\"",
+        "    printf 'Pre-allocating %s/%s\\n' \"$$DIR\" \"$$rel\"",
+        "    cp \"$$SRC\" \"$$DIR/$$rel\"",
+        "    SZ=$$(wc -c < \"$$DIR/$$rel\" | tr -d ' ')",
+        "    TOTAL=$$((TOTAL + SZ))",
+        "    printf ' 50.00%% %s/%s\\n' \"$$DIR\" \"$$rel\"",
+        "    printf '100.00%% %s/%s\\n' \"$$DIR\" \"$$rel\"",
+        "  done < \"$$LIST\"",
+        "fi",
+        "printf 'Depot 2347770 - Downloaded %s bytes (%s bytes uncompressed)\\n' \"$$TOTAL\" \"$$TOTAL\"",
+        "exit 0",
+        "",
+    ]
+    let body = std.text.join(lines, "\n")
+    try { std.sys.Fs.write(script_path, std.bytes.of_str(body))? } catch {
+        e => fail .Io { message: "$script_path: $e" }
+    }
+    let chmod_cmd = std.sys.Command {
+        program: "/bin/chmod",
+        args: ["+x", script_path.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let _ = try { std.sys.Process.run(chmod_cmd)? } catch {
+        std.sys.IoError { .. } => fail .Depot { message: "chmod io failed" }
+        std.sys.Nonzero { .. } => fail .Depot { message: "chmod exited nonzero" }
+    }
+}
+
+priv fn make_cancellable_depot_script(
+    script_path: str,
+    log_path: str,
+    stall_flag_path: str,
+) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let lines: Vec<str> = [
+        "#!/bin/sh",
+        "printf '%s\\n' \"$$*\" >> \"$log_path\"",
+        "DIR=\"\"",
+        "LIST=\"\"",
+        "while [ $$# -gt 0 ]; do",
+        "  case \"$$1\" in",
+        "    -dir) DIR=\"$$2\"; shift 2 ;;",
+        "    -filelist) LIST=\"$$2\"; shift 2 ;;",
+        "    *) shift ;;",
+        "  esac",
+        "done",
+        "printf 'Connecting to Steam3... Done!\\n'",
+        "if [ -f \"$stall_flag_path\" ]; then",
+        "  printf ' 25.00%% %s/game/csgo/pak01_001.vpk\\n' \"$$DIR\"",
+        "  sleep 30",
+        "  exit 1",
+        "fi",
+        "printf 'Manifest 999003 (12/17/2026 01:23:36)\\n'",
+        "mkdir -p \"$$DIR/.DepotDownloader\"",
+        "touch \"$$DIR/.DepotDownloader/2347770_999003.manifest\"",
+        "if [ -n \"$$LIST\" ] && [ -f \"$$LIST\" ]; then",
+        "  while IFS= read -r rel; do",
+        "    [ -z \"$$rel\" ] && continue",
+        "    mkdir -p \"$$DIR/$$(dirname \"$$rel\")\"",
+        "    printf 'resumed-vpk-payload' > \"$$DIR/$$rel\"",
+        "    printf '100.00%% %s/%s\\n' \"$$DIR\" \"$$rel\"",
+        "  done < \"$$LIST\"",
+        "fi",
+        "printf 'Depot 2347770 - Downloaded 1234 bytes (1234 bytes uncompressed)\\n'",
+        "exit 0",
+        "",
+    ]
+    let body = std.text.join(lines, "\n")
+    try { std.sys.Fs.write(script_path, std.bytes.of_str(body))? } catch {
+        e => fail .Io { message: "$script_path: $e" }
+    }
+    let chmod_cmd = std.sys.Command {
+        program: "/bin/chmod",
+        args: ["+x", script_path.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let _ = try { std.sys.Process.run(chmod_cmd)? } catch {
+        std.sys.IoError { .. } => fail .Depot { message: "chmod io failed" }
+        std.sys.Nonzero { .. } => fail .Depot { message: "chmod exited nonzero" }
+    }
+}
+
+priv fn build_chunked_shared_pak_files() -> Vec<SyntheticVpkFile> {
+    let mat_kv = kv_obj([
+        kv_f("m_materialName", kv_str("materials/shared_unit.vmat")),
+        kv_f("m_shaderName", kv_str("csgo_complex.vfx")),
+        kv_f("m_textureParams", kv_arr([
+            kv_obj([kv_f("m_name", kv_str("g_tColor")), kv_f("m_pValue", kv_res("materials/shared_unit.vtex"))]),
+        ])),
+    ])
+    let mat_res = build_resource_v12([
+        (make_tag4("DATA"), encode_kv3_v1(mat_kv, 0)),
+        (make_tag4("RERL"), build_rerl_block(["materials/shared_unit.vtex"])),
+    ])
+    let bc1_tex = build_raw_vtex_1mip(1, 4, 4, 1, 0, [0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xE4, 0xE4, 0xE4], .None, false)
+
+    let skel_kv = kv_obj([
+        kv_f("m_boneIDs", kv_arr([kv_str("root_motion"), kv_str("wpn")])),
+        kv_f("m_parentIndices", kv_arr([kv_i64(-1), kv_i64(0)])),
+    ])
+    let skel_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(skel_kv, 0))])
+
+    let clip_kv = kv_obj([
+        kv_f("m_skeleton", kv_str("animation/skeletons/player.vnmskel")),
+        kv_f("m_nNumFrames", kv_i64(2)),
+        kv_f("m_flDuration", kv_f64(0.1)),
+        kv_f("m_compressedPoseData", kv_bytes([])),
+        kv_f("m_compressedPoseOffsets", kv_arr([kv_i64(0), kv_i64(0)])),
+        kv_f("m_trackCompressionSettings", kv_arr([
+            syn_nm_track(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true, true),
+            syn_nm_track(1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true, true),
+        ])),
+    ])
+    let clip_bytes = build_resource_v12([
+        (make_tag4("DATA"), encode_kv3_v1(clip_kv, 0)),
+        (make_tag4("RERL"), build_rerl_block(["animation/skeletons/player.vnmskel"])),
+    ])
+
+    let n_vox = deadeye.pack.NOISE_SIZE * deadeye.pack.NOISE_SIZE * deadeye.pack.NOISE_SIZE
+    let raw_noise = Vec.with_capacity<u8>(n_vox * 4)
+    for _ in 0..n_vox { raw_noise.push(100); raw_noise.push(40); raw_noise.push(0); raw_noise.push(255) }
+    let noise_vtex = build_raw_vtex_1mip(4, 128, 128, 128, VTEX_FLAG_VOLUME, raw_noise.view_of(), .None, true)
+
+    let sheet2 = build_synthetic_sheet_v8(2)
+    let fb_rgba = Vec.with_capacity<u8>(8 * 4 * 4)
+    for _ in 0..32 { fb_rgba.push(200); fb_rgba.push(100); fb_rgba.push(50); fb_rgba.push(180) }
+    let fb_opaque = Vec.with_capacity<u8>(8 * 4 * 4)
+    for _ in 0..32 { fb_opaque.push(200); fb_opaque.push(100); fb_opaque.push(50); fb_opaque.push(255) }
+
+    [
+        // Archive 1: players models + movement clip
+        syn_vpk_file("agents/models/ctm_sas/ctm_sas.vmdl_c", build_synthetic_skinned_vmdl("body", false, "materials/shared_unit.vmat"), 1, 0),
+        syn_vpk_file("agents/models/tm_phoenix/tm_phoenix.vmdl_c", build_synthetic_skinned_vmdl("body", false, "materials/shared_unit.vmat"), 1, 0),
+        syn_vpk_file("animation/anims/world/rifle/_default_rifle/idle_rifle.vnmclip_c", clip_bytes.clone(), 1, 0),
+        // Archive 2: referenced material (hop 2)
+        syn_vpk_file("materials/shared_unit.vmat_c", move mat_res, 2, 0),
+        // Archive 3: referenced AnimGraph2 skeleton (hop 2 from .vnmclip_c)
+        syn_vpk_file("animation/skeletons/player.vnmskel_c", move skel_res, 3, 0),
+        // Archive 4: referenced albedo texture (hop 3 from .vmat_c)
+        syn_vpk_file("materials/shared_unit.vtex_c", move bc1_tex, 4, 0),
+        // Archive 5: viewmodel arms, gloves, weapon, and kept clips (draw/shoot/reload/silencer)
+        syn_vpk_file(VIEWMODEL_ARMS_PATH, build_synthetic_skinned_vmdl("arms.viewmodel", false, "materials/shared_unit.vmat"), 5, 0),
+        syn_vpk_file("agents/models/shared/arms/glove_hardknuckle/glove_hardknuckle.vmdl_c", build_synthetic_skinned_vmdl("glove.viewmodel", true, "materials/shared_unit.vmat"), 5, 0),
+        syn_vpk_file("weapons/models/ak47/weapon_rif_ak47.vmdl_c", build_synthetic_skinned_vmdl("ak47", false, "materials/shared_unit.vmat"), 5, 0),
+        syn_vpk_file("animation/anims/viewmodel/rifle/rifle_ak/draw_ak.vnmclip_c", clip_bytes.clone(), 5, 0),
+        syn_vpk_file("animation/anims/viewmodel/rifle/rifle_ak/shoot_ak.vnmclip_c", clip_bytes.clone(), 5, 0),
+        syn_vpk_file("animation/anims/viewmodel/rifle/rifle_ak/reload_ak.vnmclip_c", clip_bytes.clone(), 5, 0),
+        syn_vpk_file("animation/anims/viewmodel/rifle/rifle_ak/silencer_on_ak.vnmclip_c", clip_bytes.clone(), 5, 0),
+        // Archive 99: excluded lookat clip (must NOT be fetched!)
+        syn_vpk_file("animation/anims/viewmodel/rifle/rifle_ak/lookat01_ak.vnmclip_c", move clip_bytes, 99, 0),
+        // Archive 6: effects noise, core flipbooks, grenade model
+        syn_vpk_file(EFFECTS_NOISE_PATH, move noise_vtex, 6, 0),
+        syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_a.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_rgba.view_of(), .Some(sheet2.view_of()), false), 6, 0),
+        syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_b.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_rgba.view_of(), .Some(sheet2.view_of()), false), 6, 0),
+        syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_b_desat.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_rgba.view_of(), .Some(sheet2.view_of()), false), 6, 0),
+        syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_a_v02.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_opaque.view_of(), .Some(sheet2.view_of()), false), 6, 0),
+        syn_vpk_file("weapons/models/grenade/hegrenade/weapon_hegrenade.vmdl_c", build_synthetic_skinned_vmdl("he", false, "materials/shared_unit.vmat"), 6, 0),
+        // Archive 7: audio cue (.vsnd_c)
+        syn_vpk_file("sounds/weapons/ak47/ak47_01.vsnd_c", build_syn_vsnd_pcm16_44k(), 7, 0),
+    ]
+}
+
+priv fn write_synthetic_vpk_tree(
+    dir_path: str,
+    files: Vec<SyntheticVpkFile>,
+) needs { std.sys.Fs } fails { Error } {
+    let (dir_bytes, archives) = build_synthetic_vpk(files)
+    try { std.sys.Fs.write(dir_path, dir_bytes)? } catch {
+        e => fail .Io { message: "$dir_path: $e" }
+    }
+    for arch_idx in archives.keys_view() {
+        if archives.get_view(arch_idx) is .Some(arch_bytes) {
+            let arch_path = vpk_archive_path(dir_path, arch_idx)
+            try { std.sys.Fs.write(arch_path, arch_bytes.clone())? } catch {
+                e => fail .Io { message: "$arch_path: $e" }
+            }
+        }
+    }
+}
+
+priv fn build_map_vpk_with_rerl(map_name: str) -> Vec<SyntheticVpkFile> {
+    let world_kv = kv_obj([
+        kv_f("m_worldNodes", kv_arr([
+            kv_obj([kv_f("m_worldNodePrefix", kv_str("maps/$map_name/worldnodes/node000"))]),
+        ])),
+    ])
+    let node_kv = kv_obj([
+        kv_f("m_sceneObjects", kv_arr([
+            kv_obj([
+                kv_f("m_renderableModel", kv_res("maps/$map_name/worldnodes/node000.vmdl")),
+                kv_f("m_vTransform", kv_arr([
+                    kv_f64(1.0), kv_f64(0.0), kv_f64(0.0), kv_f64(0.0),
+                    kv_f64(0.0), kv_f64(1.0), kv_f64(0.0), kv_f64(0.0),
+                    kv_f64(0.0), kv_f64(0.0), kv_f64(1.0), kv_f64(0.0),
+                ])),
+            ]),
+        ])),
+    ])
+    let vmdl_kv = kv_obj([
+        kv_f("m_refMeshes", kv_arr([kv_res("maps/$map_name/worldnodes/node000.vmesh")])),
+        kv_f("m_refLODGroupMasks", kv_arr([kv_i64(1)])),
+    ])
+    let mdat_kv = kv_obj([
+        kv_f("m_sceneObjects", kv_arr([
+            kv_obj([
+                kv_f("m_drawCalls", kv_arr([
+                    kv_obj([
+                        kv_f("m_material", kv_res("materials/pak_wall.vmat")),
+                        kv_f("m_nPrimitiveType", kv_str("RENDER_PRIM_TRIANGLES")),
+                        kv_f("m_nStartIndex", kv_i64(0)),
+                        kv_f("m_nIndexCount", kv_i64(3)),
+                        kv_f("m_nVertexCount", kv_i64(3)),
+                        kv_f("m_vertexBuffers", kv_arr([kv_obj([kv_f("m_hBuffer", kv_i64(0))])])),
+                        kv_f("m_indexBuffer", kv_obj([kv_f("m_hBuffer", kv_i64(0))])),
+                    ]),
+                ])),
+            ]),
+        ])),
+    ])
+    [
+        syn_vpk_file("maps/$map_name/world.vwrld_c", build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(world_kv, 0))]), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vwnod_c", build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(node_kv, 0))]), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vmdl_c", build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(vmdl_kv, 0))]), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vmesh_c", build_resource_v12([
+            (make_tag4("DATA"), encode_kv3_v1(mdat_kv, 0)),
+            (make_tag4("VBIB"), build_synthetic_vbib_triangle()),
+            (make_tag4("RERL"), build_rerl_block(["materials/pak_wall.vmat"])),
+        ]), VPK_IN_DIRECTORY, 1048576),
+    ]
+}
+
+test "s2 fetch_shared_dependencies fetches chunked shared assets and skips when valid" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-fetch-shared-chunks-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let fixture_dir = std.path.join(td.path(), "fixture")
+        let fixture_csgo = std.path.join(fixture_dir, "game/csgo")
+        let stage_dir = std.path.join(td.path(), "stage")
+        let out_dir = std.path.join(td.path(), "packs")
+        std.sys.Fs.make_dir_all(fixture_csgo)?
+
+        write_synthetic_vpk_tree(std.path.join(fixture_csgo, "pak01_dir.vpk"), build_chunked_shared_pak_files())?
+
+        let fake_bin = std.path.join(td.path(), "fake_depot.sh")
+        let call_log = std.path.join(td.path(), "calls.log")
+        make_fixture_depot_script(fake_bin, fixture_dir, call_log, "999002")?
+
+        let cancel = std.sync.Atomic.new(0u64)
+        let df = DepotFetcher.new(fake_bin, stage_dir, "")
+        let streamed_lines: Vec<str> = []
+        fetch_shared_dependencies(mut df, out_dir, cancel, { line => streamed_lines.push(line.clone()) })?
+
+        assert df.invocations > 0
+        assert df.manifest == "999002"
+        assert !streamed_lines.is_empty()
+
+        // All 7 needed numbered chunks (001..007) must be fetched; excluded clip archive 099 must NOT be fetched!
+        for idx in 1..=7u16 {
+            let ap = std.path.join(stage_dir, "game/csgo/pak01_${format_archive_index(idx)}.vpk")
+            assert file_exists_nonempty(ap)
+        }
+        assert !file_exists_any(std.path.join(stage_dir, "game/csgo/pak01_099.vpk"))
+
+        // Pack all 4 shared packs from the fetched stage dir and verify every single one!
+        let packed = run_pack_shared(stage_dir, out_dir, "test-chunked")?
+        assert packed.players_built && packed.viewmodel_built && packed.effects_built && packed.cues_built
+        assert all_shared_packs_valid(out_dir)
+
+        // Verify viewmodel kept draw, shoot, reload, and silencer clips (and NOT lookat01_ak)
+        let vm_pack = deadeye.pack.Pack.open(packed.viewmodel_path)?
+        defer vm_pack.close()
+        let vm = vm_pack.view_models()?
+        let saw_draw = false
+        let saw_shoot = false
+        let saw_reload = false
+        let saw_silencer = false
+        let saw_lookat = false
+        for item in vm.items {
+            if item.name == "ak47" {
+                for c in item.clips {
+                    if c.name == "draw_ak" { saw_draw = true }
+                    if c.name == "shoot_ak" { saw_shoot = true }
+                    if c.name == "reload_ak" { saw_reload = true }
+                    if c.name == "silencer_on_ak" { saw_silencer = true }
+                    if c.name == "lookat01_ak" { saw_lookat = true }
+                }
+            }
+        }
+        assert saw_draw && saw_shoot && saw_reload && saw_silencer && !saw_lookat
+
+        // Re-running fetch_shared_dependencies when all 4 shared packs are valid -> 0 invocations!
+        let stage_dir2 = std.path.join(td.path(), "stage_unused")
+        let df2 = DepotFetcher.new(fake_bin, stage_dir2, "")
+        fetch_shared_dependencies(mut df2, out_dir, cancel, { _ => {} })?
+        assert df2.invocations == 0
+        assert (try std.sys.Fs.lstat(stage_dir2)).is_err()
+    }
+}
+
+test "s2 run_fetch_map_with_events builds map shared packs radar emits events and short-circuits" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-fetch-events-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let map_name = "de_alpha"
+        let fixture_dir = std.path.join(td.path(), "fixture")
+        let fixture_csgo = std.path.join(fixture_dir, "game/csgo")
+        let fixture_maps = std.path.join(fixture_csgo, "maps")
+        let fixture_core = std.path.join(fixture_dir, "game/core")
+        let out_dir = std.path.join(td.path(), "packs")
+        let radar_root = std.path.join(td.path(), "radar_maps")
+        let staging_root = std.path.join(td.path(), "staging")
+        std.sys.Fs.make_dir_all(fixture_maps)?
+        std.sys.Fs.make_dir_all(fixture_core)?
+
+        // Core & gameinfo stubs
+        std.sys.Fs.write(std.path.join(fixture_csgo, "gameinfo.gi"), std.bytes.of_str("GameInfo {}"))?
+        std.sys.Fs.write(std.path.join(fixture_core, "gameinfo.gi"), std.bytes.of_str("GameInfo {}"))?
+        let empty_core_files: Vec<SyntheticVpkFile> = []
+        let (core_vpk_bytes, _) = build_synthetic_vpk(empty_core_files)
+        std.sys.Fs.write(std.path.join(fixture_core, "pak01_dir.vpk"), core_vpk_bytes)?
+
+        // Map VPK with RERL -> materials/pak_wall.vmat
+        let (map_vpk_bytes, _) = build_synthetic_vpk(build_map_vpk_with_rerl(map_name))
+        std.sys.Fs.write(std.path.join(fixture_maps, "$map_name.vpk"), map_vpk_bytes)?
+
+        // Combined pak01_dir.vpk with archives 1..7 (shared), 8 (map wall), 9 (2D radar overview + vtex)
+        let pak_files = build_chunked_shared_pak_files()
+        let wall_mat_kv = kv_obj([
+            kv_f("m_materialName", kv_str("materials/pak_wall.vmat")),
+            kv_f("m_shaderName", kv_str("csgo_complex.vfx")),
+            kv_f("m_textureParams", kv_arr([
+                kv_obj([kv_f("m_name", kv_str("g_tColor")), kv_f("m_pValue", kv_res("materials/pak_wall.vtex"))]),
+            ])),
+        ])
+        let wall_mat = build_resource_v12([
+            (make_tag4("DATA"), encode_kv3_v1(wall_mat_kv, 0)),
+            (make_tag4("RERL"), build_rerl_block(["materials/pak_wall.vtex"])),
+        ])
+        let wall_raw = Vec.with_capacity<u8>(64)
+        for i in 0..64u8 { wall_raw.push(i ^ 0x33) }
+        let wall_vtex = build_raw_vtex_1mip(20, 8, 8, 1, 0, wall_raw.view_of(), .None, false)
+        pak_files.push(syn_vpk_file("materials/pak_wall.vmat_c", move wall_mat, 8, 0))
+        pak_files.push(syn_vpk_file("materials/pak_wall.vtex_c", move wall_vtex, 8, 0))
+
+        let alpha_ov = "\"de_alpha\" { \"pos_x\" \"-2476\" \"pos_y\" \"3239\" \"scale\" \"4.4\" }\n"
+        let radar_px = Vec.with_capacity<u8>(32 * 32 * 4)
+        for _ in 0..1024u64 { radar_px.push(40); radar_px.push(90); radar_px.push(140); radar_px.push(255) }
+        let radar_vtex = build_raw_vtex_1mip(4, 32, 32, 1, 0, radar_px.view_of(), .None, false)
+        pak_files.push(syn_vpk_file("resource/overviews/$map_name.txt", std.bytes.of_str(alpha_ov), 9, 0))
+        pak_files.push(syn_vpk_file("panorama/images/overheadmaps/${map_name}_radar_psd.vtex_c", move radar_vtex, 9, 0))
+
+        write_synthetic_vpk_tree(std.path.join(fixture_csgo, "pak01_dir.vpk"), pak_files)?
+
+        let fake_bin = std.path.join(td.path(), "fake_depot.sh")
+        let call_log = std.path.join(td.path(), "calls.log")
+        make_fixture_depot_script(fake_bin, fixture_dir, call_log, "999004")?
+
+        let cancel = std.sync.Atomic.new(0u64)
+        let cfg = FetchConfig {
+            map_name: map_name.clone(),
+            out_dir: out_dir.clone(),
+            staging_root: staging_root.clone(),
+            read_only_dirs: [],
+            depot_bin: fake_bin.clone(),
+            expected_manifest: "",
+            clean_staging_after_verify: true,
+            allow_local_steam: false,
+            local_cs2_override: "",
+            compact: false,
+            maps_dir: radar_root.clone(),
+            include_shared: true,
+        }
+
+        let events: Vec<FetchEvent> = []
+        let res = run_fetch_map_with_events(cfg, cancel, { ev => events.push(ev.clone()) })?
+        assert res.status == .FetchedAndPacked
+        assert res.depot_invocations > 0
+        assert res.manifest == "2347770_999004"
+        assert (try verify_pack_file(res.pack_path, map_name, "")).is_ok()
+        assert all_shared_packs_valid(out_dir)
+        assert verify_radar_dir(radar_root, map_name)
+        assert file_exists_nonempty(std.path.join(std.path.join(radar_root, map_name), "manifest.json"))
+        assert file_exists_nonempty(std.path.join(std.path.join(radar_root, map_name), "radar_upper.webp"))
+
+        // Staging purged after verify
+        assert (try std.sys.Fs.lstat(staging_dir_for(staging_root, ""))).is_err()
+
+        // Verify structured 5-step FetchEvent sequence & monotonic progress
+        let saw_index = false
+        let saw_map_chunks = false
+        let saw_shared_chunks = false
+        let saw_pack_map = false
+        let saw_pack_shared = false
+        let saw_pack_radar = false
+        let saw_verify = false
+        let saw_done = false
+        let prev_pct: u32 = 0
+        let max_bytes: u64 = 0
+        for ev in events {
+            assert ev.total_steps == 5
+            assert ev.percent >= prev_pct
+            prev_pct = ev.percent
+            if ev.bytes_done > max_bytes { max_bytes = ev.bytes_done }
+            if ev.phase == "index" { saw_index = true }
+            if ev.phase == "map_chunks" { saw_map_chunks = true }
+            if ev.phase == "shared_chunks" { saw_shared_chunks = true }
+            if ev.phase == "pack_map" { saw_pack_map = true }
+            if ev.phase == "pack_shared" { saw_pack_shared = true }
+            if ev.phase == "pack_radar" { saw_pack_radar = true }
+            if ev.phase == "verify" { saw_verify = true }
+            if ev.phase == "done" { saw_done = true }
+        }
+        assert saw_index && saw_map_chunks && saw_shared_chunks
+        assert saw_pack_map && saw_pack_shared && saw_pack_radar && saw_verify && saw_done
+        assert prev_pct == 100
+        assert max_bytes > 0
+        assert events[events.len() - 1].phase == "done"
+
+        // Second run must strictly short-circuit with 0 DepotDownloader invocations!
+        let log_len_after_1 = file_len(call_log)
+        let events2: Vec<FetchEvent> = []
+        let res2 = run_fetch_map_with_events(cfg, cancel, { ev => events2.push(ev.clone()) })?
+        assert res2.status == .AlreadyInstalled
+        assert res2.depot_invocations == 0
+        assert file_len(call_log) == log_len_after_1
+        assert events2.len() == 1 && events2[0].phase == "done" && events2[0].percent == 100
+    }
+}
+
+test "s2 streaming depot fetcher mid-flight cancel retains journal and resumes with validate" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-stream-cancel-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let stage_dir = std.path.join(td.path(), "stage")
+        let fake_bin = std.path.join(td.path(), "cancellable_depot.sh")
+        let call_log = std.path.join(td.path(), "calls.log")
+        let stall_flag = std.path.join(td.path(), "stall")
+        make_cancellable_depot_script(fake_bin, call_log, stall_flag)?
+        std.sys.Fs.write(stall_flag, std.bytes.of_str("1"))?
+
+        let cancel = std.sync.Atomic.new(0u64)
+        let df = DepotFetcher.new(fake_bin, stage_dir, "")
+        let saw_25 = false
+        let t0 = std.sys.Clock.now()
+        let first_res = try df.fetch_streaming(
+            "slow chunk",
+            ["game/csgo/pak01_001.vpk"],
+            cancel,
+            { line =>
+                if line.contains("25.00%") {
+                    saw_25 = true
+                    cancel.store(1u64, .Release)
+                }
+            },
+        )
+        let elapsed_ns = std.sys.Clock.now() - t0
+        match first_res {
+            .Err(.Cancelled) => {}
+            _ => assert false
+        }
+        assert saw_25
+        // Child slept 30s; immediate abort must complete well under 5s!
+        assert elapsed_ns < 5_000_000_000
+        assert df.invocations == 1
+
+        // `.deadeye-fetching` journal must remain intact on disk; initial call had NO `-validate`
+        let pending_journal = read_fetch_journal(stage_dir)
+        assert pending_journal.len() == 1 && pending_journal[0] == "game/csgo/pak01_001.vpk"
+        let log1 = std.sys.Fs.read_text(call_log)?
+        assert !log1.contains("-validate")
+
+        // Resume with cancel cleared and stall removed -> replays journal WITH `-validate`!
+        std.sys.Fs.remove(stall_flag)?
+        cancel.store(0u64, .Release)
+        let resume_lines: Vec<str> = []
+        df.fetch_streaming("resume chunk", [], cancel, { line => resume_lines.push(line.clone()) })?
+        assert df.invocations == 2
+        assert read_fetch_journal(stage_dir).is_empty()
+        assert file_exists_nonempty(std.path.join(stage_dir, "game/csgo/pak01_001.vpk"))
+        assert df.manifest == "999003"
+        assert !resume_lines.is_empty()
+
+        let log2 = std.sys.Fs.read_text(call_log)?
+        assert log2.contains("-validate")
     }
 }

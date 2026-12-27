@@ -149,25 +149,71 @@ fn App.asset_dialog(s: App, mut v: ui.View<Msg>) {
         cell(mut v, "file", file, .Fill, 14.0, INK, ui.FACE_SEMIBOLD, .Left)
         caption(mut v, "source", "${build_label(e.build)}    ·    ${rounded(r.summary.rate.to_f32())} Hz    ·    Player samples every four ticks")
     }
-    let radar = if s.radar.images.source.is_empty() { "Unavailable" } else { s.radar.images.source }
     let key = r.summary.map
-    cell(mut v, "map", "$key    ·    $radar", .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left)
-    if s.radar.images.rejected { caption(mut v, "rejected", "Radar hidden. Too few player positions aligned with the artwork.") }
+    let radar = if s.radar.images.source.is_empty() { "Unavailable" } else { s.radar.images.source }
+    let radar_ok = s.radar.images.upper.w > 0 && !s.radar.images.rejected
     let nav = s.spatial.nav.area_count()
     let mesh = s.spatial.visibility.tri_count
-    caption(mut v, "assets", "$nav navigation areas    ·    $mesh collision triangles")
-    let pack_status = if !s.pack_path.is_empty() {
+    caption(mut v, "assets", "$key    ·    $nav navigation areas    ·    $mesh collision triangles")
+    let pack_ready = !s.pack_path.is_empty()
+    let pack_downloading = s.pack_state.active && (s.pack_state.map == key || s.pack_job == key)
+    let pack_detail = if pack_ready {
         let fname = std.path.file_name(s.pack_path) ?? "$key.pack"
         let q = deadeye.render3d.quality_label(s.prefs.quality)
-        "3D map pack    ·    $fname    ·    $q quality"
-    } else if s.pack_job == key {
-        "3D map pack    ·    Building in background…"
+        "$fname   ·   $q quality"
+    } else if pack_downloading {
+        "Preparing in background…"
     } else {
-        "3D map pack    ·    Unavailable (using static collision geometry)"
+        "Static collision fallback"
     }
-    cell(mut v, "pack-status", pack_status, .Fill, 13.0, if !s.pack_path.is_empty() { GOOD } else { SUB }, ui.FACE_MEDIUM, .Left)
-    if !s.spatial.source.is_empty() { cell(mut v, "name", s.spatial.source, .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left) }
-    if !s.spatial.message.is_empty() { cell(mut v, "message", s.spatial.message, .Fill, 13.0, T, ui.FACE_MEDIUM, .Left) }
+    v.col("asset-status", ui.Box { pad: ui.Insets.xy(12.0, 9.0), gap: 7.0,
+        style: panel(mut v, CANVAS, LINE, 8.0) }) { mut v =>
+        v.row("map-pack", ui.Box { h: px(24.0), gap: 10.0, align: .Center }) { mut v =>
+            cell(mut v, "name", "Map 3D pack", px(110.0), 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "detail", pack_detail, .Fill, 12.0, SUB, ui.FACE_REGULAR, .Left)
+            status_pill(mut v, "badge",
+                if pack_ready { "Ready" } else if pack_downloading { "Downloading" } else { "Missing" },
+                if pack_ready { GOOD } else if pack_downloading { ACTION } else { DIM })
+        }
+        v.row("radar-status", ui.Box { h: px(24.0), gap: 10.0, align: .Center }) { mut v =>
+            cell(mut v, "name", "2D Radar", px(110.0), 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "detail", radar, .Fill, 12.0, SUB, ui.FACE_REGULAR, .Left)
+            status_pill(mut v, "badge", if radar_ok { "Ready" } else { "Missing" }, if radar_ok { GOOD } else { DIM })
+        }
+        v.row("shared-status", ui.Box { h: px(24.0), gap: 6.0, align: .Center }) { mut v =>
+            cell(mut v, "name", "Shared assets", px(110.0), 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+            v.space()
+            status_pill(mut v, "agents", "Agents", if s.assets.has_players { GOOD } else { DIM })
+            status_pill(mut v, "weapons", "Weapons", if s.assets.has_viewmodel { GOOD } else { DIM })
+            status_pill(mut v, "effects", "Effects", if s.assets.has_effects { GOOD } else { DIM })
+            status_pill(mut v, "audio", "Audio", if s.assets.has_cues { GOOD } else { DIM })
+        }
+    }
+    if s.pack_state.active {
+        let step = if s.pack_state.step == 0 { 1u32 } else { s.pack_state.step }
+        let total = if s.pack_state.total_steps == 0 { 5u32 } else { s.pack_state.total_steps }
+        let pct = std.num.min(s.pack_state.percent, 100u32)
+        let bytes_str = pack_bytes_label(s.pack_state)
+        let detail_str = if s.pack_state.detail.is_empty() { "Working…" } else { s.pack_state.detail }
+        v.col("pack-live", ui.Box { pad: ui.Insets.xy(12.0, 9.0), gap: 7.0,
+            style: panel(mut v, CANVAS, STROKE, 8.0) }) { mut v =>
+            v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                cell(mut v, "phase", "Step $step of $total   ·   ${phase_label(s.pack_state.phase)}", .Fill, 12.0, INK, ui.FACE_SEMIBOLD, .Left)
+                cell(mut v, "pct", "$pct%", px(40.0), 12.0, ACTION, ui.FACE_TABULAR_MONO, .Right)
+                small(mut v, "cancel", "Cancel", .Button, .Request(.CancelPack))
+            }
+            pack_progress_bar(mut v, "bar", s.pack_state, 590.0)
+            v.row("sub", ui.Box { h: px(18.0), gap: 10.0, align: .Center }) { mut v =>
+                cell(mut v, "detail", detail_str, .Fill, 11.0, DIM, ui.FACE_REGULAR, .Left)
+                if !bytes_str.is_empty() {
+                    cell(mut v, "bytes", bytes_str, px(130.0), 11.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+                }
+            }
+        }
+    }
+    if s.radar.images.rejected { caption(mut v, "rejected", "Radar hidden. Too few player positions aligned with the artwork.") }
+    if !s.spatial.source.is_empty() { cell(mut v, "name", s.spatial.source, .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left) }
+    if !s.spatial.message.is_empty() { cell(mut v, "message", s.spatial.message, .Fill, 12.0, T, ui.FACE_MEDIUM, .Left) }
     line(mut v, "rule")
     caption(mut v, "layout", "The layout check can catch mismatched maps. Similar versions can still differ.")
     caption(mut v, "geo", "Sightlines use static geometry. They cannot establish what a player saw.")
@@ -175,11 +221,21 @@ fn App.asset_dialog(s: App, mut v: ui.View<Msg>) {
     if r.round_seconds == 0 || r.bomb_seconds == 0 {
         caption(mut v, "clock", "Missing timers use 115 seconds for rounds or 40 seconds for C4. Results use recorded ticks.")
     }
+    let needs_download = !pack_ready || !radar_ok || !s.assets.shared_ready()
+    let show_fetch = !s.pack_state.active && s.pack_job.is_empty() && deadeye.spatial.valid_map(key) && needs_download
     v.row("settings", ui.Box { justify: .End, gap: 10.0 }) { mut v =>
-        if s.pack_path.is_empty() && s.pack_job.is_empty() && deadeye.spatial.valid_map(key) {
-            action(mut v, "fetch-pack", "Fetch 3D map pack", .Button, .Request(.FetchPack { map: key.clone() }))
+        if show_fetch {
+            let needs_tool = s.assets.needs_tool()
+            let cta = if needs_tool {
+                "Install DepotDownloader & Download"
+            } else if !pack_ready {
+                "Download 3D assets"
+            } else {
+                "Download missing assets"
+            }
+            action(mut v, "fetch-pack", cta, .Primary, .Request(.FetchPack { map: key.clone(), install_tool: needs_tool }))
         }
         action(mut v, "configure", "Asset settings", .Button, .Go(.Settings))
-        action(mut v, "close", "Done", .Primary, .Dismiss)
+        action(mut v, "close", "Done", if show_fetch { .Button } else { .Primary }, .Dismiss)
     }
 }
