@@ -1,0 +1,769 @@
+namespace deadeye.perspective
+
+// Source space is right-handed, Z up. Zero yaw faces +X. Looking right
+// decreases yaw and looking down increases pitch. All angles are degrees.
+const RAD: f32 = std.f32.PI / 180.0
+const UP: [f32; 3] = [0.0, 0.0, 1.0]
+const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
+
+@derive(Eq, Copy)
+pub enum Mode { Eyes, Follow, Free }
+
+@derive(Copy)
+pub struct Camera {
+    pub mode: Mode = .Follow
+    pub position: [f32; 3] = [0.0; 3]
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 17.0
+    pub magnification: f32 = 1.0
+    pub seeded: bool = false
+}
+
+@derive(Copy)
+priv struct View {
+    eye: [f32; 3]
+    forward: [f32; 3]
+    right: [f32; 3]
+    up: [f32; 3]
+    eyes: bool
+    flash: f32
+}
+
+@inline(always)
+priv fn offset(a: [f32; 3], d: [f32; 3], amount: f32) -> [f32; 3] {
+    [a[0] + d[0] * amount, a[1] + d[1] * amount, a[2] + d[2] * amount]
+}
+
+priv fn finite(p: [f32; 3]) -> bool {
+    for x in p {
+        if !std.f32.is_finite(x) || std.f32.abs(x) > 1000000.0 { return false }
+    }
+    true
+}
+
+priv fn view_at(pos: [f32; 3], yaw: f32, pitch: f32, eyes: bool, flash: f32) -> View {
+    let (s, c) = std.f32.sin_cos(yaw * RAD)
+    let (sp, cp) = std.f32.sin_cos(pitch * RAD)
+    View {
+        eye: pos,
+        forward: [c * cp, s * cp, -sp],
+        right: [s, -c, 0.0],
+        up: [c * sp, s * sp, cp],
+        eyes, flash,
+    }
+}
+
+priv fn known(p: bloodhound.datasets.PlayerTick) -> bool {
+    p.has_pos && finite([p.x, p.y, p.z]) && std.f32.is_finite(p.pitch) && std.f32.is_finite(p.yaw)
+}
+
+priv fn eyes(p: bloodhound.datasets.PlayerTick) -> [f32; 3] {
+    deadeye.spatial.eye(deadeye.spatial.observer(p))
+}
+
+priv fn subject(frame: deadeye.playback.Frame, player: u64) -> Option<view deadeye.playback.Actor> {
+    let .Some(i) = deadeye.playback.find(frame.players.view_of(), player) else { return .None }
+    if !known(frame.players[i].sample) { return .None }
+    frame.players.get_view(i)
+}
+
+/// Re-seed Free at the selected eye when explicitly requested. Once free it
+/// remains independent of player selection, playback direction and round.
+pub fn Camera.select(mut c: Camera, mode: Mode, frame: deadeye.playback.Frame, player: u64) {
+    c.mode = mode
+    c.magnification = 1.0
+    c.seeded = false
+    c.yaw = 0.0
+    c.pitch = 17.0
+    c.seed_free(frame, player)
+}
+
+// When a pose is temporarily unavailable, a later seek or player selection
+// can place the camera. Once positioned it stays independent of the roster.
+pub fn Camera.seed_free(mut c: Camera, frame: deadeye.playback.Frame, player: u64) {
+    if c.mode != .Free || c.seeded { return }
+    if subject(frame, player) is .Some(a) {
+        c.position = eyes(a.sample)
+        c.yaw = a.sample.yaw
+        c.pitch = a.sample.pitch
+        c.seeded = true
+    }
+}
+
+pub fn has_pose(frame: deadeye.playback.Frame, player: u64) -> bool { subject(frame, player).is_some() }
+
+pub fn Camera.turn(mut c: Camera, dx: f32, dy: f32) {
+    if c.mode == .Eyes || !std.f32.is_finite(dx) || !std.f32.is_finite(dy) { return }
+    c.yaw = std.f32.rem_euclid(c.yaw - dx * 0.28, 360.0)
+    c.pitch = std.f32.clamp(c.pitch + dy * 0.28, -89.0, 89.0)
+}
+
+/// Distances are in Hammer units. Positive values go forward, right and up.
+pub fn Camera.travel(mut c: Camera, forward: f32, right: f32, up: f32) {
+    if c.mode != .Free || !c.seeded { return }
+    let v = view_at(c.position, c.yaw, c.pitch, false, 0.0)
+    let next = offset(offset(offset(c.position, v.forward, forward), v.right, right), UP, up)
+    if finite(next) { c.position = next }
+}
+
+pub fn Camera.zoom(mut c: Camera, factor: f32) {
+    if !std.f32.is_finite(factor) || factor <= 0.0 { return }
+    // Follow must stay outside the 42-unit player hide radius unless
+    // collision actually pushes the camera closer.
+    let maximum: f32 = if c.mode == .Follow { 3.0 } else { 3.5 }
+    c.magnification = std.f32.clamp(c.magnification * factor, 0.55, maximum)
+}
+
+// Probe the same visibility mesh used for sightlines. Seek to a position
+// behind a wall and the follow camera always stops on the player's side.
+priv fn clearance(mesh: bloodhound.geometry.VisibilityMesh, start: [f32; 3], dir: [f32; 3], distance: f32) -> f32 {
+    if mesh.is_visible(start, offset(start, dir, distance)) { return distance }
+    let lo: f32 = 0.0
+    let hi = distance
+    for _ in 0..9 {
+        let mid = (lo + hi) * 0.5
+        if mesh.is_visible(start, offset(start, dir, mid)) { lo = mid } else { hi = mid }
+    }
+    std.f32.max(lo - 5.0, 0.0)
+}
+
+priv fn viewpoint(c: Camera, vis: bloodhound.geometry.VisibilityMesh, frame: deadeye.playback.Frame, player: u64) -> Option<View> {
+    if !std.f32.is_finite(c.yaw) || !std.f32.is_finite(c.pitch) || !(c.magnification > 0.0) || !std.f32.is_finite(c.magnification) { return .None }
+    if c.mode == .Free {
+        if !c.seeded || !finite(c.position) { return .None }
+        return .Some(view_at(c.position, c.yaw, c.pitch, false, 0.0))
+    }
+    let .Some(a) = subject(frame, player) else { return .None }
+    let p = a.sample
+    let eye = eyes(p)
+    if c.mode == .Eyes {
+        if !a.alive { return .None }
+        return .Some(view_at(eye, p.yaw, p.pitch, true, a.flash))
+    }
+    let v = view_at(eye, p.yaw + c.yaw, c.pitch, false, 0.0)
+    let distance = 144.0 / c.magnification
+    // A slight shoulder offset keeps the center of the lane readable.
+    // Tight passages may require lifting the camera above the player.
+    let dir = offset(offset(v.up, v.right, 1.2), v.forward, -9.0)
+    let back = unit(dir)
+    let d = clearance(vis, eye, back, distance)
+    v.eye = offset(eye, back, d)
+    // Keep the same heading in tight corners. Raise the camera further if
+    // the first angle still leaves it within the player's shoulders.
+    for pitch in [std.f32.min(c.pitch + 32.0, 83.0), 84.0] {
+        if d >= 61.0 { break }
+        let elevated = view_at(eye, p.yaw + c.yaw, pitch, false, 0.0)
+        let raised = offset([0.0; 3], elevated.forward, -1.0)
+        let high = clearance(vis, eye, raised, distance)
+        if high > d + 8.0 {
+            elevated.eye = offset(eye, raised, high)
+            v = elevated
+            d = high
+        }
+    }
+    .Some(v)
+}
+
+// Per-vertex payload sent to Metal as float4s. Material zero is reserved for
+// static triangles. The flat colors intentionally distinguish these models
+// from game artwork and keep the same sides as the player panels.
+const CT: f32 = 1.0
+const T: f32 = 2.0
+const GEAR: f32 = 3.0
+const VISOR: f32 = 4.0
+const FOCUS: f32 = 5.0
+const FIRE: f32 = 6.0
+const FLASH: f32 = 7.0
+const BOMB: f32 = 8.0
+const TRACK: f32 = 9.0
+const MASK: f32 = 10.0
+const STRAPS: f32 = 11.0
+
+priv struct Scene {
+    triangles: Vec<[f32; 4]> = Vec.with_capacity(40960)
+    zones: Vec<[f32; 4]> = []
+}
+
+priv fn unit(d: [f32; 3]) -> [f32; 3] {
+    offset([0.0; 3], d, 1.0 / std.f32.sqrt(bloodhound.geometry.vec3_dot(d, d)))
+}
+
+@inline(always)
+priv fn vector(p: [f32; 3], w: f32) -> [f32; 4] { [p[0], p[1], p[2], w] }
+
+@inline(always)
+priv fn Scene.tri(mut s: Scene, a: [f32; 3], b: [f32; 3], c: [f32; 3], material: f32) {
+    s.triangles.push(vector(a, material))
+    s.triangles.push(vector(b, material))
+    s.triangles.push(vector(c, material))
+}
+
+// An octagonal tapered solid, aligned with an arbitrary segment.
+priv fn Scene.solid(mut s: Scene, a: [f32; 3], b: [f32; 3], r0: f32, r1: f32, mat: f32) {
+    let d = bloodhound.geometry.vec3_sub(b, a)
+    let len = std.f32.sqrt(bloodhound.geometry.vec3_dot(d, d))
+    if !(len > 0.001) { return }
+    let n = offset([0.0; 3], d, 1.0 / len)
+    let aux: [f32; 3] = if std.f32.abs(n[2]) > 0.96 { [1.0, 0.0, 0.0] } else { UP }
+    let x = bloodhound.geometry.vec3_cross(n, aux)
+    let u = unit(x)
+    let v = bloodhound.geometry.vec3_cross(n, u)
+    let ring: [f32; 9] = [1.0, 0.7071, 0.0, -0.7071, -1.0, -0.7071, 0.0, 0.7071, 1.0]
+    let a0 = offset(a, u, r0)
+    let b0 = offset(b, u, r1)
+    for i in 1..=8 {
+        let dir = offset(offset([0.0; 3], u, ring[i]), v, -ring[(i + 2) % 8])
+        let a1 = offset(a, dir, r0)
+        let b1 = offset(b, dir, r1)
+        s.tri(a0, a1, b0, mat)
+        s.tri(a1, b1, b0, mat)
+        s.tri(a0, a, a1, mat)
+        s.tri(b0, b1, b, mat)
+        a0 = a1
+        b0 = b1
+    }
+}
+
+priv fn Scene.ring(mut s: Scene, center: [f32; 3], radius: f32, width: f32, mat: f32) {
+    let a = offset(center, [1.0, 0.0, 0.0], radius)
+    let b = offset(center, [1.0, 0.0, 0.0], radius - width)
+    let count: u64 = if radius > 48.0 { 72 } else { 32 }
+    for i in 1..=count {
+        let (dy, dx) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / count.to_f32())
+        let c = offset(center, [dx, dy, 0.0], radius)
+        let d = offset(center, [dx, dy, 0.0], radius - width)
+        s.tri(a, b, c, mat)
+        s.tri(c, b, d, mat)
+        a = c
+        b = d
+    }
+}
+
+priv fn local(base: [f32; 3], v: View, forward: f32, side: f32, up: f32) -> [f32; 3] {
+    offset(offset(offset(base, v.forward, forward), v.right, side), UP, up)
+}
+
+// A rectangular pack stays easy to recognize against the round helmets.
+priv fn Scene.box(mut s: Scene, pos: [f32; 3], flat: View, half: [f32; 3], mat: f32) {
+    let corners: [[f32; 3]; 4] = [
+        local(pos, flat, -half[0], -half[1], 0.0), local(pos, flat, half[0], -half[1], 0.0),
+        local(pos, flat, half[0], half[1], 0.0), local(pos, flat, -half[0], half[1], 0.0),
+    ]
+    let top = offset(pos, UP, half[2])
+    let base = offset(pos, UP, -half[2])
+    for i in 0..4 {
+        let a = corners[i]
+        let b = corners[(i+1) % 4]
+        let a0 = offset(a, UP, -half[2])
+        let a1 = offset(a, UP, half[2])
+        let b0 = offset(b, UP, -half[2])
+        let b1 = offset(b, UP, half[2])
+        s.tri(a0, b0, b1, mat)
+        s.tri(a0, b1, a1, mat)
+        s.tri(a0, b0, base, mat)
+        s.tri(a1, b1, top, mat)
+    }
+}
+
+priv fn Scene.pack(mut s: Scene, pos: [f32; 3], flat: View) {
+    s.box(pos, flat, [2.9, 5.1, 6.2], BOMB)
+    for dz in [-4.0f32, 4.0f32] {
+        s.box(offset(pos, UP, dz), flat, [3.1, 5.3, 0.62], MASK)
+    }
+    s.box(local(pos, flat, -3.1, 0.0, 0.0), flat, [0.4, 3.5, 2.0], GEAR)
+    s.box(local(pos, flat, -3.6, 0.0, 0.6), flat, [0.2, 2.1, 0.65], FLASH)
+}
+
+// Repeat the roster convention underfoot. The player's body and all
+// markers share the wall depth test, including the selected outline.
+priv fn Scene.marker(mut s: Scene, center: [f32; 3], team: f32, radius: f32, width: f32, mat: f32) {
+    if team == CT {
+        s.ring(center, radius, width, mat)
+        return
+    }
+    let corners: [[f32; 3]; 4] = [
+        [-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0],
+    ]
+    let edge = radius * 0.85
+    for i in 0..4 {
+        let a = corners[i]
+        let b = corners[(i+1) % 4]
+        let outer = offset(center, a, edge)
+        let inner = offset(center, b, edge - width)
+        s.tri(outer, inner, offset(center, a, edge - width), mat)
+        s.tri(outer, offset(center, b, edge), inner, mat)
+    }
+}
+
+// Use recorded velocity to animate the feet without adding another clock.
+// This motion illustrates movement, it does not estimate actual bone poses.
+priv fn stride(p: bloodhound.datasets.PlayerTick, tick: i32, sign: f32) -> [f32; 3] {
+    if !p.has_vel || !finite([p.vx, p.vy, p.vz]) { return [0.0; 3] }
+    let speed = std.f32.hypot(p.vx, p.vy)
+    if speed < 4.0 { return [0.0; 3] }
+    let load = std.f32.min(speed / 205.0, 1.0)
+    let (x, z) = std.f32.sin_cos((tick % 32).to_f32() * std.f32.TAU / 32.0)
+    let step = x * sign * load * 7.3 / speed
+    [step * p.vx, step * p.vy, std.f32.max(0.0, z * sign) * 5.2 * load]
+}
+
+// A reconstruction from position, angles, crouch state and weapon slot.
+// No skeletal animation or weapon model is encoded in the frame.
+priv fn Scene.actor(mut s: Scene, a: deadeye.playback.Actor, focused: bool, tick: i32) {
+    let p = a.sample
+    let ground = [p.x, p.y, p.z + 1.2]
+    let team = if p.side == 3 { CT } else { T }
+    if !a.alive {
+        for sign in [-1.0f32, 1.0f32] {
+            let start = offset(ground, [1.0, sign, 0.0], -6.0)
+            let end = offset(ground, [1.0, sign, 0.0], 6.0)
+            s.solid(start, end, 1.35, 1.35, team)
+        }
+        if focused { s.marker(ground, team, 16.0, 1.5, FOCUS) }
+        return
+    }
+    let high = eyes(p)[2] - p.z
+    let flat = view_at(ground, p.yaw, 0.0, false, 0.0)
+    let aim = view_at(eyes(p), p.yaw, p.pitch, false, 0.0)
+    let hips = local(ground, flat, -2.3, 0.0, high - 30.0)
+    let chest = local(hips, flat, 3.1, 0.0, 17.0)
+    s.solid(hips, chest, 7.2, 9.7, team)
+    s.solid(offset(hips, UP, 1.0), offset(hips, UP, 5.0), 8.2, 8.7, GEAR)
+    s.solid(chest, offset(chest, UP, 4.8), 9.7, 6.6, team)
+    let back = local(chest, flat, -8.0, 0.0, -3.0)
+    s.solid(local(back, flat, -2.0, 0.0, -5.0), back, 4.8, 5.6, STRAPS)
+    s.solid(back, offset(back, UP, 1.5), 5.5, 5.2, team)
+    s.solid(offset(back, UP, 1.5), offset(back, UP, 4.7), 5.25, 3.8, GEAR)
+    let head = local(chest, flat, 1.8, 0.0, 11.8)
+    s.solid(offset(head, UP, -5.5), offset(head, UP, 3.5), 4.7, 6.4, GEAR)
+    s.solid(offset(head, UP, 2.1), offset(head, UP, 5.0), 6.6, 5.9, team)
+    s.solid(offset(head, UP, 5.0), offset(head, UP, 7.0), 5.9, 3.1, team)
+    let mask = offset(head, aim.forward, 5.0)
+    s.solid(offset(mask, aim.up, -0.4), offset(mask, aim.up, 2.2), 3.8, 3.8, if a.flash > 0.0 { FLASH } else { VISOR })
+    let grip = offset(offset(offset(head, aim.forward, 11.5), aim.up, -6.0), aim.right, 3.5)
+    let slot = bloodhound.tables.weapon_slot_by_id(p.active_weapon)
+    for i in 0..2 {
+        let sign: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let hip = offset(hips, flat.right, 4.6 * sign)
+        let stride = stride(p, tick, sign)
+        let ankle = offset(local(ground, flat, -sign * 3.5, sign * 6.5, 4.0), stride, 1.0)
+        let mid = offset(hip, bloodhound.geometry.vec3_sub(ankle, hip), 0.5)
+        let knee = local(mid, flat, if high < 50.0 { 12.5 } else { 3.9 }, 0.0, 1.0)
+        s.solid(hip, knee, 5.1, 3.7, team)
+        s.solid(knee, ankle, 4.0, 3.0, STRAPS)
+        s.solid(local(knee, flat, 1.0, 0.0, -2.8), local(knee, flat, 1.2, 0.0, 2.0), 3.9, 4.1, GEAR)
+        s.solid(offset(ankle, UP, -2.0), local(ankle, flat, 6.0, 0.0, -2.0), 3.2, 2.6, MASK)
+        let shoulder = offset(chest, flat.right, 8.8 * sign)
+        let hand = offset(grip, aim.forward, if i == 0 && slot == .Primary { 7.5 } else { 0.0 })
+        let half = offset(shoulder, bloodhound.geometry.vec3_sub(hand, shoulder), 0.5)
+        let elbow = local(half, flat, 0.0, sign * 4.8, -8.0)
+        let seam = offset(shoulder, bloodhound.geometry.vec3_sub(elbow, shoulder), 0.36)
+        s.solid(shoulder, elbow, 4.3, 3.0, team)
+        s.solid(offset(shoulder, UP, 1.8), seam, 4.3, 4.8, GEAR)
+        s.solid(elbow, hand, 3.25, 2.45, STRAPS)
+        s.solid(offset(hand, aim.forward, -1.4), offset(hand, aim.forward, 1.4), 2.8, 2.8, GEAR)
+        let strap = local(back, flat, 0.0, 4.0 * sign, -4.0)
+        s.solid(strap, local(shoulder, flat, -1.2, -2.2 * sign, 3.0), 1.2, 1.4, GEAR)
+        let ear = local(head, flat, -0.7, 5.7 * sign, -2.0)
+        s.solid(ear, offset(ear, UP, 4.6), 1.7, 1.6, MASK)
+    }
+    if slot == .Primary || slot == .Secondary {
+        let start = offset(grip, aim.forward, if slot == .Primary { -9.0 } else { -2.0 })
+        let end = offset(grip, aim.forward, if slot == .Primary { 21.0 } else { 9.0 })
+        s.solid(start, end, 2.65, 1.3, MASK)
+        if slot == .Primary {
+            let magazine = offset(grip, aim.forward, 4.8)
+            s.solid(magazine, offset(magazine, aim.up, -7.0), 1.8, 1.6, GEAR)
+        }
+        s.solid(end, offset(end, aim.forward, 4.0), 1.3, 1.3, GEAR)
+    } else if slot == .Grenade && p.active_weapon != 0 {
+        s.solid(grip, offset(grip, aim.up, 6.0), 2.9, 1.5, TRACK)
+    }
+    if (p.status_bits & 4) != 0 {
+        s.pack(local(chest, flat, -14.5, 0.0, -5.7), flat)
+    }
+    if !focused {
+        s.marker(ground, team, 16.0, 1.3, team)
+    } else {
+        s.marker(ground, team, 19.0, 1.75, FOCUS)
+        s.tri(local(ground, flat, 21.0, -4.5, 0.0), local(ground, flat, 21.0, 4.5, 0.0),
+              local(ground, flat, 31.0, 0.0, 0.0), FOCUS)
+    }
+}
+
+priv fn Scene.effect(mut s: Scene, e: deadeye.playback.Effect) {
+    let pos = [e.x, e.y, e.z]
+    if !finite(pos) { return }
+    if e.path.is_empty() {
+        if e.kind == "smoke" {
+            let sphere = deadeye.spatial.smoke(pos)
+            s.zones.push(vector(sphere.center, sphere.radius))
+        } else if e.kind == "fire" {
+            let radius = deadeye.spatial.FIRE_RADIUS
+            s.ring(offset(pos, UP, 2.0), radius, 3.0, FIRE)
+            // Negative radius marks an estimated fire footprint for shading.
+            s.zones.push(vector(pos, -radius))
+        }
+        return
+    }
+    let ink = match e.kind {
+        "flashbang" => FLASH
+        "molotov" | "incendiary" => FIRE
+        _ => TRACK
+    }
+    // The trace ends at the current tick, never at a future landing.
+    let from = e.path.len() - std.num.min(e.path.len(), 128)
+    for i in (from + 1)..e.path.len() {
+        if finite(e.path[i - 1]) && finite(e.path[i]) {
+            s.solid(e.path[i - 1], e.path[i], 0.43, 0.43, ink)
+        }
+    }
+    s.solid(offset(pos, UP, -3.7), offset(pos, UP, 3.7), 3.8, 3.1, ink)
+}
+
+priv fn scene(frame: deadeye.playback.Frame, player: u64, v: View, tick: i32) -> Scene {
+    let result = Scene {}
+    for a in frame.players {
+        if !known(a.sample) { continue }
+        let delta = bloodhound.geometry.vec3_sub(eyes(a.sample), v.eye)
+        let distance2 = bloodhound.geometry.vec3_dot(delta, delta)
+        if a.id == player && (v.eyes || distance2 < 42.0 * 42.0) { continue }
+        if !v.eyes && distance2 < 14.0 * 14.0 { continue }
+        result.actor(a, a.id == player, tick)
+    }
+    for e in frame.utility {
+        result.effect(e)
+    }
+    let b = frame.bomb
+    if b.has_pos && finite([b.x, b.y, b.z]) && (b.state == "dropped" || b.state == "planted") {
+        let pos = [b.x, b.y, b.z + 2.0]
+        result.pack(offset(pos, UP, 5.0), view_at(pos, 0.0, 0.0, false, 0.0))
+        if b.state == "planted" { result.ring(pos, 22.0, 2.2, BOMB) }
+    }
+    result
+}
+
+// The data crossed by each slice is tightly packed. The map stays resident
+// on the device until the match changes. Only the small scene varies per tick.
+pub extern service Metal {
+    fn warm(source: [u8]) = "deye_warm"
+    fn install(host: u64, source: [u8], positions: [[f32; 3]], indices: [[u32; 3]]) -> u64 = "deye_install"
+    fn draw(host: u64, width: u32, height: u32, params: [[f32; 4]], vertices: [[f32; 4]], zones: [[f32; 4]]) -> u64 = "deye_draw"
+    fn release(host: u64) = "deye_release"
+}
+
+/// Optionally compile the shaders during interactive startup. No match or
+/// window context is retained. prepare also works without a warmup call.
+pub fn warmup() needs { Metal } { Metal.warm(shader()) }
+
+pub fn prepare(host: u64, mesh: bloodhound.geometry.Mesh) -> bool needs { Metal } {
+    if host == 0 { return false }
+    Metal.release(host)
+    if mesh.triangles.is_empty() || mesh.vertices.is_empty() { return false }
+    for p in mesh.vertices { if !finite(p) { return false } }
+    for tri in mesh.triangles {
+        for index in tri {
+            if index.to_u64() >= mesh.vertices.len() { return false }
+        }
+    }
+    Metal.install(host, shader(), mesh.vertices.view_of(), mesh.triangles.view_of()) == 1
+}
+
+pub fn image() -> ui.ImageId { ui.ImageId.external(SLOT) }
+
+/// Publish before ui.Scene.step. The UI renderer retains each texture for
+/// its own in-flight frames. A failed call must show the unavailable state.
+pub fn render(mut sh: ui.Window, width: u32, height_px: u32, camera: Camera,
+              assets: deadeye.spatial.Assets, frame: deadeye.playback.Frame, player: u64,
+              tick: i32) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, Metal } {
+    if !assets.has_mesh() || width == 0 || height_px == 0 { return false }
+    // Bound work from damaged recordings before tessellating any objects.
+    if frame.players.len() > 64 || frame.utility.len() > 128 { return false }
+    let .Some(v) = viewpoint(camera, assets.visibility, frame, player) else { return false }
+    let scene_data = scene(frame, player, v, tick)
+    // Small viewports get 2x supersampling, resolved by ui's linear sampler.
+    let desired: f32 = if width.to_u64() * height_px.to_u64() <= 1200000 { 2.0 } else { 1.0 }
+    let scale = std.f32.min(desired, 4096.0 / std.num.max(width, height_px).to_f32())
+    let w = std.num.max(1u32, (width.to_f32() * scale).to_u32())
+    let h = std.num.max(1u32, (height_px.to_f32() * scale).to_u32())
+    let mag: f32 = if camera.mode == .Follow { 1.0 } else { camera.magnification }
+    // Default horizontal FOV is 90 degrees at 4:3. Preserve vertical FOV
+    // through a viewport resize. The user can magnify explicitly.
+    let params: [[f32; 4]; 5] = [
+        vector(v.eye, 0.75 / mag),
+        vector(v.forward, w.to_f32() / h.to_f32()),
+        vector(v.right, tick.to_f32()),
+        vector(v.up, scene_data.zones.len().to_f32()),
+        [w.to_f32(), h.to_f32(), if v.eyes { std.f32.max(scale, h.to_f32() / 680.0) } else { 0.0 }, v.flash],
+    ]
+    let texture = Metal.draw(sh.host_handle(), w, h, params, scene_data.triangles.view_of(), scene_data.zones.view_of())
+    texture != 0 && sh.bind_external(SLOT, .MetalTexture, texture, false)
+}
+
+pub fn close(mut sh: ui.Window) needs { ui.WindowHost, Metal } {
+    sh.clear_external(SLOT)
+    Metal.release(sh.host_handle())
+}
+
+// First render a light-space depth map, then face normals, material and
+// view depth. Shade each visible point once, even behind dense mesh.
+// No shader files or textures are read from the game installation.
+priv fn shader() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Camera {
+    float4 eye;     // xyz world, w tangent of the vertical half angle
+    float4 forward; // w aspect
+    float4 right;   // w demo tick
+    float4 up;      // w number of active smoke and fire volumes
+    float4 screen;  // width, height, first person, remaining flash time
+};
+struct Vertex {
+    float4 position [[position]];
+    float3 relative;
+    float material [[flat]];
+};
+
+// Stabilize the light projection in world space so the shadows do not
+// shimmer when the camera moves. Pixel size in the shadow map is 2 units.
+float3 sunlight(float3 p, constant Camera& c) {
+    float3 r = p - floor(c.eye.xyz / 512.0) * 512.0;
+    return float3((r.xy - float2(-.625, .75) * r.z) / 2048.0, .5 - r.z / 16384.0);
+}
+
+vertex float4 caster(uint id [[vertex_id]], device const float *v [[buffer(0)]],
+                     constant Camera& c [[buffer(1)]], constant uint& stride [[buffer(2)]]) {
+    uint off = id * stride;
+    if (stride == 4 && v[off+3] >= 5.0 && v[off+3] <= 9.0) return float4(0, 0, -1, 1);
+    float3 p = float3(v[off], v[off+1], v[off+2]);
+    return float4(sunlight(p, c), 1.0);
+}
+
+float shadow(depth2d<float> map, float3 pos, float3 normal, constant Camera& c) {
+    constexpr sampler sampleDepth(filter::linear, address::clamp_to_edge, compare_func::less_equal);
+    float3 clip = sunlight(pos + normal * 1.1, c);
+    float2 uv = clip.xy * float2(.5, -.5) + .5;
+    float result = 0;
+    for (int k = 0; k < 4; k++) {
+        float2 delta = float2((k&1) ? 1.0 : -1.0, (k&2) ? 1.0 : -1.0);
+        result += map.sample_compare(sampleDepth, uv + delta * (.60 / 2048.0), clip.z);
+    }
+    float limit = max(abs(clip.x), abs(clip.y));
+    return mix(result * .25, .45, smoothstep(.86, 1.0, limit));
+}
+
+Vertex project(float3 p, float material, constant Camera& c) {
+    float3 d = p - c.eye.xyz;
+    float z = dot(d, c.forward.xyz);
+    float x = dot(d, c.right.xyz) / (c.eye.w * c.forward.w);
+    float y = dot(d, c.up.xyz) / c.eye.w;
+    return { float4(x, y, z - 1.5, z), d, material };
+}
+
+vertex Vertex world(uint id [[vertex_id]], device const packed_float3 *pos [[buffer(0)]],
+                    constant Camera& c [[buffer(1)]]) {
+    return project(pos[id], 0, c);
+}
+
+vertex Vertex objects(uint id [[vertex_id]], device const float4 *v [[buffer(0)]],
+                      constant Camera& c [[buffer(1)]]) {
+    return project(v[id].xyz, v[id].w, c);
+}
+
+float2 oct_fold(float2 p) {
+    return (1.0 - abs(p.yx)) * select(float2(-1), float2(1), p >= 0.0);
+}
+
+fragment float4 geometry(Vertex v [[stage_in]]) {
+    float3 n = cross(dfdx(v.relative), dfdy(v.relative));
+    n /= max(dot(abs(n), float3(1)), 1e-12);
+    if (dot(n, v.relative) > 0) n = -n;
+    return float4(n.z < 0.0 ? oct_fold(n.xy) : n.xy, v.material, 1.0 / v.position.w);
+}
+
+vertex float4 full_screen(uint id [[vertex_id]]) {
+    return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0);
+}
+
+float3 unpack(float2 v) {
+    float3 n = float3(v, 1.0 - abs(v.x) - abs(v.y));
+    if (n.z < 0.0) n.xy = oct_fold(n.xy);
+    return normalize(n);
+}
+
+float3 tint(int id) {
+    switch (id) {
+        case 1: return float3(.075, .46, 1.0); // CT
+        case 2: return float3(1.0, .54, .07);  // T
+        case 3: return float3(.033, .047, .062);
+        case 4: return float3(.51, .78, .92);
+        case 5: return float3(1.0, .23, .072);
+        case 6: return float3(1.0, .22, .018);
+        case 7: return float3(.98, .96, .82);
+        case 8: return float3(1.0, .022, .068);
+        case 9: return float3(.23, 1.0, .56);
+        case 11: return float3(.075, .098, .133);
+        default: return float3(.009, .014, .019);
+    }
+}
+
+// Screen-space contact shading over nearby depth samples. Perspective
+// scaling keeps the same world-space radius at different resolutions.
+float contact(texture2d<float, access::read> g, float3 n, float3 ray, float z,
+              int2 xy, constant Camera& c) {
+    const float2 taps[] = {
+        {1,0}, {0,1}, {-1,0}, {0,-1}, {.707,.707}, {-.707,.707},
+        {-.707,-.707}, {.707,-.707}
+    };
+    float occlusion = 0.0;
+    float perPixel = 2.0 * c.eye.w / c.screen.y;
+    float radius = clamp(23.0 / (z * perPixel), 4.0, 56.0);
+    for (int k = 0; k < 8; k++) {
+        int2 d = int2(round(taps[k] * radius * (k < 4 ? 0.31 : 1.0)));
+        int2 uv = clamp(xy + d, int2(0), int2(c.screen.xy) - 1);
+        float4 neighbor = g.read(uint2(uv));
+        if (neighbor.z >= 5.0 && neighbor.z <= 9.0) continue;
+        float depth = neighbor.w;
+        float3 delta = ray * (depth-z) + (c.right.xyz * d.x - c.up.xyz * d.y) * (depth * perPixel);
+        float distance2 = dot(delta, delta) + .1;
+        float angle = saturate(dot(n, delta) * rsqrt(distance2) - .06);
+        occlusion += angle * saturate(1.0 - distance2 / 3600.0);
+    }
+    return clamp(1.0 - occlusion * .21, .33, 1.0);
+}
+
+float3 mist(float3 d) {
+    return mix(float3(.58, .635, .675), float3(.056, .122, .24), saturate(d.z * 2.0 + .08));
+}
+
+// Smooth, repeatable variation in world space. Tick is the only time base.
+float hash2(float2 p) {
+    float3 v = fract(p.xyx * float3(.1031, .1136, .0961));
+    v += dot(v, v.yzx + 26.23);
+    return fract((v.x + v.z) * v.y);
+}
+
+float noise2(float2 p) {
+    float2 i = floor(p), f = fract(p);
+    f = f*f*(3.0 - 2.0*f);
+    return mix(mix(hash2(i), hash2(i + float2(1, 0)), f.x),
+               mix(hash2(i + float2(0, 1)), hash2(i + 1.0), f.x), f.y);
+}
+
+// Interpolate between two layers of world-space noise. Offsetting their
+// sample origins keeps the billows continuous where a cloud meets a wall.
+float billows(float3 p) {
+    float z = floor(p.z);
+    float3 f = fract(p);
+    float2 layer = float2(37.0, 23.0);
+    float a = noise2(p.xy + z*layer);
+    float b = noise2(p.xy + (z+1.0)*layer);
+    return mix(a, b, f.z * f.z * (3.0 - 2.0*f.z));
+}
+
+// Clip a handful of samples to the visible part of an estimated fire zone.
+// The golden outline marks the nominal radius, the flame motion is illustrative.
+float3 fire(float3 rgb, float3 origin, float3 look, float distance,
+            float4 zone, float tick) {
+    float3 delta = origin - zone.xyz;
+    float radius = -zone.w;
+    float t = -dot(delta, look);
+    float disc = t*t + radius*radius - dot(delta, delta);
+    if (disc <= 0.0) return rgb;
+    float span = sqrt(disc);
+    float2 z = (float2(-9.0, 42.0) - delta.z) / (look.z == 0.0 ? 1e-6 : look.z);
+    float lo = max(max(0.0, t - span), min(z.x, z.y));
+    float hi = min(min(distance, t + span), max(z.x, z.y));
+    if (hi <= lo) return rgb;
+    float blaze = 0.0;
+    float step = (hi - lo) * .125;
+    for (int k = 0; k < 8; k++) {
+        float3 point = delta + look * (lo + (float(k) + .5) * step);
+        float2 p = point.xy / 19.5;
+        float2 drift = float2(point.z*.021, tick*.048 - point.z*.115);
+        float pulse = noise2(p - .46*drift) * .72 + noise2(p*2.1 + drift) * .28;
+        float taper = smoothstep(.0, .52, 1.0 - length(point.xy)/radius);
+        float shape = pulse - max(point.z, 0.0)/36.0;
+        blaze = max(blaze, max(0.0, shape + .22) * taper);
+    }
+    float3 glow = mix(float3(1.12,.076,.009), float3(1.48,1.06,.24), smoothstep(.28, .96, blaze));
+    return mix(rgb, glow, smoothstep(.035, .66, blaze));
+}
+
+fragment float4 light(float4 p [[position]], texture2d<float, access::read> g [[texture(0)]],
+                      depth2d<float> map [[texture(1)]],
+                      constant Camera& c [[buffer(0)]], constant float4 *zones [[buffer(1)]]) {
+    float2 st = (2.0 * p.xy / c.screen.xy - 1.0) * float2(c.forward.w, -1);
+    float3 ray = c.forward.xyz + c.eye.w * (st.x * c.right.xyz + st.y * c.up.xyz);
+    float3 look = normalize(ray);
+    float3 sky = mist(look);
+    float3 rgb = sky;
+    float4 data = g.read(uint2(p.xy));
+    float z = data.w;
+    float3 pos = c.eye.xyz + ray * z;
+    float distance = (z > 0.0) ? z * length(ray) : 100000.0;
+    if (z > 0.0) {
+        float3 n = unpack(data.xy);
+        int id = int(data.z);
+        float diffuse = saturate(dot(n, normalize(float3(-.625, .75, 1.0))));
+        float sun = diffuse * shadow(map, pos, n, c);
+        float occlusion = contact(g, n, ray, z, int2(p.xy), c);
+        float shade = saturate(.65 + .35 * n.z);
+        if (id == 0) {
+            float3 ambient = mix(float3(.02, .028, .039), float3(.085, .121, .171), shade);
+            float3 direct = float3(.54, .404, .275) * sun + float3(.077, .052, .042) * diffuse;
+            float3 base = mix(float3(.69, .76, .875), float3(1.02, .986, .82), n.z*n.z);
+            float3 grid = abs(fract(pos / 64.0 + .5) - .5) * 64.0;
+            float pixel = max(.2, z * 2.0 * c.eye.w / c.screen.y);
+            float3 line = 1.0 - smoothstep(float3(.04), float3(.20 + pixel), grid);
+            float strength = dot(line, 1.0 - n*n) * saturate(1.0 - distance / 1750.0);
+            rgb = (ambient + direct) * base * occlusion * (1.0 - .168 * strength);
+        } else {
+            float rim = powr(saturate(1.0 + dot(n, look)), 3.5);
+            float lum = (id >= 5 && id <= 9) ? 1.22 : (.51 + .52 * sun + .25 * diffuse + .22 * n.z);
+            rgb = tint(id) * (lum + rim * .32) * (.55 + .45 * occlusion);
+        }
+        float haze = 1.0 - exp(-distance * (id == 0 ? .000175 : .000107));
+        rgb = mix(rgb, sky, haze);
+    }
+    // Draw fire before smoke, independent of the event order in the demo.
+    for (int i = 0; i < int(c.up.w); i++) {
+        if (zones[i].w < 0.0) rgb = fire(rgb, c.eye.xyz, look, distance, zones[i], c.right.w);
+    }
+    for (int i = 0; i < int(c.up.w); i++) {
+        float4 zone = zones[i];
+        if (zone.w <= 0.0) continue;
+        float3 delta = zone.xyz - c.eye.xyz;
+        float t = dot(delta, look);
+        float disc = t*t + zone.w*zone.w - dot(delta, delta);
+        if (disc < 0.0) continue;
+        float halfSpan = sqrt(disc);
+        float span = max(0.0, min(t + halfSpan, distance) - max(t - halfSpan, 0.0));
+        if (span <= 0.0) continue;
+        float3 local = look * (max(0.0, t - halfSpan) + min(18.0, .5*span)) - delta;
+        float3 gust = float3(.0032, -.0017, -.005) * c.right.w;
+        float folds = billows(local * .022 + gust);
+        float wisps = billows(local * .047 + float3(folds) - gust*1.7);
+        float detail = billows(local * .112 + float3(wisps, folds, 0.0) + gust*2.5);
+        float density = folds * .52 + wisps * .31 + detail * .17;
+        float edge = smoothstep(.0, .22, disc/(zone.w*zone.w) + .42 * (density - .66));
+        float opacity = (1.0 - exp(-span * (.032 + .032 * density))) * edge;
+        float bright = smoothstep(.05, .94, density + .20 * local.z / zone.w);
+        float3 cloud = mix(float3(.096,.119,.146), float3(.36,.384,.41), bright);
+        rgb = mix(rgb, cloud, opacity);
+    }
+    rgb *= 1.0 - .1 * saturate(dot(st, st) * .42);
+    if (c.screen.z > .5) {
+        // A mild wash indicates remaining flash time.
+        rgb = mix(rgb, float3(.89, .88, .82), .44 * saturate(c.screen.w));
+        float2 d = abs(p.xy - c.screen.xy * .5) / c.screen.z;
+        float near = min(d.x, d.y), far = max(d.x, d.y);
+        if (far < 8.5 && near < 1.8 && far > 2.0) rgb = float3(.012, .014, .016);
+        if (far < 7.5 && near < 1.0 && far > 3.0) rgb = float3(.98, .89, .71);
+    }
+    return float4(rgb, 1.0);
+}
+"#
+}

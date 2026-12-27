@@ -1,0 +1,193 @@
+namespace deadeye
+
+fn App.filters_view(s: App, mut v: ui.View<Msg>) {
+    v.row("scope", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        for f in [Scope.All, .Ct, .T, .Player] {
+            let label = match f { .All => "All", .Ct => "CT", .T => "T", .Player => "Focus" }
+            small(mut v, label, label, if f == s.scope { .Selected } else { .Bare }, .Limit(f))
+        }
+    }
+    if s.scope == .Player { cell(mut v, "focus", s.review.name(s.review.selected), .Fill, 13.0, ACTION, ui.FACE_SEMIBOLD, .Left) }
+    if s.radar.images.transform.split.is_some() {
+        caption(mut v, "floor", if s.camera.lower { "Lower floor only" } else { "Upper floor only" })
+    }
+}
+
+fn route_length(route: deadeye.study.Route) -> f32 {
+    let total: f32 = 0.0
+    for i in 1..route.points.len() {
+        let b = route.points[i]
+        if b.start { continue }
+        let a = route.points[i - 1]
+        let x = b.x - a.x
+        let y = b.y - a.y
+        let z = b.z - a.z
+        total += std.f32.sqrt(x * x + y * y + z * z)
+    }
+    total
+}
+
+@derive(Copy, Eq)
+enum RouteTarget { Focus, Replay, Compare }
+
+fn path_rows(mut v: ui.View<Msg>, r: Review, paths: [deadeye.study.Route], target: RouteTarget) {
+    let other = target == .Compare
+    if paths.is_empty() { caption(mut v, "empty-$other", "No matching recorded positions.") }
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let distance = rounded(route_length(p))
+        let color = if other { COMPARISON } else { slot_color(p.side) }
+        let name = r.name(p.id)
+        v.row("player-$other-$i", ui.Box { h: px(24.0), style: band(mut v, !other && p.id == r.selected, 0) }) { mut v =>
+            if other {
+                v.on_click(.Request(.Swap(p.id)))
+                v.describe(0, "Review $name in the comparison round")
+            } else if target == .Replay {
+                v.on_click(.StartRoute(p.id))
+                v.describe(0, "Replay the opening for $name")
+            } else { v.on_click(.Player(p.id)); v.describe(0, "Focus $name") }
+            evidence(mut v, "travel", name, "$distance units", color)
+        }
+    }
+}
+
+fn App.compare_panel(s: App, mut v: ui.View<Msg>, q: Review) {
+    let a = s.analysis
+    let r = s.review
+    if s.comparison_round >= q.summary.rounds.len() { return }
+    let number = q.summary.rounds[s.comparison_round].number
+    let current = r.summary.rounds[r.round].number
+    let scope = if s.comparison.ready() { "Different match" } else { "Same match" }
+    evidence(mut v, "primary", "Solid paths", "Round $current", INK)
+    v.row("compare", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+        cell(mut v, "label", "Dashed", .Fill, 12.0, COMPARISON, ui.FACE_SEMIBOLD, .Left)
+        icon_button(mut v, "earlier", "chevron.left", "Earlier comparison round", .Bare, .CompareRound(-1))
+        text(mut v, "round", "R$number", 13.0, COMPARISON, ui.FACE_SEMIBOLD)
+        icon_button(mut v, "later", "chevron.right", "Later comparison round", .Bare, .CompareRound(1))
+    }
+    if s.comparison.ready() {
+        cell(mut v, "teams", "${q.summary.teams[0]} vs ${q.summary.teams[1]}", .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left)
+        if s.catalog.find(r.key) is .Some(i) {
+            let build = s.catalog.entries[i].build
+            if build <= 0 || a.other_build <= 0 { text(mut v, "revision", "Build comparison unavailable", 12.0, T, ui.FACE_MEDIUM) }
+            else if build != a.other_build { text(mut v, "revision", "Build $build vs ${a.other_build}", 12.0, T, ui.FACE_MEDIUM) }
+            else { caption(mut v, "revision", "Both on game build $build") }
+        }
+    }
+    v.row("choose", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+        small(mut v, "compare", "$scope   ▾", .Button, .Dialog(.Compare))
+        small(mut v, "swap", "Swap", .Bare, .Request(.Swap(0)))
+    }
+    caption(mut v, "interval", "First 15 seconds after freeze.")
+    caption(mut v, "until", "Ends at death or round result.")
+    caption(mut v, "pick", "Select a name to replay the start.")
+    line(mut v, "rule")
+    let paths = quantity(a.paths.len(), "path")
+    let compared = quantity(a.other.len(), "path")
+    subhead(mut v, "main", "Round $current   ·   $paths")
+    path_rows(mut v, r, a.paths.view_of(), .Replay)
+    subhead(mut v, "compared", "R$number comparison   ·   $compared")
+    path_rows(mut v, q, a.other.view_of(), .Compare)
+}
+
+fn App.sample_row(s: App, mut v: ui.View<Msg>, p: deadeye.study.Sample) {
+    let r = s.review
+    let number = r.summary.rounds[p.round].number
+    let kind = if s.layer == .Smokes { "Bloom" } else { "Event" }
+    let cue: Cue = if s.layer == .Smokes { .Smoke(p.source) } else { .Kill(p.source) }
+    let label = "R$number    ${r.name(p.id)}"
+    v.col_at("sample", p.source, ui.Box { gap: 4.0 }) { mut v =>
+        evidence(mut v, "caption", label, elapsed(r, p.round, p.tick), slot_color(p.side))
+        if p.throw_tick is .Some(launch) {
+            v.row("throw", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                small(mut v, "lead", "Lead-in", .Button, .Watch { round: p.round, tick: launch, id: p.id, cue: .Release(p.source) })
+                small(mut v, "release", "Throw", .Button, .Watch { round: p.round, tick: launch, id: p.id, cue: .Release(p.source), exact: true })
+                small(mut v, "bloom", "Bloom", .Button, .Watch { round: p.round, tick: p.tick, id: p.id, cue, exact: true })
+            }
+        } else {
+            v.row("review", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                small(mut v, "lead", "Lead-in", .Button, .Watch { round: p.round, tick: p.tick, id: p.id, cue })
+                small(mut v, "exact", kind, .Button, .Watch { round: p.round, tick: p.tick, id: p.id, cue, exact: true })
+            }
+        }
+        if p.throw_tick is .Some(tick) {
+            caption(mut v, "released", "Throw  ${elapsed(r, p.round, tick)}    ·    Tick $tick")
+        }
+        caption(mut v, "tick", "Tick ${p.tick}    ·    ${rounded(p.x)}, ${rounded(p.y)}, ${rounded(p.z)}")
+    }
+}
+
+fn App.groups_panel(s: App, mut v: ui.View<Msg>) {
+    let a = s.analysis
+    let n = a.groups.len()
+    let smoke = s.layer == .Smokes
+    let count: u64 = 0
+    for g in a.groups { count += g.samples.len() }
+    let label = if smoke { "Smoke blooms" } else if s.layer == .Deaths { "Deaths" } else { "Kill locations" }
+    evidence(mut v, "count", label, "$count", INK)
+    if n == 0 { caption(mut v, "none", "No matching events."); return }
+    if smoke {
+        caption(mut v, "units", "Within 128 units horizontally")
+        caption(mut v, "height", "and 64 vertically, same side.")
+        caption(mut v, "radius", "144-unit radius is estimated.")
+    } else { caption(mut v, "units", "Grouped in 128-unit cells.") }
+    caption(mut v, "how", "Select a spot on the radar.")
+    let i = std.num.min(n - 1, s.group)
+    let loc = a.groups[i]
+    line(mut v, "sep")
+    v.row("step", ui.Box { gap: 10.0, justify: .Center, align: .Center }) { mut v =>
+        icon_button(mut v, "prev", "chevron.left", "Previous location", .Bare, .Group(if i > 0 { i - 1 } else { n - 1 }))
+        text(mut v, "number", "Spot ${i + 1} of $n", 13.0, INK, ui.FACE_SEMIBOLD)
+        icon_button(mut v, "next", "chevron.right", "Next location", .Bare, .Group((i + 1) % n))
+    }
+    evidence(mut v, "samples", "Events here", "${loc.samples.len()}", INK)
+    evidence(mut v, "rounds", "Distinct rounds", "${loc.rounds}", INK)
+    for p in loc.samples {
+        line(mut v, "sep${p.source}")
+        s.sample_row(mut v, p)
+    }
+}
+
+fn App.inspector(s: App, mut v: ui.View<Msg>, layout: Stage) {
+    let layer = s.layer
+    let label = layer_name(layer)
+    let show = layer != .Plain
+    v.col("inspector", ui.Box { w: px(layout.rail), h: .Fill, style: color_box(mut v, SURFACE) }) { mut v =>
+        v.row("header", ui.Box { h: px(42.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0),
+            style: color_box(mut v, RAISED) }) { mut v =>
+            if show { icon_button(mut v, "reset", "chevron.left", "All analysis tools", .Bare, .Layer(.Plain)) }
+            else { v.spacer("gap", px(1.0), px(1.0)) }
+            cell(mut v, "label", label, .Fill, 14.0, INK, ui.FACE_BOLD, .Left)
+            icon_button(mut v, "close", "xmark", "Show team roster", .Bare, .Tools)
+        }
+        if !show { layer_menu(mut v) }
+        else {
+            v.scroll(label, ui.Box { h: .Fill, pad: ui.Insets.xy(13.0, 12.0), gap: 7.0 }) { mut v =>
+                if layer.aggregate() || layer == .Trails || layer == .Opening {
+                    s.filters_view(mut v)
+                    line(mut v, "filter-rule")
+                }
+                match layer {
+                    .Sight => s.sight_panel(mut v)
+                    .Trades => s.trade_panel(mut v)
+                    .Vision | .Reach => s.control_panel(mut v)
+                    .Trails => {
+                        subhead(mut v, "delta", "Last five live seconds")
+                        caption(mut v, "label", "Recorded distance traveled")
+                        path_rows(mut v, s.review, s.analysis.paths.view_of(), .Focus)
+                        caption(mut v, "start", "Gaps break a trail.")
+                    }
+                    .Opening => if s.comparison.ready() { s.compare_panel(mut v, s.comparison) }
+                        else { s.compare_panel(mut v, s.review) }
+                    .Deaths | .Duels | .Smokes => s.groups_panel(mut v)
+                    .Plain => {}
+                }
+            }
+            line(mut v, "rule")
+            v.row("leave", ui.Box { h: px(43.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                small(mut v, "menu", "All tools", .Bare, .Layer(.Plain))
+                small(mut v, "clear", "Clear layer", .Button, .ClearLayer)
+            }
+        }
+    }
+}

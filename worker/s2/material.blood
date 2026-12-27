@@ -1,0 +1,1013 @@
+namespace deadeye.source2
+
+pub const DETAIL_TEX_SIZE: u32 = 2048
+pub const MASK_TEX_SIZE: u32 = 1024
+pub const DATA_TEX_SIZE: u32 = 512
+
+/// Draw-order bucket matching `nades_packer::geometry::Group`: opaque/alpha-test -> blend -> effects.
+@derive(Copy, Eq)
+pub enum MaterialGroup {
+    Opaque
+    Blend
+    Effects
+}
+
+pub fn MaterialGroup.rank(g: MaterialGroup) -> u8 {
+    match g {
+        .Opaque => 0
+        .Blend => 1
+        .Effects => 2
+    }
+}
+
+/// Texture slot on a `deadeye.pack.Material`.
+@derive(Copy, Eq)
+pub enum MaterialSlot {
+    BaseColor
+    Normal
+    Occlusion
+    LayerColor { layer: u64 }
+    LayerNormal { layer: u64 }
+    LayerHeight { layer: u64 }
+    Color2
+    Modulation
+    EffectMask { index: u64 }
+    Metalness
+    TintMask
+    SelfIllumMask
+    DetailColor
+    DetailMask
+    DetailNormal
+    ParallaxColor0
+    ParallaxLayer0Mask
+    ParallaxLayer1
+    ParallaxLayer2
+    ParallaxLayer2Cubemap
+    ParallaxTransmissiveMask
+}
+
+/// Texture dependency emitted when describing a `.vmat_c`.
+pub struct TextureWant {
+    pub slot: MaterialSlot
+    pub param: str
+    pub path: str
+    pub semantic: deadeye.pack.Semantic
+    pub srgb: bool
+    pub max_size: u32
+}
+
+/// Parsed `.vmat_c` parameter tables.
+pub struct VmatParams {
+    pub material_name: str
+    pub shader_name: str
+    pub int_params: Map<str, i64>
+    pub float_params: Map<str, f64>
+    pub vector_params: Map<str, Vec<f64>>
+    pub texture_params: Map<str, str>
+    pub int_attrs: Map<str, i64>
+}
+
+pub fn VmatParams.empty() -> VmatParams {
+    VmatParams {
+        material_name: "",
+        shader_name: "",
+        int_params: Map.new<str, i64>(),
+        float_params: Map.new<str, f64>(),
+        vector_params: Map.new<str, Vec<f64>>(),
+        texture_params: Map.new<str, str>(),
+        int_attrs: Map.new<str, i64>(),
+    }
+}
+
+pub fn VmatParams.from_vmat_bytes(bytes: [u8]) -> VmatParams fails { Error } {
+    let res = Resource.parse(bytes)?
+    let data = res.decode_data(bytes)?
+    VmatParams.from_kv3(data.root())
+}
+
+pub fn VmatParams.from_kv3(root: Kv3Value) -> VmatParams {
+    let out = VmatParams.empty()
+    out.material_name = root.get_str("m_materialName") ?? ""
+    out.shader_name = root.get_str("m_shaderName") ?? ""
+
+    if root.get_array("m_intParams") is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].get_str("m_name") is .Some(k) && items[i].get_i64("m_nValue") is .Some(v) {
+                out.int_params.insert(move k, v)
+            }
+        }
+    }
+    if root.get_array("m_floatParams") is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].get_str("m_name") is .Some(k) && items[i].get_f64("m_flValue") is .Some(v) {
+                out.float_params.insert(move k, v)
+            }
+        }
+    }
+    if root.get_array("m_vectorParams") is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].get_str("m_name") is .Some(k) && items[i].get_array("m_value") is .Some(arr) {
+                let nums = Vec.with_capacity<f64>(arr.len())
+                for j in 0..arr.len() {
+                    if arr[j].as_f64() is .Some(x) { nums.push(x) }
+                }
+                out.vector_params.insert(move k, move nums)
+            }
+        }
+    }
+    if root.get_array("m_textureParams") is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].get_str("m_name") is .Some(k) && items[i].get_str("m_pValue") is .Some(v) {
+                out.texture_params.insert(move k, move v)
+            }
+        }
+    }
+    if root.get_array("m_intAttributes") is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].get_str("m_name") is .Some(k) && items[i].get_i64("m_nValue") is .Some(v) {
+                out.int_attrs.insert(move k, v)
+            }
+        }
+    }
+    out
+}
+
+pub fn VmatParams.int_val(v: VmatParams, key: str, default: i64) -> i64 {
+    v.int_params.lookup(key) ?? default
+}
+
+pub fn VmatParams.float_val(v: VmatParams, key: str, default: f32) -> f32 {
+    if v.float_params.lookup(key) is .Some(x) {
+        let f = x.to_f32()
+        if f.is_finite() { f } else { default }
+    } else {
+        default
+    }
+}
+
+pub fn VmatParams.vec2_val(v: VmatParams, key: str, default: [f32; 2]) -> [f32; 2] {
+    let .Some(arr) = v.vector_params.get_view(key) else { return default }
+    if arr.len() < 2 { return default }
+    let x = arr[0].to_f32()
+    let y = arr[1].to_f32()
+    [if x.is_finite() { x } else { default[0] }, if y.is_finite() { y } else { default[1] }]
+}
+
+pub fn VmatParams.vec3_val(v: VmatParams, key: str, default: [f32; 3]) -> [f32; 3] {
+    let .Some(arr) = v.vector_params.get_view(key) else { return default }
+    if arr.len() < 3 { return default }
+    let x = arr[0].to_f32()
+    let y = arr[1].to_f32()
+    let z = arr[2].to_f32()
+    [
+        if x.is_finite() { x } else { default[0] },
+        if y.is_finite() { y } else { default[1] },
+        if z.is_finite() { z } else { default[2] },
+    ]
+}
+
+pub fn VmatParams.vec4_opt(v: VmatParams, key: str) -> Option<[f32; 4]> {
+    let .Some(arr) = v.vector_params.get_view(key) else { return .None }
+    if arr.len() < 4 { return .None }
+    .Some([arr[0].to_f32(), arr[1].to_f32(), arr[2].to_f32(), arr[3].to_f32()])
+}
+
+pub fn VmatParams.tex_val(v: VmatParams, key: str) -> Option<str> {
+    let .Some(p) = v.texture_params.lookup(key) else { return .None }
+    if p.is_empty() { .None } else { .Some(move p) }
+}
+
+pub fn VmatParams.sky_exposure_biases(v: VmatParams) -> (f32, f32) {
+    (v.float_val("g_flBrightnessExposureBias", 0.0), v.float_val("g_flRenderOnlyExposureBias", 0.0))
+}
+
+pub fn VmatParams.sky_texture(v: VmatParams) -> Option<str> {
+    let .Some(p) = v.tex_val("g_tSkyTexture") else { return .None }
+    if p.ends_with(".vtex") || p.ends_with(".vtex_c") { .Some(move p) } else { .None }
+}
+
+/// Returns `true` for invisible Hammer/compiler tool materials (`toolsclip`, `toolsnodraw`, `toolsskybox`).
+pub fn VmatParams.is_skipped_tool(v: VmatParams, path: str) -> bool {
+    let sh = v.shader_name
+    if sh == "csgo_black_unlit.vfx" { return false }
+    if sh == "tools_generic.vfx" || sh == "csgo_tools.vfx" || sh == "sky.vfx"
+        || sh == "sky_occluder.vfx" || sh == "vr_sky.vfx" || sh == "csgo_sky.vfx"
+        || sh.starts_with("tools_") {
+        return true
+    }
+    if (v.int_attrs.lookup("mapbuilder.nodraw") ?? 0) == 1
+        || (v.int_attrs.lookup("mapbuilder.sky") ?? 0) == 1
+        || (v.int_attrs.lookup("mapbuilder.clip") ?? 0) == 1 {
+        return true
+    }
+    is_known_tool_material_path(path)
+}
+
+pub fn is_known_tool_material_path(path: str) -> bool {
+    let lower = normalize_asset_path(path)
+    (lower.starts_with("materials/tools/") || lower.starts_with("tools/")) && !lower.contains("toolsblack")
+}
+
+pub fn VmatParams.base_color_texture(v: VmatParams) -> Option<(str, str)> {
+    if v.tex_val("g_tColor") is .Some(p) { return .Some(("g_tColor", move p)) }
+    if v.tex_val("g_tColor1") is .Some(p) { return .Some(("g_tColor1", move p)) }
+    if v.tex_val("g_tLayer1Color") is .Some(p) { return .Some(("g_tLayer1Color", move p)) }
+    .None
+}
+
+pub fn VmatParams.alpha_mode(v: VmatParams) -> deadeye.pack.AlphaMode {
+    let sh = v.shader_name
+    if sh == "csgo_effects.vfx" || sh == "csgo_static_overlay.vfx"
+        || v.int_val("F_TRANSLUCENT", 0) == 1
+        || v.int_val("F_ADDITIVE_BLEND", 0) == 1
+        || v.int_val("F_BLEND_MODE", 0) > 0 {
+        return .Blend
+    }
+    if v.int_val("F_ALPHA_TEST", 0) == 1 {
+        let cutoff = v.float_val("g_flAlphaTestReference", 0.5)
+        return .Mask { cutoff: cutoff }
+    }
+    .Opaque
+}
+
+pub fn VmatParams.double_sided(v: VmatParams) -> bool {
+    v.int_val("F_RENDER_BACKFACES", 0) == 1 || v.int_val("F_NO_CULL", 0) == 1
+}
+
+pub fn VmatParams.is_overlay(v: VmatParams) -> bool {
+    v.shader_name == "csgo_static_overlay.vfx" || v.int_val("F_OVERLAY", 0) == 1
+}
+
+pub fn VmatParams.base_color_factor(v: VmatParams, object_tint_linear: [f32; 4]) -> [f32; 4] {
+    let mat_tint: [f32; 3] = if v.vector_params.get_view("g_vColorTint") is .Some(arr) && arr.len() >= 3 {
+        [
+            srgb_to_linear(arr[0].to_f32().clamp(0.0, 1.0)),
+            srgb_to_linear(arr[1].to_f32().clamp(0.0, 1.0)),
+            srgb_to_linear(arr[2].to_f32().clamp(0.0, 1.0)),
+        ]
+    } else {
+        [1.0, 1.0, 1.0]
+    }
+    [
+        mat_tint[0] * object_tint_linear[0],
+        mat_tint[1] * object_tint_linear[1],
+        mat_tint[2] * object_tint_linear[2],
+        object_tint_linear[3].clamp(0.0, 1.0),
+    ]
+}
+
+// --- MatrixColorCorrect2, MatrixColorTint2, RotateVector2D ---
+
+priv fn luma_vec() -> [f32; 3] {
+    vec3_normalize([0.2126, 0.7152, 0.0722], [0.0, 1.0, 0.0])
+}
+
+priv fn luma_rotation() -> [f32; 16] {
+    let l = luma_vec()
+    let z: [f32; 3] = [0.0, 0.0, 1.0]
+    let cross = vec3_cross(l, z)
+    let clen = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
+    let angle = clen.atan2(vec3_dot(l, z))
+    mat4_axis_angle(cross, angle)
+}
+
+priv fn mat4_to_color_matrix(m: [f32; 16]) -> [[f32; 4]; 3] {
+    let t = mat4_transpose(m)
+    [
+        [t[0], t[1], t[2], t[3]],
+        [t[4], t[5], t[6], t[7]],
+        [t[8], t[9], t[10], t[11]],
+    ]
+}
+
+pub fn color_correct_mat4(contrast: f32, saturation: f32, brightness: f32, avg: [f32; 3]) -> [f32; 16] {
+    let l = luma_vec()
+    let lrot = luma_rotation()
+    let m = mat4_translation([-avg[0], -avg[1], -avg[2]])
+    m = mat4_mul(mat4_scale([contrast, contrast, contrast]), m)
+    m = mat4_mul(mat4_translation(avg), m)
+    m = mat4_mul(mat4_scale([brightness, brightness, brightness]), m)
+    m = mat4_mul(mat4_scale(l), m)
+    m = mat4_mul(lrot, m)
+    m = mat4_mul(mat4_scale([saturation, saturation, 1.0]), m)
+    m = mat4_mul(mat4_transpose(lrot), m)
+    m = mat4_mul(mat4_scale([1.0 / l[0], 1.0 / l[1], 1.0 / l[2]]), m)
+    m
+}
+
+pub fn color_tint_mat4(rgb: [f32; 3]) -> [f32; 16] {
+    let r = rgb[0]; let g = rgb[1]; let b = rgb[2]
+    let hi = r.max(g).max(b)
+    let lo = r.min(g).min(b)
+    let sat: f32 = if hi == 0.0 { 0.0 } else { (hi - lo) / hi }
+    let l = luma_vec()
+    let lrot = luma_rotation()
+    let gray = mat4_transform_point(lrot, [r * l[0], g * l[1], b * l[2]])
+    let desat = 1.0 - sat
+    let keep = 1.0 - sat * sat
+
+    let m = mat4_scale(l)
+    m = mat4_mul(lrot, m)
+    m = mat4_mul(mat4_translation([-gray[0], -gray[1], 0.0]), m)
+    m = mat4_mul(mat4_scale([desat, desat, keep]), m)
+    m = mat4_mul(mat4_translation([gray[0], gray[1], (1.0 - keep) * gray[2]]), m)
+    m = mat4_mul(mat4_transpose(lrot), m)
+    m = mat4_mul(mat4_scale([1.0 / l[0], 1.0 / l[1], 1.0 / l[2]]), m)
+    m
+}
+
+/// Source 2 Viewer's `RotateVector2D` as a 2x3 affine transform.
+pub fn uv_transform(scale: [f32; 2], offset: [f32; 2], center: [f32; 2], rotation_deg: f32) -> [f32; 6] {
+    let rad = rotation_deg * (std.f32.PI / 180.0)
+    let (s, c) = rad.sin_cos()
+    let sx = scale[0]; let sy = scale[1]
+    let ox = offset[0]; let oy = offset[1]
+    let cx = center[0]; let cy = center[1]
+    [
+        c * sx,
+        -s * sy,
+        -c * sx * cx + s * sy * cy + cx + ox,
+        s * sx,
+        c * sy,
+        -s * sx * cx - c * sy * cy + cy + oy,
+    ]
+}
+
+priv fn is_compiled_constant_tex(path: str, slot: str) -> bool {
+    let lp = ascii_lower(path)
+    let ls = ascii_lower(slot)
+    lp.contains("_vmat_${ls}_")
+}
+
+priv fn is_constant_mask(v: VmatParams, slot: str) -> bool {
+    let .Some(p) = v.tex_val(slot) else { return true }
+    is_compiled_constant_tex(p, slot) || ascii_lower(p).contains("/default/default_mask")
+}
+
+priv fn describe_tint_mask(v: VmatParams) -> (Option<deadeye.pack.TintMask>, Option<str>) {
+    if v.int_val("F_TINT_MASK", 0) != 1 { return (.None, .None) }
+    let uv2 = v.int_val("g_bUseSecondaryUvForTintMask", 0) != 0
+    let constant = if v.vec4_opt("TextureTintMask") is .Some(t) { t[0] } else { 1.0 }
+    let want: Option<str> = if v.tex_val("g_tTintMask") is .Some(path) {
+        if !is_compiled_constant_tex(path, "g_tTintMask") && !ascii_lower(path).contains("/default/default_mask") {
+            .Some(move path)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    (.Some(deadeye.pack.TintMask { texture: .None, constant: constant, uv2: uv2 }), move want)
+}
+
+priv fn describe_facing(v: VmatParams, layer_num: u64) -> Option<deadeye.pack.Facing> {
+    if v.int_val("F_BLEND_BY_FACING_DIRECTION_$layer_num", 0) == 0 { return .None }
+    let raw = v.vec3_val("g_vFacingDirection$layer_num", [0.0, 0.0, 1.0])
+    let rz: f32 = if raw[2] == 0.0 { 0.0001 } else { raw[2] }
+    let src = vec3_normalize([raw[0], raw[1], rz], [0.0, 0.0, 1.0])
+    let spread = v.float_val("g_flFacingDirectionMaskSpread$layer_num", 0.5)
+    let falloff = v.float_val("g_vFacingDirectionMaskFalloff$layer_num", 0.1)
+    let hi = ((1.0 - spread + 0.001) + falloff).min(1.0)
+    let lo = ((1.0 - spread) - falloff).max(0.0).min(hi - 0.001)
+    .Some(deadeye.pack.Facing { direction: [src[1], src[2], src[0]], min: lo, max: hi })
+}
+
+/// Output of `describe_vmat`: a `deadeye.pack.Material`, its requested texture slots, and its draw bucket.
+pub struct DescribedMaterial {
+    pub material: deadeye.pack.Material
+    pub wants: Vec<TextureWant>
+    pub group: MaterialGroup
+}
+
+priv fn push_want(
+    mut wants: Vec<TextureWant>,
+    v: VmatParams,
+    slot: MaterialSlot,
+    param: str,
+    semantic: deadeye.pack.Semantic,
+    max_size: u32,
+) {
+    if v.tex_val(param) is .Some(path) {
+        wants.push(TextureWant {
+            slot: slot,
+            param: param.clone(),
+            path: move path,
+            semantic: semantic,
+            srgb: semantic == .Color,
+            max_size: max_size,
+        })
+    }
+}
+
+pub fn material_group_for(m: deadeye.pack.Material) -> MaterialGroup {
+    match m.shading {
+        .Effects { .. } => .Effects
+        .Unlit { additive } if additive => .Blend
+        _ => if m.alpha is .Blend { .Blend } else { .Opaque }
+    }
+}
+
+pub fn shading_family_index(s: deadeye.pack.Shading) -> u64 {
+    match s {
+        .Generic => 0
+        .Environment { .. } => 1
+        .Layered { .. } => 2
+        .Effects { .. } => 3
+        .Unlit { .. } => 4
+        .Black => 5
+        .Complex { .. } => 6
+        .Parallax { .. } => 7
+    }
+}
+
+/// Converts a parsed `.vmat_c` + linear object tint into a `deadeye.pack.Material` across all 8 shading families.
+pub fn describe_vmat(name: str, v: VmatParams, object_tint_linear: [f32; 4]) -> DescribedMaterial {
+    let sh = v.shader_name.clone()
+    let factor = v.base_color_factor(object_tint_linear)
+    let alpha = v.alpha_mode()
+    let double_sided = v.double_sided()
+    let wants: Vec<TextureWant> = []
+
+    if v.base_color_texture() is .Some((bparam, bpath)) {
+        wants.push(TextureWant {
+            slot: .BaseColor,
+            param: move bparam,
+            path: move bpath,
+            semantic: .Color,
+            srgb: true,
+            max_size: DETAIL_TEX_SIZE,
+        })
+    }
+
+    let shading: deadeye.pack.Shading = if sh == "csgo_environment.vfx" || sh == "csgo_environment_blend.vfx" {
+        let is_blend = sh == "csgo_environment_blend.vfx"
+        let count: u64 = if !is_blend || v.tex_val("g_tColor2").is_none() {
+            1
+        } else if v.int_val("F_ENABLE_LAYER_3", 0) == 1 && v.tex_val("g_tColor3").is_some() {
+            3
+        } else {
+            2
+        }
+        let tint: [f32; 3] = [factor[0], factor[1], factor[2]]
+        let layers = Vec.with_capacity<deadeye.pack.Layer>(count)
+        for n in 1..=count {
+            let correct = color_correct_mat4(
+                v.float_val("g_fTextureColorContrast$n", 1.0),
+                v.float_val("g_fTextureColorSaturation$n", 1.0),
+                v.float_val("g_fTextureColorBrightness$n", 1.0),
+                [1.0, 1.0, 1.0],
+            )
+            let tint_n = v.vec3_val("g_vTextureColorTint$n", [1.0, 1.0, 1.0])
+            let uv = uv_transform(
+                v.vec2_val("g_vTexCoordScale$n", [1.0, 1.0]),
+                v.vec2_val("g_vTexCoordOffset$n", [0.0, 0.0]),
+                v.vec2_val("g_vTexCoordCenter$n", [0.5, 0.5]),
+                v.float_val("g_flTexCoordRotation$n", 0.0),
+            )
+            let vc_raw = v.int_val("g_nVertexColorMode$n", 0)
+            let vc: u8 = if vc_raw < 0 { 0 } else if vc_raw > 2 { 2 } else { vc_raw.to_u8() }
+            layers.push(deadeye.pack.Layer {
+                color: .None,
+                normal: .None,
+                height: .None,
+                uv_set: if v.int_val("g_nUVSet$n", 1) == 2 { 2 } else { 1 },
+                uv: uv,
+                adjust: if v.int_val("g_nColorCorrectionMode$n", 0) == 1 {
+                    mat4_to_color_matrix(correct)
+                } else {
+                    deadeye.pack.COLOR_IDENTITY
+                },
+                tint_adjust: mat4_to_color_matrix(mat4_mul(correct, color_tint_mat4(tint_n))),
+                model_tint: v.int_val("g_bModelTint$n", 1) != 0,
+                tint_mask: [v.float_val("g_fTintMaskContrast$n", 1.0), v.float_val("g_fTintMaskBrightness$n", 1.0)],
+                height_scale: v.float_val("g_flHeightMapScale$n", 1.0),
+                height_zero: v.float_val("g_flHeightMapZeroPoint$n", 0.5),
+                softness: v.float_val("g_flBlendSoftness$n", 0.01),
+                underlying: v.float_val("g_flUnderlyingHeightMapInfluence$n", 1.0),
+                mask_with_height: v.float_val("g_flMaskWithHeight$n", 0.0),
+                normal_contrast: v.float_val("g_fTextureNormalContrast$n", 1.0),
+                roughness: [
+                    v.float_val("g_fTextureRoughnessContrast$n", 1.0),
+                    v.float_val("g_fTextureRoughnessBrightness$n", 1.0),
+                ],
+                metalness: v.int_val("g_bMetalness$n", 1) != 0,
+                vertex_color: vc,
+                facing: if n >= 2 { describe_facing(v, n) } else { .None },
+            })
+        }
+        let puddle_strength = v.float_val("g_fPuddleStrength", 1.0)
+        let wetness_strength = v.float_val("g_fWetnessStrength", 1.0)
+        let wetness = v.int_val("F_WETNESS", 0) == 1 && (puddle_strength + wetness_strength) > 0.0
+        let wetness_params: Option<deadeye.pack.Wetness> = if wetness {
+            let sed = v.vec3_val("g_vPuddleSedimentColor", [0.62, 0.56, 0.5])
+            .Some(deadeye.pack.Wetness {
+                puddle_height: v.float_val("g_fPuddleHeight", 0.5),
+                puddle_roughness: v.float_val("g_fPuddleRoughness", 0.02),
+                puddle_softness: v.float_val("g_fPuddleBlendSoftness", 0.08),
+                puddle_strength: puddle_strength,
+                wetness_strength: wetness_strength,
+                edge_strength: v.float_val("g_fWetEdgeStrength", 0.5),
+                edge_spread: v.float_val("g_fWetEdgeSpread", 0.2),
+                edge_softness: v.float_val("g_fWetEdgeSoftness", 0.2),
+                darkening: [
+                    v.float_val("g_flWetnessDarkeningStrength1", 1.0),
+                    v.float_val("g_flWetnessDarkeningStrength2", 1.0),
+                    v.float_val("g_flWetnessDarkeningStrength3", 1.0),
+                ],
+                sediment_color: [srgb_to_linear(sed[0]), srgb_to_linear(sed[1]), srgb_to_linear(sed[2])],
+                sediment_opacity: v.float_val("g_fPuddleSedimentOpacity", 0.25),
+                vertical_puddles: v.int_val("g_bPuddlesOnVerticalSurfaces", 0) != 0,
+            })
+        } else {
+            .None
+        }
+        push_want(mut wants, v, .Normal, "g_tNormal1", .NormalHemiOct, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .LayerHeight { layer: 0 }, "g_tHeight1", .Data, DATA_TEX_SIZE)
+        if count >= 2 {
+            for n in 2..=count {
+                push_want(mut wants, v, .LayerColor { layer: n - 1 }, "g_tColor$n", .Color, DETAIL_TEX_SIZE)
+                push_want(mut wants, v, .LayerNormal { layer: n - 1 }, "g_tNormal$n", .NormalHemiOct, DETAIL_TEX_SIZE)
+                push_want(mut wants, v, .LayerHeight { layer: n - 1 }, "g_tHeight$n", .Data, DATA_TEX_SIZE)
+            }
+        }
+        let min_t = tint[0].min(tint[1]).min(tint[2])
+        .Environment {
+            params: deadeye.pack.Environment {
+                layers: move layers,
+                new_blending: v.int_val("F_USE_NEW_BLENDING", 0) == 1,
+                tint: tint,
+                tint_amount: v.float_val("g_flModelTintAmount", 1.0) * (1.0 - min_t),
+                wetness: wetness,
+                wetness_params: wetness_params,
+            },
+        }
+    } else if sh == "csgo_lightmappedgeneric.vfx" && v.int_val("F_LAYERS", 0) == 1 && v.tex_val("g_tLayer2Color").is_some() {
+        let t1 = v.vec3_val("g_vLayer1Tint", [1.0, 1.0, 1.0])
+        let t2 = v.vec3_val("g_vLayer2Tint", [1.0, 1.0, 1.0])
+        let f_raw = v.int_val("F_FANCY_BLENDING", 0)
+        let fancy: u8 = if f_raw < 0 { 0 } else if f_raw > 3 { 3 } else { f_raw.to_u8() }
+        push_want(mut wants, v, .Normal, "g_tNormal", .NormalHemiOct, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .Color2, "g_tLayer2Color", .Color, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .Modulation, "g_tBlendModulation", .Data, DATA_TEX_SIZE)
+        .Layered {
+            params: deadeye.pack.Layered {
+                color2: .None,
+                modulation: .None,
+                tint1: [srgb_to_linear(t1[0]), srgb_to_linear(t1[1]), srgb_to_linear(t1[2])],
+                tint2: [srgb_to_linear(t2[0]), srgb_to_linear(t2[1]), srgb_to_linear(t2[2])],
+                fancy: fancy,
+                softness: v.float_val("g_flBlendSoftness", 0.5),
+                uv2_scale: v.vec2_val("g_vTexCoordScale2", [1.0, 1.0]),
+            },
+        }
+    } else if sh == "csgo_effects.vfx" {
+        let masks: [Option<[f32; 4]>; 3] = [.None, .None, .None]
+        for n in 1..=3u64 {
+            let slot = "g_tMask$n"
+            if !is_constant_mask(v, slot) {
+                let sc = v.vec2_val("g_vMask${n}Scale", [1.0, 1.0])
+                let pan = v.vec2_val("g_vMask${n}PanSpeed", [0.0, 0.0])
+                masks[n - 1] = .Some([sc[0], sc[1], pan[0], pan[1]])
+                push_want(mut wants, v, .EffectMask { index: n - 1 }, slot, .Data, MASK_TEX_SIZE)
+            }
+        }
+        alpha = .Blend
+        double_sided = v.int_val("F_RENDER_BACKFACES", 0) == 1
+        let feather_dist: f32 = if v.int_val("F_DEPTH_FEATHER", 0) == 1 {
+            v.float_val("g_flFeatherDistance", 0.0).max(0.0) * INCH
+        } else {
+            0.0
+        }
+        .Effects {
+            params: deadeye.pack.EffectsShading {
+                additive: v.int_val("F_ADDITIVE_BLEND", 0) == 1,
+                masks: masks,
+                mask_textures: [.None, .None, .None],
+                color_boost: v.float_val("g_flColorBoost", 1.0),
+                opacity: v.float_val("g_flOpacityScale", 1.0) * factor[3],
+                fade: [
+                    v.float_val("g_flFadeDistance", 1.0).max(0.0001) * INCH,
+                    v.float_val("g_flFadeFalloff", 1.0),
+                    v.float_val("g_flFadeMin", 0.0),
+                    v.float_val("g_flFadeMax", 1.0),
+                ],
+                fresnel: [
+                    v.float_val("g_flFresnelExponent", 0.001),
+                    v.float_val("g_flFresnelFalloff", 1.0),
+                    v.float_val("g_flFresnelMin", 0.0),
+                    v.float_val("g_flFresnelMax", 1.0),
+                ],
+                feather: [feather_dist, v.float_val("g_flFeatherFalloff", 1.0)],
+            },
+        }
+    } else if sh == "csgo_complex.vfx" || sh == "csgo_vertexlitgeneric.vfx" {
+        let is_vlg = sh == "csgo_vertexlitgeneric.vfx"
+        let const_m = if v.vec4_opt("TextureMetalness") is .Some(tm) { tm[0] } else { v.float_val("g_flMetalness", 0.0) }
+        let metalness: deadeye.pack.Metalness = if is_vlg {
+            if v.tex_val("g_tMetalness") is .Some(mp) && !is_compiled_constant_tex(mp, "g_tMetalness") {
+                push_want(mut wants, v, .Metalness, "g_tMetalness", .Data, MASK_TEX_SIZE)
+            }
+            .Constant { value: const_m }
+        } else if v.int_val("F_METALNESS_TEXTURE", 0) == 1 {
+            let opaque = v.int_val("F_ALPHA_TEST", 0) == 0 && v.int_val("F_TRANSLUCENT", 0) == 0 && alpha is .Opaque
+            if opaque && v.tex_val("g_tMetalness").is_none() {
+                .BaseColorAlpha
+            } else if v.tex_val("g_tMetalness") is .Some(mp) && !is_compiled_constant_tex(mp, "g_tMetalness") {
+                push_want(mut wants, v, .Metalness, "g_tMetalness", .Data, MASK_TEX_SIZE)
+                .Constant { value: v.float_val("g_flMetalness", 0.0) }
+            } else {
+                .Constant { value: const_m }
+            }
+        } else {
+            .Constant { value: v.float_val("g_flMetalness", 0.0) }
+        }
+
+        let (tint_mask, want_tm) = describe_tint_mask(v)
+        if want_tm is .Some(_) {
+            push_want(mut wants, v, .TintMask, "g_tTintMask", .Data, MASK_TEX_SIZE)
+        }
+
+        let self_illum: Option<deadeye.pack.SelfIllum> = if v.int_val("F_SELF_ILLUM", 0) == 1 {
+            let sit = v.vec3_val("g_vSelfIllumTint", [1.0, 1.0, 1.0])
+            let mult = v.float_val("g_flSelfIllumBrightness", 0.0).exp2() * v.float_val("g_flSelfIllumScale", 1.0)
+            let col: [f32; 3] = [
+                srgb_to_linear(sit[0]) * mult,
+                srgb_to_linear(sit[1]) * mult,
+                srgb_to_linear(sit[2]) * mult,
+            ]
+            if v.tex_val("g_tSelfIllumMask") is .Some(sp) {
+                if is_compiled_constant_tex(sp, "g_tSelfIllumMask") {
+                    let mc = v.vec3_val("TextureSelfIllumMask", [1.0, 1.0, 1.0])
+                    col = [
+                        col[0] * srgb_to_linear(mc[0]),
+                        col[1] * srgb_to_linear(mc[1]),
+                        col[2] * srgb_to_linear(mc[2]),
+                    ]
+                } else {
+                    push_want(mut wants, v, .SelfIllumMask, "g_tSelfIllumMask", .Color, DETAIL_TEX_SIZE)
+                }
+            }
+            .Some(deadeye.pack.SelfIllum {
+                mask: .None,
+                mono: false,
+                color: col,
+                albedo_factor: v.float_val("g_flSelfIllumAlbedoFactor", 1.0),
+                scroll_speed: v.vec2_val("g_vSelfIllumScrollSpeed", [0.0, 0.0]),
+                uv2: v.int_val("g_bUseSecondaryUvForSelfIllum", 0) != 0,
+            })
+        } else {
+            .None
+        }
+
+        let dmode: Option<deadeye.pack.DetailMode> = match v.int_val("F_DETAIL_TEXTURE", 0) {
+            1 => .Some(.Mod2x)
+            2 => .Some(.Overlay)
+            3 => .Some(.Normal)
+            4 => .Some(.OverlayNormal)
+            _ => .None
+        }
+        let detail: Option<deadeye.pack.Detail> = if dmode is .Some(mode) {
+            if mode == .Mod2x || mode == .Overlay || mode == .OverlayNormal {
+                push_want(mut wants, v, .DetailColor, "g_tDetail", .Data, DETAIL_TEX_SIZE)
+            }
+            if !is_constant_mask(v, "g_tDetailMask") {
+                push_want(mut wants, v, .DetailMask, "g_tDetailMask", .Data, MASK_TEX_SIZE)
+            }
+            if mode == .Normal || mode == .OverlayNormal {
+                push_want(mut wants, v, .DetailNormal, "g_tNormalDetail", .NormalHemiOct, DETAIL_TEX_SIZE)
+            }
+            .Some(deadeye.pack.Detail {
+                mode: mode,
+                color: .None,
+                color_mono: false,
+                mask: .None,
+                normal: .None,
+                uv: uv_transform(
+                    v.vec2_val("g_vDetailTexCoordScale", [1.0, 1.0]),
+                    v.vec2_val("g_vDetailTexCoordOffset", [0.0, 0.0]),
+                    [0.5, 0.5],
+                    v.float_val("g_flDetailTexCoordRotation", 0.0),
+                ),
+                blend_factor: v.float_val("g_flDetailBlendFactor", 1.0),
+                blend_to_full: v.float_val("g_flDetailBlendToFull", 0.0),
+                normal_strength: v.float_val("g_flDetailNormalStrength", 1.0),
+                uv2_color: v.int_val("g_bUseSecondaryUvForDetailTexture", 1) != 0,
+                uv2_mask: v.int_val("g_bUseSecondaryUvForDetailMask", 1) != 0,
+                srgb_overlay: is_vlg,
+            })
+        } else {
+            .None
+        }
+
+        push_want(mut wants, v, .Normal, "g_tNormal", .NormalHemiOct, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .Occlusion, "g_tAmbientOcclusion", .Data, DATA_TEX_SIZE)
+        .Complex {
+            params: deadeye.pack.Complex {
+                metalness: metalness,
+                roughness_scale: 1.0,
+                roughness_bias: 0.0,
+                ao_scale: if is_vlg { v.float_val("g_flAmbientOcclusionScale", 0.0) } else { 0.0 },
+                specular_direct: !is_vlg || v.int_val("F_SPECULAR_DIRECT", 0) != 0,
+                specular_indirect: !is_vlg || v.int_val("F_SPECULAR_INDIRECT", 0) != 0,
+                tint_mask: tint_mask,
+                self_illum: self_illum,
+                detail: move detail,
+            },
+        }
+    } else if sh == "csgo_simple_3layer_parallax.vfx" {
+        let (tint_mask, want_tm) = describe_tint_mask(v)
+        if want_tm is .Some(_) {
+            push_want(mut wants, v, .TintMask, "g_tTintMask", .Data, MASK_TEX_SIZE)
+        }
+        push_want(mut wants, v, .ParallaxColor0, "g_tColor", .Color, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .ParallaxLayer0Mask, "g_tLayer0Mask", .Data, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .ParallaxLayer1, "g_tLayer1Color", .Color, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .ParallaxLayer2, "g_tLayer2Color", .Color, DETAIL_TEX_SIZE)
+        if v.int_val("F_SECOND_LAYER_CUBEMAP", 0) == 1 {
+            push_want(mut wants, v, .ParallaxLayer2Cubemap, "g_tLayer2Cubemap", .EnvMap, std.u32.MAX)
+        }
+        if v.int_val("F_TRANSMISSIVE_BACKFACE_NDOTL", 0) == 1 {
+            push_want(mut wants, v, .ParallaxTransmissiveMask, "g_tTransmissiveMask", .Data, MASK_TEX_SIZE)
+        }
+        push_want(mut wants, v, .Normal, "g_tNormal", .NormalHemiOct, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .Occlusion, "g_tAmbientOcclusion", .Data, DATA_TEX_SIZE)
+        let e1_lvl = v.float_val("g_flLayer1EmissiveLevel", 0.0)
+        let e2_lvl = v.float_val("g_flLayer2EmissiveLevel", 0.0)
+        let e1_t = v.vec3_val("g_vLayer1EmissiveTint", [1.0, 1.0, 1.0])
+        let e2_t = v.vec3_val("g_vLayer2EmissiveTint", [1.0, 1.0, 1.0])
+        .Parallax {
+            params: deadeye.pack.Parallax {
+                color0: .None,
+                layer0_mask: .None,
+                layer1_color: .None,
+                layer2_color: .None,
+                layer2_cubemap: .None,
+                tint_mask: tint_mask,
+                transmissive_mask: .None,
+                metalness_from_color_alpha: v.int_val("F_METALNESS_TEXTURE", 0) == 1,
+                metalness: v.float_val("g_flMetalness", 0.0),
+                layer_offsets: [v.float_val("g_flLayer1Offset", 0.0), v.float_val("g_flLayer2Offset", 0.0)],
+                refraction: [v.float_val("g_flLayer1RefractionAmount", 0.0), v.float_val("g_flLayer2RefractionAmount", 0.0)],
+                layer1_blur: [v.float_val("g_flLayer1RoughnessBlurMin", 0.0), v.float_val("g_flLayer1RoughnessBlurMax", 0.0)],
+                layer2_blur: [v.float_val("g_flLayer2RoughnessBlurMin", 0.0), v.float_val("g_flLayer2RoughnessBlurMax", 0.0)],
+                layer1_emissive: [
+                    srgb_to_linear(e1_t[0]) * e1_lvl,
+                    srgb_to_linear(e1_t[1]) * e1_lvl,
+                    srgb_to_linear(e1_t[2]) * e1_lvl,
+                ],
+                layer2_emissive: [
+                    srgb_to_linear(e2_t[0]) * e2_lvl,
+                    srgb_to_linear(e2_t[1]) * e2_lvl,
+                    srgb_to_linear(e2_t[2]) * e2_lvl,
+                ],
+                layer2_emissive_fresnel: v.float_val("g_flLayer2EmissiveFresnel", 0.0),
+            },
+        }
+    } else if sh == "csgo_unlitgeneric.vfx" {
+        let additive = v.int_val("F_BLEND_MODE", 0) == 4 || v.int_val("F_ADDITIVE_BLEND", 0) == 1
+        .Unlit { additive: additive }
+    } else if sh == "csgo_black_unlit.vfx" {
+        .Black
+    } else {
+        push_want(mut wants, v, .Normal, "g_tNormal", .NormalHemiOct, DETAIL_TEX_SIZE)
+        push_want(mut wants, v, .Occlusion, "g_tAmbientOcclusion", .Data, DATA_TEX_SIZE)
+        .Generic
+    }
+
+    let mat = deadeye.pack.Material {
+        name: name.clone(),
+        shader: move sh,
+        shading: move shading,
+        base_color: .None,
+        base_color_factor: factor,
+        normal: .None,
+        occlusion: .None,
+        alpha: alpha,
+        double_sided: double_sided,
+    }
+    let grp = material_group_for(mat)
+    DescribedMaterial { material: move mat, wants: move wants, group: grp }
+}
+
+/// Assigns packed texture index `tex_idx` (with GPU format `fmt`) into `mat`'s `slot`.
+pub fn fill_material_slot(
+    mut mat: deadeye.pack.Material,
+    slot: MaterialSlot,
+    tex_idx: u32,
+    fmt: deadeye.pack.TextureFormat,
+) {
+    let t: Option<u32> = .Some(tex_idx)
+    let shading = std.mem.replace(mut mat.shading, .Generic)
+    shading = match slot {
+        .BaseColor => {
+            mat.base_color = t
+            match move shading {
+                .Environment { params } => {
+                    if !params.layers.is_empty() { params.layers[0].color = t }
+                    .Environment { params: move params }
+                }
+                other => move other
+            }
+        }
+        .Normal => {
+            mat.normal = t
+            match move shading {
+                .Environment { params } => {
+                    if !params.layers.is_empty() { params.layers[0].normal = t }
+                    .Environment { params: move params }
+                }
+                other => move other
+            }
+        }
+        .Occlusion => {
+            mat.occlusion = t
+            move shading
+        }
+        .LayerColor { layer } => match move shading {
+            .Environment { params } => {
+                if layer < params.layers.len() { params.layers[layer].color = t }
+                .Environment { params: move params }
+            }
+            other => move other
+        }
+        .LayerNormal { layer } => match move shading {
+            .Environment { params } => {
+                if layer < params.layers.len() { params.layers[layer].normal = t }
+                .Environment { params: move params }
+            }
+            other => move other
+        }
+        .LayerHeight { layer } => match move shading {
+            .Environment { params } => {
+                if layer < params.layers.len() { params.layers[layer].height = t }
+                .Environment { params: move params }
+            }
+            other => move other
+        }
+        .Color2 => match move shading {
+            .Layered { params } => {
+                params.color2 = t
+                .Layered { params: params }
+            }
+            other => move other
+        }
+        .Modulation => match move shading {
+            .Layered { params } => {
+                params.modulation = t
+                .Layered { params: params }
+            }
+            other => move other
+        }
+        .EffectMask { index } => match move shading {
+            .Effects { params } => {
+                if index < 3 { params.mask_textures[index] = t }
+                .Effects { params: move params }
+            }
+            other => move other
+        }
+        .Metalness => match move shading {
+            .Complex { params } => {
+                params.metalness = .TextureGreen { texture: tex_idx }
+                .Complex { params: move params }
+            }
+            other => move other
+        }
+        .TintMask => match move shading {
+            .Complex { params } => {
+                if params.tint_mask is .Some(tm) {
+                    params.tint_mask = .Some(deadeye.pack.TintMask { texture: t, constant: tm.constant, uv2: tm.uv2 })
+                }
+                .Complex { params: move params }
+            }
+            .Parallax { params } => {
+                if params.tint_mask is .Some(tm) {
+                    params.tint_mask = .Some(deadeye.pack.TintMask { texture: t, constant: tm.constant, uv2: tm.uv2 })
+                }
+                .Parallax { params: move params }
+            }
+            other => move other
+        }
+        .SelfIllumMask => match move shading {
+            .Complex { params } => {
+                if params.self_illum is .Some(si) {
+                    params.self_illum = .Some(deadeye.pack.SelfIllum {
+                        mask: t,
+                        mono: fmt == .Bc4,
+                        color: si.color,
+                        albedo_factor: si.albedo_factor,
+                        scroll_speed: si.scroll_speed,
+                        uv2: si.uv2,
+                    })
+                }
+                .Complex { params: move params }
+            }
+            other => move other
+        }
+        .DetailColor => match move shading {
+            .Complex { params } => {
+                let dopt = std.mem.replace(mut params.detail, .None)
+                if move dopt is .Some(dt) {
+                    dt.color = t
+                    dt.color_mono = fmt == .Bc4
+                    params.detail = .Some(move dt)
+                }
+                .Complex { params: move params }
+            }
+            other => move other
+        }
+        .DetailMask => match move shading {
+            .Complex { params } => {
+                let dopt = std.mem.replace(mut params.detail, .None)
+                if move dopt is .Some(dt) {
+                    dt.mask = t
+                    params.detail = .Some(move dt)
+                }
+                .Complex { params: move params }
+            }
+            other => move other
+        }
+        .DetailNormal => match move shading {
+            .Complex { params } => {
+                let dopt = std.mem.replace(mut params.detail, .None)
+                if move dopt is .Some(dt) {
+                    dt.normal = t
+                    params.detail = .Some(move dt)
+                }
+                .Complex { params: move params }
+            }
+            other => move other
+        }
+        .ParallaxColor0 => match move shading {
+            .Parallax { params } => {
+                params.color0 = t
+                if mat.base_color.is_none() { mat.base_color = t }
+                .Parallax { params: move params }
+            }
+            other => move other
+        }
+        .ParallaxLayer0Mask => match move shading {
+            .Parallax { params } => {
+                params.layer0_mask = t
+                .Parallax { params: move params }
+            }
+            other => move other
+        }
+        .ParallaxLayer1 => match move shading {
+            .Parallax { params } => {
+                params.layer1_color = t
+                if mat.base_color.is_none() { mat.base_color = t }
+                .Parallax { params: move params }
+            }
+            other => move other
+        }
+        .ParallaxLayer2 => match move shading {
+            .Parallax { params } => {
+                params.layer2_color = t
+                .Parallax { params: move params }
+            }
+            other => move other
+        }
+        .ParallaxLayer2Cubemap => match move shading {
+            .Parallax { params } => {
+                params.layer2_cubemap = t
+                .Parallax { params: move params }
+            }
+            other => move other
+        }
+        .ParallaxTransmissiveMask => match move shading {
+            .Parallax { params } => {
+                params.transmissive_mask = t
+                .Parallax { params: move params }
+            }
+            other => move other
+        }
+    }
+    mat.shading = move shading
+}
+
+/// Reads an asset from optional unpacked disk folder, `map_vpk`, or optional `pak` (strictly read-only).
+pub fn read_asset_bytes(
+    unpacked_dir: str,
+    map_vpk: Vpk,
+    pak: Option<view Vpk>,
+    path: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let compiled = compiled_asset_path(path)
+    if compiled.is_empty() { return .None }
+    if !unpacked_dir.is_empty() && is_safe_relative_path(compiled) {
+        let disk = std.path.join(unpacked_dir, compiled)
+        if (try std.sys.Fs.lstat(disk)) is .Ok(st) && st.kind == .File {
+            let bytes = try { std.sys.Fs.read(disk)? } catch {
+                std.sys.IoError { .. } => fail .Io { message: "cannot read $disk" }
+            }
+            return .Some(move bytes)
+        }
+    }
+    if map_vpk.has_entry(compiled) {
+        return .Some(map_vpk.read_checked(compiled)?)
+    }
+    if pak is .Some(p) && p.has_local_entry(compiled) {
+        return .Some(p.read_checked(compiled)?)
+    }
+    .None
+}

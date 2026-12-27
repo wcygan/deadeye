@@ -1,0 +1,265 @@
+namespace deadeye
+
+priv const BUY_ROW: f32 = 31.0
+priv const BUY_BAR: f32 = 110.0
+priv const BUY_TEAM: f32 = 270.0
+
+// Team columns stay put. Side, equipment, buy class and color travel together.
+priv struct Loadout {
+    side: u8
+    value: Option<i32>
+    buy: str
+}
+
+priv fn round_loadout(r: deadeye.game.Round, ct: bool) -> Loadout {
+    if ct { Loadout { side: 3, value: r.ct_value, buy: r.ct_buy.clone() } }
+    else { Loadout { side: 2, value: r.t_value, buy: r.t_buy.clone() } }
+}
+
+priv fn buy_name(item: Loadout) -> str {
+    if item.value.is_none() { return "—" }
+    match item.buy {
+        "pistol" => "Pistol"
+        "eco" => "Eco"
+        "force" => "Force"
+        "full" => "Full"
+        _ => "—"
+    }
+}
+
+priv fn gear_price(value: Option<i32>) -> str {
+    let .Some(n) = value else { return "—" }
+    if n < 0 { return "—" }
+    if n < 1000 { return cash(value) }
+    let rest = n % 1000
+    let zeros = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
+    "${gear_price(.Some(n / 1000))},$zeros$rest"
+}
+
+priv fn buy_scale(rounds: [deadeye.game.Round]) -> i32 {
+    let peak: i32 = 0
+    for r in rounds {
+        peak = std.num.max(peak, std.num.max(r.ct_value ?? 0, r.t_value ?? 0))
+    }
+    let step = bloodhound.datasets.BUY_ECO_MAX.to_i64()
+    std.num.min(std.i32.MAX.to_i64(), (peak.to_i64() + step - 1) / step * step).to_i32()
+}
+
+priv fn bar_width(value: Option<i32>, peak: i32) -> f32 {
+    if peak <= 0 { return 0.0 }
+    BUY_BAR * std.num.clamp(value ?? 0, 0, peak).to_f32() / peak.to_f32()
+}
+
+priv fn gear_bar(mut v: ui.View<Msg>, item: Loadout, peak: i32, left: bool) {
+    let width = bar_width(item.value, peak)
+    let bg = if item.value.is_some() { color_box(mut v, LINE) } else { ui.StyleId.none() }
+    v.row("track", ui.Box { w: px(BUY_BAR), h: px(9.0), style: bg,
+        justify: if left { .End } else { .Start } }) { mut v =>
+        if width > 0.0 {
+            v.rect("amount", ui.Box { w: px(width), h: .Fill, style: color_box(mut v, slot_color(item.side)) })
+        }
+    }
+}
+
+priv fn buy_side(mut v: ui.View<Msg>, side: u8) {
+    let color = slot_color(side)
+    let ct = side == 3
+    let style = v.style(ui.Style { bg: .Some(rgb(color)), radius: if ct { 5.0 } else { 1.0 } })
+    v.row("side", ui.Box { w: px(32.0), align: .Center, gap: 5.0 }) { mut v =>
+        v.rect("mark", ui.Box { w: px(8.0), h: px(8.0), style })
+        text(mut v, "name", if ct { "CT" } else { "T" }, 12.0, color, ui.FACE_BOLD)
+    }
+}
+
+priv fn buy_team(mut v: ui.View<Msg>, item: Loadout, peak: i32, left: bool) {
+    let price = gear_price(item.value)
+    let label = buy_name(item)
+    let ink = if item.value.is_some() { INK } else { DIM }
+    v.row(if left { "first" } else { "second" }, ui.Box { w: px(BUY_TEAM), align: .Center }) { mut v =>
+        if left {
+            buy_side(mut v, item.side)
+            v.spacer("a", px(8.0), px(1.0))
+            cell(mut v, "class", label, px(40.0), 12.0, SUB, ui.FACE_MEDIUM, .Left)
+            v.spacer("b", px(4.0), px(1.0))
+            figure(mut v, "value", price, 66.0, ink)
+            v.spacer("c", px(10.0), px(1.0))
+            gear_bar(mut v, item, peak, true)
+        } else {
+            gear_bar(mut v, item, peak, false)
+            v.spacer("c", px(10.0), px(1.0))
+            figure(mut v, "value", price, 66.0, ink)
+            v.spacer("b", px(4.0), px(1.0))
+            cell(mut v, "class", label, px(40.0), 12.0, SUB, ui.FACE_MEDIUM, .Right)
+            v.spacer("a", px(8.0), px(1.0))
+            buy_side(mut v, item.side)
+        }
+    }
+}
+
+priv fn buy_winner(summary: deadeye.game.Summary, r: deadeye.game.Round) -> str {
+    if r.winner != 2 && r.winner != 3 { return "—" }
+    if !r.confirmed { return if r.winner == 3 { "CT" } else { "T" } }
+    let team = if r.winner == 3 { r.ct } else { 1 - r.ct }
+    summary.teams[team].clone()
+}
+
+// Bloodhound samples at a different boundary if freeze end was omitted.
+priv fn buy_fallback(r: deadeye.game.Round, m: bloodhound.datasets.MatchData) -> bool {
+    if r.ct_value.is_none() && r.t_value.is_none() { return false }
+    r.source < m.rounds.len() && m.rounds[r.source].freeze_end_tick.is_none()
+}
+
+priv fn buy_source(rounds: [deadeye.game.Round], m: bloodhound.datasets.MatchData) -> str {
+    let found = false
+    for r in rounds {
+        if r.ct_value.is_some() || r.t_value.is_some() { found = true }
+        if buy_fallback(r, m) { return "Bloodhound   ·   Equipment at freeze end   ·   * Start or result tick" }
+    }
+    if found { "Bloodhound   ·   Equipment at freeze end, including carried gear" }
+    else { "Bloodhound   ·   No equipment values recorded" }
+}
+
+priv fn describe_buy(item: Loadout) -> str {
+    let side = if item.side == 3 { "CT" } else { "T" }
+    if item.value.is_none() { return "$side, equipment unknown" }
+    "$side, ${gear_price(item.value)}, ${buy_name(item)}"
+}
+
+priv fn buy_row(mut v: ui.View<Msg>, s: App, i: u64, peak: i32) {
+    let summary = s.review.summary
+    let r = summary.rounds[i]
+    let active = s.review.round == i
+    let swap = i > 0 && r.confirmed && summary.rounds[i - 1].confirmed && r.ct != summary.rounds[i - 1].ct
+    let left = round_loadout(r, !r.confirmed || r.ct == 0)
+    let right = round_loadout(r, r.confirmed && r.ct == 1)
+    let won = buy_winner(summary, r)
+    let outcome = if won == "—" { "Result unknown" } else { "$won won" }
+    let fallback = buy_fallback(r, s.review.data)
+    let marker = if fallback { "*" } else { "" }
+    let sampling = if fallback { "Equipment sampled at start or result. " } else { "" }
+    let change = if swap { "Sides switched. " } else { "" }
+    let label = if r.confirmed {
+        "$change${summary.teams[0]} ${describe_buy(left)}. ${summary.teams[1]} ${describe_buy(right)}."
+    } else { "Team assignment unknown. ${describe_buy(left)}. ${describe_buy(right)}." }
+    v.col_at("round", i, ui.Box { h: px(BUY_ROW), style: band(mut v, active, i) }) { mut v =>
+        v.on_click(.Round(i))
+        v.describe(0, "Replay round ${r.number}. $sampling$label $outcome.")
+        if swap { v.rect("swap", ui.Box { h: px(1.0), style: color_box(mut v, STROKE) }) }
+        v.row("data", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.rect("active", ui.Box { w: px(3.0), h: .Fill, style: if active { color_box(mut v, ACTION) } else { ui.StyleId.none() } })
+            v.spacer("left", px(7.0), px(1.0))
+            cell(mut v, "number", "R${r.number}$marker", px(34.0), 12.0, if active { ACTION } else { SUB }, ui.FACE_TABULAR_MONO, .Left)
+            if swap { symbol(mut v, "switch", "arrow.left.arrow.right", 11.0, SUB) }
+            else { v.spacer("switch", px(14.0), px(1.0)) }
+            v.spacer("gap", px(4.0), px(1.0))
+            if r.confirmed {
+                buy_team(mut v, left, peak, true)
+                v.spacer("zero", px(4.0), px(1.0))
+                buy_team(mut v, right, peak, false)
+            } else {
+                cell(mut v, "unknown", "Teams unclear    ·    ${describe_buy(left)}    ·    ${describe_buy(right)}",
+                    px(2.0 * BUY_TEAM + 4.0), 12.0, SUB, ui.FACE_MEDIUM, .Left)
+            }
+            v.spacer("pad", px(16.0), px(1.0))
+            cell(mut v, "winner", won, .Fill, 12.0, if won == "—" { DIM } else { slot_color(r.winner) }, ui.FACE_SEMIBOLD, .Left)
+            symbol(mut v, "go", "chevron.right", 10.0, if active { ACTION } else { DIM })
+            v.spacer("right", px(9.0), px(1.0))
+        }
+    }
+}
+
+priv fn buy_headers(mut v: ui.View<Msg>, summary: deadeye.game.Summary) {
+    v.row("columns", ui.Box { h: px(32.0), align: .Center, style: color_box(mut v, RAISED) }) { mut v =>
+        v.spacer("left", px(10.0), px(1.0))
+        cell(mut v, "round", "Round", px(52.0), 12.0, SUB, ui.FACE_SEMIBOLD, .Left)
+        cell(mut v, "a", summary.teams[0], px(BUY_TEAM), 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+        v.spacer("zero", px(4.0), px(1.0))
+        cell(mut v, "b", summary.teams[1], px(BUY_TEAM), 13.0, INK, ui.FACE_SEMIBOLD, .Right)
+        v.spacer("pad", px(16.0), px(1.0))
+        cell(mut v, "winner", "Winner", .Fill, 12.0, SUB, ui.FACE_SEMIBOLD, .Left)
+    }
+}
+
+priv fn buy_visible(viewport: f32) -> f32 {
+    std.num.clamp(std.f32.floor((viewport - 410.0) / BUY_ROW), 9.0, 20.0)
+}
+
+// Wheel events and keyboard page jumps use one scroll owner, including the
+// same clipping and last-page clamping after resizing the window.
+fn App.scroll_economy(mut s: App, mut w: ui.Scene<Msg>) {
+    if s.dialog != .Economy { return }
+    let jump = s.economy_jump
+    s.economy_jump = -1
+    let id = ui.key("root").child("overlay").child("dialog").child("economy").child("rounds")
+    let .Some(bounds) = w.rect_of(id) else { return }
+    let offset = w.scroll_of(id)
+    let rows = s.review.summary.rounds.len().to_f32()
+    let limit = std.num.max(0.0, rows - buy_visible(w.vp().h)) * BUY_ROW
+    let dy = if jump == -1 { std.num.min(0.0, limit - offset) } else { jump.to_f32() }
+    if dy == 0.0 { return }
+    w.input(mut s, .Wheel { x: bounds.x + bounds.w * 0.5, y: bounds.y + bounds.h * 0.5, dy })
+}
+
+fn App.economy_view(s: App, mut v: ui.View<Msg>) {
+    let summary = s.review.summary
+    let rounds = summary.rounds.view_of()
+    let n = rounds.len()
+    let peak = buy_scale(rounds)
+    let count = buy_visible(v.height())
+    let height = std.num.min(count, n.to_f32()) * BUY_ROW
+    v.col("economy", ui.Box {}) { mut v =>
+        dialog_header(mut v, "Round economy")
+        if n == 0 {
+            caption(mut v, "missing", "No recorded rounds.")
+            return
+        }
+        v.row("source", ui.Box { h: px(31.0), align: .Center }) { mut v =>
+            caption(mut v, "label", buy_source(rounds, s.review.data))
+            v.space()
+            let scale = if peak == 0 { "—" } else { "$$0 – ${gear_price(.Some(peak))}" }
+            caption(mut v, "scale", "Bar scale   $scale")
+        }
+        buy_headers(mut v, summary)
+        v.scroll("rounds", ui.Box { h: px(height) }) { mut v =>
+            for i in 0..n { buy_row(mut v, s, i, peak) }
+        }
+        line(mut v, "rule")
+        v.row("legend", ui.Box { h: px(34.0), align: .Center, gap: 8.0 }) { mut v =>
+            let eco = gear_price(.Some(bloodhound.datasets.BUY_ECO_MAX))
+            let force = gear_price(.Some(bloodhound.datasets.BUY_FULL_MIN - 1))
+            let full = gear_price(.Some(bloodhound.datasets.BUY_FULL_MIN))
+            text(mut v, "pistol", "Pistol", 12.0, INK, ui.FACE_SEMIBOLD)
+            caption(mut v, "first", "First buy and first switch")
+            v.space()
+            text(mut v, "eco", "Eco", 12.0, INK, ui.FACE_SEMIBOLD)
+            caption(mut v, "small", "Below $eco")
+            v.space()
+            text(mut v, "force", "Force", 12.0, INK, ui.FACE_SEMIBOLD)
+            caption(mut v, "middle", "$eco – $force")
+            v.space()
+            text(mut v, "full", "Full", 12.0, INK, ui.FACE_SEMIBOLD)
+            caption(mut v, "large", "$full+")
+        }
+        v.row("footer", ui.Box { h: px(35.0), align: .Center, gap: 8.0 }) { mut v =>
+            symbol(mut v, "swap", "arrow.left.arrow.right", 12.0, SUB)
+            caption(mut v, "switch", "Side change")
+            divider(mut v, "sep", 14.0)
+            caption(mut v, "help", "Select a round to replay")
+            v.space()
+            caption(mut v, "count", quantity(n, "round"))
+            if n.to_f32() > count {
+                let page = height.to_i32()
+                let total = (n.to_f32() * BUY_ROW).to_i32()
+                let plain = ui.Mods {}
+                v.key(.Up, plain, .EconomyJump(-page))
+                v.key(.Down, plain, .EconomyJump(page))
+                v.key(.PageUp, plain, .EconomyJump(-page))
+                v.key(.PageDown, plain, .EconomyJump(page))
+                v.key(.Home, plain, .EconomyJump(-total))
+                v.key(.End, plain, .EconomyJump(total))
+                icon_button(mut v, "up", "chevron.up", "Previous page of rounds", .Button, .EconomyJump(-page))
+                icon_button(mut v, "down", "chevron.down", "Next page of rounds", .Button, .EconomyJump(page))
+            }
+        }
+    }
+}

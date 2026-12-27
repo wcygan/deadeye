@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, std140) uniform PostParams {
+    vec4 texel;
+    vec4 a;
+    vec4 b;
+    vec4 bloom;
+    vec4 curve;
+    vec4 curve2;
+    vec4 lut;
+    vec4 pov_fx;
+} params;
+
+layout(set = 1, binding = 1) uniform texture2D u_input;
+layout(set = 1, binding = 3) uniform texture2D u_exposure;
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D u_output;
+
+float bloom_luma(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+float karis_w(vec3 c) { return 1.0 / (1.0 + bloom_luma(c)); }
+vec3 karis_avg(vec3 a, vec3 b, vec3 c, vec3 d) {
+    float wa = karis_w(a), wb = karis_w(b), wc = karis_w(c), wd = karis_w(d);
+    return (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);
+}
+vec3 bloom_tap(vec2 tx, vec2 uv, vec2 off) {
+    return textureLod(sampler2D(u_input, u_samplers[3]), uv + off * tx, 0.0).rgb;
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(u_output);
+    if (id.x >= sz.x || id.y >= sz.y) return;
+    vec2 uv = (vec2(id) + 0.5) / vec2(sz);
+    vec2 tx = params.texel.xy;
+    vec3 center = bloom_tap(tx, uv, vec2( 0.0,  0.0));
+    vec3 tl     = bloom_tap(tx, uv, vec2(-1.0, -1.0));
+    vec3 tr     = bloom_tap(tx, uv, vec2( 1.0, -1.0));
+    vec3 bl     = bloom_tap(tx, uv, vec2(-1.0,  1.0));
+    vec3 br     = bloom_tap(tx, uv, vec2( 1.0,  1.0));
+    vec3 t      = bloom_tap(tx, uv, vec2( 0.0, -2.0));
+    vec3 l      = bloom_tap(tx, uv, vec2(-2.0,  0.0));
+    vec3 r      = bloom_tap(tx, uv, vec2( 2.0,  0.0));
+    vec3 b      = bloom_tap(tx, uv, vec2( 0.0,  2.0));
+    vec3 tlf    = bloom_tap(tx, uv, vec2(-2.0, -2.0));
+    vec3 trf    = bloom_tap(tx, uv, vec2( 2.0, -2.0));
+    vec3 blf    = bloom_tap(tx, uv, vec2(-2.0,  2.0));
+    vec3 brf    = bloom_tap(tx, uv, vec2( 2.0,  2.0));
+    vec3 col = karis_avg(tl, tr, bl, br) * 0.5
+             + (karis_avg(tlf, t, l, center) + karis_avg(trf, t, r, center)
+              + karis_avg(blf, b, l, center) + karis_avg(brf, b, r, center)) * 0.125;
+    float exposed = params.a.w * texelFetch(sampler2D(u_exposure, u_samplers[3]), ivec2(0, 0), 0).r;
+    float weight = clamp(exposed * bloom_luma(col) * params.a.y + params.a.x, 0.0, 1.0);
+    imageStore(u_output, id, vec4(col * weight * params.a.z, 1.0));
+}

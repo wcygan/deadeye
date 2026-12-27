@@ -1,0 +1,223 @@
+namespace deadeye.source2
+
+/// Prefix on `Contents.source.export_hash` identifying a compact VPK-linked map pack
+/// whose shared texture mips resolve read-only from local CS2 VPK archives (`"striker-vpk1-<16hex>"`).
+pub const COMPACT_EXPORT_PREFIX: str = "striker-vpk1-"
+
+/// Returns `true` when `contents` belongs to a compact VPK-linked map pack.
+pub fn is_compact_pack(contents: deadeye.pack.Contents) -> bool {
+    contents.source.export_hash.starts_with(COMPACT_EXPORT_PREFIX)
+}
+
+/// Validates that a `TextureSource.MapVpk.vpk` relative path stays strictly inside `maps/*.vpk`.
+priv fn is_safe_map_archive_rel(path: str) -> bool {
+    if !path.starts_with("maps/") || !path.ends_with(".vpk") { return false }
+    is_safe_relative_path(path)
+}
+
+/// Runtime-resolved VPK textures ready for `deadeye.pack.resolve_mip(scene, resolved.table, resolved.index, ...)`.
+pub struct ResolvedVpkTextures {
+    pub table: deadeye.pack.SharedTextures
+    pub data: Vec<u8>
+    pub index: deadeye.pack.SharedTextureIndex
+}
+
+/// Unpacks one VTEX file into 256-byte row-aligned mip bytes matching `tex` and verifies its 128-bit `expected_key`.
+priv fn unpack_and_verify_vpk_texture(
+    tex: deadeye.pack.Texture,
+    vtex_bytes: [u8],
+    first_mip: u32,
+    expected_key: [u64; 2],
+) -> Vec<u8> fails { Error } {
+    if tex.mips.is_empty() {
+        fail .Corrupt { message: "texture ${tex.name} has 0 mips" }
+    }
+    let vtex = parse_vtex(vtex_bytes)?
+    if first_mip >= vtex.mips
+        || tex.mips.len() > (vtex.mips - first_mip).to_u64()
+        || first_mip.to_u64() + tex.mips.len() > 32 {
+        fail .Corrupt { message: "VPK texture ${tex.name} mip range changed" }
+    }
+    let (w0, h0) = vtex.mip_dimensions(first_mip)
+    if w0 != tex.width || h0 != tex.height
+        || vtex.slices(first_mip) != tex.layers
+        || vtex.is_volume() != tex.volume
+        || vtex.format.to_pack_format() != tex.format {
+        fail .Corrupt { message: "VPK texture ${tex.name} descriptor mismatch" }
+    }
+
+    let base = tex.mips[0].offset
+    let last = tex.mips[tex.mips.len() - 1]
+    let total_len = (last.offset - base) + last.len()
+    let dst = Vec.with_capacity<u8>(total_len)
+    for _ in 0..total_len { dst.push(0) }
+
+    let block_dim = tex.format.block_dim()
+    let block_bytes = tex.format.block_bytes().to_u64()
+    let rebased_mips = Vec.with_capacity<deadeye.pack.Mip>(tex.mips.len())
+
+    for i in 0..tex.mips.len() {
+        let m = tex.mips[i]
+        let level = first_mip + i.to_u32()
+        let rel_off = m.offset - base
+        let row_bytes = deadeye.pack.div_ceil_u32(m.width, block_dim).to_u64() * block_bytes
+        let stride = m.bytes_per_row.to_u64()
+        let total_rows = m.rows.to_u64() * m.layers.to_u64()
+        let raw = vtex.read_mip(vtex_bytes, level)?
+        if raw.len() != row_bytes * total_rows {
+            fail .Corrupt { message: "VPK texture ${tex.name} mip $level length mismatch" }
+        }
+        for r in 0..total_rows {
+            let src_off = r * row_bytes
+            let dst_off = rel_off + r * stride
+            for k in 0..row_bytes {
+                dst[dst_off + k] = raw[src_off + k]
+            }
+        }
+        rebased_mips.push(deadeye.pack.Mip {
+            width: m.width,
+            height: m.height,
+            offset: rel_off,
+            bytes_per_row: m.bytes_per_row,
+            rows: m.rows,
+            layers: m.layers,
+        })
+    }
+
+    let check_tex = deadeye.pack.Texture {
+        name: tex.name.clone(),
+        format: tex.format,
+        srgb: tex.srgb,
+        semantic: tex.semantic,
+        width: tex.width,
+        height: tex.height,
+        layers: tex.layers,
+        volume: tex.volume,
+        storage: .Local { chunk: 0 },
+        mips: move rebased_mips,
+        source: clone_texture_source(tex.source),
+    }
+    let actual_key = try { deadeye.pack.texture_key_in_section(check_tex, dst.view_of(), 0)? } catch {
+        e => fail from_pack_error(e)
+    }
+    if actual_key[0] != expected_key[0] || actual_key[1] != expected_key[1] {
+        fail .Corrupt { message: "VPK texture ${tex.name} content key mismatch (game assets changed)" }
+    }
+    dst
+}
+
+/// Resolves a single `TextureStorage.Shared` texture from an open `pak01_dir.vpk` (and optional map VPK),
+/// verifying both VPK CRC-32 and the 128-bit `expected_key`.
+priv fn resolve_single_vpk_texture(
+    pak: Vpk,
+    map_vpk: Option<view Vpk>,
+    tex: deadeye.pack.Texture,
+    expected_key: [u64; 2],
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    match tex.source {
+        .ByName { file, first_mip } => {
+            let compiled = compiled_asset_path(file)
+            let bytes = pak.read_checked(compiled)?
+            unpack_and_verify_vpk_texture(tex, bytes.view_of(), first_mip, expected_key)?
+        }
+        .ByTextureParams { file, first_mip, .. } => {
+            let compiled = compiled_asset_path(file)
+            let bytes = pak.read_checked(compiled)?
+            unpack_and_verify_vpk_texture(tex, bytes.view_of(), first_mip, expected_key)?
+        }
+        .MapVpk { vpk, entry } => {
+            if !is_safe_map_archive_rel(vpk) {
+                fail .Corrupt { message: "unsafe map archive path '$vpk' in compact texture source" }
+            }
+            let .Some(mv) = map_vpk else {
+                fail .Missing { path: vpk.clone() }
+            }
+            let bytes = mv.read_checked(entry)?
+            unpack_and_verify_vpk_texture(tex, bytes.view_of(), 0, expected_key)?
+        }
+        .ExportImage { .. } => {
+            fail .Corrupt { message: "ExportImage texture ${tex.name} cannot be resolved from VPK" }
+        }
+    }
+}
+
+priv fn resolve_csgo_root(game_dir: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let nested_root = std.path.join(game_dir, "game/csgo")
+    let nested_pak = std.path.join(nested_root, "pak01_dir.vpk")
+    if (try std.sys.Fs.lstat(nested_pak)) is .Ok(st) && st.kind == .File {
+        return (move nested_root, move nested_pak)
+    }
+    let direct_pak = std.path.join(game_dir, "pak01_dir.vpk")
+    if (try std.sys.Fs.lstat(direct_pak)) is .Ok(st) && st.kind == .File {
+        return (game_dir.clone(), move direct_pak)
+    }
+    fail .Missing { path: nested_pak }
+}
+
+/// Resolves every `TextureStorage.Shared { key }` texture in a compact `Scene` read-only from
+/// a local CS2 installation (`game_dir`), verifying every VPK CRC-32 and 128-bit `texture_key`.
+pub fn resolve_compact_scene_textures(
+    game_dir: str,
+    scene: deadeye.pack.Scene,
+) -> ResolvedVpkTextures needs { std.sys.Fs } fails { Error } {
+    let has_shared = for t in scene.textures {
+        if t.shared_key().is_some() { break true }
+    } else {
+        false
+    }
+    if !has_shared {
+        let empty = deadeye.pack.SharedTextures.empty()
+        let idx = deadeye.pack.SharedTextureIndex.empty()
+        return ResolvedVpkTextures { table: move empty, data: [], index: move idx }
+    }
+
+    let (csgo_root, pak_path) = resolve_csgo_root(game_dir)?
+    let pak = Vpk.open(pak_path)?
+    defer Vpk.close(move pak)
+
+    let tb = TexturePackBuilder.new_with_compact(false)
+    let keys: Vec<[u64; 2]> = []
+    let seen = Set.new<deadeye.pack.TextureKey>()
+
+    for t in scene.textures {
+        let .Some(key) = t.shared_key() else { continue }
+        let tk = deadeye.pack.TextureKey.from_array(key)
+        if !seen.insert(tk) { continue }
+
+        let mip_bytes: Vec<u8> = match t.source {
+            .ByName { .. } | .ByTextureParams { .. } => {
+                resolve_single_vpk_texture(pak, .None, t, key)?
+            }
+            .MapVpk { vpk, entry } => {
+                if !is_safe_map_archive_rel(vpk) {
+                    fail .Corrupt { message: "unsafe map archive path '$vpk'" }
+                }
+                let full_map = std.path.join(csgo_root, vpk)
+                let mv = Vpk.open(full_map)?
+                defer Vpk.close(move mv)
+                let raw = mv.read_checked(entry)?
+                unpack_and_verify_vpk_texture(t, raw.view_of(), 0, key)?
+            }
+            .ExportImage { .. } => {
+                fail .Corrupt { message: "ExportImage texture ${t.name} missing from compact pack" }
+            }
+        }
+        let t_copy = clone_texture(t)
+        rebase_texture_mips_zero(mut t_copy)
+        let _ = tb.add_local("", move t_copy, mip_bytes.view_of())
+        keys.push(key)
+    }
+
+    let (textures, chunks, data) = tb.finish()
+    let entries = Vec.with_capacity<deadeye.pack.SharedEntry>(textures.len())
+    for i in 0..textures.len() {
+        entries.push(deadeye.pack.SharedEntry {
+            key: keys[i],
+            texture: clone_texture(textures[i]),
+        })
+    }
+    let table = deadeye.pack.SharedTextures { entries: move entries, chunks: move chunks }
+    try { table.validate(data.len())? } catch { e => fail from_pack_error(e) }
+    let index = deadeye.pack.SharedTextureIndex.build(table)
+    ResolvedVpkTextures { table: move table, data: move data, index: move index }
+}

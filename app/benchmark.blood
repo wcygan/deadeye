@@ -1,0 +1,134 @@
+namespace deadeye
+
+// This path is entered only by explicit developer flags. The readback forces a
+// completion boundary after encoding, including when the GPU runs asynchronously.
+priv fn report_times(label: str, mut samples: Vec<u64>) needs { std.sys.Stdio } {
+    let n = samples.len()
+    if n == 0 { return }
+    samples.sort()
+    let mid = samples[(n - 1) / 2] / 1000
+    let p95 = samples[(95 * n + 99) / 100 - 1] / 1000
+    let p99 = samples[(99 * n + 99) / 100 - 1] / 1000
+    let worst = samples[n - 1] / 1000
+    std.sys.Stdio.eprintln("$label  n=$n  median_us=$mid  p95_us=$p95  p99_us=$p99  max_us=$worst")
+}
+
+struct Pace {
+    previous: u64 = 0
+    presented: u64 = 0
+    intervals: Vec<u64> = []
+    import_intervals: Vec<u64> = []
+    steps: Vec<u64> = []
+    total: u64 = 0
+}
+
+fn Pace.record(mut p: Pace, start: u64, importing: bool) {
+    let now = std.perf.now_ns()
+    if p.previous != 0 {
+        let elapsed = now - p.previous
+        p.intervals.push(elapsed)
+        p.total += elapsed
+        p.steps.push(now - start)
+        if importing { p.import_intervals.push(elapsed) }
+    }
+    p.previous = now
+}
+
+fn Pace.report(mut p: Pace) needs { std.sys.Stdio } {
+    if p.total == 0 { return }
+    let rate = p.intervals.len().to_f32() * 1_000_000_000.0 / p.total.to_f32()
+    std.sys.Stdio.eprintln("Window playback   ${decimal(rate)} changed frames submitted per second   presented=${p.presented}")
+    report_times("playback_interval", mut p.intervals)
+    report_times("while_importing", mut p.import_intervals)
+    report_times("tick_to_submit", mut p.steps)
+}
+
+priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, mut pixels: [u8], scrub: bool)
+    -> bool needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, std.sys.Stdio } {
+    let timeline = ui.key("root").child("content").child("timeline").child("scrub")
+    let .Some(track) = w.rect_of(timeline) else { return false }
+    let label = if scrub { "seek" } else { "playback" }
+    let state: Vec<u64> = []
+    let submitted: Vec<u64> = []
+    let completed: Vec<u64> = []
+    let y = track.y + track.h * 0.5
+    let base = std.perf.now_ns()
+    s.review.running = !scrub
+    s.review.last_ns = base
+    let sample: u64 = 0
+    for i in 0..count {
+        // Visit the whole track non-sequentially, without random ambient state.
+        let x = track.x + track.w * (1 + ((i * 1613 + 857) % 4093)).to_f32() / 4095.0
+        let start = std.perf.now_ns()
+        if scrub {
+            w.input(mut s, .Down { x, y })
+            w.input(mut s, .Up { x, y })
+            if w.is_dragging() || s.review.running { return false }
+        } else {
+            sample += 1
+            if !s.review.advance(base + sample * 16_666_667, false) {
+                if !s.review.running { break }
+                continue
+            }
+        }
+        let now = std.perf.now_ns()
+        s.sync_world3d(mut sh, w.vp())
+        s.prepare_scene(mut w, mut sh)
+        if !s.can_measure() {
+            std.sys.Stdio.eprintln("View unavailable at tick ${s.review.tick}. Stopped before timing a fallback screen.")
+            return false
+        }
+        let kind = w.step_host(s, mut sh)
+        if kind is .Idle && !sh.has_pending_offscreen() { return false }
+        let _ = sh.present_offscreen(mut w, kind, false)
+        let sent = std.perf.now_ns()
+        if sh.read_pixels(mut pixels) != pixels.len() { return false }
+        let end = std.perf.now_ns()
+        state.push(now - start)
+        submitted.push(sent - start)
+        completed.push(end - start)
+    }
+    report_times("${label}_state", mut state)
+    report_times("${label}_submit", mut submitted)
+    report_times("${label}_complete", mut completed)
+    !completed.is_empty()
+}
+
+fn App.can_measure(s: App) -> bool {
+    s.review.ready() && ((s.page == .Radar && !s.radar.id.is_none()) || (s.page == .World && s.world_ok))
+}
+
+fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, start: u64) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, std.sys.Stdio } {
+    if !s.can_measure() {
+        std.sys.Stdio.eprintln("A recording and working map assets are required to measure playback.")
+        return false
+    }
+    let size = sh.pixel_size()
+    let n = size.w.to_u64() * size.h.to_u64() * 4
+    if n == 0 || n > 155_000_000 { return false }
+    let pixels: Vec<u8> = Vec.filled(n, 0)
+    if sh.read_pixels(mut pixels.items.slice_mut(0, n)) != n { return false }
+    let first = (std.perf.now_ns() - start) / 1000
+    std.sys.Stdio.eprintln("first_frame_us=$first  pixels=${size.w}x${size.h}  rounds=${s.review.summary.rounds.len()}")
+    let initial = s.review.tick
+    let focus = s.review.selected
+    let cue = s.review.cue
+    let reference = s.review.reference
+    let lead = s.review.lead
+    let subject = s.review.subject
+    let camera = s.camera
+    let round = s.review.round
+    if !s.measure_pass(mut w, mut sh, count, mut pixels.items.slice_mut(0, n), true) {
+        std.sys.Stdio.eprintln("Seek measurement could not complete.")
+        return false
+    }
+    s.review.seek(round, initial)
+    s.review.select(focus)
+    s.review.cue = cue
+    s.review.reference = reference
+    s.review.lead = lead
+    s.review.subject = subject
+    s.camera = camera
+    s.measure_pass(mut w, mut sh, count, mut pixels.items.slice_mut(0, n), false)
+}

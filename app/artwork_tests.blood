@@ -1,0 +1,22 @@
+namespace deadeye
+
+test "Mirage reference corners and centered crops agree across display scales" {
+    let t = manifest_transform(b"{\"map_name\":\"de_mirage\",\"pos_x\":-3230,\"pos_y\":1713,\"scale\":5,\"radar_ref_px\":1024,\"z_split\":null}", "de_mirage", false)?
+    assert t.valid()
+    let c = Camera2D {}
+    let m = MapView { transform: t, width: 1024, crop: c.crop(1024) }
+    let top = m.xy(-3230.0, 1713.0, 824.0)
+    assert top.x == 0.0 && top.y == 0.0
+    let mid = m.xy(-670.0, -847.0, 824.0)
+    assert mid.x == 412.0 && mid.y == 412.0
+    c.scale(2.0, 0.5, 0.5)
+    assert c.crop(1024).x == 256
+    c.center(-2.0, 2.0)
+    assert c.crop(1024).x == 0 && c.crop(1024).y == 512
+}
+
+test "an AWPy floor split is exclusive and a mismatched manifest has no transform" {
+    let t = manifest_transform(b"{\"de_nuke\":{\"pos_x\":-3453,\"pos_y\":2887,\"scale\":7,\"verticalsections\":{\"lower\":{\"AltitudeMax\":\"-495\"}}}}", "de_nuke", true)?
+    assert t.lower(-496.0) && !t.lower(-495.0)
+    assert !manifest_transform(b"{\"map_name\":\"de_nuke\"}", "de_mirage", false)?.valid()
+}

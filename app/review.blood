@@ -1,0 +1,294 @@
+namespace deadeye
+
+@derive(Copy, Eq)
+enum Feed { Deaths, Kills, Bomb, Utility, Round, RoundUtility }
+
+@derive(Copy, Eq)
+enum EventKind { Death, Kill, Bomb, Smoke, Fire, Blind }
+
+struct Moment {
+    kind: EventKind
+    round: u64
+    tick: i32
+    player: u64
+    actor: str
+    target: str
+    detail: str
+    source: u64
+}
+
+struct Review {
+    key: str = ""
+    data: bloodhound.datasets.MatchData = bloodhound.datasets.MatchData.empty()
+    summary: deadeye.game.Summary = deadeye.game.Summary {}
+    index: deadeye.playback.Index = deadeye.playback.Index {}
+    frame: deadeye.playback.Frame = deadeye.playback.Frame {}
+    round_seconds: i32 = 0
+    bomb_seconds: i32 = 0
+    round: u64 = 0
+    tick: i32 = 0
+    selected: u64 = 0
+    reference: i32 = -1
+    lead: i32 = -1
+    subject: u64 = 0
+    cue: Cue = .Point
+    running: bool = false
+    speed: f64 = 1.0
+    fraction: f64 = 0.0
+    last_visual_frac: f64 = -1.0
+    last_ns: u64 = 0
+    feed: Feed = .Deaths
+    events: Vec<Moment> = []
+    event_page: u64 = 0
+    scrub_resume: bool = false
+    scrub_moved: bool = false
+    mark_dirty: bool = false
+    changed: bool = true
+}
+
+fn Review.ready(r: Review) -> bool { r.round < r.summary.rounds.len() }
+
+fn Review.actor(r: Review, id: u64) -> Option<view deadeye.playback.Actor> {
+    let .Some(i) = deadeye.playback.find(r.frame.players.view_of(), id) else { return .None }
+    r.frame.players.get_view(i)
+}
+
+fn Review.name(r: Review, id: u64) -> str {
+    if r.summary.player_index(id) is .Some(i) { return r.summary.players[i].name.clone() }
+    "Unknown"
+}
+
+fn Review.first(r: Review, freeze: bool) -> i32 {
+    if !r.ready() { return 0 }
+    let rnd = r.summary.rounds[r.round]
+    if freeze { rnd.start } else { rnd.live }
+}
+
+fn Review.clock_at(r: Review, tick: i32) -> i32 {
+    if !r.ready() { return 0 }
+    let rnd = r.summary.rounds[r.round]
+    deadeye.playback.clock(r.frame.bomb, tick, rnd.live, rnd.end, r.summary.rate, r.round_seconds, r.bomb_seconds)
+}
+
+fn Review.collect(r: Review, feed: Feed) -> Vec<Moment> {
+    let events: Vec<Moment> = []
+    if !r.ready() { return events }
+    if feed == .Kills || feed == .Deaths || feed == .Round {
+        for i in 0..r.data.kills.len() {
+            let k = r.data.kills[i]
+            let .Some(round) = r.summary.live_at(k.tick) else { continue }
+            if feed == .Round && round != r.round { continue }
+            let victim = k.victim_steamid ?? 0
+            let attacker = k.attacker_steamid ?? 0
+            if feed == .Deaths && victim != r.selected { continue }
+            if feed == .Kills && (attacker != r.selected || !deadeye.game.counts_as_kill(k)) { continue }
+            let death = feed == .Deaths || (feed == .Round && victim == r.selected)
+            events.push(Moment {
+                kind: if death { .Death } else { .Kill }
+                tick: k.tick, round, source: i
+                player: if death || attacker == 0 { victim } else { attacker }
+                actor: k.attacker_name.clone() ?? "World"
+                target: k.victim_name.clone() ?? "Unknown"
+                detail: deadeye.playback.label(k.weapon)
+            })
+        }
+    }
+    if feed == .Bomb || feed == .Round {
+        for i in 0..r.data.bomb.len() {
+            let b = r.data.bomb[i]
+            let .Some(round) = r.summary.round_at(b.tick) else { continue }
+            if feed == .Round && round != r.round { continue }
+            if b.tick < r.summary.rounds[round].live { continue }
+            if feed == .Round && (b.event.contains("drop") || b.event.contains("pickup")) { continue }
+            let site = b.bombsite.clone() ?? ""
+            events.push(Moment {
+                kind: .Bomb, round, tick: b.tick, player: b.steamid ?? 0
+                actor: b.name.clone() ?? "Bomb", target: site
+                detail: b.event.replace("bomb_", "").replace("_", " "), source: i
+            })
+        }
+    }
+    if feed == .Utility || feed == .RoundUtility {
+        for i in 0..r.data.smokes.len() {
+            let smoke = r.data.smokes[i]
+            let .Some(round) = r.summary.round_at(smoke.start_tick) else { continue }
+            let player = smoke.thrower_steamid ?? 0
+            if (feed == .Utility && player != r.selected) || (feed == .RoundUtility && round != r.round) { continue }
+            events.push(Moment {
+                kind: .Smoke, round, tick: smoke.start_tick, player
+                actor: smoke.thrower_name.clone() ?? r.name(player), target: "", detail: "Smoke blooms", source: i
+            })
+        }
+        for i in 0..r.data.fires.len() {
+            let fire = r.data.fires[i]
+            let .Some(round) = r.summary.round_at(fire.start_tick) else { continue }
+            let player = fire.thrower_steamid ?? 0
+            if (feed == .Utility && player != r.selected) || (feed == .RoundUtility && round != r.round) { continue }
+            events.push(Moment {
+                kind: .Fire, round, tick: fire.start_tick, player
+                actor: fire.thrower_name.clone() ?? r.name(player), target: "", detail: "Fire starts", source: i
+            })
+        }
+        for i in 0..r.data.blinds.len() {
+            let blind = r.data.blinds[i]
+            let .Some(round) = r.summary.round_at(blind.tick) else { continue }
+            let player = blind.attacker_steamid ?? 0
+            if (feed == .Utility && player != r.selected) || (feed == .RoundUtility && round != r.round) || blind.duration <= 0.0 { continue }
+            events.push(Moment {
+                kind: .Blind, round, tick: blind.tick, player
+                actor: blind.attacker_name.clone() ?? r.name(player), target: blind.victim_name.clone() ?? "Unknown", detail: "Flash", source: i
+            })
+        }
+    }
+    events.sort_by { a, b => a.tick.cmp(b.tick) }
+    events
+}
+
+fn Review.rebuild_events(mut r: Review) {
+    r.events = r.collect(r.feed)
+    r.event_page = 0
+}
+
+fn Review.refresh(mut r: Review) {
+    if !r.ready() { return }
+    let rnd = r.summary.rounds[r.round]
+    r.frame = if r.running {
+        r.last_visual_frac = r.fraction
+        deadeye.playback.smooth(r.data, r.index, rnd.start, r.tick, rnd.last, r.fraction.to_f32())
+    } else {
+        r.last_visual_frac = -1.0
+        deadeye.playback.frame(r.data, r.index, rnd.start, r.tick)
+    }
+    r.mark_dirty = true
+    r.changed = true
+}
+
+fn Review.select(mut r: Review, id: u64) {
+    if r.summary.player_index(id).is_none() { return }
+    r.selected = id
+    r.rebuild_events()
+    r.mark_dirty = true
+    r.changed = true
+}
+
+fn Review.pause(mut r: Review) {
+    r.last_ns = 0
+    r.fraction = 0.0
+    r.last_visual_frac = -1.0
+    if r.running { r.running = false; r.refresh() }
+}
+
+fn Review.seek(mut r: Review, round: u64, tick: i32) {
+    if round >= r.summary.rounds.len() { return }
+    let moved = round != r.round
+    r.round = round
+    let rnd = r.summary.rounds[round]
+    r.tick = std.num.clamp(tick, rnd.start, rnd.last)
+    r.last_ns = 0
+    r.fraction = 0.0
+    r.last_visual_frac = -1.0
+    if moved && (r.feed == .Round || r.feed == .RoundUtility) { r.rebuild_events() }
+    r.refresh()
+}
+
+fn Review.goto_round(mut r: Review, i: u64, freeze: bool) {
+    if i >= r.summary.rounds.len() { return }
+    r.running = false
+    r.reference = -1
+    r.lead = -1
+    r.cue = .Point
+    r.subject = 0
+    let rnd = r.summary.rounds[i]
+    r.seek(i, if freeze { rnd.start } else { rnd.live })
+}
+
+fn lead_in(start: i32, event: i32, rate: f64) -> i32 {
+    std.num.max(start.to_i64(), event.to_i64() - std.f64.round(rate * 5.0).to_i64()).to_i32()
+}
+
+fn Review.watch(mut r: Review, round: u64, tick: i32, id: u64, exact: bool) {
+    if round >= r.summary.rounds.len() { return }
+    r.running = false
+    r.lead = lead_in(r.summary.rounds[round].start, tick, r.summary.rate)
+    r.reference = tick
+    r.subject = id
+    r.cue = .Point
+    for i in 0..r.data.kills.len() {
+        let k = r.data.kills[i]
+        if k.tick == tick && (k.victim_steamid == .Some(id) || k.attacker_steamid == .Some(id)) {
+            r.cue = .Kill(i)
+            break
+        }
+    }
+    if id != 0 && id != r.selected && r.summary.player_index(id).is_some() {
+        r.selected = id
+        if r.feed != .Bomb && r.feed != .Round { r.rebuild_events() }
+    }
+    r.seek(round, if exact { tick } else { r.lead })
+}
+
+fn Review.shift(mut r: Review, seconds: i32) {
+    if !r.ready() { return }
+    let rnd = r.summary.rounds[r.round]
+    let by = std.f64.round(seconds.to_f64() * r.summary.rate).to_i64()
+    r.seek(r.round, std.num.clamp(r.tick.to_i64() + by, rnd.start.to_i64(), rnd.last.to_i64()).to_i32())
+}
+
+fn Review.step(mut r: Review, forward: bool) {
+    if !r.ready() { return }
+    r.running = false
+    r.seek(r.round, deadeye.playback.step(r.data, r.tick, forward))
+}
+
+fn Review.toggle(mut r: Review, freeze: bool) {
+    if !r.ready() { return }
+    if r.running { r.pause(); return }
+    if r.tick == r.summary.rounds[r.round].last && r.round + 1 == r.summary.rounds.len() {
+        r.goto_round(r.round, freeze)
+    }
+    r.running = true
+    r.last_ns = 0
+}
+
+// Carry fractional ticks across display frames. Returns (tick_advanced, visual_changed):
+// sub-tick interpolation keeps slow-motion & 120 Hz ProMotion silky smooth without advancing
+// the authoritative integer tick or marking the review dirty.
+fn Review.advance_visual(mut r: Review, now: u64, freeze: bool) -> (bool, bool) {
+    if !r.running || !r.ready() { return (false, false) }
+    if r.last_ns == 0 || now <= r.last_ns { r.last_ns = now; return (false, false) }
+    let dt = now - r.last_ns
+    r.last_ns = now
+    if dt > 1_000_000_000 { r.pause(); return (true, true) }
+    let total = dt.to_f64() * r.speed * r.summary.rate / 1_000_000_000.0 + r.fraction
+    let ticks = total.to_i64()
+    r.fraction = total - ticks.to_f64()
+    if ticks <= 0 {
+        if r.last_visual_frac < 0.0 || r.fraction - r.last_visual_frac >= 0.005 {
+            let rnd = r.summary.rounds[r.round]
+            r.frame = deadeye.playback.smooth(r.data, r.index, rnd.start, r.tick, rnd.last, r.fraction.to_f32())
+            r.last_visual_frac = r.fraction
+            r.changed = true
+            return (false, true)
+        }
+        return (false, false)
+    }
+    let target = r.tick.to_i64() + ticks
+    while target > r.summary.rounds[r.round].last.to_i64() {
+        if r.round + 1 >= r.summary.rounds.len() {
+            r.running = false
+            target = r.summary.rounds[r.round].last.to_i64()
+            break
+        }
+        let spill = target - r.summary.rounds[r.round].last.to_i64() - 1
+        r.round += 1
+        target = r.first(freeze).to_i64() + spill
+        if r.feed == .Round || r.feed == .RoundUtility { r.rebuild_events() }
+    }
+    r.tick = target.to_i32()
+    r.refresh()
+    (true, true)
+}
+
+fn Review.advance(mut r: Review, now: u64, freeze: bool) -> bool {
+    r.advance_visual(now, freeze).0
+}

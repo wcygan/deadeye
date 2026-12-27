@@ -1,0 +1,65 @@
+namespace deadeye
+
+extern service Desktop {
+    fn documents() = "deye_documents"
+    fn start_error(message: [u8]) = "deye_start_error"
+    fn setup(host: u64) -> u64 = "deye_setup"
+    fn hovering() -> u64 = "deye_hovering"
+    fn drop(mut out: [u8]) -> u64 = "deye_drop"
+    fn lock(path: [u8]) -> i32 = "deye_lock"
+    fn unlock(fd: i32) = "deye_unlock"
+    fn cwd(mut out: [u8]) -> u64 = "deye_cwd"
+}
+
+fn current_dir() -> str needs { Desktop } {
+    let bytes: [u8; 4096] = [0; 4096]
+    let n = Desktop.cwd(mut bytes)
+    std.text.from_utf8_slice(bytes[0..n]) ?? ""
+}
+
+fn drop_path() -> str needs { Desktop } {
+    let bytes: [u8; 16384] = [0; 16384]
+    let n = Desktop.drop(mut bytes)
+    std.text.from_utf8_slice(bytes[0..n]) ?? ""
+}
+
+fn path_from(base: str, path: str) -> str {
+    if path.is_empty() { return "" }
+    std.path.normalize(std.path.join(base, path))
+}
+
+fn app_root() -> str needs { std.sys.Env, Desktop } {
+    let override_dir = std.sys.Env.var("DEADEYE_HOME") ?? ""
+    if !override_dir.is_empty() { return path_from(current_dir(), override_dir) }
+    let base = std.sys.home_dir() ?? ""
+    if base.is_empty() { return "" }
+    if std.os.target() is .Windows {
+        return std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? base, "Deadeye")
+    }
+    std.path.join(base, "Library/Application Support/Deadeye")
+}
+
+fn resource_dir() -> str needs { std.sys.Process, std.sys.Fs, Desktop } {
+    let program = std.sys.Process.self_path() ?? ""
+    let bin = std.path.parent(program) ?? ""
+    let sibling = std.path.normalize("$bin/../Resources")
+    if std.sys.Fs.exists("$sibling/deadeye.png") ?? false { return sibling }
+    if std.sys.Fs.exists("$bin/assets/deadeye.png") ?? false { return "$bin/assets" }
+    std.path.join(current_dir(), "assets")
+}
+
+fn folder_picker(title: str) -> Option<str> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let choice = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some(title.clone()), can_choose_files: false, can_choose_directories: true
+    })?
+    let .Some(paths) = move choice else { return .None }
+    paths.get_cloned(0)
+}
+
+fn demo_picker() -> Vec<str> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let choice = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Import Counter-Strike 2 demos"), prompt: .Some("Import")
+        can_choose_directories: true, allows_multiple: true, allowed_extensions: ["dem"]
+    })?
+    choice ?? []
+}

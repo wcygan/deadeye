@@ -1,0 +1,207 @@
+namespace deadeye.study
+
+priv fn summary() -> deadeye.game.Summary {
+    deadeye.game.Summary {
+        rounds: [
+            deadeye.game.Round { start: 50, live: 100, end: 400, last: 450, ct: 0, winner: 3 },
+            deadeye.game.Round { start: 500, live: 600, end: 900, last: 950, ct: 1, winner: 2 }
+        ],
+        players: [
+            deadeye.game.Player { id: 2, name: "North", team: 0 },
+            deadeye.game.Player { id: 3, name: "South", team: 1 }
+        ]
+    }
+}
+
+test "trail breaks at deaths, missing observations, floor changes, teleports and resets" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let s = summary()
+    let ticks: [i32; 16] = [97, 101, 105, 109, 113, 117, 121, 125, 129, 137, 141, 145, 149, 153, 157, 161]
+    for tick in ticks {
+        let p = deadeye.game.sample(tick, 3, if tick < 157 { 2 } else { 3 })
+        p.x = if tick < 141 { 0.0 } else { 129.0 }
+        if tick == 113 { p.has_pos = false }
+        if tick == 121 { p.z = -1.0 }
+        if tick == 153 { p.health = 0 }
+        m.snapshots.push(p)
+    }
+    m.snapshots.push(deadeye.game.sample(162, 2, 3))
+    m.snapshots.push(deadeye.game.sample(165, 3, 3))
+    m.kills = [deadeye.game.elimination(145), deadeye.game.elimination(107)]
+    let f = Filter { split: .Some(0.0) }
+    let path = trail(m, s, 0, 165, 3, 5.0, f)
+    let expected: [i32; 12] = [101, 105, 109, 117, 125, 129, 137, 141, 149, 157, 161, 165]
+    assert path.len() == expected.len()
+    for i in 0..expected.len() {
+        let p = path[i]
+        assert p.tick == expected[i] && p.z >= 0.0
+        assert p.start == (p.tick != 105 && p.tick != 129 && p.tick != 161)
+    }
+    let lower = trail(m, s, 0, 165, 3, 5.0, Filter { lower: true, ..f })
+    assert lower.len() == 1 && lower[0].tick == 121 && lower[0].start
+    let bounded = trail(m, s, 0, 130, 3, 0.0625, f)
+    assert bounded.len() == 1 && bounded[0].tick == 129 && bounded[0].start
+}
+
+test "a lethal hit between samples or a side switch interrupts an otherwise continuous path" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let s = summary()
+    m.damages = [deadeye.game.lethal_hit(103)]
+    m.snapshots.push(deadeye.game.sample(101, 3, 2))
+    m.snapshots.push(deadeye.game.sample(105, 3, 2))
+    m.snapshots.push(deadeye.game.sample(109, 3, 3))
+    m.snapshots.push(deadeye.game.sample(113, 3, 3))
+    let path = trail(m, s, 0, 113, 3, 1.0, Filter {})
+    assert path.len() == 4
+    assert path[0].start && path[1].start && path[2].start && !path[3].start
+}
+
+test "openings align at freeze end, use the recorded side and stop before aftermath" {
+    let m = bloodhound.datasets.MatchData.empty()
+    let s = summary()
+    let ticks: [i32; 6] = [97, 101, 165, 401, 601, 665]
+    for tick in ticks {
+        m.snapshots.push(deadeye.game.sample(tick, 2, if tick < 500 { 3 } else { 2 }))
+        m.snapshots.push(deadeye.game.sample(tick, 3, if tick < 500 { 2 } else { 3 }))
+    }
+    let ct = Filter { side: 3 }
+    let a = routes(m, s, 0, 1.0, ct)
+    let b = routes(m, s, 1, 1.0, ct)
+    assert a.len() == 1 && b.len() == 1
+    assert a[0].id == 2 && a[0].side == 3 && a[0].round == 0
+    assert b[0].id == 3 && b[0].side == 3 && b[0].round == 1
+    assert a[0].points.len() == 1 && a[0].points[0].tick == 101
+    assert b[0].points.len() == 1 && b[0].points[0].tick == 601
+    let full = routes(m, s, 0, 30.0, Filter { id: 2 })
+    assert full.len() == 1 && full[0].points.len() == 2 && full[0].points[1].tick == 165
+    let after = trail(m, s, 0, 401, 2, 1.0, ct)
+    assert after.len() == 1 && after[0].tick == 401
+    assert trail(m, s, 0, 99, 2, 1.0, ct).is_empty()
+    assert trail(m, s, 0, 601, 2, 1.0, ct).is_empty()
+    assert trail(m, s, 0, 165, 2, 0.0, ct).is_empty()
+    assert trail(m, s, 0, 165, 2, 1.0, Filter { id: 3 }).is_empty()
+    assert routes(m, s, 2, 1.0, ct).is_empty()
+    assert routes(m, s, 0, std.f64.INFINITY, ct).is_empty()
+    s.map = "de_nuke"
+    assert routes(m, s, 0, 1.0, ct).is_empty()
+}
+
+priv fn placed(tick: i32) -> bloodhound.datasets.Kill {
+    let k = deadeye.game.elimination(tick)
+    k.victim_x = .Some(-0.5)
+    k.victim_y = .Some(-128.0)
+    k.victim_z = .Some(0.0)
+    k.attacker_x = .Some(128.0)
+    k.attacker_y = .Some(1.0)
+    k.attacker_z = .Some(-1.0)
+    k
+}
+
+test "heat retains the precise event for every cell on either side of zero" {
+    let s = summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    let world = placed(401)
+    world.attacker_steamid = .None
+    let friendly = placed(150)
+    friendly.attacker_side = .Some("terrorist")
+    let missing = placed(203)
+    missing.victim_z = .None
+    missing.attacker_x = .Some(std.f32.INFINITY)
+    m.kills = [placed(601), move world, placed(200), move friendly, placed(99), move missing, placed(451)]
+    let f = Filter { split: .Some(0.0) }
+    let deaths = heat(m, s, false, Filter { side: 2, ..f })
+    assert deaths.len() == 1 && deaths[0].rounds == 2 && deaths[0].samples.len() == 4
+    assert deaths[0].x == -64.0 && deaths[0].y == -64.0
+    let first = deaths[0].samples[0]
+    assert first.id == 3 && first.tick == 150 && first.source == 3 && first.round == 0
+    assert first.x == -0.5 && first.y == -128.0
+    assert deaths[0].samples[3].tick == 601 && deaths[0].samples[3].round == 1
+    let kills = heat(m, s, true, Filter { lower: true, id: 2, ..f })
+    assert kills.len() == 1 && kills[0].rounds == 2 && kills[0].samples.len() == 2
+    assert kills[0].x == 192.0 && kills[0].y == 64.0
+    assert kills[0].samples[0].id == 2 && kills[0].samples[0].side == 3
+    assert kills[0].samples[0].source == 2 && kills[0].samples[1].source == 0
+    assert heat(m, s, true, f).is_empty()
+    assert heat(m, s, false, Filter { id: 2 }).is_empty()
+}
+
+priv fn bloom(tick: i32, x: f32) -> bloodhound.datasets.Smoke {
+    bloodhound.datasets.Smoke {
+        start_tick: tick, end_tick: tick + 100, thrower_name: .None, thrower_steamid: .Some(3),
+        thrower_side: .Some("terrorist"), entity_id: 1, entity_serial: 2, x, y: 0.0, z: 0.0
+    }
+}
+
+priv fn projectile(tick: i32) -> bloodhound.datasets.Grenade {
+    bloodhound.datasets.Grenade {
+        tick, start_tick: tick, end_tick: tick + 100, grenade_type: "smoke",
+        thrower_name: .None, thrower_steamid: .Some(3), thrower_side: .Some("terrorist"),
+        entity_id: 1, entity_serial: 2, x: 0.0, y: 0.0, z: 0.0
+    }
+}
+
+test "a repeat requires a tight cluster on the same floor and side, and ranks by rounds" {
+    let s = summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    let upstairs = bloom(181, 50.0)
+    upstairs.z = 65.0
+    let other = bloom(190, 0.0)
+    other.thrower_side = .Some("counter-terrorist")
+    m.smokes = [bloom(650, 1.0), bloom(110, 0.0), bloom(140, 100.0), bloom(180, 200.0),
+        move upstairs, move other, bloom(201, 201.0), bloom(205, 200.0), bloom(99, 1.0), bloom(451, 1.0)]
+    let groups = smokes(m, s, Filter {})
+    assert groups.len() == 4
+    let g = groups[0]
+    assert g.rounds == 2 && g.samples.len() == 3 && g.x == 0.0
+    assert g.samples[0].source == 1 && g.samples[0].throw_tick.is_none()
+    assert g.samples[1].x == 100.0 && g.samples[2].round == 1
+    assert groups[1].rounds == 1 && groups[1].samples.len() == 3 && groups[1].x == 200.0
+    let lower = smokes(m, s, Filter { side: 2, split: .Some(65.0), lower: true })
+    assert lower.len() == 2
+}
+
+test "smoke launch matches projectile identity and lifetime without guessing on ambiguity" {
+    let s = summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    let anonymous = bloom(180, 1.0)
+    anonymous.thrower_steamid = .None
+    anonymous.thrower_side = .None
+    m.smokes = [move anonymous, bloom(650, 0.0)]
+    let reused = projectile(115)
+    reused.entity_serial = 3
+    let later = projectile(130)
+    later.tick = 134
+    let expired = projectile(150)
+    expired.end_tick = 179
+    let flash = projectile(112)
+    flash.grenade_type = "flashbang"
+    let wrong_player = projectile(610)
+    wrong_player.thrower_steamid = .Some(2)
+    m.grenades = [projectile(90), move reused, move later, move expired, move flash, projectile(130), move wrong_player]
+    let groups = smokes(m, s, Filter { id: 3, side: 2 })
+    assert groups.len() == 1 && groups[0].samples.len() == 2
+    let p = groups[0].samples[0]
+    assert p.id == 3 && p.side == 2 && p.tick == 180 && p.throw_tick == .Some(130)
+    assert groups[0].samples[1].throw_tick.is_none()
+    m.grenades.push(projectile(615))
+    m.grenades.push(projectile(617))
+    let ambiguous = smokes(m, s, Filter {})
+    assert ambiguous[0].samples[1].throw_tick.is_none()
+}
+
+test "unknown smoke sides do not become repeat evidence" {
+    let s = summary()
+    let m = bloodhound.datasets.MatchData.empty()
+    let anonymous = bloom(180, 2.0)
+    anonymous.thrower_steamid = .Some(0)
+    anonymous.thrower_side = .None
+    let second = bloom(680, 2.0)
+    second.thrower_side = .None
+    m.smokes = [move anonymous, move second]
+    let unverified = smokes(m, s, Filter {})
+    assert unverified.len() == 2 && unverified[0].rounds == 1 && unverified[1].rounds == 1
+    m.grenades = [projectile(140), projectile(640)]
+    let verified = smokes(m, s, Filter { id: 3, side: 2 })
+    assert verified.len() == 1 && verified[0].rounds == 2
+    assert verified[0].samples[0].id == 3 && verified[0].samples[1].side == 2
+}

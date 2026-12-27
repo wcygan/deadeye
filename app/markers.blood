@@ -1,0 +1,189 @@
+namespace deadeye
+
+// A tick alone is ambiguous when several eliminations or flashes coincide.
+// Each key is local to the loaded recording, independent of the focused player.
+@derive(Copy, Eq)
+enum Cue {
+    Point
+    Kill(u64)
+    Bomb(u64)
+    Smoke(u64)
+    Fire(u64)
+    Blind(u64)
+    Release(u64)
+    Note(i64)
+}
+
+fn Moment.cue(e: Moment) -> Cue {
+    match e.kind {
+        .Kill | .Death => .Kill(e.source)
+        .Bomb => .Bomb(e.source)
+        .Smoke => .Smoke(e.source)
+        .Fire => .Fire(e.source)
+        .Blind => .Blind(e.source)
+    }
+}
+
+fn Moment.action(e: Moment, exact: bool) -> Msg {
+    .Watch { round: e.round, tick: e.tick, id: e.player, exact, cue: e.cue() }
+}
+
+fn Review.highlights(r: Review, e: Moment) -> bool {
+    r.reference == e.tick && r.cue == e.cue()
+}
+
+fn Review.offset(r: Review) -> str {
+    if r.reference < 0 { return "" }
+    let dt = r.tick.to_i64() - r.reference.to_i64()
+    if dt == 0 { return "Now" }
+    let sign = if dt < 0 { "−" } else { "+" }
+    let seconds = std.f32.abs(dt.to_f32() / r.summary.rate.to_f32())
+    if seconds < 0.1 {
+        let n = std.i64.abs(dt)
+        if n == 1 { return "${sign}1 tick" }
+        return "$sign$n ticks"
+    }
+    "$sign${decimal(seconds)} s"
+}
+
+fn App.cue_label(s: App, compact: bool) -> (str, str) {
+    let r = s.review
+    s.describe_cue(Mark { cue: r.cue, player: r.subject, tick: r.reference }, compact)
+}
+
+fn App.describe_cue(s: App, mark: Mark, compact: bool) -> (str, str) {
+    let r = s.review
+    match mark.cue {
+        .Kill(i) => if i < r.data.kills.len() {
+            let k = r.data.kills[i]
+            let attacker = k.attacker_name ?? "World"
+            let victim = k.victim_name ?? "Unknown"
+            let kind = if k.victim_steamid == .Some(mark.player) { "Death" } else { "Kill" }
+            if compact { return (kind, "$attacker  →  $victim") }
+            return (kind, "$attacker  →  $victim   ·   ${deadeye.playback.label(k.weapon)}")
+        }
+        .Bomb(i) => if i < r.data.bomb.len() {
+            let b = r.data.bomb[i]
+            let event = b.event.replace("bomb_", "").replace("_", " ")
+            let actor = b.name ?? "C4"
+            return ("Bomb", "$actor   ·   $event ${b.bombsite ?? ""}")
+        }
+        .Smoke(_) => return ("Smoke", "${r.name(mark.player)}   ·   Bloom")
+        .Release(_) => return ("Smoke", "${r.name(mark.player)}   ·   Throw")
+        .Fire(_) => return ("Fire", "${r.name(mark.player)}   ·   Ignition")
+        .Blind(i) => if i < r.data.blinds.len() {
+            let b = r.data.blinds[i]
+            return ("Flash", "${r.name(mark.player)}  →  ${b.victim_name ?? "Unknown"}")
+        }
+        .Note(id) => for note in s.catalog.notes {
+            if note.id == id && note.key == r.key {
+                return ("Bookmark", if note.text.is_empty() { r.name(note.player) } else { note.text.clone() })
+            }
+        }
+        .Point => {}
+    }
+    ("Moment", "Tick ${mark.tick}")
+}
+
+fn App.cue_view(s: App, mut v: ui.View<Msg>) {
+    let r = s.review
+    let .Some(round) = r.summary.round_at(r.reference) else { v.space(); return }
+    let (kind, label) = s.cue_label(v.width() < 1250.0)
+    let title = "R${r.summary.rounds[round].number}   ·   $kind   ·   ${elapsed(r, round, r.reference)}"
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(SURFACE)), radius: 5.0 })
+    v.col("cue", ui.Box { h: px(42.0), justify: .Center, gap: 1.0, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
+        v.on_click(.Reference(false))
+        v.describe(0, "Replay lead-in to $title, $label")
+        cell(mut v, "where", title, .Fill, 11.0, ACTION, ui.FACE_SEMIBOLD, .Center)
+        cell(mut v, "what", label, .Fill, 13.0, INK, ui.FACE_MEDIUM, .Center)
+    }
+}
+
+@derive(Copy)
+struct Mark {
+    cue: Cue = .Point
+    tick: i32 = -1
+    player: u64 = 0
+}
+
+// For clicks, resolve the nearest visible glyph in the requested lane. For
+// bracket navigation, move strictly in time, leaving the current tick behind.
+@derive(Copy)
+struct MarkSearch {
+    direction: i32
+    position: i32
+    x: f32
+    y: f32
+    width: f32
+    best: Mark = Mark {}
+    distance: f32 = 0.0
+}
+
+fn MarkSearch.consider(mut q: MarkSearch, rnd: deadeye.game.Round, mark: Mark, y: f32) {
+    let t = mark.tick
+    if !in_round(t, rnd) { return }
+    if q.direction != 0 {
+        if q.direction < 0 && t < q.position && (q.best.tick == -1 || t > q.best.tick) { q.best = mark }
+        if q.direction > 0 && t > q.position && (q.best.tick == -1 || t < q.best.tick) { q.best = mark }
+        return
+    }
+    let dx = std.f32.abs(track_x(t, rnd, q.width) - q.x)
+    let dy = std.f32.abs(q.y - y)
+    if dx > 5.0 || dy > 11.0 { return }
+    let distance = dx * dx + dy * dy * 0.125
+    if q.best.tick == -1 || distance < q.distance {
+        q.best = mark
+        q.distance = distance
+    }
+}
+
+fn App.find_mark(s: App, direction: i32, x: f32, y: f32, width: f32) -> Mark {
+    let r = s.review
+    let q = MarkSearch { direction, position: r.tick, x, y, width }
+    if !r.ready() { return q.best }
+    let rnd = r.summary.rounds[r.round]
+    for n in s.catalog.notes {
+        if n.key == r.key { q.consider(rnd, Mark { cue: .Note(n.id), tick: n.tick, player: n.player }, 7.0) }
+    }
+    for i in 0..r.data.kills.len() {
+        let k = r.data.kills[i]
+        if k.tick >= rnd.live {
+            q.consider(rnd, Mark { cue: .Kill(i), tick: k.tick, player: k.victim_steamid ?? 0 }, 11.0)
+        }
+    }
+    for i in 0..r.data.bomb.len() {
+        let b = r.data.bomb[i]
+        if !b.event.contains("pickup") && !b.event.contains("drop") {
+            q.consider(rnd, Mark { cue: .Bomb(i), tick: b.tick, player: b.steamid ?? 0 }, 26.0)
+        }
+    }
+    for i in 0..r.data.smokes.len() {
+        let e = r.data.smokes[i]
+        q.consider(rnd, Mark { cue: .Smoke(i), tick: e.start_tick, player: e.thrower_steamid ?? 0 }, 27.0)
+    }
+    for i in 0..r.data.fires.len() {
+        let e = r.data.fires[i]
+        q.consider(rnd, Mark { cue: .Fire(i), tick: e.start_tick, player: e.thrower_steamid ?? 0 }, 27.0)
+    }
+    for i in 0..r.data.blinds.len() {
+        let e = r.data.blinds[i]
+        if e.duration > 0.0 {
+            q.consider(rnd, Mark { cue: .Blind(i), tick: e.tick, player: e.attacker_steamid ?? 0 }, 33.0)
+        }
+    }
+    q.best
+}
+
+fn App.jump_mark(mut s: App, mark: Mark) {
+    if mark.tick < 0 { return }
+    let round = s.review.round
+    s.watch(round, mark.tick, mark.player, true)
+    s.review.cue = mark.cue
+}
+
+fn App.skip_mark(mut s: App, by: i32) {
+    let target = s.find_mark(by, 0.0, 0.0, 0.0)
+    if target.tick < 0 {
+        s.post(if by < 0 { "No earlier marker this round." } else { "No later marker this round." }, false)
+    } else { s.jump_mark(target) }
+}

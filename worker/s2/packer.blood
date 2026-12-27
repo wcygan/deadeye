@@ -1,0 +1,495 @@
+namespace deadeye.source2
+
+/// Configuration for packing a Source 2 map into a `NADESPK` v5 `.pack` file.
+pub struct PackConfig {
+    pub map_name: str
+    /// CS2 game root (`<dir>/game/csgo/maps/<map>.vpk`) or direct folder containing `<map>.vpk`.
+    pub vpk_dir: str
+    /// Destination directory where `<map>.pack` will be atomically published.
+    pub out_dir: str
+    /// Optional game build / manifest stamp recorded in `Contents.source.game_build`.
+    pub game_build: str
+    /// Optional unpacked `game/csgo` override directory (empty if unused).
+    pub unpacked_dir: str
+    /// Compact VPK-linked mode: omits duplicated `pak01_dir.vpk` surface texture blobs
+    /// (`TextureStorage.Shared { key }`) and prefixes `export_hash` with `"striker-vpk1-"`.
+    pub compact: bool
+}
+
+/// Summary returned after packing and verifying `<out_dir>/<map>.pack`.
+pub struct PackOutcome {
+    pub pack_path: str
+    pub map_name: str
+    pub game_build: str
+    pub export_hash: str
+    pub draws: u64
+    pub skybox_draws: u64
+    pub materials: u64
+    pub textures: u64
+    pub collider_tris: u64
+    pub grenade_collider_tris: u64
+    pub bytes_written: u64
+}
+
+/// Checks a cancellation atomic (`!= 0` means cancelled).
+pub fn check_cancelled(cancel: std.sync.Atomic<u64>) fails { Error } {
+    if cancel.load(.Acquire) != 0 {
+        fail .Cancelled
+    }
+}
+
+/// Atomically writes `bytes` to `path` with POSIX mode `0600` (`384`), `fsync` + atomic `rename`.
+/// Any failure leaves any existing file at `path` completely untouched.
+pub fn publish_atomic_0600(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail .Io { message: "cannot create directory $parent" }
+        }
+    }
+    let f = try { std.sys.AtomicFile.create(path, 384)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot stage atomic file for $path" }
+    }
+    if (try f.write_all(bytes)) is .Err(_) {
+        std.sys.AtomicFile.abort(move f)
+        fail .Io { message: "failed writing staged bytes for $path" }
+    }
+    try { std.sys.AtomicFile.commit_durable(move f, .Ordered)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed committing $path" }
+    }
+}
+
+/// Verifies an on-disk `.pack` file via `deadeye.pack.Pack.open`, `Pack.scene` (`Scene.validate`),
+/// and optional collider validation + map/build matching.
+pub fn verify_pack_file(
+    path: str,
+    expected_map: str,
+    expected_build: str,
+) -> deadeye.pack.Contents needs { std.sys.Fs } fails { Error } {
+    let pack = try { deadeye.pack.Pack.open(path)? } catch {
+        e => fail from_pack_error(e)
+    }
+    defer deadeye.pack.Pack.close(move pack)
+    let _scene = try { pack.scene()? } catch {
+        e => fail from_pack_error(e)
+    }
+    if !expected_map.is_empty() && pack.contents.source.map != expected_map {
+        fail .Pack { message: "pack $path is for '${pack.contents.source.map}', expected '$expected_map'" }
+    }
+    if !expected_build.is_empty() && pack.contents.source.game_build != expected_build {
+        fail .Pack { message: "pack $path build '${pack.contents.source.game_build}' != expected '$expected_build'" }
+    }
+    if pack.has_section(.Collider) {
+        let _c = try { pack.collider_mesh()? } catch {
+            e => fail from_pack_error(e)
+        }
+    }
+    if pack.has_section(.GrenadeCollider) {
+        let _g = try { pack.grenade_collider_mesh()? } catch {
+            e => fail from_pack_error(e)
+        }
+    }
+    deadeye.pack.Contents {
+        source: deadeye.pack.Source {
+            map: pack.contents.source.map.clone(),
+            game_build: pack.contents.source.game_build.clone(),
+            export_hash: pack.contents.source.export_hash.clone(),
+        },
+        sections: [s for s in pack.contents.sections],
+    }
+}
+
+/// Resolves `(map_vpk_path, maps_dir, optional_pak01_path)` from `vpk_dir`.
+priv fn resolve_vpk_paths(vpk_dir: str, map_name: str) -> (str, str, Option<str>) needs { std.sys.Fs } fails { Error } {
+    let csgo_maps = std.path.join(std.path.join(vpk_dir, "game/csgo"), "maps")
+    let csgo_map_vpk = std.path.join(csgo_maps, "$map_name.vpk")
+    let csgo_pak = std.path.join(vpk_dir, "game/csgo/pak01_dir.vpk")
+    if (try std.sys.Fs.lstat(csgo_map_vpk)) is .Ok(st) && st.kind == .File {
+        let pak_opt: Option<str> = if (try std.sys.Fs.lstat(csgo_pak)) is .Ok(ps) && ps.kind == .File {
+            .Some(move csgo_pak)
+        } else {
+            .None
+        }
+        return (move csgo_map_vpk, move csgo_maps, move pak_opt)
+    }
+
+    let direct_maps = std.path.join(vpk_dir, "maps")
+    let direct_map_vpk = std.path.join(direct_maps, "$map_name.vpk")
+    let direct_pak = std.path.join(vpk_dir, "pak01_dir.vpk")
+    if (try std.sys.Fs.lstat(direct_map_vpk)) is .Ok(st) && st.kind == .File {
+        let pak_opt: Option<str> = if (try std.sys.Fs.lstat(direct_pak)) is .Ok(ps) && ps.kind == .File {
+            .Some(move direct_pak)
+        } else {
+            .None
+        }
+        return (move direct_map_vpk, move direct_maps, move pak_opt)
+    }
+
+    let flat_vpk = std.path.join(vpk_dir, "$map_name.vpk")
+    if (try std.sys.Fs.lstat(flat_vpk)) is .Ok(st) && st.kind == .File {
+        let pak_opt: Option<str> = if (try std.sys.Fs.lstat(direct_pak)) is .Ok(ps) && ps.kind == .File {
+            .Some(move direct_pak)
+        } else {
+            .None
+        }
+        return (move flat_vpk, vpk_dir.clone(), move pak_opt)
+    }
+
+    fail .Missing { path: csgo_map_vpk }
+}
+
+priv fn load_lightmaps_from_vpk(
+    unpacked_dir: str,
+    map_vpk: Vpk,
+    pak: Option<view Vpk>,
+    mut tb: TexturePackBuilder,
+    map_prefix: str,
+    sun_ch: Option<u8>,
+) -> Option<deadeye.pack.Lightmaps> needs { std.sys.Fs } {
+    let irr_path = "maps/$map_prefix/lightmaps/irradiance.vtex_c"
+    let .Some((irr_idx, _, _)) = load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, irr_path, .Irradiance, false, 8192, "") else {
+        return .None
+    }
+    let dir_path = "maps/$map_prefix/lightmaps/directional_irradiance.vtex_c"
+    let dir_idx: Option<u32> = if load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, dir_path, .IrradianceDirection, false, 8192, "") is .Some((d, _, _)) {
+        .Some(d)
+    } else {
+        .None
+    }
+    let shd_path = "maps/$map_prefix/lightmaps/direct_light_shadows.vtex_c"
+    let shd_idx: Option<u32> = .None
+    let valid_sun_ch: Option<u8> = .None
+    if load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, shd_path, .Shadows, false, 8192, "") is .Some((s, fmt, _)) {
+        shd_idx = .Some(s)
+        if sun_ch is .Some(sc) {
+            if deadeye.pack.shadow_channels(fmt) is .Some(ch) && sc < ch {
+                valid_sun_ch = .Some(sc)
+            }
+        }
+    }
+    .Some(deadeye.pack.Lightmaps {
+        irradiance: irr_idx,
+        directional: dir_idx,
+        shadows: shd_idx,
+        sun_channel: valid_sun_ch,
+    })
+}
+
+/// Compiles a map VPK (and optional `pak01_dir.vpk` + 3D skybox prefab) into an atomically published
+/// and post-verified `NADESPK` v5 `.pack` file.
+pub fn run_pack_map_with_hooks(
+    cfg: PackConfig,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |str| -> (),
+) -> PackOutcome needs { std.sys.Fs } fails { Error } {
+    if !validate_map_id(cfg.map_name) {
+        fail .Corrupt { message: "invalid map id '${cfg.map_name}'" }
+    }
+    check_cancelled(cancel)?
+    on_progress("Opening map VPK")
+
+    let (map_vpk_path, maps_dir, pak_path_opt) = resolve_vpk_paths(cfg.vpk_dir, cfg.map_name)?
+    let map_vpk = Vpk.open(map_vpk_path)?
+    defer Vpk.close(move map_vpk)
+
+    if pak_path_opt is .Some(pp) {
+        let pak = Vpk.open(pp)?
+        defer Vpk.close(move pak)
+        run_pack_with_open_vpks(cfg, map_vpk, maps_dir, .Some(pak), cancel, on_progress)?
+    } else {
+        run_pack_with_open_vpks(cfg, map_vpk, maps_dir, .None, cancel, on_progress)?
+    }
+}
+
+priv fn run_pack_with_open_vpks(
+    cfg: PackConfig,
+    map_vpk: Vpk,
+    maps_dir: str,
+    pak_opt: Option<view Vpk>,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |str| -> (),
+) -> PackOutcome needs { std.sys.Fs } fails { Error } {
+    check_cancelled(cancel)?
+    on_progress("Reading entities and post-processing")
+
+    // 1. Entities (`default_ents.vents_c`)
+    let vents_path = "maps/${cfg.map_name}/entities/default_ents.vents_c"
+    let map_entities: Vec<Entity> = if map_vpk.has_entry(vents_path) {
+        let vbytes = map_vpk.read_checked(vents_path)?
+        decode_vents_bytes(vbytes.view_of())?
+    } else {
+        []
+    }
+
+    // 2. World geometry, materials, and material textures
+    check_cancelled(cancel)?
+    on_progress("Extracting world geometry and materials")
+    let st = WorldExtractState.new_with_compact(cfg.compact)
+    let (draws, hash0) = extract_vpk_draws(mut st, map_vpk, cfg.map_name, cfg.unpacked_dir, pak_opt, map_entities)?
+    let export_hash_u64 = hash0
+
+    // 3. Lightmaps
+    let sun_ch = sun_shadow_index(map_entities)
+    let lightmaps = load_lightmaps_from_vpk(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, cfg.map_name, sun_ch)
+    let max_shadow_ch: u8 = if lightmaps is .Some(lm) {
+        if lm.shadows is .Some(shd_i) && shd_i.to_u64() < st.tex.textures.len() {
+            deadeye.pack.shadow_channels(st.tex.textures[shd_i.to_u64()].format) ?? 4
+        } else {
+            4
+        }
+    } else {
+        4
+    }
+
+    // 4. Optional 3D Skybox prefab
+    check_cancelled(cancel)?
+    let prefab_entities: Vec<Entity> = []
+    let skybox: Option<deadeye.pack.Skybox> = .None
+    if extract_skybox_ref(map_entities) is .Some(sbref) {
+        let sb_vpk_path = std.path.join(maps_dir, "${sbref.prefab}.vpk")
+        if (try std.sys.Fs.lstat(sb_vpk_path)) is .Ok(sbi) && sbi.kind == .File {
+            on_progress("Extracting 3D skybox prefab")
+            let sb_vpk = Vpk.open(sb_vpk_path)?
+            defer Vpk.close(move sb_vpk)
+            let sb_vents = "maps/${sbref.prefab}/entities/default_ents.vents_c"
+            if sb_vpk.has_entry(sb_vents) {
+                let sb_vb = sb_vpk.read_checked(sb_vents)?
+                prefab_entities = decode_vents_bytes(sb_vb.view_of())?
+            }
+            let (sb_draws, sb_hash) = extract_vpk_draws(mut st, sb_vpk, sbref.prefab, cfg.unpacked_dir, pak_opt, prefab_entities)?
+            export_hash_u64 = export_hash_u64.rotate_left(1) ^ sb_hash
+            let (sb_scale, sb_origin_src) = extract_sky_camera(prefab_entities)
+            let sb_lm = load_lightmaps_from_vpk(cfg.unpacked_dir, sb_vpk, pak_opt, mut st.tex, sbref.prefab, sun_ch)
+            let sb_gfog = extract_gradient_fog(prefab_entities)
+            skybox = .Some(deadeye.pack.Skybox {
+                draws: move sb_draws,
+                lightmaps: sb_lm,
+                scale: sb_scale,
+                origin: source_point_to_scene(sb_origin_src),
+                reference: source_point_to_scene(sbref.reference_source),
+                gradient_fog: sb_gfog,
+            })
+        }
+    }
+
+    // 5. Sky, Sun, Indoor Lights, Probes, EnvMaps, Post
+    check_cancelled(cancel)?
+    on_progress("Extracting lighting, probes, and post-processing")
+    let sun = extract_sun(map_entities)
+    let lights = extract_indoor_lights(map_entities, max_shadow_ch)
+
+    let sky: Option<deadeye.pack.Sky> = .None
+    if extract_sky_meta(prefab_entities, map_entities) is .Some(sm) {
+        let sky_vmat_opt: Option<VmatParams> = match (try read_asset_bytes(cfg.unpacked_dir, map_vpk, pak_opt, sm.material)) {
+            .Ok(.Some(vb)) => match (try VmatParams.from_vmat_bytes(vb.view_of())) {
+                .Ok(vp) => .Some(move vp)
+                .Err(_) => .None
+            }
+            _ => .None
+        }
+        if sky_vmat_opt is .Some(sv) {
+            if sv.sky_texture() is .Some(stex_path) {
+                if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, stex_path, .Sky, false, 8192, "g_tSkyTexture") is .Some((tidx, fmt, _)) {
+                    if fmt == .Bc6h {
+                        sky = .Some(deadeye.pack.Sky {
+                            texture: tidx,
+                            yaw: sm.yaw,
+                            tint: compute_sky_tint(sm, .Some(sv)),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let env_maps: Option<deadeye.pack.EnvMaps> = .None
+    if extract_env_map_texture(map_entities) is .Some(em_path) {
+        if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, em_path, .EnvMap, false, 8192, "") is .Some((tidx, fmt, sh)) {
+            if fmt == .Bc6h {
+                let cube_count = st.tex.textures[tidx.to_u64()].cube_count()
+                if cube_count > 0 {
+                    let vols = extract_env_map_volumes(map_entities, em_path, sh, cube_count)
+                    env_maps = .Some(deadeye.pack.EnvMaps { texture: tidx, volumes: move vols })
+                }
+            }
+        }
+    }
+
+    let probes: Option<deadeye.pack.Probes> = .None
+    let probe_irr_path = "maps/${cfg.map_name}/lightmaps/env_light_probe_volume_atlas.vtex_c"
+    if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, probe_irr_path, .ProbeIrradiance, false, 8192, "") is .Some((pidx, pfmt, _)) {
+        let p_vol = st.tex.textures[pidx.to_u64()].volume
+        let p_layers = st.tex.textures[pidx.to_u64()].layers
+        let p_w = st.tex.textures[pidx.to_u64()].width
+        let p_h = st.tex.textures[pidx.to_u64()].height
+        if pfmt == .Bc6h && p_vol && (p_layers % 6) == 0 && p_layers > 0 {
+            let atlas: [f32; 3] = [p_w.to_f32(), p_h.to_f32(), (p_layers / 6).to_f32()]
+            let pshd: Option<u32> = .None
+            let pshd_path = "maps/${cfg.map_name}/lightmaps/env_light_probe_volume_dli.vtex_c"
+            if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, pshd_path, .ProbeShadows, false, 8192, "") is .Some((sidx, sfmt, _)) {
+                let s_vol = st.tex.textures[sidx.to_u64()].volume
+                let s_layers = st.tex.textures[sidx.to_u64()].layers
+                if s_vol && deadeye.pack.shadow_channels(sfmt).is_some() && s_layers * 6 == p_layers {
+                    pshd = .Some(sidx)
+                }
+            }
+            let pvols = extract_probe_volumes(map_entities, atlas)
+            probes = .Some(deadeye.pack.Probes { irradiance: pidx, shadows: pshd, volumes: move pvols })
+        }
+    }
+
+    let (vpost_path_opt, exposure) = extract_post_volume(map_entities)
+    let vpost = VpostData.empty()
+    if vpost_path_opt is .Some(vp_path) {
+        if (try read_asset_bytes(cfg.unpacked_dir, map_vpk, pak_opt, vp_path)) is .Ok(.Some(vb)) {
+            if (try decode_vpost_bytes(vb.view_of())) is .Ok(decoded_vp) {
+                vpost = move decoded_vp
+            }
+        }
+    }
+    let (fog_raw, fog_sky_mat_opt) = extract_cubemap_fog(map_entities, 0.0)
+    let fog = fog_raw
+    if fog is .Some(_) && fog_sky_mat_opt is .Some(fsm) {
+        if (try read_asset_bytes(cfg.unpacked_dir, map_vpk, pak_opt, fsm)) is .Ok(.Some(fb)) {
+            if (try VmatParams.from_vmat_bytes(fb.view_of())) is .Ok(fvp) {
+                let (a, b) = fvp.sky_exposure_biases()
+                let (fog_adj, _) = extract_cubemap_fog(map_entities, a + b)
+                fog = fog_adj
+            }
+        }
+    }
+    let post = deadeye.pack.Post {
+        tonemap: vpost.tonemap,
+        exposure: exposure,
+        bloom: vpost.bloom,
+        lut: move vpost.lut,
+        fog: fog,
+        gradient_fog: extract_gradient_fog(map_entities),
+    }
+
+    // 6. Physics colliders (`world_physics.vmdl_c` -> AWMH v1)
+    check_cancelled(cancel)?
+    on_progress("Compiling physics colliders")
+    let collider_bytes: Option<Vec<u8>> = .None
+    let grenade_bytes: Option<Vec<u8>> = .None
+    let collider_tris: u64 = 0
+    let grenade_tris: u64 = 0
+    if (try colliders_from_vpk(map_vpk, cfg.map_name, pak_opt)) is .Ok((sight, flight)) {
+        if !sight.triangles.is_empty() {
+            collider_tris = sight.triangles.len()
+            collider_bytes = .Some(sight.to_awmh())
+        }
+        if !flight.triangles.is_empty() {
+            grenade_tris = flight.triangles.len()
+            grenade_bytes = .Some(flight.to_awmh())
+        }
+    }
+
+    // 7. Assemble `Scene` & encode `NADESPK` v5 container
+    check_cancelled(cancel)?
+    on_progress("Encoding NADESPK v5 container")
+    let draw_count = draws.len()
+    let skybox_draw_count: u64 = if skybox is .Some(sb) { sb.draws.len() } else { 0 }
+    let mat_count = st.materials.len()
+    let (textures, chunks, tex_bytes) = st.tex.finish()
+    let tex_count = textures.len()
+    let geom_bytes = st.geom.into_vec()
+
+    let stats = st.stats
+    stats.draws = draw_count.to_u32()
+    stats.skybox_draws = skybox_draw_count.to_u32()
+
+    let scene = deadeye.pack.Scene {
+        draws: move draws,
+        materials: move st.materials,
+        textures: move textures,
+        chunks: move chunks,
+        lightmaps: lightmaps,
+        probes: move probes,
+        env_maps: move env_maps,
+        lights: move lights,
+        sun: sun,
+        sky: sky,
+        skybox: move skybox,
+        post: move post,
+        stats: move stats,
+    }
+    try { scene.validate(geom_bytes.len(), tex_bytes.len())? } catch {
+        e => fail from_pack_error(e)
+    }
+
+    let scene_bytes = std.bytes.Bytes.into_vec(scene.encode())
+    let sections: Vec<deadeye.pack.SectionData> = [
+        deadeye.pack.SectionData { kind: .Scene, bytes: move scene_bytes },
+        deadeye.pack.SectionData { kind: .Geometry, bytes: move geom_bytes },
+        deadeye.pack.SectionData { kind: .Textures, bytes: move tex_bytes },
+    ]
+    if move collider_bytes is .Some(cb) {
+        sections.push(deadeye.pack.SectionData { kind: .Collider, bytes: move cb })
+    }
+    if move grenade_bytes is .Some(gb) {
+        sections.push(deadeye.pack.SectionData { kind: .GrenadeCollider, bytes: move gb })
+    }
+
+    let hex_hash = std.text.fmt_hex_u64(export_hash_u64, 16)
+    let export_hash = if cfg.compact { "${COMPACT_EXPORT_PREFIX}${hex_hash}" } else { move hex_hash }
+    let build_str = if cfg.game_build.is_empty() { "local" } else { cfg.game_build.clone() }
+    let source = deadeye.pack.Source {
+        map: cfg.map_name.clone(),
+        game_build: build_str.clone(),
+        export_hash: export_hash.clone(),
+    }
+    let encoded = try { deadeye.pack.encode_pack(source, sections)? } catch {
+        e => fail from_pack_error(e)
+    }
+
+    // 8. Atomic 0600 publish + post-publish verification
+    check_cancelled(cancel)?
+    on_progress("Publishing and verifying pack")
+    let out_path = deadeye.pack.map_pack_path(cfg.out_dir, cfg.map_name)
+    let bytes_written = encoded.len()
+    publish_atomic_0600(out_path, encoded.view_of())?
+    let _verified = verify_pack_file(out_path, cfg.map_name, "")?
+
+    PackOutcome {
+        pack_path: move out_path,
+        map_name: cfg.map_name.clone(),
+        game_build: move build_str,
+        export_hash: move export_hash,
+        draws: draw_count,
+        skybox_draws: skybox_draw_count,
+        materials: mat_count,
+        textures: tex_count,
+        collider_tris: collider_tris,
+        grenade_collider_tris: grenade_tris,
+        bytes_written: bytes_written,
+    }
+}
+
+/// Simple entrypoint for CLI `--pack-map` and `app/jobs.blood` without custom callbacks.
+pub fn run_pack_map(map_name: str, vpk_dir: str, out_dir: str) -> PackOutcome needs { std.sys.Fs } fails { Error } {
+    let cfg = PackConfig {
+        map_name: map_name.clone(),
+        vpk_dir: vpk_dir.clone(),
+        out_dir: out_dir.clone(),
+        game_build: "local",
+        unpacked_dir: "",
+        compact: false,
+    }
+    let no_cancel = std.sync.Atomic.new(0u64)
+    run_pack_map_with_hooks(cfg, no_cancel, { _ => {} })?
+}
+
+/// Entrypoint for CLI `--pack-map --compact`: builds a VPK-linked compact map pack
+/// (`export_hash = "striker-vpk1-<16hex>"`, omitting `pak01_dir.vpk` surface texture blobs).
+pub fn run_pack_map_compact(map_name: str, vpk_dir: str, out_dir: str) -> PackOutcome needs { std.sys.Fs } fails { Error } {
+    let cfg = PackConfig {
+        map_name: map_name.clone(),
+        vpk_dir: vpk_dir.clone(),
+        out_dir: out_dir.clone(),
+        game_build: "local",
+        unpacked_dir: "",
+        compact: true,
+    }
+    let no_cancel = std.sync.Atomic.new(0u64)
+    run_pack_map_with_hooks(cfg, no_cancel, { _ => {} })?
+}

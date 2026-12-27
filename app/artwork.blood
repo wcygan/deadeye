@@ -1,0 +1,226 @@
+namespace deadeye
+
+// A radar is a pair of calibrated artwork and a Source overview transform.
+// The map may be rendered at any point size or backing scale.
+@derive(Copy)
+struct Transform {
+    left: f32 = 0.0
+    top: f32 = 0.0
+    span: f32 = 0.0
+    split: Option<f32> = .None
+}
+
+fn Transform.uv(t: Transform, x: f32, y: f32) -> (f32, f32) {
+    ((x - t.left) / t.span, (t.top - y) / t.span)
+}
+
+fn Transform.valid(t: Transform) -> bool {
+    if !std.f32.is_finite(t.left) || !std.f32.is_finite(t.top)
+        || !std.f32.is_finite(t.span) || t.span < 100.0 || t.span > 100000.0 { return false }
+    if t.split is .Some(z) && !std.f32.is_finite(z) { return false }
+    true
+}
+
+fn Transform.lower(t: Transform, z: f32) -> bool {
+    if t.split is .Some(cutoff) { return z < cutoff }
+    false
+}
+
+@derive(Copy)
+struct Camera2D {
+    zoom: f32 = 1.0
+    wide: f32 = 1.0
+    tall: f32 = 1.0
+    fitted: bool = true
+    u: f32 = 0.5
+    v: f32 = 0.5
+    lower: bool = false
+    manual_floor: bool = false
+    follow: bool = false
+    start_u: f32 = 0.5
+    start_v: f32 = 0.5
+}
+
+fn Camera2D.center(mut c: Camera2D, u: f32, v: f32) {
+    let x = std.num.min(0.5, 0.5 * c.wide / c.zoom)
+    let y = std.num.min(0.5, 0.5 * c.tall / c.zoom)
+    c.u = std.num.clamp(u, x, 1.0 - x)
+    c.v = std.num.clamp(v, y, 1.0 - y)
+}
+
+fn Camera2D.scale(mut c: Camera2D, factor: f32, x: f32, y: f32) {
+    let before = c.zoom
+    c.zoom = std.num.clamp(c.zoom * factor, 1.0, 6.0)
+    c.fitted = false
+    let shift = 1.0 - before / c.zoom
+    c.center(c.u + (x - 0.5) * shift * std.num.min(1.0, c.wide / before),
+        c.v + (y - 0.5) * shift * std.num.min(1.0, c.tall / before))
+}
+
+fn Camera2D.focus(mut c: Camera2D, t: Transform, r: Review, reset: bool) {
+    if reset && !c.manual_floor && t.split.is_some() {
+        let weight: i32 = 0
+        for a in r.frame.players {
+            if !a.alive || !a.sample.has_pos { continue }
+            if t.lower(a.sample.z) { weight += 1 } else { weight -= 1 }
+        }
+        c.lower = weight > 0
+    }
+    if !t.valid() { return }
+    let .Some(actor) = r.actor(r.selected) else { return }
+    let p = actor.sample
+    if !p.has_pos { return }
+    if !c.manual_floor && (c.follow || reset) { c.lower = t.lower(p.z) }
+    if c.follow {
+        let (u, v) = t.uv(p.x, p.y)
+        c.center(u, v)
+    }
+}
+
+@derive(Copy, Eq)
+struct Crop { x: u64 = 0, y: u64 = 0, size: u64 = 0, height: u64 = 0, lower: bool = false }
+
+fn Camera2D.crop(c: Camera2D, width: u64) -> Crop {
+    if width == 0 { return Crop {} }
+    let size = std.num.clamp(std.f32.round(width.to_f32() * c.wide / c.zoom).to_u64(), 1, width)
+    let height = std.num.clamp(std.f32.round(width.to_f32() * c.tall / c.zoom).to_u64(), 1, width)
+    let x = std.f32.round(c.u * width.to_f32() - size.to_f32() * 0.5)
+    let y = std.f32.round(c.v * width.to_f32() - height.to_f32() * 0.5)
+    Crop { x: std.num.min(std.num.max(x, 0.0).to_u64(), width - size),
+        y: std.num.min(std.num.max(y, 0.0).to_u64(), width - height), size, height, lower: c.lower }
+}
+
+struct MapView {
+    transform: Transform = Transform {}
+    crop: Crop = Crop {}
+    width: u64 = 0
+}
+
+fn MapView.xy(m: MapView, x: f32, y: f32, side: f32) -> ui.canvas.Pt {
+    let (u,v) = m.transform.uv(x, y)
+    let scale = side / m.crop.size.to_f32()
+    ui.canvas.Pt.new((u * m.width.to_f32() - m.crop.x.to_f32()) * scale,
+        (v * m.width.to_f32() - m.crop.y.to_f32()) * scale)
+}
+
+fn MapView.radius(m: MapView, units: f32, side: f32) -> f32 {
+    units / m.transform.span * m.width.to_f32() * side / m.crop.size.to_f32()
+}
+
+fn manifest_transform(bytes: [u8], map: str, awpy: bool) -> Transform fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let obj = if awpy { root.field(map)? } else { root }
+    if !awpy && obj.field("map_name")?.as_str()? != map { return Transform {} }
+    let ref_width = if awpy { 1024.0 } else { obj.field("radar_ref_px")?.as_f64()? }
+    let split: Option<f32> = .None
+    if awpy {
+        if obj.opt_field("verticalsections")? is .Some(floors) {
+            let raw = floors.field("lower")?.field("AltitudeMax")?.as_str()?
+            let .Ok(z) = try std.num.parse_f64(raw) else { return Transform {} }
+            split = .Some(z.to_f32())
+        }
+    } else if obj.opt_f64("z_split")? is .Some(z) {
+        split = .Some(z.to_f32())
+    }
+    Transform { left: obj.field("pos_x")?.as_f64()?.to_f32(), top: obj.field("pos_y")?.as_f64()?.to_f32(),
+        span: (obj.field("scale")?.as_f64()? * ref_width).to_f32(), split }
+}
+
+fn empty_image() -> image.Image { image.Image { w: 0, h: 0, pixels: [] } }
+
+fn read_image(path: str) -> image.Image needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, 32_000_000) else { return empty_image() }
+    let decoded = try image.decode(bytes.view_of(), image.Caps { max_pixels: 16_777_216 })
+    let .Ok(pic) = move decoded else { return empty_image() }
+    pic
+}
+
+fn artwork(mut sh: ui.Window, path: str, width: u32) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+    let pic = read_image(path)
+    if pic.w == 0 { return ui.ImageId.none() }
+    if pic.w > width {
+        let height = std.num.max(1, (pic.h.to_u64() * width.to_u64() / pic.w.to_u64()).to_u32())
+        if (try image.resample(pic, width, height, .Lanczos)) is .Ok(thumb) {
+            return sh.upload_image(thumb.pixels.view_of(), thumb.w.to_u64(), thumb.h.to_u64())
+        }
+    }
+    sh.upload_image(pic.pixels.view_of(), pic.w.to_u64(), pic.h.to_u64())
+}
+
+struct MapPixels {
+    transform: Transform = Transform {}
+    upper: image.Image = empty_image()
+    lower: image.Image = empty_image()
+    field: Footprint = Footprint {}
+    source: str = ""
+    rejected: bool = false
+}
+
+fn read_radar(root: str, map: str, awpy: bool) -> MapPixels needs { std.sys.Fs } {
+    if root.is_empty() || !deadeye.spatial.valid_map(map) { return MapPixels {} }
+    let path = if awpy { "$root/map_data.json" } else { "$root/$map/manifest.json" }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, 1_048_576) else { return MapPixels {} }
+    let .Ok(t) = try manifest_transform(bytes.view_of(), map, awpy) else { return MapPixels {} }
+    if !t.valid() { return MapPixels {} }
+    let upper = read_image(if awpy { "$root/radars/$map.png" } else { "$root/$map/radar_upper.webp" })
+    if upper.w < 128 || upper.w != upper.h { return MapPixels {} }
+    let lower = if t.split.is_some() {
+        read_image(if awpy { "$root/radars/${map}_lower.png" } else { "$root/$map/radar_lower.webp" })
+    } else { empty_image() }
+    let name = std.path.file_name(root) ?? ""
+    let source = if awpy { "AWPy $name" } else {
+        let id = try { std.json.Cursor.new(bytes.view_of()).field("source")?.field("depot_hash")?.as_str()? }
+        "Overview ${id.ok() ?? map.clone()}"
+    }
+    MapPixels { transform: t, upper: move upper, lower: move lower, source }
+}
+
+struct Radar {
+    images: MapPixels = MapPixels {}
+    view: MapView = MapView {}
+    id: ui.ImageId = ui.ImageId.none()
+    temp: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Radar.update(mut a: Radar, mut sh: ui.Window, camera: Camera2D) needs { ui.WindowHost } {
+    let size = a.images.upper.w.to_u64()
+    let crop = camera.crop(size)
+    if crop == a.view.crop && !a.id.is_none() { return }
+    a.view = MapView { transform: a.images.transform, crop, width: size }
+    let pic = if crop.lower { a.images.lower } else { a.images.upper }
+    if size == 0 || pic.w.to_u64() != size || pic.w != pic.h {
+        if !a.id.is_none() { sh.release_image(a.id); a.id = ui.ImageId.none() }
+        return
+    }
+    if crop.size == size && crop.height == size {
+        a.id = sh.replace_image(a.id, pic.pixels.view_of(), size, size)
+    } else {
+        a.temp.clear()
+        let src = pic.pixels.view_of()
+        for row in crop.y..(crop.y + crop.height) {
+            let offset = (row * size + crop.x) * 4
+            a.temp.push_bytes(src[offset..(offset + crop.size * 4)])
+        }
+        a.id = sh.replace_image(a.id, a.temp.view_of(), crop.size, crop.height)
+    }
+}
+
+fn map_name(map: str) -> str {
+    match map {
+        "de_ancient" => "Ancient"
+        "de_anubis" => "Anubis"
+        "de_cache" => "Cache"
+        "de_cbble" => "Cobblestone"
+        "de_dust2" => "Dust II"
+        "de_inferno" => "Inferno"
+        "de_mirage" => "Mirage"
+        "de_nuke" => "Nuke"
+        "de_overpass" => "Overpass"
+        "de_vertigo" => "Vertigo"
+        "de_train" => "Train"
+        "cs_office" => "Office"
+        "cs_italy" => "Italy"
+        "" => "Unknown map"
+        _ => map.clone()
+    }
+}

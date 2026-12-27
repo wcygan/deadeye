@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, std140) uniform PostParams {
+    vec4 texel;
+    vec4 a;
+    vec4 b;
+    vec4 bloom;
+    vec4 curve;
+    vec4 curve2;
+    vec4 lut;
+    vec4 pov_fx;
+} params;
+
+layout(set = 1, binding = 1) uniform texture2D u_input;
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D u_output;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(u_output);
+    if (id.x >= sz.x || id.y >= sz.y) return;
+    vec2 uv = (vec2(id) + 0.5) / vec2(sz);
+    vec2 st = params.texel.zw;
+    vec3 sum = textureLod(sampler2D(u_input, u_samplers[3]), uv + st * -2.196197, 0.0).rgb * 0.121596;
+    sum += textureLod(sampler2D(u_input, u_samplers[3]), uv + st * -0.430063, 0.0).rgb * 0.529213;
+    sum += textureLod(sampler2D(u_input, u_samplers[3]), uv + st *  1.0,      0.0).rgb * 0.227595;
+    sum += textureLod(sampler2D(u_input, u_samplers[3]), uv + st *  2.196197, 0.0).rgb * 0.121596;
+    imageStore(u_output, id, vec4(sum, 1.0));
+}

@@ -1,0 +1,656 @@
+namespace deadeye
+
+fn App.read_config(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+    let values = s.catalog.settings
+    s.prefs.freeze = values.lookup("freeze") == .Some("on")
+    s.prefs.names = values.lookup("names") != .Some("off")
+    s.prefs.arcs = values.lookup("arcs") != .Some("off")
+    s.prefs.auto_floor = values.lookup("auto-floor") != .Some("off")
+    s.prefs.xray = s.cli_xray || values.lookup("xray") == .Some("on")
+    s.prefs.audio_muted = values.lookup("audio-muted") == .Some("on")
+    let vol_pct = std.num.parse_u64(values.lookup("audio-volume") ?? "85") ?? 85
+    s.prefs.audio_volume = std.f32.clamp(vol_pct.to_f32() / 100.0, 0.0, 1.0)
+    s.prefs.maps = std.sys.Env.var("DEADEYE_MAPS") ?? values.lookup("maps") ?? ""
+    s.prefs.geometry = std.sys.Env.var("DEADEYE_SPATIAL_ROOT") ?? values.lookup("geometry") ?? ""
+    s.prefs.packs = if !s.cli_packs.is_empty() {
+        s.cli_packs.clone()
+    } else {
+        std.sys.Env.var("DEADEYE_PACKS_DIR") ?? values.lookup("packs") ?? ""
+    }
+    s.prefs.discovered_packs = if s.prefs.packs.is_empty() {
+        discover_default_pack_dir(s.root, std.sys.home_dir() ?? "", s.resources)
+    } else { "" }
+    let saved_q = deadeye.render3d.parse_quality(values.lookup("quality") ?? "high") ?? deadeye.render3d.QUALITY_HIGH
+    s.prefs.quality = s.cli_quality ?? saved_q
+    s.prefs.automatic_maps = s.prefs.maps.is_empty()
+    if s.prefs.automatic_maps {
+        for path in ["${s.root}/maps", "${s.resources}/maps"] {
+            if std.sys.Fs.exists(path) ?? false { s.prefs.maps = path.clone(); break }
+        }
+    }
+}
+
+fn App.refresh_catalog(mut s: App) needs { std.sys.Fs } fails { deadeye.library.Error } {
+    s.catalog = deadeye.library.load(s.root)?
+    s.library.maps.clear()
+    for e in s.catalog.entries {
+        if !s.library.maps.contains(e.map) { s.library.maps.push(e.map.clone()) }
+    }
+    s.library.maps.sort()
+    if s.catalog.entries.is_empty() { s.library.query = ""; s.library.favorites = false }
+    if !s.library.map.is_empty() && !s.library.maps.contains(s.library.map) { s.library.map = "" }
+    s.library.refresh(s.catalog)
+    if s.saved_offset >= s.catalog.notes.len() { s.saved_offset = 0 }
+}
+
+fn App.load_badges(mut s: App, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+    if s.prefs.maps.is_empty() { return }
+    for map in s.library.maps {
+        if !deadeye.spatial.valid_map(map) || s.library.badges.contains(map) || s.library.badges.len() >= 48 { continue }
+        let image_id = artwork(mut sh, "${s.prefs.maps}/$map/badge.webp", 104)
+        s.library.badges.insert(map.clone(), image_id)
+    }
+}
+
+fn App.forget_images(mut s: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !s.radar.id.is_none() { sh.release_image(s.radar.id) }
+    if !s.banner.is_none() { sh.release_image(s.banner) }
+    s.radar = Radar {}
+    s.banner = ui.ImageId.none()
+    s.world_ok = false
+    s.world_attempted = false
+    s.world_loaded = false
+    s.world_w = 0
+    s.world_h = 0
+    s.world3d_attempted = false
+    s.world3d_active = false
+    s.world3d_dirty = true
+    s.world3d_order += 1
+}
+
+fn App.persist(mut s: App) needs { std.sys.Fs } fails { deadeye.library.Error } {
+    if !s.review.ready() || !s.review.mark_dirty { return }
+    let .Some(i) = s.catalog.find(s.review.key) else { return }
+    deadeye.library.resume(s.root, s.review.key, s.review.tick, s.review.selected)?
+    let last = s.catalog.recent()
+    let mut_order: i64 = if last is .Some(j) { s.catalog.entries[j].reviewed } else { 0 }
+    s.catalog.entries[i].tick = s.review.tick
+    s.catalog.entries[i].player = s.review.selected
+    s.catalog.entries[i].reviewed = mut_order + 1
+    s.review.mark_dirty = false
+    if s.library.sort == .Recent { s.library.refresh(s.catalog) }
+    if s.catalog.entries[i].notes > 0 {
+        s.catalog.remember_players(s.root, s.review.key, s.review.summary)?
+    }
+}
+
+fn App.show_loaded(mut s: App, move result: Loaded, mut sh: ui.Window)
+    needs { std.sys.Fs, ui.WindowHost, deadeye.perspective.Metal } {
+    if result.order != s.order { return }
+    s.loading = ""
+    if !result.error.is_empty() {
+        s.post(result.error, true)
+        s.inspect_match(result.key)
+        return
+    }
+    if result.compare {
+        if result.review.summary.map != s.review.summary.map {
+            s.post("Choose another recording of the same map.", true)
+            return
+        }
+        if !s.spatial.aligned(result.review.data) || !s.radar.images.aligned(result.review.data) {
+            s.post("This recording does not align with the loaded map assets. Choose another match.", true)
+            return
+        }
+        let transform = s.radar.images.transform
+        s.radar.images.field.players(transform, result.review.data)
+        s.comparison = move result.review
+        s.comparison_round = 0
+        if s.layer == .Opening { s.review.changed = true; s.tools = true }
+        else { s.set_layer(.Opening) }
+        s.dialog = .None
+        return
+    }
+    if s.world_loaded { deadeye.perspective.close(mut sh) }
+    s.forget_images(mut sh)
+    s.stale = ""
+    s.review = move result.review
+    s.spatial = move result.spatial
+    s.pack_path = move result.pack_path
+    s.shared_dir = move result.shared_dir
+    s.radar = Radar { images: move result.radar }
+    s.world = deadeye.perspective.Camera {}
+    s.camera = Camera2D { manual_floor: !s.prefs.auto_floor }
+    s.analysis = Analysis {}
+    s.layer = .Plain
+    s.tools = false
+    s.selection_dirty = true
+    s.comparison = Review {}
+    s.comparison_round = if s.review.round == 0 && s.review.summary.rounds.len() > 1 { 1 } else { 0 }
+    if !s.prefs.maps.is_empty() && deadeye.spatial.valid_map(s.review.summary.map) {
+        s.banner = banner_file(mut sh, "${s.prefs.maps}/${s.review.summary.map}/banner.webp")
+    }
+    let page = s.destination
+    if s.target_note > 0 {
+        let note = s.target_note
+        s.restore_note(note)
+    } else if s.prefs.freeze && s.catalog.find(s.review.key) is .Some(x) && s.catalog.entries[x].reviewed == 0 {
+        s.review.goto_round(0, true)
+    }
+    s.enter_recording(page)
+}
+
+fn App.enter_recording(mut s: App, page: Page) {
+    if s.page == .Imports && page == .Overview { s.origin = .Imports }
+    s.navigate(page)
+    if page.playback() && (s.return_to == .Settings || s.return_to == .Imports) { s.return_to = .Overview }
+}
+
+// Use the identical restore path when the match is already in memory and
+// when it came from disk. Never silently substitute a different moment.
+fn App.restore_note(mut s: App, id: i64) {
+    for n in s.catalog.notes {
+        if n.id != id || n.key != s.review.key { continue }
+        let .Some(round) = s.review.summary.round_at(n.tick) else {
+            s.post("This bookmark falls outside the recorded rounds. The note is still saved.", true)
+            return
+        }
+        let tick = n.tick
+        let player = n.player
+        let missing = player != 0 && s.review.summary.player_index(player).is_none()
+        s.review.watch(round, tick, player, true)
+        s.review.cue = .Note(id)
+        s.selection_dirty = true
+        if missing {
+            s.post("Restored the tick. The bookmarked player is missing from this recording.", true)
+        }
+        return
+    }
+    s.post("This bookmark is no longer available.", true)
+}
+
+fn App.start_open(mut s: App, j: Lanes, key: str, page: Page, bookmark: i64, compare: bool) {
+    let .Some(i) = s.catalog.find(key) else { s.post("This match is no longer in the library.", true); return }
+    if !s.loading.is_empty() { return }
+    s.review.pause()
+    if !compare && s.stale != key && s.review.key == key && s.review.ready() {
+        if bookmark > 0 { s.restore_note(bookmark) }
+        s.enter_recording(page)
+        return
+    }
+    s.notice = ""
+    s.order += 1
+    s.destination = page
+    s.target_note = bookmark
+    s.loading = key.clone()
+    s.dialog = .None
+    let request = OpenRequest { order: s.order, entry: s.catalog.entries[i].clone(), maps: s.prefs.maps.clone(),
+        spatial: s.prefs.geometry.clone(), packs: s.prefs.packs.clone(), resources: s.resources.clone(),
+        discover_radar: s.prefs.automatic_maps, compare }
+    if j.opens.try_send(move request).is_err() { s.loading = ""; s.post("Finishing the last review. Try again in a moment.", true) }
+}
+
+fn App.enqueue(mut s: App, paths: [str], auto: bool) {
+    let first = s.queue.rows.len()
+    for path in paths {
+        let file = std.path.file_name(path) ?? "Recording"
+        let id = s.queue.rows.len() + 1
+        s.queue.rows.push(Row { id, path: path.clone(), file, auto_open: auto && paths.len() == 1 })
+    }
+    if !paths.is_empty() {
+        if s.queue.cursor >= first { s.imports_offset = page_start(first) }
+        s.notice = ""
+        if paths.len() > 1 && s.page == .Library { s.navigate(.Imports) }
+    }
+}
+
+fn Queue.advance_cursor(mut q: Queue) {
+    let n = q.rows.len()
+    let c = q.cursor
+    while c < n {
+        let st = q.rows[c].status
+        if st == .Waiting || st == .Importing { break }
+        c += 1
+    }
+    q.cursor = c
+}
+
+fn Queue.find_row_by_id(q: Queue, id: u64) -> Option<u64> {
+    if id >= 1 && id - 1 < q.rows.len() && q.rows[id - 1].id == id { return .Some(id - 1) }
+    for i in 0..q.rows.len() {
+        if q.rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn Queue.remove_active(mut q: Queue, idx: u64) {
+    let kept = Vec.with_capacity<u64>(q.active.len())
+    for a in q.active {
+        if a != idx { kept.push(a) }
+    }
+    q.active = move kept
+    q.busy = !q.active.is_empty()
+}
+
+fn App.cancel_one(mut s: App, j: Lanes, id: u64) {
+    let .Some(i) = s.queue.find_row_by_id(id) else { return }
+    let st = s.queue.rows[i].status
+    if st != .Importing && st != .Waiting { return }
+    if st == .Importing {
+        j.cancel_job(id)
+        if i == s.queue.cursor { s.queue.cancel_active = true }
+    }
+    s.queue.rows[i].status = .Canceled
+    s.queue.rows[i].details = ""
+    s.queue.advance_cursor()
+}
+
+fn App.cancel(mut s: App, j: Lanes, all_items: bool) {
+    let q = s.queue.cursor
+    if all_items {
+        s.queue.cancel_scans = s.queue.scans
+        j.stop.store(s.queue.revision, .Release)
+        if !s.queue.rows.is_empty() {
+            let max_id = s.queue.rows[s.queue.rows.len() - 1].id
+            j.cancel.store(max_id, .Release)
+        }
+        s.queue.cancel_active = true
+        for i in q..s.queue.rows.len() {
+            let st = s.queue.rows[i].status
+            if st == .Waiting || st == .Importing {
+                s.queue.rows[i].status = .Canceled
+                s.queue.rows[i].details = ""
+            }
+        }
+        s.queue.advance_cursor()
+        return
+    }
+    if q < s.queue.rows.len() {
+        let id = s.queue.rows[q].id
+        s.cancel_one(j, id)
+    }
+}
+
+fn App.scan(mut s: App, j: Lanes, move paths: Vec<str>) {
+    if paths.is_empty() { return }
+    s.queue.revision += 1
+    if j.scans.try_send(.Demos { id: s.queue.revision, paths: move paths }).is_ok() { s.queue.scans += 1 }
+    else { s.post("Folder scan unavailable. Restart Deadeye and try again.", true) }
+}
+
+fn App.process_import(mut s: App, j: Lanes, receipt: Receipt, mut sh: ui.Window)
+    needs { std.sys.Fs, ui.WindowHost } fails { deadeye.library.Error } {
+    let .Some(i) = s.queue.find_row_by_id(receipt.id) else { return }
+    if receipt.complete {
+        s.queue.remove_active(i)
+    }
+    if receipt.canceled || s.queue.rows[i].status == .Canceled {
+        if receipt.complete { s.queue.advance_cursor() }
+        return
+    }
+    let report = receipt.report
+    s.queue.rows[i].progress = report.progress
+    s.queue.rows[i].details = report.message.clone()
+    if !receipt.complete { return }
+    if !report.success {
+        s.queue.rows[i].status = .Failed
+        s.queue.advance_cursor()
+        s.post(report.message, true)
+        return
+    }
+    let rebuilding = !s.queue.rows[i].rebuilding.is_empty()
+    if rebuilding && s.queue.rows[i].rebuilding != report.key {
+        s.queue.rows[i].status = .Failed
+        s.queue.rows[i].details = "File contents changed. Import it as a separate match."
+        s.queue.advance_cursor()
+        s.post("The file is a different recording. Your original match and notes are unchanged.", true)
+        return
+    }
+    let duplicate = s.catalog.find(report.key).is_some()
+    let entry = deadeye.library.Entry.from_report(report)
+    s.queue.rows[i].status = .Failed
+    s.queue.rows[i].details = "The recording parsed but the library could not be updated."
+    deadeye.library.upsert(s.root, entry)?
+    s.refresh_catalog()?
+    s.load_badges(mut sh)
+    s.queue.rows[i].key = report.key.clone()
+    s.queue.rows[i].status = if duplicate && !rebuilding { .Duplicate } else { .Ready }
+    let label = "${map_name(entry.map)}    ${entry.score_left} – ${entry.score_right}"
+    s.queue.rows[i].details = label.clone()
+    s.queue.advance_cursor()
+    if rebuilding && entry.key == s.review.key { s.stale = entry.key.clone() }
+    if rebuilding && entry.key == s.comparison.key { s.reset_comparison() }
+    if s.queue.rows[i].auto_open && (s.page == .Library || s.page == .Imports) && s.dialog == .None && s.loading.is_empty() {
+        s.persist()?
+        s.start_open(j, entry.key, .Overview, 0, false)
+    }
+    if rebuilding { s.post("Replay cache rebuilt.", false) }
+    else if duplicate { s.post("Already in your library. The recording location is up to date.", false) }
+    else if s.queue.rows[i].auto_open && s.loading.is_empty() { s.post("$label added to the library.", false) }
+}
+
+fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
+    needs { std.sys.Fs, std.sys.Process, ui.WindowHost, deadeye.perspective.Metal } {
+    let changed = false
+    while true {
+        let .Ok(result) = j.lists.try_recv() else { break }
+        changed = true
+        if result is .Storage(report) { s.usage = .Some(report); s.measuring = false; continue }
+        let .Demos(batch) = result else { continue }
+        if s.queue.scans > 0 { s.queue.scans -= 1 }
+        if s.queue.cancel_scans > 0 { s.queue.cancel_scans -= 1; continue }
+        s.enqueue(batch.paths.view_of(), !s.queue.batch)
+        if !batch.problems.is_empty() {
+            s.post(batch.problems[0], true)
+            for message in batch.problems { s.queue.diagnostics.push(message.clone()) }
+        }
+    }
+    while true {
+        let .Ok(receipt) = j.receipts.try_recv() else { break }
+        changed = true
+        if (try s.process_import(j, receipt, mut sh)) is .Err(e) { s.post(e.message, true) }
+    }
+    s.queue.advance_cursor()
+    let now_ns = std.perf.now_ns()
+    // Dispatch up to IMPORT_WORKERS (4) concurrent `--ingest` child processes.
+    // Brief 40ms stagger after worker #1 preserves single-job observability for interruption recovery tests.
+    while s.queue.active.len() < IMPORT_WORKERS {
+        if s.queue.active.len() == 1 && now_ns > s.queue.last_dispatch_ns && now_ns - s.queue.last_dispatch_ns < 40_000_000u64 {
+            break
+        }
+        let next_idx: Option<u64> = .None
+        for k in s.queue.cursor..s.queue.rows.len() {
+            if s.queue.rows[k].status == .Waiting { next_idx = .Some(k); break }
+        }
+        let .Some(i) = next_idx else { break }
+        let id = s.queue.rows[i].id
+        let job = "dem-${std.sys.Process.pid()}-${std.perf.now_ns()}-$id"
+        let rebuilding = s.queue.rows[i].rebuilding.clone()
+        if j.imports.try_send(Import { id, path: s.queue.rows[i].path.clone(), job, rebuilding: move rebuilding }).is_ok() {
+            s.queue.active.push(i)
+            s.queue.busy = true
+            s.queue.cancel_active = false
+            s.queue.last_dispatch_ns = now_ns
+            s.queue.rows[i].status = .Importing
+            s.queue.rows[i].details = "Starting import"
+            changed = true
+        } else {
+            break
+        }
+    }
+    if j.loaded.try_recv() is .Ok(result) {
+        s.show_loaded(move result, mut sh)
+        changed = true
+    }
+    if j.world3d_ready.try_recv() is .Ok(res) {
+        s.world3d_loading = false
+        s.world3d_cache = move res.cache
+        if res.order == s.world3d_order {
+            s.world3d = move res.world
+            if s.page == .World { s.review.changed = true }
+        } else {
+            // User switched match or quality while loading; preserve map in LRU if ready and re-trigger.
+            if res.world.ready && res.world.host != 0 {
+                s.world3d = move res.world
+                s.world3d_dirty = true
+            }
+            s.world3d_attempted = false
+        }
+        changed = true
+    }
+    while true {
+        let .Ok(upd) = j.pack_updates.try_recv() else { break }
+        changed = true
+        if upd.done {
+            if s.pack_job == upd.map { s.pack_job = "" }
+            if upd.ok && s.review.ready() && s.review.summary.map == upd.map && !upd.pack_path.is_empty() {
+                s.pack_path = upd.pack_path.clone()
+                s.shared_dir = upd.shared_dir.clone()
+                s.world3d_attempted = false
+                s.world3d_dirty = true
+                s.world3d_order += 1
+                s.review.changed = true
+            }
+            if !upd.message.is_empty() { s.post(upd.message, !upd.ok) }
+        }
+    }
+    changed
+}
+
+fn bool_pref(v: bool) -> str { if v { "on" } else { "off" } }
+
+priv fn App.path_setting(mut s: App, spatial: bool, reset: bool, mut sh: ui.Window)
+    needs { ui.desktop.Host, std.sys.Fs, ui.WindowHost, deadeye.perspective.Metal, std.sys.Env }
+    fails { deadeye.library.Error } {
+    let path = ""
+    if !reset {
+        let picked = try folder_picker(if spatial { "Choose an AWPy patch or geometry folder" } else { "Choose a folder containing radar artwork and metadata" })
+        let .Ok(choice) = move picked else { s.post("Could not open the folder picker.", true); return }
+        let .Some(value) = move choice else { return }
+        path = move value
+    }
+    deadeye.library.set(s.root, if spatial { "geometry" } else { "maps" }, path)?
+    s.persist()?
+    s.refresh_catalog()?
+    s.read_config()
+    if s.world_loaded { deadeye.perspective.close(mut sh) }
+    s.forget_images(mut sh)
+    for key in s.library.badges.keys_view() {
+        if s.library.badges.lookup(key) is .Some(id) && !id.is_none() { sh.release_image(id) }
+    }
+    s.library.badges = Map.new()
+    s.load_badges(mut sh)
+    s.order += 1
+    s.loading = ""
+    s.review = Review {}
+    s.comparison = Review {}
+    s.spatial = deadeye.spatial.Assets.empty()
+    s.pack_path = ""
+    s.shared_dir = ""
+    s.prior = .Library
+    s.post("Asset settings saved. Open a match to load the new files.", false)
+}
+
+priv fn App.packs_setting(mut s: App, reset: bool, mut sh: ui.Window)
+    needs { ui.desktop.Host, std.sys.Fs, ui.WindowHost, deadeye.perspective.Metal, std.sys.Env }
+    fails { deadeye.library.Error } {
+    let path = ""
+    if !reset {
+        let picked = try folder_picker("Choose a folder containing CS2 3D map packs (.pack)")
+        let .Ok(choice) = move picked else { s.post("Could not open the folder picker.", true); return }
+        let .Some(value) = move choice else { return }
+        path = move value
+    }
+    deadeye.library.set(s.root, "packs", path)?
+    s.persist()?
+    s.refresh_catalog()?
+    s.read_config()
+    if s.world_loaded { deadeye.perspective.close(mut sh) }
+    s.forget_images(mut sh)
+    s.order += 1
+    s.loading = ""
+    s.review = Review {}
+    s.comparison = Review {}
+    s.spatial = deadeye.spatial.Assets.empty()
+    s.pack_path = ""
+    s.shared_dir = ""
+    s.prior = .Library
+    s.post("3D map pack settings saved. Open a match to load the new files.", false)
+}
+
+fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
+    needs { ui.desktop.Host, ui.WindowHost, deadeye.perspective.Metal, std.sys.Fs, std.sys.Env }
+    fails { deadeye.library.Error } {
+    match op {
+        .Browse => {
+            s.review.pause()
+            match (try demo_picker()) {
+                .Ok(paths) => s.scan(j, move paths)
+                .Err(_) => s.post("Cannot open the file picker. Drop a demo on the window instead.", true)
+            }
+        }
+        .Manage(key) => s.inspect_match(key)
+        .Storage => if !s.measuring {
+            if j.scans.try_send(.Storage(s.root.clone())).is_ok() { s.measuring = true }
+            else { s.usage = .None }
+        }
+        .Scan { paths } => s.scan(j, paths.clone())
+        .Open { key, page, bookmark } => { s.persist()?; s.start_open(j, key, page, bookmark, false) }
+        .Favorite { key } => {
+            if s.catalog.find(key) is .Some(i) {
+                deadeye.library.favorite(s.root, key, !s.catalog.entries[i].favorite)?
+                s.refresh_catalog()?
+            }
+        }
+        .Save { note } => {
+            deadeye.library.save_note(s.root, note)?
+            s.dialog = .None
+            s.note = ""
+            s.note_id = 0
+            s.note_tick = -1
+            s.refresh_catalog()?
+            s.post("Moment saved in Bookmarks.", false)
+        }
+        .DeleteNote { id } => {
+            deadeye.library.delete_note(s.root, id)?
+            if s.review.cue == .Note(id) { s.review.cue = .Point; s.review.lead = -1; s.review.reference = -1 }
+            s.dialog = .None
+            s.note_id = 0
+            s.note = ""
+            s.refresh_catalog()?
+        }
+        .Cache { key, remove, notes } => {
+            if s.queue.rebuilding(key) {
+                s.post("A rebuild is still queued. Cancel it or let it finish first.", true)
+                return
+            }
+            let .Some(i) = s.catalog.find(key) else { s.dialog = .None; return }
+            if remove && s.catalog.entries[i].notes != notes {
+                s.post("The number of saved notes changed. Check the match before removing it.", true)
+                s.dialog = .Storage
+                return
+            }
+            s.persist()?
+            if remove { deadeye.library.remove(s.root, key, true)? }
+            let ok = deadeye.ingest.remove_cache(s.root, key)
+            if s.review.key == key {
+                if s.world_loaded { deadeye.perspective.close(mut sh) }
+                s.forget_images(mut sh)
+                s.review = Review {}
+                s.spatial = deadeye.spatial.Assets.empty()
+                if s.page.match_view() { s.navigate(.Library) }
+            }
+            if s.comparison.key == key || !s.review.ready() { s.reset_comparison() }
+            s.order += 1
+            s.loading = ""
+            s.dialog = .None
+            s.refresh_catalog()?
+            if ok {
+                s.post(if remove { "Removed from the library. The demo is unchanged." }
+                    else { "Cache cleared. Your demo and notes are unchanged." }, false)
+            } else { s.post(if remove { "Removed the match and its notes. Could not delete its cache file." }
+                else { "Could not clear the cache. Check folder permissions." }, true) }
+        }
+        .Rebuild { key, locate } => {
+            if s.queue.rebuilding(key) { s.post("A rebuild is already queued for this match.", true); return }
+            if s.catalog.find(key) is .Some(i) {
+                let path = s.catalog.entries[i].path.clone()
+                if locate || !(std.sys.Fs.exists(path) ?? false) {
+                    let choice = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                        title: .Some("Locate the original demo"), prompt: .Some("Locate"), allowed_extensions: ["dem"]
+                    })
+                    let .Ok(.Some(paths)) = move choice else { return }
+                    if paths.len() != 1 { return }
+                    path = paths[0].clone()
+                }
+                s.dialog = .None
+                let q = s.queue.rows.len()
+                s.enqueue([path], true)
+                s.queue.rows[q].rebuilding = key.clone()
+            }
+        }
+        .Cancel(id) => s.cancel_one(j, id)
+        .CancelAll => s.cancel(j, true)
+        .Reveal { path } => if (try ui.desktop.reveal_file(path)).is_err() { s.post("The location is unavailable.", true) }
+        .ChoosePath { spatial, reset } => s.path_setting(spatial, reset, mut sh)?
+        .ChoosePacks { reset } => s.packs_setting(reset, mut sh)?
+        .FetchPack { map } => {
+            if !s.pack_job.is_empty() {
+                s.post("Already building a 3D map pack for ${s.pack_job}.", false)
+                return
+            }
+            let out_dir = std.path.join(s.root, "maps-v1")
+            if j.pack_reqs.try_send(PackRequest { map: map.clone(), out_dir }).is_ok() {
+                s.pack_job = map.clone()
+                s.post("Building 3D map pack for $map in the background…", false)
+            } else {
+                s.post("Map pack worker is busy. Try again in a moment.", true)
+            }
+        }
+        .Settings => {
+            for (name, setting) in [("names", s.prefs.names), ("freeze", s.prefs.freeze), ("arcs", s.prefs.arcs), ("auto-floor", s.prefs.auto_floor), ("xray", s.prefs.xray), ("audio-muted", s.prefs.audio_muted)] {
+                let value = bool_pref(setting)
+                if s.catalog.settings.lookup(name) != .Some(value.clone()) {
+                    deadeye.library.set(s.root, name, value)?
+                    s.catalog.settings.insert(name.clone(), move value)
+                }
+            }
+            let vol_str = "${std.num.clamp(std.f32.round(s.prefs.audio_volume * 100.0).to_u64(), 0u64, 100u64)}"
+            if s.catalog.settings.lookup("audio-volume") != .Some(vol_str.clone()) {
+                deadeye.library.set(s.root, "audio-volume", vol_str)?
+                s.catalog.settings.insert("audio-volume", move vol_str)
+            }
+            let qname = deadeye.render3d.quality_name(s.prefs.quality)
+            if s.catalog.settings.lookup("quality") != .Some(qname.clone()) {
+                deadeye.library.set(s.root, "quality", qname)?
+                s.catalog.settings.insert("quality", move qname)
+            }
+        }
+        .Checkpoint => s.persist()?
+        .Compare { key } => {
+            if key == s.review.key {
+                s.comparison = Review {}
+                s.comparison_round = if s.review.round == 0 && s.review.summary.rounds.len() > 1 { 1 } else { 0 }
+                s.dialog = .None
+                s.layer = .Opening
+                s.review.changed = true
+            } else { s.start_open(j, key, .Radar, 0, true) }
+        }
+        .Swap(player) => {
+            s.persist()?
+            let next = s.comparison_round
+            let past = s.review.round
+            if s.comparison.ready() {
+                let previous = std.mem.replace(mut s.review, move s.comparison)
+                s.comparison = move previous
+            }
+            s.comparison_round = past
+            s.analysis = Analysis {}
+            s.camera = Camera2D { manual_floor: !s.prefs.auto_floor }
+            s.world = deadeye.perspective.Camera {}
+            s.review.goto_round(next, false)
+            if player != 0 { s.choose(player) }
+            s.selection_dirty = true
+        }
+    }
+}
+
+fn Request.persistent(op: Request) -> bool {
+    match op {
+        .Save { .. } | .DeleteNote { .. } | .Cache { .. } | .Favorite { .. } | .Settings | .Checkpoint => true
+        _ => false
+    }
+}
+
+fn Queue.rebuilding(q: Queue, key: str) -> bool {
+    for i in q.cursor..q.rows.len() {
+        if q.rows[i].rebuilding == key && q.rows[i].status != .Canceled { return true }
+    }
+    false
+}
+
+fn App.reset_comparison(mut s: App) {
+    s.comparison = Review {}
+    s.comparison_round = if s.review.round == 0 && s.review.summary.rounds.len() > 1 { 1 } else { 0 }
+    s.review.changed = true
+}

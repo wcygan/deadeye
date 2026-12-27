@@ -1,0 +1,521 @@
+namespace deadeye.spatial
+
+/// The raw triangles are shared with the renderer. The acceleration structure
+/// is built once per map and only borrowed for per-frame queries.
+pub struct Assets {
+    pub root: str
+    pub source: str
+    pub message: str
+    pub nav: bloodhound.nav.Nav
+    pub mesh: bloodhound.geometry.Mesh
+    pub visibility: bloodhound.geometry.VisibilityMesh
+}
+
+pub fn Assets.empty() -> Assets {
+    Assets {
+        root: "",
+        source: "",
+        message: "No spatial data loaded.",
+        nav: bloodhound.nav.Nav.from_areas([]),
+        mesh: bloodhound.geometry.Mesh.empty(),
+        visibility: bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty()),
+    }
+}
+
+pub fn Assets.has_mesh(a: Assets) -> bool { a.visibility.tri_count > 0 }
+
+pub fn Assets.has_nav(a: Assets) -> bool { a.nav.area_count() > 0 }
+
+/// Installs a validated collision mesh extracted from a map `.pack` (`Collider` AWMH v1)
+/// when no external AWPy `.mesh` was present, enabling Follow wall-clearance & sightlines.
+pub fn Assets.set_pack_collider(mut a: Assets, move mesh: bloodhound.geometry.Mesh, source: str)
+    needs { std.tasks.Tasks } {
+    if mesh.triangles.is_empty() || mesh.vertices.is_empty() { return }
+    a.visibility = bloodhound.geometry.VisibilityMesh.build_par(mesh)
+    a.mesh = move mesh
+    if a.source.is_empty() { a.source = source.clone() }
+    if a.message == "Geometry unavailable." {
+        a.message = ""
+    } else if a.message == "Navigation unavailable. Geometry unavailable." {
+        a.message = "Navigation unavailable."
+    } else if a.message.starts_with("No local map files.") {
+        a.message = ""
+    }
+}
+
+// A map name comes from the demo. It must never choose a parent directory.
+pub fn valid_map(map: str) -> bool {
+    if map.is_empty() || map.len() > 128 { return false }
+    for c in map.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '-' { continue }
+        return false
+    }
+    true
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn patch_id(name: str) -> u64 {
+    std.num.parse_u64(name) ?? 0
+}
+
+/// The worker receives the home directory from the application thread.
+/// Prioritize a calibrated radar, then count spatial layers. Break ties
+/// with the numeric patch ID so the default uses one release per map.
+pub fn find_at(map: str, home: str) -> str needs { std.sys.Fs } {
+    if home.is_empty() || !valid_map(map) { return "" }
+    let dir = std.path.join(home, ".awpy")
+    let entries = std.sys.Fs.list(dir) ?? []
+    let best = ""
+    let best_score: u64 = 0
+    let best_id: u64 = 0
+    for entry in entries {
+        if entry.kind != .Dir { continue }
+        let id = patch_id(entry.name)
+        if id == 0 { continue }
+        let root = std.path.join(dir, entry.name)
+        let score: u64 = 0
+        if exists("$root/geometry/$map.mesh") { score += 1 }
+        if exists("$root/navs/$map.nav") { score += 1 }
+        if exists("$root/radars/$map.png") && exists("$root/map_data.json") { score += 3 }
+        if score > best_score || (score > 0 && score == best_score && id > best_id) {
+            best = move root
+            best_id = id
+            best_score = score
+        }
+    }
+    best
+}
+
+const NAV_LIMIT: u64 = 8 * 1024 * 1024
+const MESH_LIMIT: u64 = 32 * 1024 * 1024
+
+priv fn read_asset(path: str, limit: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    try { std.sys.Fs.read_regular_bounded(path, limit)? } catch {
+        std.sys.IoError { .. } => fail bloodhound.error.parse_err("Unreadable or oversized file")
+    }
+}
+
+// MBTR has the same indexed geometry layout as AWMH and a surface flag
+// per triangle. Keep only the surfaces marked as blocking vision.
+priv fn collision(data: [u8]) -> bloodhound.geometry.Mesh fails { bloodhound.error.Error } {
+    let mesh = bloodhound.geometry.Mesh.parse_mesh(data, b"MBTR")?
+    let n = mesh.triangles.len()
+    let off = 16 + (mesh.vertices.len() + n) * 12
+    if off + n != data.len() { fail bloodhound.error.parse_err("Invalid surface flags") }
+    let keep: u64 = 0
+    for i in 0..n {
+        if (data[off + i] & 1) != 0 {
+            let tri = mesh.triangles[i]
+            mesh.triangles[keep] = tri
+            keep += 1
+        }
+    }
+    mesh.triangles.truncate(keep)
+    mesh
+}
+
+priv fn read_mesh(path: str) -> bloodhound.geometry.Mesh
+    needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let bytes = read_asset(path, MESH_LIMIT)?
+    let mesh = if path.ends_with(".zst") {
+        let raw = try { std.compress.zstd.decompress(bytes.view_of(), MESH_LIMIT)? } catch {
+            _ => fail bloodhound.error.parse_err("Invalid Zstandard frame")
+        }
+        collision(raw.view_of())?
+    } else if path.ends_with(".tri") {
+        collision(bytes.view_of())?
+    } else {
+        bloodhound.geometry.Mesh.from_bytes(bytes.view_of())?
+    }
+    if mesh.triangles.is_empty() { fail bloodhound.error.parse_err("Empty mesh") }
+    for v in mesh.vertices {
+        if !valid_point(v) { fail bloodhound.error.parse_err("Invalid mesh coordinates") }
+    }
+    mesh
+}
+
+priv fn read_nav(path: str) -> bloodhound.nav.Nav
+    needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let bytes = read_asset(path, NAV_LIMIT)?
+    let nav = bloodhound.nav.Nav.from_bytes(bytes.view_of())?
+    if nav.areas.is_empty() { fail bloodhound.error.parse_err("Empty navigation mesh") }
+    for area in nav.areas {
+        if !valid_point(area.centroid) || !std.f32.is_finite(area.area_size) {
+            fail bloodhound.error.parse_err("Invalid navigation coordinates")
+        }
+    }
+    nav
+}
+
+priv fn valid_point(v: [f32; 3]) -> bool {
+    for i in 0..3 {
+        if !std.f32.is_finite(v[i]) || std.f32.abs(v[i]) > 1000000.0 { return false }
+    }
+    true
+}
+
+/// Load optional, user-provided spatial files independently. An unreadable
+/// mesh must leave navigation available, and vice versa.
+pub fn load_at(map: str, root: str) -> Assets needs { std.sys.Fs, std.tasks.Tasks } {
+    let a = Assets.empty()
+    if root.is_empty() || !valid_map(map) {
+        a.message = "No local map files. Choose a folder with navigation or geometry."
+        return a
+    }
+
+    let name = std.path.file_name(root) ?? ""
+    a.source = if patch_id(name) > 0 && exists("$root/manifest.json") {
+        "AWPy $name"
+    } else { "Local map files" }
+    a.root = root.clone()
+    let nav = if exists("$root/navs/$map.nav") { "$root/navs/$map.nav" } else { "$root/$map.nav" }
+    let mesh = if exists("$root/geometry/$map.mesh") { "$root/geometry/$map.mesh" }
+        else if exists("$root/$map.mesh") { "$root/$map.mesh" }
+        else if exists("$root/$map/collision.tri.zst") { "$root/$map/collision.tri.zst" }
+        else { "$root/$map/collision.tri" }
+    let issues: Vec<str> = []
+    if exists(nav) {
+        match (try read_nav(nav)) {
+            .Ok(n) => a.nav = move n
+            .Err(_) => issues.push("Cannot read $map.nav.")
+        }
+    } else {
+        issues.push("Navigation unavailable.")
+    }
+    if exists(mesh) {
+        match (try read_mesh(mesh)) {
+            .Ok(m) => {
+                a.visibility = bloodhound.geometry.VisibilityMesh.build_par(m)
+                a.mesh = move m
+                if !mesh.ends_with(".mesh") { a.source = "Local MBTR v1" }
+            }
+            .Err(_) => issues.push("Cannot read map geometry.")
+        }
+    } else {
+        issues.push("Geometry unavailable.")
+    }
+    a.message = std.text.join(issues, " ")
+    a
+}
+
+pub const SMOKE_RADIUS: f32 = 144.0
+pub const FIRE_RADIUS: f32 = 120.0
+pub const FOV: f32 = 90.0
+const RAD: f32 = std.f32.PI / 180.0
+
+/// Check the playback actor is alive separately. Death events may occur
+/// between the last snapshot and the current tick.
+pub fn eligible(p: bloodhound.datasets.PlayerTick) -> bool {
+    p.has_pos && (p.side == 2 || p.side == 3) && p.health > 0
+        && valid_point([p.x, p.y, p.z])
+}
+
+pub fn observer(p: bloodhound.datasets.PlayerTick) -> bloodhound.map_control.Observer {
+    bloodhound.map_control.Observer {
+        pos: [p.x, p.y, p.z],
+        team: if p.side == 3 { .Ct } else { .T },
+        crouched: (p.status_bits & (1 << 3)) != 0,
+        blind: (p.status_bits & (1 << 9)) != 0,
+        yaw: if std.f32.is_finite(p.yaw) { .Some(p.yaw) } else { .None },
+    }
+}
+
+pub fn smoke(pos: [f32; 3]) -> bloodhound.map_control.Occluder {
+    bloodhound.map_control.Occluder {
+        center: [pos[0], pos[1], pos[2] + 52.0],
+        radius: SMOKE_RADIUS,
+    }
+}
+
+pub fn fire(pos: [f32; 3]) -> bloodhound.map_control.Occluder {
+    bloodhound.map_control.Occluder { center: pos, radius: FIRE_RADIUS }
+}
+
+pub fn eye(o: bloodhound.map_control.Observer) -> [f32; 3] {
+    let p = bloodhound.map_control.Params.default()
+    let height = if o.crouched { p.crouch_eye_height } else { p.eye_height }
+    [o.pos[0], o.pos[1], o.pos[2] + height]
+}
+
+// Keep the smoke approximation independent of the geometry result. The
+// nearest point must fall on the finite segment, even for a zero-length ray.
+priv fn through_smoke(origin: [f32; 3], target: [f32; 3], smokes: [bloodhound.map_control.Occluder]) -> bool {
+    let d = bloodhound.geometry.vec3_sub(target, origin)
+    let len2 = bloodhound.geometry.vec3_dot(d, d)
+    for cloud in smokes {
+        let c = bloodhound.geometry.vec3_sub(cloud.center, origin)
+        let t = if len2 > std.f32.EPSILON {
+            std.f32.clamp(bloodhound.geometry.vec3_dot(c, d) / len2, 0.0, 1.0)
+        } else { 0.0 }
+        let delta: [f32; 3] = [c[0] - d[0] * t, c[1] - d[1] * t, c[2] - d[2] * t]
+        if bloodhound.geometry.vec3_dot(delta, delta) <= cloud.radius * cloud.radius { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct Sight {
+    pub clear: Option<bool>
+    pub in_fov: bool
+    pub fov_known: bool
+    pub smoked: bool
+    pub distance: f32
+}
+
+/// One static eye-to-eye segment. 'clear' never includes smoke, aim, flash,
+/// pitch or a claim that a player actually saw the other player.
+pub fn sight(
+    a: Assets,
+    viewer: bloodhound.map_control.Observer,
+    target: bloodhound.map_control.Observer,
+    smokes: [bloodhound.map_control.Occluder],
+) -> Sight {
+    let start = eye(viewer)
+    let end = eye(target)
+    let delta = bloodhound.geometry.vec3_sub(end, start)
+    let dist = std.f32.sqrt(bloodhound.geometry.vec3_dot(delta, delta))
+    let horizontal = std.f32.sqrt(delta[0] * delta[0] + delta[1] * delta[1])
+    let yaw = viewer.yaw ?? 0.0
+    let fov_known = viewer.yaw.is_some() && std.f32.is_finite(yaw) && horizontal > std.f32.EPSILON
+    let (s, c) = std.f32.sin_cos(yaw * RAD)
+    let in_fov = fov_known && (delta[0] * c + delta[1] * s) >= horizontal * std.f32.cos(FOV * RAD * 0.5)
+    let clear: Option<bool> = if a.has_mesh() && valid_point(start) && valid_point(end) && dist > std.f32.EPSILON {
+        .Some(a.visibility.is_visible(start, end))
+    } else { .None }
+    Sight {
+        clear, in_fov, fov_known,
+        smoked: through_smoke(start, end, smokes),
+        distance: dist,
+    }
+}
+
+/// A fan of horizontal rays from the viewer's eye. Each endpoint is a
+/// conservative estimate of the first obstruction within the given range.
+pub fn field(
+    a: Assets,
+    viewer: bloodhound.map_control.Observer,
+    smokes: [bloodhound.map_control.Occluder],
+    range: f32,
+) -> Vec<[f32; 3]> {
+    let .Some(yaw) = viewer.yaw else { return [] }
+    if !a.has_mesh() || viewer.blind || !valid_point(viewer.pos)
+        || !std.f32.is_finite(yaw) || !std.f32.is_finite(range) || range <= 0.0 { return [] }
+    let fan: Vec<[f32; 3]> = Vec.with_capacity(49)
+    let start = eye(viewer)
+    // All segments share an origin. Bloodhound can check the last few
+    // blocking triangles before it traverses the full index again.
+    let cache = bloodhound.geometry.ShadowCache.empty()
+    for i in 0..49 {
+        let (s, c) = std.f32.sin_cos((yaw + FOV * (i.to_f32() / 48.0 - 0.5)) * RAD)
+        let lo: f32 = 0.0
+        let hi = range
+        let probe = range
+        for _ in 0..13 {
+            let end: [f32; 3] = [start[0] + c * probe, start[1] + s * probe, start[2]]
+            if through_smoke(start, end, smokes) || a.visibility.is_occluded_cached(start, end, mut cache) {
+                hi = probe
+            } else {
+                lo = probe
+                if probe == range { break }
+            }
+            probe = (lo + hi) * 0.5
+        }
+        fan.push([start[0] + c * lo, start[1] + s * lo, start[2]])
+    }
+    fan
+}
+
+pub struct Route {
+    pub points: Vec<[f32; 3]>
+    pub areas: Vec<u32>
+    pub seconds: Option<f64>
+}
+
+priv fn no_route() -> Route { Route { points: [], areas: [], seconds: .None } }
+
+// A nearest-Z search alone can map a player on an unmeshed upper floor
+// onto an area far below. Allow a step or jump, never an entire storey.
+priv fn area_at(a: Assets, point: [f32; 3]) -> Option<u32> {
+    if !valid_point(point) { return .None }
+    let .Some(i) = a.nav.find_area_idx(point) else { return .None }
+    let area = a.nav.areas[i.to_u64()]
+    if point[2] < area.min_z - 72.0 || point[2] > area.max_z + 72.0 { return .None }
+    .Some(i)
+}
+
+// Only rejected layers carry a count. Absent layers and short recordings
+// provide no evidence for rejecting a comparison.
+@derive(Copy)
+priv struct Alignment {
+    tested: u64 = 0
+    rejected_nav: Option<u64> = .None
+    rejected_mesh: Option<u64> = .None
+}
+
+// Take one row per interval, varying the offset to avoid sampling the same
+// player at every tick.
+priv fn alignment(a: Assets, m: bloodhound.datasets.MatchData) -> Alignment {
+    if !a.has_nav() && !a.has_mesh() { return Alignment {} }
+    let rows = m.snapshots.view_of()
+    let n = rows.tick.len()
+    let bins = if n > 512 { 512 } else { n }
+    let tested: u64 = 0
+    let on_nav: u64 = 0
+    let on_floor: u64 = 0
+    for i in 0..bins {
+        let first = i * n / bins
+        let width = (i + 1) * n / bins - first
+        let k = first + (i * 17) % width
+        if !rows.has_pos[k] || rows.health[k] <= 0 || (rows.side[k] != 2 && rows.side[k] != 3) { continue }
+        let p: [f32; 3] = [rows.x[k], rows.y[k], rows.z[k]]
+        if !valid_point(p) { continue }
+        tested += 1
+        if a.has_nav() && area_at(a, p).is_some() { on_nav += 1 }
+        if a.has_mesh() && a.visibility.floor(p[0], p[1], p[2] - 8.0, p[2] + 8.0).is_some() { on_floor += 1 }
+    }
+    let result = Alignment { tested }
+    if tested >= 64 {
+        if a.has_nav() && on_nav * 3 < tested { result.rejected_nav = .Some(on_nav) }
+        if a.has_mesh() && on_floor * 3 < tested { result.rejected_mesh = .Some(on_floor) }
+    }
+    result
+}
+
+/// Check a comparison without changing the current recording's loaded layers.
+/// A match still needs the same map key. This test detects gross mismatches.
+@budget(max_heap_allocs: 0)
+pub fn Assets.aligned(a: Assets, m: bloodhound.datasets.MatchData) -> bool {
+    let result = alignment(a, m)
+    result.rejected_nav.is_none() && result.rejected_mesh.is_none()
+}
+
+/// Disable each grossly mismatched layer independently when opening a replay.
+pub fn Assets.check_positions(mut a: Assets, m: bloodhound.datasets.MatchData) {
+    let result = alignment(a, m)
+    let tested = result.tested
+    if result.rejected_nav is .Some(on_nav) {
+        a.nav = bloodhound.nav.Nav.from_areas([])
+        if !a.message.is_empty() { a.message.push(" ") }
+        a.message.push("Navigation disabled. Only $on_nav of $tested positions fit.")
+    }
+    if result.rejected_mesh is .Some(on_floor) {
+        a.mesh = bloodhound.geometry.Mesh.empty()
+        a.visibility = bloodhound.geometry.VisibilityMesh.build(a.mesh)
+        if !a.message.is_empty() { a.message.push(" ") }
+        a.message.push("Geometry disabled. Only $on_floor of $tested positions fit.")
+    }
+}
+
+priv fn can_reach(a: Assets, o: bloodhound.map_control.Observer, fires: [bloodhound.map_control.Occluder]) -> bool {
+    let .Some(i) = area_at(a, o.pos) else { return false }
+    let center = a.nav.areas[i.to_u64()].centroid
+    for f in fires {
+        let d = bloodhound.geometry.vec3_sub(center, f.center)
+        if bloodhound.geometry.vec3_dot(d, d) <= f.radius * f.radius { return false }
+    }
+    true
+}
+
+/// Bloodhound chooses the directed, minimum-travel-time path. The first
+/// and last point anchor its centroids to the requested positions.
+pub fn route(a: Assets, start: [f32; 3], end: [f32; 3]) -> Route {
+    if !a.has_nav() { return no_route() }
+    let .Some(src) = area_at(a, start) else { return no_route() }
+    let .Some(dst) = area_at(a, end) else { return no_route() }
+    let first = a.nav.areas[src.to_u64()].area_id
+    let last = a.nav.areas[dst.to_u64()].area_id
+    if first == last {
+        let d = bloodhound.geometry.vec3_sub(end, start)
+        let seconds = std.f32.sqrt(bloodhound.geometry.vec3_dot(d, d)).to_f64() / 250.0
+        return Route { points: [start, end], areas: [first], seconds: .Some(seconds) }
+    }
+    let scratch = bloodhound.nav.DijkstraScratch.new(a.nav.area_count())
+    let path = a.nav.find_path_with(first, last, .TravelTime, mut scratch)
+    if path.is_empty() { return no_route() }
+    let points: Vec<[f32; 3]> = Vec.with_capacity(path.len())
+    points.push(start)
+    for i in 1..(path.len() - 1) {
+        let .Some(k) = a.nav.area_idx(path[i]) else { return no_route() }
+        points.push(a.nav.areas[k.to_u64()].centroid)
+    }
+    points.push(end)
+    Route { points: move points, areas: move path, seconds: .Some(scratch.dist[dst.to_u64()]) }
+}
+
+/// Area-weighted control for known living players. Vision uses the
+/// horizontal field and active smoke. Reachability uses path distance
+/// and the estimated burning areas instead.
+pub fn control(
+    a: Assets,
+    observers: [bloodhound.map_control.Observer],
+    smokes: [bloodhound.map_control.Occluder],
+    fires: [bloodhound.map_control.Occluder],
+    reach: bool,
+) -> Option<bloodhound.map_control.MapControl> {
+    if !a.has_nav() || observers.is_empty() { return .None }
+    let params = bloodhound.map_control.Params.default()
+    params.fov = FOV
+    if reach {
+        let origins = [o for o in observers if can_reach(a, o, fires)]
+        if origins.is_empty() { return .None }
+        return .Some(bloodhound.map_control.reachability_control(a.nav, origins.view_of(), fires, params))
+    }
+    if !a.has_mesh() { return .None }
+    for o in observers {
+        if !o.blind && o.yaw.is_none() { return .None }
+    }
+    .Some(bloodhound.map_control.vision_control(a.nav, a.visibility, observers, smokes, params))
+}
+
+/// Only active, positioned players contribute to analysis at this tick.
+/// Keep the player key beside each observation without owning replay data.
+pub struct Scene {
+    pub ids: Vec<u64> = []
+    pub observers: Vec<bloodhound.map_control.Observer> = []
+    pub smokes: Vec<bloodhound.map_control.Occluder> = []
+    pub fires: Vec<bloodhound.map_control.Occluder> = []
+}
+
+pub fn Scene.find(s: Scene, id: u64) -> Option<u64> {
+    for i in 0..s.ids.len() {
+        if s.ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Number of usable sources, for reporting the coverage of a reachability estimate.
+pub fn Scene.reach_count(s: Scene, a: Assets) -> u64 {
+    if !a.has_nav() { return 0 }
+    let n: u64 = 0
+    for o in s.observers {
+        if can_reach(a, o, s.fires) { n += 1 }
+    }
+    n
+}
+
+pub fn scene(frame: deadeye.playback.Frame) -> Scene {
+    let s = Scene {
+        ids: Vec.with_capacity(frame.players.len()),
+        observers: Vec.with_capacity(frame.players.len()),
+    }
+    for actor in frame.players {
+        if !actor.alive || !eligible(actor.sample) { continue }
+        let o = observer(actor.sample)
+        o.blind = o.blind || actor.flash > 0.0
+        s.ids.push(actor.id)
+        s.observers.push(o)
+    }
+    for e in frame.utility {
+        if !e.path.is_empty() { continue }
+        let pos: [f32; 3] = [e.x, e.y, e.z]
+        if !valid_point(pos) { continue }
+        if e.kind == "smoke" { s.smokes.push(smoke(pos)) }
+        if e.kind == "fire" { s.fires.push(fire(pos)) }
+    }
+    s
+}

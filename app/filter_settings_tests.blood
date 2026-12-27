@@ -1,0 +1,121 @@
+namespace deadeye
+
+priv const FILTER_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const FILTER_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const FILTER_C: str = "cccccccccccccccccccccccccccccccccccccccccccccccc"
+priv const FILTER_QUERY: str = "  TÄHTI   群 \"B\" 🟠  "
+
+priv fn filter_app(root: str) -> App needs { std.sys.Fs } fails { deadeye.library.Error } {
+    let s = App { root: root.clone(), resources: "" }
+    s.refresh_catalog()?
+    s.restore_filters()
+    move s
+}
+
+priv fn seed_filters(root: str) needs { std.sys.Fs } fails { deadeye.library.Error } {
+    for (key, map, starred) in [(FILTER_A, "de_nuke", true), (FILTER_B, "de_nuke", false), (FILTER_C, "de_mirage", true)] {
+        deadeye.library.upsert(root, deadeye.library.Entry {
+            key: key.clone(), map: map.clone(), path: "$key.dem",
+            players: "Tähti 群 \"B\" 🟠", favorite: starred,
+        })?
+    }
+}
+
+test "library filters restore every sort, Unicode search, map and favorites after relaunch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-filters")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        seed_filters(root)?
+        deadeye.library.set(root, "names", "off")?
+        let s = filter_app(root)?
+        let cmds = ui.Cmds.new<Msg>()
+        s.handle(.Search(FILTER_QUERY.clone()), mut cmds)
+        s.handle(.FilterMap("de_nuke"), mut cmds)
+        s.handle(.Favorites, mut cmds)
+        for order in [deadeye.library.Sort.Newest, .Oldest, .Map, .Recent, .Rounds] {
+            s.handle(.Sort(order), mut cmds)
+            s.save_filters()?
+            let next = filter_app(root)?
+            assert next.library.sort == order && next.library.query == FILTER_QUERY
+            assert next.library.favorites && next.library.map == "de_nuke"
+            assert next.library.rows.len() == 1
+            assert next.catalog.entries[next.library.rows[0]].key == FILTER_A
+            assert next.catalog.settings.lookup("names") == .Some("off")
+        }
+        s.handle(.ResetFilters, mut cmds)
+        s.save_filters()?
+        let restored = filter_app(root)?
+        assert restored.library.query.is_empty() && restored.library.map.is_empty()
+        assert !restored.library.favorites && restored.library.sort == .Rounds
+        assert restored.library.rows.len() == 3
+    }
+}
+
+test "library filters drop a missing map and cannot hide a first import" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-filters")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        seed_filters(root)?
+        let s = filter_app(root)?
+        s.library.map = "de_mirage"
+        s.library.sort = .Oldest
+        s.library.query = "tähti"
+        s.library.favorites = true
+        s.save_filters()?
+        deadeye.library.remove(root, FILTER_C, false)?
+        let after = filter_app(root)?
+        assert after.library.map.is_empty() && after.library.rows.len() == 1
+        assert after.library.favorites && after.library.query == "tähti"
+        deadeye.library.remove(root, FILTER_A, false)?
+        deadeye.library.remove(root, FILTER_B, false)?
+        let empty = filter_app(root)?
+        assert empty.library.rows.is_empty() && empty.library.sort == .Oldest
+        assert empty.library.map.is_empty() && !empty.library.favorites && empty.library.query.is_empty()
+        after.refresh_catalog()?
+        after.save_filters()?
+        deadeye.library.upsert(root, deadeye.library.Entry { key: FILTER_B, map: "de_ancient", path: "new.dem" })?
+        let first = filter_app(root)?
+        assert first.library.rows.len() == 1 && first.library.sort == .Oldest
+    }
+}
+
+test "library filters skip unchanged writes and retry a failed change" {
+    provide { std.sys.Host } {
+        // An empty root rejects all database access.
+        let empty = App { root: "", resources: "" }
+        empty.save_filters()?
+        assert !empty.catalog.settings.contains(FILTER_SETTINGS)
+        let dir = std.r#test.TempDir.with_prefix("deadeye-filters")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = filter_app(dir.path())?
+        s.library.sort = .Map
+        s.save_filters()?
+        s.root = ""
+        s.save_filters()?
+        s.library.sort = .Newest
+        assert (try s.save_filters()).is_err()
+        s.root = dir.path().clone()
+        s.save_filters()?
+        let restored = filter_app(dir.path())?
+        assert restored.library.sort == .Newest
+        restored.root = ""
+        restored.save_filters()?
+    }
+}
+
+test "malformed library filters and unknown sort names fall back safely" {
+    let s = App { root: "", resources: "" }
+    s.library.sort = .Oldest
+    s.catalog.settings.insert(FILTER_SETTINGS.clone(), "{")
+    s.restore_filters()
+    assert s.library.sort == .Newest && s.library.rows.is_empty()
+    s.catalog.entries.push(deadeye.library.Entry { map: "de_nuke" })
+    s.library.maps.push("de_nuke")
+    let f = LibraryFilters { sort: "unknown", map: "de_nuke", query: "nuke" }
+    s.catalog.settings.insert(FILTER_SETTINGS.clone(), std.json.encode(f))
+    s.restore_filters()
+    assert s.library.sort == .Newest && s.library.map == "de_nuke" && s.library.query == "nuke"
+    assert s.library.rows == [0u64]
+}

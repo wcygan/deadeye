@@ -1,0 +1,231 @@
+namespace deadeye
+
+fn layer_name(layer: Layer) -> str {
+    match layer {
+        .Plain => "Analyze"
+        .Sight => "Sightlines"
+        .Trades => "Trade review"
+        .Vision => "Vision control"
+        .Reach => "Reachability"
+        .Trails => "Movement trails"
+        .Opening => "Opening routes"
+        .Deaths => "Death locations"
+        .Duels => "Kill positions"
+        .Smokes => "Smoke placement"
+    }
+}
+
+fn explanation(layer: Layer) -> str {
+    match layer {
+        .Plain => ""
+        .Sight => "Field of view and spacing"
+        .Trades => "Support before a death"
+        .Vision => "Visible navigation areas"
+        .Reach => "Shortest arrival by side"
+        .Trails => "The last five seconds"
+        .Opening => "Compare rounds and matches"
+        .Deaths => "Where players died"
+        .Duels => "Where attackers fired"
+        .Smokes => "Repeated smoke blooms"
+    }
+}
+
+fn layer_pick(mut v: ui.View<Msg>, layer: Layer, icon: str) {
+    let name = layer_name(layer)
+    v.row(name, ui.Box { h: px(50.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0),
+        style: band(mut v, false, 0) }) { mut v =>
+        v.on_click(.Layer(layer))
+        v.describe(0, name)
+        symbol(mut v, "icon", icon, 15.0, SUB)
+        v.col("label", ui.Box { gap: 1.0 }) { mut v =>
+            cell(mut v, "title", name, .Fill, 13.0, INK, ui.FACE_SEMIBOLD, .Left)
+            cell(mut v, "detail", explanation(layer), .Fill, 11.5, DIM, ui.FACE_REGULAR, .Left)
+        }
+        symbol(mut v, "chevron", "chevron.right", 11.0, DIM)
+    }
+}
+
+fn section_label(mut v: ui.View<Msg>, label: str) {
+    v.row(label, ui.Box { h: px(31.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0),
+        style: color_box(mut v, CANVAS) }) { mut v =>
+        text(mut v, "label", label, 11.0, DIM, ui.FACE_BOLD)
+    }
+}
+
+fn layer_menu(mut v: ui.View<Msg>) {
+    v.scroll("menu", ui.Box.fill()) { mut v =>
+        section_label(mut v, "AT THIS TICK")
+        layer_pick(mut v, .Sight, "eye")
+        layer_pick(mut v, .Trades, "arrow.triangle.swap")
+        layer_pick(mut v, .Vision, "viewfinder")
+        layer_pick(mut v, .Reach, "figure.run")
+        layer_pick(mut v, .Trails, "point.topleft.down.curvedto.point.bottomright.up")
+        section_label(mut v, "ACROSS ROUNDS")
+        layer_pick(mut v, .Opening, "arrow.triangle.branch")
+        layer_pick(mut v, .Deaths, "xmark.circle")
+        layer_pick(mut v, .Duels, "scope")
+        layer_pick(mut v, .Smokes, "cloud")
+    }
+}
+
+fn evidence(mut v: ui.View<Msg>, key: str, label: str, val: str, color: u32) {
+    v.row(key, ui.Box { h: px(23.0), gap: 6.0, align: .Center }) { mut v =>
+        cell(mut v, "label", label, .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left)
+        text(mut v, "value", val, 12.0, color, ui.FACE_SEMIBOLD)
+    }
+}
+
+fn subhead(mut v: ui.View<Msg>, key: str, label: str) {
+    cell(mut v, key, label, .Fill, 14.0, INK, ui.FACE_SEMIBOLD, .Left)
+}
+
+fn sight_label(line: deadeye.spatial.Sight) -> str {
+    if line.clear == .Some(false) { return "Blocked" }
+    if line.clear.is_none() { return "No geometry" }
+    if line.smoked { return "Smoke estimate" }
+    if !line.fov_known { return "Aim unknown" }
+    if !line.in_fov { return "Outside cone" }
+    "Clear in cone"
+}
+
+fn App.lines_view(s: App, mut v: ui.View<Msg>, trade: bool) {
+    let a = s.analysis
+    let scene = a.scene
+    for (id, sight) in a.segments {
+        let .Some(j) = scene.find(id) else { continue }
+        let observer = scene.observers[j]
+        let name = s.review.name(id)
+        let blind = trade && observer.blind
+        let status = if blind { "Flashed" } else { sight_label(sight) }
+        let color = if blind { T } else { sight_ink(sight) }
+        v.col_at("sight", j, ui.Box { h: px(45.0), justify: .Center, gap: 0.0, style: band(mut v, false, 0) }) { mut v =>
+            if !trade { v.on_click(.Player(id)); v.describe(0, "Focus $name") }
+            evidence(mut v, "target", name, status, color)
+            let lower = s.radar.view.transform.lower(observer.pos[2])
+            let floor = if lower != s.camera.lower { "   ·   Other floor" } else { "" }
+            caption(mut v, "distance", "${rounded(sight.distance)} units$floor")
+        }
+    }
+}
+
+fn App.sight_panel(s: App, mut v: ui.View<Msg>) {
+    let r = s.review
+    let a = s.analysis
+    subhead(mut v, "actor", r.name(r.selected))
+    let .Some(index) = a.scene.find(r.selected) else {
+        caption(mut v, "none", "Select a living player with")
+        caption(mut v, "more", "a recorded position.")
+        return
+    }
+    let focus = a.scene.observers[index]
+    if focus.blind {
+        text(mut v, "flash", "Flashed at this tick", 12.0, T, ui.FACE_MEDIUM)
+    } else if a.field.is_empty() {
+        caption(mut v, "missing", "View cone unavailable")
+    } else {
+        caption(mut v, "field", "90° horizontal cone   ·   49 rays")
+        caption(mut v, "cap", "Clipped at 2,500 units")
+    }
+    line(mut v, "separator")
+    if a.teammate > 0 {
+        subhead(mut v, "nearest", "Nearest teammate")
+        evidence(mut v, "distance", r.name(a.teammate), "${rounded(a.distance)} units", INK)
+        let value = if a.seconds is .Some(t) { "~${decimal(t.to_f32())} s" } else { "Unavailable" }
+        evidence(mut v, "route", "Path to focus", value, COMPARISON)
+        line(mut v, "route-line")
+    }
+    subhead(mut v, "enemies", "Enemy eye lines")
+    s.lines_view(mut v, false)
+    if a.segments.is_empty() { caption(mut v, "none", "No opposing positions.") }
+    line(mut v, "foot")
+    caption(mut v, "source", "Static mesh and smoke spheres.")
+    caption(mut v, "limit", "A clear line cannot prove sight.")
+}
+
+fn App.trade_panel(s: App, mut v: ui.View<Msg>) {
+    let r = s.review
+    let a = s.analysis
+    let .Some(index) = a.loss else {
+        caption(mut v, "none", "No credited kills this round.")
+        return
+    }
+    let k = r.data.kills[index]
+    let killer = k.attacker_name ?? "Unknown"
+    let victim = k.victim_name ?? "Unknown"
+    subhead(mut v, "loss", "$killer   →   $victim")
+    let gun = deadeye.playback.label(k.weapon)
+    caption(mut v, "weapon", "$gun   ·   Tick ${k.tick}")
+    if k.thrusmoke { text(mut v, "smoke", "Recorded through smoke", 12.0, T, ui.FACE_SEMIBOLD) }
+    let delta = (r.tick - k.tick).to_f32() / r.summary.rate.to_f32()
+    if r.tick == k.tick - 1 {
+        text(mut v, "time", "One tick before the death", 12.0, ACTION, ui.FACE_MEDIUM)
+    } else if k.tick == r.tick {
+        text(mut v, "time", "At the recorded death", 12.0, ACTION, ui.FACE_MEDIUM)
+    } else {
+        let side = if delta > 0.0 { "after" } else { "before" }
+        let gap = if std.f32.abs(delta) < 0.1 { "${std.i32.abs(r.tick - k.tick)} ticks" } else { "${decimal(std.f32.abs(delta))} s" }
+        caption(mut v, "when", "$gap $side the death")
+    }
+    v.row("jump", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        small(mut v, "before", "Before death", .Button, .BeforeLoss(index))
+        small(mut v, "exact", "Death", .Button, .Watch { round: r.round, tick: k.tick, id: k.victim_steamid ?? 0, exact: true, cue: .Kill(index) })
+    }
+    line(mut v, "rule")
+    subhead(mut v, "title", "Trade result")
+    if a.revenge is .Some(j) {
+        let reply = r.data.kills[j]
+        let who = reply.attacker_name ?? "Unknown"
+        let delay = (reply.tick - k.tick).to_f32() / r.summary.rate.to_f32()
+        evidence(mut v, "traded", who, "+${decimal(delay)} s", GOOD)
+        if r.summary.live_at(reply.tick) is .Some(round) {
+            small(mut v, "trade", "Watch the trade", .Button, .Watch { round, tick: reply.tick, id: reply.attacker_steamid ?? 0, cue: .Kill(j) })
+        }
+    } else { caption(mut v, "not-traded", "No trade within 5.25 s") }
+    line(mut v, "split")
+    subhead(mut v, "support", "Lines to $killer")
+    caption(mut v, "at", "Geometry at tick ${r.tick}")
+    s.lines_view(mut v, true)
+    if a.segments.is_empty() {
+        caption(mut v, "none", "No live pair at this tick.")
+    }
+    caption(mut v, "caveat", "Sightlines estimate opportunity.")
+    caption(mut v, "limit", "They cannot show intent.")
+}
+
+fn percent(value: f32) -> str { "${decimal(value * 100.0)}%" }
+
+fn App.control_panel(s: App, mut v: ui.View<Msg>) {
+    let a = s.analysis
+    let reach = s.layer == .Reach
+    let .Some(ctrl) = a.control else {
+        subhead(mut v, "heading", "Estimate unavailable")
+        if !s.spatial.has_nav() { caption(mut v, "need", "Navigation data is required.") }
+        else if !reach && !s.spatial.has_mesh() { caption(mut v, "need", "Geometry is required.") }
+        else { caption(mut v, "need", "No usable player origins.") }
+        small(mut v, "assets", "Check assets", .Button, .Dialog(.Assets))
+        return
+    }
+    subhead(mut v, "summary", "Map area   ·   All floors")
+    evidence(mut v, "ct", "CT only", percent(ctrl.ct_fraction), CT)
+    evidence(mut v, "t", "T only", percent(ctrl.t_fraction), T)
+    evidence(mut v, "both", "Contested", percent(ctrl.contested_fraction), CONTESTED)
+    evidence(mut v, "neither", "Neutral", percent(ctrl.neutral_fraction), DIM)
+    line(mut v, "hr")
+    let count = if reach { a.reach_count } else { a.scene.observers.len() }
+    evidence(mut v, "players", "Player origins", "$count", INK)
+    evidence(mut v, "areas", "Navigation areas", "${ctrl.areas.len()}", INK)
+    if reach {
+        evidence(mut v, "fire", "Estimated fires", "${a.scene.fires.len()}", T)
+        caption(mut v, "model", "Shortest path from each side.")
+        caption(mut v, "contested", "Within 200 units is contested.")
+        caption(mut v, "limit", "Fire can close a path.")
+    } else {
+        evidence(mut v, "smoke", "Estimated smokes", "${a.scene.smokes.len()}", T)
+        caption(mut v, "model", "90° view, smoke and geometry.")
+        caption(mut v, "target", "Tests navigation area centers.")
+        caption(mut v, "limit", "This estimates coverage only.")
+    }
+    line(mut v, "bottom")
+    small(mut v, "data", "Map evidence", .Button, .Dialog(.Assets))
+}
+

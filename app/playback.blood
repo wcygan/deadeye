@@ -1,0 +1,506 @@
+namespace deadeye.playback
+
+// A frame is a value at a demo tick. It does not depend on a previous frame,
+// a direction of travel or playback speed. Keep large tables in MatchData.
+pub struct Actor {
+    pub id: u64
+    pub sample: bloodhound.datasets.PlayerTick
+    pub alive: bool
+    pub flash: f32 = 0.0
+    pub death: Option<i32> = .None
+}
+
+pub struct Bomb {
+    // Empty means unknown. The other states are carried, planting, dropped,
+    // planted, defused and exploded. id identifies the event actor when known.
+    pub state: str = ""
+    pub id: u64 = 0
+    pub tick: i32 = -1
+    pub site: str = ""
+    pub plant: Option<i32> = .None
+    pub defusing: u64 = 0
+    pub has_pos: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+pub struct Effect {
+    pub kind: str
+    pub id: u64
+    pub start: i32
+    pub end: i32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    // Empty for active smoke/fire areas. For projectiles, only positions
+    // already recorded by the current tick are visible.
+    pub path: Vec<[f32; 3]> = []
+}
+
+pub struct Frame {
+    pub players: Vec<Actor> = []
+    pub bomb: Bomb = Bomb {}
+    pub utility: Vec<Effect> = []
+    pub kills: Vec<u64> = [] // MatchData.kills indices from this round, oldest first.
+}
+
+@derive(Copy)
+priv enum Kind { Damage, Kill, Blind, C4Item, Bomb, RoundEnd, Flight, Smoke, Fire }
+
+@derive(Copy)
+priv struct Cue {
+    tick: i32
+    kind: Kind
+    row: u64
+    order: u64
+}
+
+priv struct Flight {
+    rows: Vec<u64>
+}
+
+pub struct Index {
+    cues: Vec<Cue> = []
+    flights: Vec<Flight> = []
+}
+
+// Keep this in sync with the interval in the versioned import cache.
+priv const SAMPLE_TICKS: i64 = 4
+
+// During tournament resets the server may emit ten "world" deaths at
+// once. These belong to a discarded warmup, not to the in-round kill feed.
+priv fn in_freeze(rounds: [bloodhound.datasets.Round], tick: i32) -> bool {
+    for r in rounds {
+        if r.start_tick is .Some(a) && r.freeze_end_tick is .Some(b) && tick >= a && tick < b { return true }
+    }
+    false
+}
+
+priv fn Index.add(mut idx: Index, tick: i32, kind: Kind, row: u64) {
+    let order = idx.cues.len()
+    idx.cues.push(Cue { tick, kind, row, order })
+}
+
+/// Build once per loaded match. Only row indices and event times are copied.
+pub fn index(m: bloodhound.datasets.MatchData) -> Index {
+    let idx = Index {}
+    for i in 0..m.damages.len() {
+        let t = m.damages[i].tick
+        if !in_freeze(m.rounds, t) { idx.add(t, .Damage, i) }
+    }
+    for i in 0..m.kills.len() {
+        let t = m.kills[i].tick
+        if !in_freeze(m.rounds, t) { idx.add(t, .Kill, i) }
+    }
+    for i in 0..m.blinds.len() { idx.add(m.blinds[i].tick, .Blind, i) }
+    // Some recordings omit bomb_pickup. An inventory change is also
+    // evidence, but an explicit bomb event takes precedence at a tie.
+    for i in 0..m.item_events.len() {
+        if m.item_events[i].item == "c4" { idx.add(m.item_events[i].tick, .C4Item, i) }
+    }
+    for i in 0..m.bomb.len() { idx.add(m.bomb[i].tick, .Bomb, i) }
+    for i in 0..m.rounds.len() { idx.add(m.rounds[i].end_tick, .RoundEnd, i) }
+    for i in 0..m.smokes.len() { idx.add(m.smokes[i].start_tick, .Smoke, i) }
+    for i in 0..m.fires.len() { idx.add(m.fires[i].start_tick, .Fire, i) }
+
+    // An entity slot can be reused during the same round. Separate its
+    // serials and lifetimes before collecting interleaved path samples.
+    let table: Map<(i32, u32, i32), u64> = Map.new()
+    for i in 0..m.grenades.len() {
+        let g = m.grenades[i]
+        let key = (g.entity_id, g.entity_serial, g.start_tick)
+        if table.lookup(key) is .Some(n) {
+            idx.flights[n].rows.push(i)
+        } else {
+            let n = idx.flights.len()
+            table.insert(key, n)
+            idx.add(g.start_tick, .Flight, n)
+            idx.flights.push(Flight { rows: [i] })
+        }
+    }
+    idx.cues.sort_by { a, b =>
+        if a.tick == b.tick { a.order.cmp(b.order) } else { a.tick.cmp(b.tick) }
+    }
+    idx
+}
+
+priv fn Index.first_at(idx: Index, tick: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = idx.cues.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.cues[mid].tick < tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn rate_or_default(rate: f64) -> f64 {
+    if rate > 0.0 && std.f64.is_finite(rate) { rate } else { 64.0 }
+}
+
+/// Return the next or previous actual sample time. A demo need not start at
+/// a multiple of four. Clamp the result to the desired round in the caller.
+pub fn step(m: bloodhound.datasets.MatchData, tick: i32, forward: bool) -> i32 {
+    let ticks = m.snapshots.tick.view_of()
+    if forward {
+        let n = bloodhound.datasets.partition_point_i32(ticks, tick)
+        if n < ticks.len() { return ticks[n] }
+    } else if tick > std.i32.MIN {
+        let n = bloodhound.datasets.partition_point_i32(ticks, tick - 1)
+        if n > 0 { return ticks[n - 1] }
+    }
+    tick
+}
+
+/// The competitive timer uses the server's configured durations when known,
+/// otherwise the conventional 115 s round and 40 s C4 fuse. The demo's actual
+/// result tick, never this countdown, decides a win or an explosion.
+pub fn clock(bomb: Bomb, tick: i32, live: i32, end: i32, rate: f64, round_seconds: i32, bomb_seconds: i32) -> i32 {
+    let now = std.num.min(tick, end).to_f64()
+    let hz = rate_or_default(rate)
+    let seconds = if tick < live {
+        (live.to_f64() - now) / hz
+    } else if bomb.plant is .Some(t) && t <= tick {
+        let duration = if bomb_seconds > 0 { bomb_seconds } else { 40 }
+        duration.to_f64() - (now - t.to_f64()) / hz
+    } else {
+        let duration = if round_seconds > 0 { round_seconds } else { 115 }
+        duration.to_f64() - (now - live.to_f64()) / hz
+    }
+    std.num.clamp(std.f64.ceil(seconds), 0.0, std.i32.MAX.to_f64()).to_i32()
+}
+
+priv fn valid(x: f32, y: f32, z: f32) -> bool {
+    std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)
+}
+
+// Bloodhound owns the columnar samples. Materialize at most one group of
+// PlayerTick values for a seek; there is no second copy of the replay.
+priv fn actor(s: bloodhound.datasets.PlayerTickSoAView, i: u64) -> Actor {
+    let sample = bloodhound.datasets.PlayerTick {
+        tick: s.tick[i], steamid: s.steamid[i], has_steamid: s.has_steamid[i],
+        side: s.side[i], has_pos: s.has_pos[i] && valid(s.x[i], s.y[i], s.z[i]),
+        x: s.x[i], y: s.y[i], z: s.z[i],
+        has_vel: s.has_vel[i], vx: s.vx[i], vy: s.vy[i], vz: s.vz[i], velocity: s.velocity[i],
+        pitch: s.pitch[i], yaw: s.yaw[i], health: s.health[i], armor: s.armor[i],
+        equipment_value: s.equipment_value[i], equipment_value_round_start: s.equipment_value_round_start[i],
+        money: s.money[i], active_weapon: s.active_weapon[i], primary_weapon: s.primary_weapon[i],
+        secondary_weapon: s.secondary_weapon[i], he_grenades: s.he_grenades[i],
+        flashbangs: s.flashbangs[i], smoke_grenades: s.smoke_grenades[i],
+        fire_grenades: s.fire_grenades[i], decoy_grenades: s.decoy_grenades[i],
+        status_bits: s.status_bits[i], flash_duration: s.flash_duration[i],
+        name_idx: s.name_idx[i], inventory_mask: s.inventory_mask[i],
+    }
+    Actor { id: sample.steamid, alive: sample.health > 0, sample }
+}
+
+priv fn players(m: bloodhound.datasets.MatchData, start: i32, tick: i32) -> Vec<Actor> {
+    let s = m.snapshots.view_of()
+    let hi = bloodhound.datasets.partition_point_i32(s.tick, tick)
+    if hi == 0 { return [] }
+    let sample = s.tick[hi - 1]
+    // A full missing sample interval is unknown, not a stationary player.
+    if sample < start || tick.to_i64() - sample.to_i64() >= SAMPLE_TICKS { return [] }
+    let lo = hi - 1
+    while lo > 0 && s.tick[lo - 1] == sample { lo -= 1 }
+    let result: Vec<Actor> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        if !s.has_steamid[i] || s.steamid[i] == 0 || (s.side[i] != 2 && s.side[i] != 3) { continue }
+        if find(result, s.steamid[i]).is_none() { result.push(actor(s, i)) }
+    }
+    result
+}
+
+pub fn find(actors: [Actor], id: u64) -> Option<u64> {
+    for i in 0..actors.len() {
+        if actors[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn damage(mut actors: Vec<Actor>, d: bloodhound.datasets.Damage) {
+    let .Some(i) = find(actors, d.victim_steamid ?? 0) else { return }
+    if d.tick <= actors[i].sample.tick || !actors[i].alive { return }
+    actors[i].sample.health = d.health_post
+    actors[i].sample.armor = d.armor_post
+    actors[i].alive = d.health_post > 0
+}
+
+priv fn death(mut actors: Vec<Actor>, k: bloodhound.datasets.Kill) {
+    let .Some(i) = find(actors, k.victim_steamid ?? 0) else { return }
+    if actors[i].sample.tick > k.tick && actors[i].alive { return }
+    actors[i].alive = false
+    actors[i].death = .Some(k.tick)
+    actors[i].sample.health = 0
+    actors[i].flash = 0.0
+    if k.victim_x is .Some(x) && k.victim_y is .Some(y) && k.victim_z is .Some(z) && valid(x, y, z) {
+        actors[i].sample.has_pos = true
+        actors[i].sample.x = x
+        actors[i].sample.y = y
+        actors[i].sample.z = z
+    }
+}
+
+priv fn blind(mut actors: Vec<Actor>, b: bloodhound.datasets.Blind, tick: i32, rate: f64) {
+    let .Some(i) = find(actors, b.victim_steamid ?? 0) else { return }
+    if !actors[i].alive || !std.f32.is_finite(b.duration) { return }
+    let remaining = b.duration - ((tick.to_f64() - b.tick.to_f64()) / rate).to_f32()
+    if remaining > actors[i].flash { actors[i].flash = remaining }
+}
+
+priv fn bomb_event(mut bomb: Bomb, tick: i32, action: str, id: u64, x: Option<f32>, y: Option<f32>, z: Option<f32>, site: Option<str>) {
+    // Defusing changes the actor but must not move the charge to the CT.
+    if action == "defuse" {
+        bomb.state = "defused"
+        bomb.tick = tick
+        bomb.id = id
+        if site is .Some(s) { bomb.site = s.clone() }
+        return
+    }
+    if bomb.plant.is_some() || bomb.state == "defused" || bomb.state == "exploded" { return }
+    let state = match action {
+        "pickup" | "interrupt_plant" => "carried"
+        "start_plant" => "planting"
+        "drop" => "dropped"
+        "finish_plant" => "planted"
+        _ => return
+    }
+    // A periodic entity refresh can produce a second pickup row.
+    if state == "carried" && bomb.state == state && bomb.id == id && bomb.tick < tick { return }
+    bomb = Bomb { state, id, tick, site: (site ?? "").clone() }
+    if action == "finish_plant" { bomb.plant = .Some(tick) }
+    // For a drop or plant these are the actor's recorded coordinates,
+    // not a sampled resting position of the separate bomb entity.
+    if x is .Some(a) && y is .Some(b) && z is .Some(c) && valid(a, b, c) {
+        bomb.has_pos = true
+        bomb.x = a
+        bomb.y = b
+        bomb.z = c
+    }
+}
+
+priv fn round_end(mut bomb: Bomb, r: bloodhound.datasets.Round) {
+    if r.reason == 1 {
+        bomb.state = "exploded"
+        bomb.tick = r.end_tick
+        bomb.id = 0
+    } else if r.reason == 7 && bomb.state != "defused" {
+        bomb.state = "defused"
+        bomb.tick = r.end_tick
+        bomb.id = 0
+    }
+}
+
+priv fn locate_bomb(mut bomb: Bomb, mut actors: Vec<Actor>, tick: i32) {
+    let active = bomb.state == "planted" || bomb.state == "defused" || bomb.state == "exploded"
+    for a in actors {
+        if bomb.state == "planted" && a.alive && (a.sample.status_bits & 256) != 0 { bomb.defusing = a.id }
+        if active || !a.alive || a.sample.tick <= bomb.tick || (a.sample.status_bits & 4) == 0 { continue }
+        if a.id != bomb.id || bomb.state == "dropped" {
+            bomb = Bomb { state: "carried", tick: a.sample.tick, id: a.id }
+        }
+    }
+    let carried = bomb.state == "carried" || bomb.state == "planting"
+    // A pickup position cannot stand in for a later missing carrier.
+    if carried && tick > bomb.tick && find(actors, bomb.id).is_none() { bomb.has_pos = false }
+    for a in mut actors {
+        if carried && a.id == bomb.id && a.alive {
+            a.sample.status_bits |= 4
+            if a.sample.tick >= bomb.tick {
+                bomb.has_pos = a.sample.has_pos
+                bomb.x = a.sample.x
+                bomb.y = a.sample.y
+                bomb.z = a.sample.z
+            }
+        } else {
+            if carried && a.id == bomb.id && !a.alive { bomb = Bomb {} }
+            a.sample.status_bits &= 0xfffb
+        }
+    }
+}
+
+priv fn projectile(mut effects: Vec<Effect>, m: bloodhound.datasets.MatchData, flight: Flight, tick: i32) {
+    let rows = flight.rows.view_of()
+    let first = m.grenades[rows[0]]
+    let last = m.grenades[rows[rows.len() - 1]].tick
+    // Source can retain a stationary projectile for many seconds after
+    // detonation. Use the last motion sample, not entity deletion, for flight.
+    if tick < first.tick || tick > last { return }
+    let path: Vec<[f32; 3]> = Vec.with_capacity(rows.len())
+    for n in rows {
+        let g = m.grenades[n]
+        if g.tick > tick { break }
+        if valid(g.x, g.y, g.z) { path.push([g.x, g.y, g.z]) }
+    }
+    if path.is_empty() { return }
+    let point = path[path.len() - 1]
+    effects.push(Effect {
+        kind: first.grenade_type.clone(), id: first.thrower_steamid ?? 0,
+        start: first.start_tick, end: last, x: point[0], y: point[1], z: point[2], path,
+    })
+}
+
+/// Exact paused/analysis frame. start includes the round's buy phase.
+pub fn frame(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32) -> Frame {
+    if tick < start { return Frame {} }
+    let result = Frame { players: players(m, start, tick) }
+    let rate = rate_or_default(m.tickrate.to_f64())
+    for i in idx.first_at(start)..idx.cues.len() {
+        let cue = idx.cues[i]
+        if cue.tick > tick { break }
+        let n = cue.row
+        match cue.kind {
+            .Kill => {
+                death(mut result.players, m.kills[n])
+                result.kills.push(n)
+            }
+            .Damage => damage(mut result.players, m.damages[n])
+            .Blind => blind(mut result.players, m.blinds[n], tick, rate)
+            .C4Item => {
+                let b = m.item_events[n]
+                bomb_event(mut result.bomb, b.tick, b.action, b.steamid ?? 0, b.x, b.y, b.z, .None)
+            }
+            .Bomb => {
+                let b = m.bomb[n]
+                bomb_event(mut result.bomb, b.tick, b.event, b.steamid ?? 0, b.x, b.y, b.z, b.bombsite)
+            }
+            .RoundEnd => round_end(mut result.bomb, m.rounds[n])
+            .Flight => projectile(mut result.utility, m, idx.flights[n], tick)
+            .Smoke => {
+                let s = m.smokes[n]
+                if tick < s.end_tick && valid(s.x, s.y, s.z) {
+                    result.utility.push(Effect {
+                        kind: "smoke", id: s.thrower_steamid ?? 0, start: s.start_tick,
+                        end: s.end_tick, x: s.x, y: s.y, z: s.z,
+                    })
+                }
+            }
+            .Fire => {
+                let f = m.fires[n]
+                if tick < f.end_tick && valid(f.x, f.y, f.z) {
+                    result.utility.push(Effect {
+                        kind: "fire", id: f.thrower_steamid ?? 0, start: f.start_tick,
+                        end: f.end_tick, x: f.x, y: f.y, z: f.z,
+                    })
+                }
+            }
+        }
+    }
+    locate_bomb(mut result.bomb, mut result.players, tick)
+    result
+}
+
+priv fn died_before(m: bloodhound.datasets.MatchData, idx: Index, id: u64, tick: i32, next: i32) -> bool {
+    for i in idx.first_at(tick)..idx.cues.len() {
+        let c = idx.cues[i]
+        if c.tick > next { break }
+        match c.kind {
+            .Kill => if m.kills[c.row].victim_steamid == .Some(id) { return true }
+            .Damage => if m.damages[c.row].victim_steamid == .Some(id) && m.damages[c.row].health_post <= 0 { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Presentation only. Smoothly interpolates between sampled ticks using integer `tick`
+/// plus optional fractional `subtick` in `[0, 1)` for judder-free 120 Hz / slow-motion playback.
+/// The authoritative tick, equipment, deaths, and event times remain exact.
+pub fn smooth(m: bloodhound.datasets.MatchData, idx: Index, start: i32, tick: i32, last: i32, subtick: f32 = 0.0) -> Frame {
+    let result = frame(m, idx, start, tick)
+    let s = m.snapshots.view_of()
+    let next = bloodhound.datasets.partition_point_i32(s.tick, tick)
+    if next == 0 || next == s.tick.len() || s.tick[next] > last { return result }
+    let from = s.tick[next - 1]
+    let to = s.tick[next]
+    let frac = std.f32.clamp(subtick, 0.0, 0.999)
+    if from < start || (from == tick && frac == 0.0) || to.to_i64() - from.to_i64() > SAMPLE_TICKS { return result }
+    let factor = std.f32.clamp(((tick - from).to_f32() + frac) / (to - from).to_f32(), 0.0, 1.0)
+    for n in next..s.tick.len() {
+        if s.tick[n] != to { break }
+        if !s.has_pos[n] || !s.has_steamid[n] || s.health[n] <= 0 || !valid(s.x[n], s.y[n], s.z[n]) { continue }
+        let .Some(i) = find(result.players, s.steamid[n]) else { continue }
+        let a = result.players[i]
+        if !a.alive || !a.sample.has_pos || a.sample.side != s.side[n] || died_before(m, idx, a.id, tick, to) { continue }
+        let dx = s.x[n] - a.sample.x
+        let dy = s.y[n] - a.sample.y
+        let dz = s.z[n] - a.sample.z
+        // Large teleports (e.g. a reset without a matching death event)
+        // are discontinuities even when a pawn has the same controller.
+        if dx * dx + dy * dy + dz * dz > 128.0 * 128.0 { continue }
+        result.players[i].sample.x += dx * factor
+        result.players[i].sample.y += dy * factor
+        result.players[i].sample.z += dz * factor
+        let delta = s.yaw[n] - a.sample.yaw
+        let turn = delta - 360.0 * std.f32.floor((delta + 180.0) / 360.0)
+        result.players[i].sample.yaw += turn * factor
+        result.players[i].sample.pitch += (s.pitch[n] - a.sample.pitch) * factor
+        if a.sample.has_vel && s.has_vel[n]
+            && valid(a.sample.vx, a.sample.vy, a.sample.vz)
+            && valid(s.vx[n], s.vy[n], s.vz[n]) {
+            result.players[i].sample.vx += (s.vx[n] - a.sample.vx) * factor
+            result.players[i].sample.vy += (s.vy[n] - a.sample.vy) * factor
+            result.players[i].sample.vz += (s.vz[n] - a.sample.vz) * factor
+            result.players[i].sample.velocity = std.f32.hypot(result.players[i].sample.vx, result.players[i].sample.vy)
+        }
+    }
+    locate_bomb(mut result.bomb, mut result.players, tick)
+    result
+}
+
+pub fn weapon(id: u8) -> str {
+    label(bloodhound.tables.weapon_name_by_id(id))
+}
+
+pub fn label(name: str) -> str {
+    if name.starts_with("knife") || name == "bayonet" { return "Knife" }
+    match name {
+        "" => "—"
+        "ak47" => "AK-47"
+        "aug" => "AUG"
+        "awp" => "AWP"
+        "bizon" => "PP-Bizon"
+        "famas" => "FAMAS"
+        "g3sg1" => "G3SG1"
+        "galilar" => "Galil AR"
+        "m249" => "M249"
+        "m4a1" => "M4A4"
+        "m4a1_silencer" | "m4a1_silencer_off" => "M4A1-S"
+        "mac10" => "MAC-10"
+        "mag7" => "MAG-7"
+        "mp5sd" => "MP5-SD"
+        "mp7" => "MP7"
+        "mp9" => "MP9"
+        "negev" => "Negev"
+        "nova" => "Nova"
+        "p90" => "P90"
+        "sawedoff" => "Sawed-Off"
+        "scar20" => "SCAR-20"
+        "sg556" => "SG 553"
+        "ssg08" => "SSG 08"
+        "ump45" => "UMP-45"
+        "xm1014" => "XM1014"
+        "deagle" => "Desert Eagle"
+        "cz75a" => "CZ75-Auto"
+        "elite" => "Dual Berettas"
+        "fiveseven" => "Five-SeveN"
+        "glock" => "Glock-18"
+        "hkp2000" => "P2000"
+        "p250" => "P250"
+        "revolver" => "R8 Revolver"
+        "tec9" => "Tec-9"
+        "usp_silencer" | "usp_silencer_off" => "USP-S"
+        "taser" => "Zeus x27"
+        "c4" | "planted_c4" => "C4"
+        "hegrenade" | "he" => "HE grenade"
+        "flashbang" => "Flashbang"
+        "smokegrenade" | "smoke" => "Smoke"
+        "molotov" => "Molotov"
+        "incgrenade" | "incendiary" => "Incendiary"
+        "inferno" | "fire" => "Fire"
+        "decoy" => "Decoy"
+        "world" | "worldspawn" => "World"
+        _ => name.clone()
+    }
+}

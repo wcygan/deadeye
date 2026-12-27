@@ -1,0 +1,48 @@
+Package {
+    name: "deadeye"
+    version: "0.1.0"
+    entry: "deadeye.main"
+    ffi: Ffi {
+        symbols: ["deye_*"]
+        macos: Link {
+            c_sources: [
+                "native/desktop.m",
+                "native/perspective.m",
+                "native/audio.m",
+                "native/metal/m3_context.m",
+                "native/metal/m3_upload.m",
+                "native/metal/m3_passes.m",
+            ]
+            include_dirs: ["native/metal"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["Foundation", "AppKit", "Metal", "QuartzCore", "AudioToolbox"]
+        }
+        linux: Link {
+            c_sources: [
+                "native/vulkan/vk_context.c",
+                "native/vulkan/vk_upload.c",
+                "native/vulkan/vk_passes.c",
+            ]
+            include_dirs: ["native/vulkan"]
+            c_flags: ["-std=c23"]
+            libs: ["dl", "m"]
+        }
+        windows: Link {
+            c_sources: [
+                "native/vulkan/vk_context.c",
+                "native/vulkan/vk_upload.c",
+                "native/vulkan/vk_passes.c",
+            ]
+            include_dirs: ["native/vulkan"]
+            c_flags: ["-std=c23"]
+            libs: ["kernel32"]
+        }
+    }
+    deps: [
+        Dep { name: "bloodhound", source: .Git { url: "https://github.com/wcygan/bloodhound.git", rev: "decbcf718b75e3dfe0e8890469e4c755e40cb3fa", path: "lib" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

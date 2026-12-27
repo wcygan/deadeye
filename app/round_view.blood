@@ -1,0 +1,108 @@
+namespace deadeye
+
+fn elapsed(r: Review, round: u64, tick: i32) -> str {
+    if round >= r.summary.rounds.len() { return "—" }
+    let dt = (tick.to_f64() - r.summary.rounds[round].live.to_f64()) / r.summary.rate
+    if dt < 0.0 { "−${timestamp(std.f64.ceil(-dt).to_i32())}" } else { timestamp(dt.to_i32()) }
+}
+
+fn cash(n: Option<i32>) -> str { if n is .Some(a) { "$$$a" } else { "—" } }
+
+fn buy_label(v: str) -> str {
+    if v.is_empty() { return "Buy unknown" }
+    v.replace("_", " ")
+}
+
+fn round_view_width(n: u64, available: f32) -> f32 {
+    std.num.clamp((available - 16.0) / std.num.max(1u64, n).to_f32() - 4.0, 20.0, 38.0)
+}
+
+fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
+    let r = s.review
+    let n = r.summary.rounds.len()
+    let room = v.width() - 228.0
+    let shown = std.num.min(n, ((room - 20.0) / 25.0).to_u64())
+    let first = std.num.min(n - shown, if r.round > shown / 2 { r.round - shown / 2 } else { 0 })
+    let width = round_view_width(shown, room)
+    let current = r.summary.rounds[r.round]
+    v.row("rounds", ui.Box { h: px(height), gap: 4.0, align: .Center, justify: .Center, style: color_box(mut v, RAIL) }) { mut v =>
+        icon_button(mut v, "prev", "chevron.left", "Previous round", .Quiet, .ChangeRound(-1))
+        cell(mut v, "current", "R${current.number}", px(44.0), 13.0, INK, ui.FACE_SEMIBOLD, .Center)
+        for i in first..(first + shown) {
+            let rnd = r.summary.rounds[i]
+            let active = i == r.round
+            let winner = if rnd.confirmed { rnd.winner } else { 0 }
+            let color = slot_color(winner)
+            if i > first && rnd.ct != r.summary.rounds[i - 1].ct {
+                divider(mut v, "swap$i", 23.0)
+            }
+            let used = r.tick >= rnd.start && r.tick <= rnd.last
+            let style = v.style(ui.Style {
+                bg: .Some(rgb(if active { SOFT } else { SURFACE }))
+                border_w: if active { 1.0 } else { 0.0 }, border: .Some(rgb(ACTION))
+                pressed_border: .Some(rgb(ACTION)), hover_bg: .Some(rgb(STROKE)), radius: 4.0
+            })
+            v.col_at("round", i, ui.Box { w: px(width), h: px(28.0), style, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+                v.on_click(.Round(i))
+                let team = if winner == 3 { r.summary.teams[rnd.ct] } else if winner == 2 { r.summary.teams[1 - rnd.ct] } else { "Unknown" }
+                v.describe(0, "Round ${rnd.number}, $team   ${rnd.reason}")
+                text(mut v, "n", "${rnd.number}", 12.0, if used { ACTION } else { SUB }, ui.FACE_SEMIBOLD)
+                v.rect("side", ui.Box { w: px(width - 10.0), h: px(3.0), style: color_box(mut v, color) })
+            }
+        }
+        icon_button(mut v, "next", "chevron.right", "Next round", .Quiet, .ChangeRound(1))
+        divider(mut v, "split", 18.0)
+        text(mut v, "ct", "CT", 11.0, CT, ui.FACE_BOLD)
+        text(mut v, "t", "T", 11.0, T, ui.FACE_BOLD)
+    }
+}
+
+fn banner_file(mut sh: ui.Window, path: str) -> ui.ImageId needs { std.sys.Fs, ui.WindowHost } {
+    let pic = read_image(path)
+    if pic.w == 0 || pic.h == 0 { return ui.ImageId.none() }
+    let h = std.num.max(1u64, std.num.min(pic.h.to_u64(), pic.w.to_u64() / 11))
+    let stride = pic.w.to_u64() * 4
+    let start = ((pic.h.to_u64() - h) / 2) * stride
+    sh.upload_image(pic.pixels.view_of()[start..(start + stride * h)], pic.w.to_u64(), h)
+}
+
+fn App.banner_view(s: App, mut v: ui.View<Msg>, h: f32) {
+    let r = s.review
+    let m = r.summary
+    let w = v.width()
+    let tight = w < 1260.0
+    let end: f32 = if tight { 194.0 } else { 248.0 }
+    v.stack("banner", ui.Box { h: px(h), style: color_box(mut v, SURFACE) }) { mut v =>
+        if !s.banner.is_none() {
+            v.image("map", ui.Size { w, h }, s.banner)
+            let style = v.style(ui.Style { gradient: .Some(ui.Gradient {
+                from: ui.Color.from_rgb(SHADE, 0.54), to: ui.Color.from_rgb(SHADE, 0.84), vertical: true }) })
+            v.rect("shade", ui.Box { h: .Fill, style })
+        }
+        v.row("result", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(23.0, 0.0), gap: 14.0 }) { mut v =>
+            v.row("map", ui.Box { w: px(end), align: .Center, gap: 12.0 }) { mut v =>
+                badge(mut v, s, m.map, if tight { 42.0 } else { 54.0 })
+                v.col("name", ui.Box { gap: 4.0 }) { mut v =>
+                    cell(mut v, "map", map_name(m.map), .Fill, 18.0, INK, ui.FACE_BOLD, .Left)
+                    text(mut v, "rounds", quantity(m.rounds.len(), "round"), 13.0, SUB, ui.FACE_MEDIUM)
+                }
+            }
+            let font: f32 = if tight { 18.0 } else { 21.0 }
+            cell(mut v, "left", m.teams[0], .Fill, font, INK, ui.FACE_SEMIBOLD, .Right)
+            v.col("score", ui.Box { w: px(129.0), align: .Center, gap: 3.0 }) { mut v =>
+                let label = if m.partial { "PARTIAL" } else if m.rounds.len() > 24 { "FINAL  ·  OT" } else { "FINAL" }
+                text(mut v, "label", label, 11.0, if m.partial { T } else { SUB }, ui.FACE_BOLD)
+                v.row("numbers", ui.Box { h: px(40.0), align: .Center, justify: .Center, gap: 9.0 }) { mut v =>
+                    cell(mut v, "a", "${m.scores[0]}", px(46.0), 32.0, INK, ui.FACE_BOLD, .Right)
+                    text(mut v, "dash", "–", 23.0, DIM, ui.FACE_REGULAR)
+                    cell(mut v, "b", "${m.scores[1]}", px(46.0), 32.0, INK, ui.FACE_BOLD, .Left)
+                }
+            }
+            cell(mut v, "right", m.teams[1], .Fill, font, INK, ui.FACE_SEMIBOLD, .Left)
+            v.row("actions", ui.Box { w: px(end), align: .Center, justify: .End, gap: 10.0 }) { mut v =>
+                icon_button(mut v, "source", "info.circle", "Match and asset information", .Button, .Dialog(.Assets))
+                action(mut v, "play", "Open replay", .Primary, .Go(.Radar))
+            }
+        }
+    }
+}

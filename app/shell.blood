@@ -1,0 +1,168 @@
+namespace deadeye
+
+fn search_id() -> ui.Id { ui.key("root").child("content").child("library").child("filters").child("query") }
+fn note_id() -> ui.Id { ui.key("root").child("overlay").child("dialog").child("note") }
+
+fn shortcuts(mut v: ui.View<Msg>, s: App) {
+    let cmd = ui.Mods { cmd: true }
+    let plain = ui.Mods {}
+    v.key(.Escape, plain, .Back)
+    v.key(.Char { ch: 'q' }, cmd, .Quit)
+    v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true, cmd: true }, .Fullscreen)
+    if s.dialog != .None || !s.loading.is_empty() { return }
+    v.key(.Char { ch: 'o' }, cmd, .Request(.Browse))
+    v.key(.Char { ch: 'f' }, cmd, .FocusSearch)
+    v.key(.Char { ch: '1' }, cmd, .Go(.Library))
+    v.key(.Char { ch: '2' }, cmd, .Go(.Saved))
+    v.key(.Char { ch: '3' }, cmd, .Go(.Imports))
+    v.key(.Char { ch: ',' }, cmd, .Go(.Settings))
+    v.key(.Char { ch: '/' }, cmd, .Help)
+    if s.review.ready() {
+        v.key(.Char { ch: '4' }, cmd, .Go(.Overview))
+        v.key(.Char { ch: '5' }, cmd, .Go(.Radar))
+        v.key(.Char { ch: '6' }, cmd, .Go(.World))
+    }
+    if s.page.match_view() {
+        v.key(.Char { ch: 'b' }, plain, .Mark)
+        v.key(.Char { ch: 'b' }, cmd, .Mark)
+        for i in 0..std.num.min(10u64, s.review.summary.players.len()) {
+            v.key(.Char { ch: 48 + ((i + 1) % 10).to_u32() }, plain, .SelectSlot(i))
+        }
+    }
+    if s.page == .Overview {
+        v.key(.Space, plain, .Go(.Radar))
+    }
+    if !s.page.playback() { return }
+    let shift = ui.Mods { shift: true }
+    v.key(.Space, plain, .Play)
+    v.key(.Char { ch: '[' }, plain, .SkipMark(-1))
+    v.key(.Char { ch: ']' }, plain, .SkipMark(1))
+    v.key(.Left, plain, .Shift(-5))
+    v.key(.Right, plain, .Shift(5))
+    v.key(.Left, shift, .Step(false))
+    v.key(.Right, shift, .Step(true))
+    v.key(.Char { ch: ',' }, plain, .Step(false))
+    v.key(.Char { ch: '.' }, plain, .Step(true))
+    v.key(.Up, plain, .ChangeRound(-1))
+    v.key(.Down, plain, .ChangeRound(1))
+    v.key(.Home, plain, .Round(s.review.round))
+    if s.review.reference >= 0 {
+        v.key(.Char { ch: 'r' }, plain, .Reference(false))
+        v.key(.Char { ch: 'g' }, plain, .Reference(true))
+    }
+    v.key(.Char { ch: 'v' }, plain, .Go(if s.page == .World { .Radar } else { .World }))
+    v.key(.Char { ch: '-' }, plain, .Zoom { factor: 0.8 })
+    v.key(.Char { ch: '=' }, plain, .Zoom { factor: 1.25 })
+    v.key(.Char { ch: 'c' }, plain, .Center)
+    v.key(.Char { ch: 'n' }, plain, .Names)
+    v.key(.Char { ch: 'm' }, plain, .Mute)
+    if s.page == .World {
+        v.key(.Char { ch: 'x' }, plain, .Xray)
+        v.key(.Char { ch: 'w' }, plain, .Travel { forward: 1.0 })
+        v.key(.Char { ch: 's' }, plain, .Travel { forward: -1.0 })
+        v.key(.Char { ch: 'a' }, plain, .Travel { right: -1.0 })
+        v.key(.Char { ch: 'd' }, plain, .Travel { right: 1.0 })
+        v.key(.Char { ch: 'q' }, plain, .Travel { up: -1.0 })
+        v.key(.Char { ch: 'e' }, plain, .Travel { up: 1.0 })
+    } else {
+        v.key(.Char { ch: 'f' }, plain, .Follow)
+        v.key(.Char { ch: 'a' }, plain, .Tools)
+        if s.radar.images.transform.split.is_some() { v.key(.Char { ch: 'l' }, plain, .Floor) }
+    }
+}
+
+fn App.header(s: App, mut v: ui.View<Msg>) {
+    let compact = v.width() < 1250.0
+    let h = HEADER_H - 1.0
+    v.row("header", ui.Box { h: px(h), pad: ui.Insets.xy(14.0, 0.0), align: .Center, gap: 5.0,
+        style: color_box(mut v, RAIL) }) { mut v =>
+        v.spacer("traffic", px(66.0), px(1.0))
+        if s.logo.is_none() { text(mut v, "mark", "Deadeye", 20.0, DANGER, ui.FACE_BOLD) }
+        else { v.image("mark", ui.Size { w: 105.0, h: 35.0 }, s.logo) }
+        v.on_click(.Go(.Library))
+        v.describe(0, "Deadeye library")
+        v.spacer("gap", px(if compact { 6.0 } else { 18.0 }), px(1.0))
+        tab(mut v, "library", "Library", s.page == .Library, h, .Go(.Library))
+        tab(mut v, "saved", "Bookmarks", s.page == .Saved, h, .Go(.Saved))
+        let queue = if s.queue.scans > 0 { "Scanning…" } else if s.queue.pending() {
+            "Imports  ${s.queue.cursor + 1}/${s.queue.rows.len()}"
+        } else { "Imports" }
+        tab(mut v, "imports", queue, s.page == .Imports, h, .Go(.Imports))
+        if s.review.ready() {
+            divider(mut v, "divider", 20.0)
+            tab(mut v, "overview", "Overview", s.page == .Overview, h, .Go(.Overview))
+            tab(mut v, "replay", "2D Replay", s.page == .Radar, h, .Go(.Radar))
+            tab(mut v, "world", "3D View", s.page == .World, h, .Go(.World))
+        }
+        if s.page.playback() && s.review.reference >= 0 { s.cue_view(mut v) }
+        else { v.space() }
+        if s.page.match_view() {
+            action(mut v, "bookmark", "Bookmark", .Button, .Mark)
+        } else if !s.catalog.entries.is_empty() || s.page != .Library {
+            action(mut v, "import", "Import demo", .Primary, .Request(.Browse))
+        }
+        icon_button(mut v, "keys", "keyboard", "Keyboard shortcuts", .Bare, .Help)
+        icon_button(mut v, "settings", "gearshape", "Settings", if s.page == .Settings { .Selected } else { .Bare }, .Go(.Settings))
+    }
+    line(mut v, "header-line")
+}
+
+fn App.overlay(s: App, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x050507, 0.73)), overlay: true })
+    v.col("overlay", ui.Box { h: .Fill, style, align: .Center, justify: .Center }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Back)
+        if s.dialog == .Note && s.loading.is_empty() && !s.dropping {
+            v.key(.Enter, ui.Mods {}, .Confirm)
+            v.key(.Enter, ui.Mods { cmd: true }, .Confirm)
+        }
+        if s.dropping {
+            v.col("drop", ui.Box { w: px(490.0), h: px(202.0), align: .Center, justify: .Center,
+                gap: 14.0, style: panel(mut v, SURFACE, ACTION, 12.0) }) { mut v =>
+                symbol(mut v, "drop", "tray.and.arrow.down.fill", 32.0, ACTION)
+                title(mut v, "Drop demos or folders to import")
+                caption(mut v, "info", "Deadeye keeps your original files in place.")
+            }
+        } else if !s.loading.is_empty() {
+            v.row("loading", ui.Box { w: .Hug, pad: ui.Insets.xy(18.0, 14.0), align: .Center,
+                gap: 16.0, style: panel(mut v, SURFACE, STROKE, 10.0) }) { mut v =>
+                symbol(mut v, "clock", "clock", 16.0, ACTION)
+                text(mut v, "label", "Opening match…", 14.0, INK, ui.FACE_MEDIUM)
+                small(mut v, "cancel", "Cancel", .Button, .Back)
+            }
+        } else { s.dialog_view(mut v) }
+    }
+}
+
+impl ui.App<Msg> for App {
+    fn draw(s: App, mut v: ui.View<Msg>) {
+        v.stack("root", ui.Box { h: .Fill, style: color_box(mut v, CANVAS) }) { mut v =>
+            shortcuts(mut v, s)
+            v.col("content", ui.Box.fill()) { mut v =>
+                s.header(mut v)
+                match s.page {
+                    .Library => s.library_view(mut v)
+                    .Saved => s.bookmarks_view(mut v)
+                    .Imports => s.imports_view(mut v)
+                    .Settings => s.settings_view(mut v)
+                    .Overview => s.overview(mut v)
+                    .Radar | .World => s.replay(mut v)
+                }
+            }
+            if s.dropping || !s.loading.is_empty() || s.dialog != .None { s.overlay(mut v) }
+            else if s.page.playback() && s.review.ready() && s.preview.is_some() { s.hover_track(mut v) }
+            if !s.notice.is_empty() && !s.dropping && s.loading.is_empty() {
+                v.col("notifications", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                    v.row("notice", ui.Box { w: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 5.0),
+                        style: panel(mut v, RAISED, if s.error { DANGER } else { STROKE }, 8.0) }) { mut v =>
+                        symbol(mut v, "state", if s.error { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" },
+                            15.0, if s.error { DANGER } else { GOOD })
+                        text(mut v, "message", s.notice, 13.0, INK, ui.FACE_MEDIUM)
+                        icon_button(mut v, "dismiss", "xmark", "Dismiss notification", .Bare, .Notice)
+                    }
+                }
+            }
+        }
+    }
+
+    fn on(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) { s.handle(msg, mut cmds) }
+}

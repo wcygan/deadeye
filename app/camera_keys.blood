@@ -1,0 +1,95 @@
+namespace deadeye
+
+// Movement in the free camera has its own wall clock. Pausing, slowing or
+// seeking the recording never changes the speed of a held key.
+@derive(Copy)
+struct CameraKeys {
+    down: u8 = 0
+    time: u64 = 0
+}
+
+priv fn direction_bit(code: i32) -> u8 {
+    match code {
+        119 | 87 => 1    // W
+        115 | 83 => 2    // S
+        100 | 68 => 4    // D
+        97 | 65 => 8     // A
+        101 | 69 => 16   // E
+        113 | 81 => 32   // Q
+        _ => 0
+    }
+}
+
+priv fn axis(keys: u8, positive: u8, negative: u8) -> f32 {
+    let forward: f32 = if (keys & positive) != 0 { 1.0 } else { 0.0 }
+    if (keys & negative) != 0 { forward - 1.0 } else { forward }
+}
+
+fn App.can_steer(s: App) -> bool {
+    s.page == .World && s.world.mode == .Free && s.world.seeded && s.world_ok &&
+        !s.dropping && s.dialog == .None && s.loading.is_empty()
+}
+
+priv fn App.fly(mut s: App, bits: u8, distance: f32) -> bool {
+    let forward = axis(bits, 1, 2)
+    let right = axis(bits, 4, 8)
+    let up = axis(bits, 16, 32)
+    let length = std.f32.sqrt(forward * forward + right * right + up * up)
+    if length == 0.0 { return false }
+    let step = distance / length
+    s.world.travel(forward * step, right * step, up * step)
+    s.review.changed = true
+    true
+}
+
+fn App.steer(mut s: App, now: u64) -> bool {
+    if s.keys.down == 0 { return false }
+    if !s.can_steer() || now < s.keys.time || now - s.keys.time > 500_000_000 {
+        s.keys = CameraKeys {}
+        return false
+    }
+    let dt = now - s.keys.time
+    s.keys.time = now
+    if dt == 0 { return false }
+    let keys = s.keys.down
+    s.fly(keys, 400.0 * std.num.min(dt, 50_000_000).to_f32() / 1_000_000_000.0)
+}
+
+fn App.camera_key(mut s: App, ev: ui.engine.HostEvent, now: u64) -> bool {
+    if ev.kind == ui.engine.EV_BLUR || !s.can_steer() {
+        s.keys = CameraKeys {}
+        return false
+    }
+    if ev.kind == ui.engine.EV_KEY_UP {
+        let bit = direction_bit(ev.a)
+        s.keys.down = s.keys.down & (255u8 ^ bit)
+        return false
+    }
+    if (ev.kind != ui.engine.EV_TEXT && ev.kind != ui.engine.EV_KEY) || (ev.mods & 13) != 0 { return false }
+    let bit = direction_bit(if ev.kind == ui.engine.EV_TEXT { ev.b } else { ev.a })
+    if bit == 0 { return false }
+    if (ev.mods & ui.engine.MOD_REPEAT) == 0 && (s.keys.down & bit) == 0 {
+        if s.keys.down == 0 { s.keys.time = now }
+        s.keys.down = s.keys.down | bit
+        // A tap delivered together with its release still moves the camera.
+        let _ = s.fly(bit, 10.0)
+    }
+    true
+}
+
+// Observe key releases even when the user has focused a toolbar button.
+// Use the normal scene router for every non-movement input and for text
+// fields, including notes opened in the middle of an input batch.
+fn App.poll(mut s: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, wait_ms: u64, mut events: [ui.engine.HostEvent])
+    -> bool needs { ui.WindowHost } {
+    let text = ui.OutlineText { advance: 8.5 }
+    if !s.can_steer() { return sh.poll_inputs(wait_ms, mut events, mut w, mut s, text) }
+    let n = sh.poll_window(wait_ms, mut events, mut w, text)
+    for i in 0..n {
+        let ev = events[i]
+        if s.camera_key(ev, std.perf.now_ns()) { continue }
+        if i > 0 && ui.engine.ev_needs_routes(ev) { let _ = w.step_host(s, mut sh) }
+        if !sh.route_event(ev, mut w, mut s) { return false }
+    }
+    true
+}

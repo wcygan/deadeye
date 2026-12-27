@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, std140) uniform PostParams {
+    vec4 texel;
+    vec4 a;
+    vec4 b;
+    vec4 bloom;
+    vec4 curve;
+    vec4 curve2;
+    vec4 lut;
+    vec4 pov_fx;
+} params;
+
+layout(set = 1, binding = 1) uniform texture2D u_input;
+layout(set = 1, binding = 2) uniform texture2D u_lower;
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D u_output;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(u_output);
+    if (id.x >= sz.x || id.y >= sz.y) return;
+    vec2 uv = (vec2(id) + 0.5) / vec2(sz);
+    vec2 t = params.texel.xy;
+    vec3 below = textureLod(sampler2D(u_lower, u_samplers[3]), uv, 0.0).rgb * 0.25;
+    below += (textureLod(sampler2D(u_lower, u_samplers[3]), uv + t * vec2(-1.0, -1.0), 0.0).rgb
+            + textureLod(sampler2D(u_lower, u_samplers[3]), uv + t * vec2( 1.0, -1.0), 0.0).rgb
+            + textureLod(sampler2D(u_lower, u_samplers[3]), uv + t * vec2( 1.0,  1.0), 0.0).rgb
+            + textureLod(sampler2D(u_lower, u_samplers[3]), uv + t * vec2(-1.0,  1.0), 0.0).rgb) * 0.0625;
+    below += (textureLod(sampler2D(u_lower, u_samplers[3]), uv + t * vec2( 0.0, -1.0), 0.0).rgb
+            + textureLod(sampler2D(u_lower, u_samplers[3]), uv + t * vec2( 0.0,  1.0), 0.0).rgb
+            + textureLod(sampler2D(u_lower, u_samplers[3]), uv + t * vec2(-1.0,  0.0), 0.0).rgb
+            + textureLod(sampler2D(u_lower, u_samplers[3]), uv + t * vec2( 1.0,  0.0), 0.0).rgb) * 0.125;
+    vec3 top = textureLod(sampler2D(u_input, u_samplers[3]), uv, 0.0).rgb;
+    imageStore(u_output, id, vec4(top * params.a.x + below * params.a.y, 1.0));
+}

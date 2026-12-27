@@ -1,0 +1,1202 @@
+namespace deadeye.source2
+
+priv const FRAC_1_SQRT_2: f32 = 0.7071067811865476
+priv const MAX_SKINNED_BONES: u64 = 4096
+priv const MAX_CLIP_FRAMES: u64 = 65536
+pub const VIEWMODEL_TEXELS: u32 = 512
+pub const VIEWMODEL_ARMS_PATH: str = "weapons/models/shared/arms/weapon_arms.vmdl_c"
+
+// ============================================================================
+// Quaternion & Affine Skinning Math
+// ============================================================================
+
+pub fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if !len2.is_finite() || len2 <= 1e-12 {
+        return [0.0, 0.0, 0.0, 1.0]
+    }
+    let inv = 1.0 / len2.sqrt()
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+pub fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+pub fn quat_rotate_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let u: [f32; 3] = [q[0], q[1], q[2]]
+    let t = vec3_cross(u, v)
+    let t2: [f32; 3] = [t[0] * 2.0, t[1] * 2.0, t[2] * 2.0]
+    let c = vec3_cross(u, t2)
+    [
+        v[0] + q[3] * t2[0] + c[0],
+        v[1] + q[3] * t2[1] + c[1],
+        v[2] + q[3] * t2[2] + c[2],
+    ]
+}
+
+/// Column-major 4x4 matrix from uniform scale, unit quaternion `(x, y, z, w)`, and translation.
+pub fn mat4_from_srt(scale: f32, q_in: [f32; 4], pos: [f32; 3]) -> [f32; 16] {
+    let q = quat_normalize(q_in)
+    let x = q[0]; let y = q[1]; let z = q[2]; let w = q[3]
+    let x2 = x + x; let y2 = y + y; let z2 = z + z
+    let xx = x * x2; let xy = x * y2; let xz = x * z2
+    let yy = y * y2; let yz = y * z2; let zz = z * z2
+    let wx = w * x2; let wy = w * y2; let wz = w * z2
+    [
+        (1.0 - (yy + zz)) * scale, (xy + wz) * scale, (xz - wy) * scale, 0.0,
+        (xy - wz) * scale, (1.0 - (xx + zz)) * scale, (yz + wx) * scale, 0.0,
+        (xz + wy) * scale, (yz - wx) * scale, (1.0 - (xx + yy)) * scale, 0.0,
+        pos[0], pos[1], pos[2], 1.0,
+    ]
+}
+
+// ============================================================================
+// AnimGraph2 (.vnmskel_c & .vnmclip_c)
+// ============================================================================
+
+/// Parsed AnimGraph2 skeleton (`.vnmskel_c`).
+pub struct NmSkeleton {
+    pub bones: Vec<str>
+    pub parents: Vec<Option<u16>>
+    pub ref_pos: Vec<[f32; 3]>
+    pub ref_rot: Vec<[f32; 4]>
+    pub is_prop: bool
+}
+
+pub fn NmSkeleton.from_bytes(bytes: [u8]) -> NmSkeleton fails { Error } {
+    let res = Resource.parse(bytes)?
+    let data = res.decode_data(bytes)?
+    NmSkeleton.from_kv3(data.root())?
+}
+
+pub fn NmSkeleton.from_kv3(data: Kv3Value) -> NmSkeleton fails { Error } {
+    let .Some(bone_ids) = data.get_array("m_boneIDs") else {
+        fail .Corrupt { message: "vnmskel missing m_boneIDs" }
+    }
+    let .Some(parent_ids) = data.get_array("m_parentIndices") else {
+        fail .Corrupt { message: "vnmskel missing m_parentIndices" }
+    }
+    let ref_poses = data.get_array("m_parentSpaceReferencePose")
+    let is_prop = data.get_bool("m_bIsPropSkeleton") ?? false
+    let n = bone_ids.len()
+    if n == 0 || n > MAX_SKINNED_BONES || parent_ids.len() != n {
+        fail .Corrupt { message: "invalid vnmskel bone count $n" }
+    }
+
+    let bones = Vec.with_capacity<str>(n)
+    let parents = Vec.with_capacity<Option<u16>>(n)
+    let ref_pos = Vec.with_capacity<[f32; 3]>(n)
+    let ref_rot = Vec.with_capacity<[f32; 4]>(n)
+
+    for i in 0..n {
+        bones.push(bone_ids[i].as_str() ?? "")
+        let .Some(p) = parent_ids[i].as_i64() else {
+            fail .Corrupt { message: "non-integer vnmskel parent index at $i" }
+        }
+        if p < 0 {
+            parents.push(.None)
+        } else {
+            let pu = p.to_u64()
+            if pu >= i || pu > 65535 {
+                fail .Corrupt { message: "vnmskel bone $i has invalid parent $p" }
+            }
+            parents.push(.Some(pu.to_u16()))
+        }
+        if ref_poses is .Some(rps) && i < rps.len() {
+            if rps[i].as_array() is .Some(arr) && arr.len() >= 8 {
+                let px = arr[0].as_f32() ?? 0.0
+                let py = arr[1].as_f32() ?? 0.0
+                let pz = arr[2].as_f32() ?? 0.0
+                let qx = arr[4].as_f32() ?? 0.0
+                let qy = arr[5].as_f32() ?? 0.0
+                let qz = arr[6].as_f32() ?? 0.0
+                let qw = arr[7].as_f32() ?? 1.0
+                ref_pos.push([px, py, pz])
+                ref_rot.push(quat_normalize([qx, qy, qz, qw]))
+            } else {
+                ref_pos.push([0.0, 0.0, 0.0])
+                ref_rot.push([0.0, 0.0, 0.0, 1.0])
+            }
+        } else {
+            ref_pos.push([0.0, 0.0, 0.0])
+            ref_rot.push([0.0, 0.0, 0.0, 1.0])
+        }
+    }
+    NmSkeleton {
+        bones: move bones,
+        parents: move parents,
+        ref_pos: move ref_pos,
+        ref_rot: move ref_rot,
+        is_prop: is_prop,
+    }
+}
+
+/// Decodes a 48-bit smallest-three quantized quaternion (`3 x u16`) from `CNmClip.m_compressedPoseData`.
+pub fn decode_nm_quat48(w0: u16, w1: u16, w2: u16) -> [f32; 4] {
+    let largest = (((w0 >> 15).to_u32()) << 1) | ((w1 >> 15).to_u32())
+    let v0 = ((w0 & 0x7FFF).to_f32() / 32767.0 * 2.0 - 1.0) * FRAC_1_SQRT_2
+    let v1 = ((w1 & 0x7FFF).to_f32() / 32767.0 * 2.0 - 1.0) * FRAC_1_SQRT_2
+    let v2 = ((w2 & 0x7FFF).to_f32() / 32767.0 * 2.0 - 1.0) * FRAC_1_SQRT_2
+    let missing = (1.0 - (v0 * v0 + v1 * v1 + v2 * v2)).max(0.0).sqrt()
+    let q: [f32; 4] = match largest {
+        0 => [missing, v0, v1, v2]
+        1 => [v0, missing, v1, v2]
+        2 => [v0, v1, missing, v2]
+        _ => [v0, v1, v2, missing]
+    }
+    quat_normalize(q)
+}
+
+@derive(Copy)
+priv struct NmTrackSettings {
+    tx_start: f32
+    tx_len: f32
+    ty_start: f32
+    ty_len: f32
+    tz_start: f32
+    tz_len: f32
+    read_offset: u64
+    const_rot: [f32; 4]
+    rot_static: bool
+    pos_static: bool
+}
+
+priv fn kv3_as_vec3(v: Kv3Value) -> [f32; 3] fails { Error } {
+    let .Some(arr) = v.as_array() else { fail .Corrupt { message: "expected vec3 array" } }
+    if arr.len() < 3 { fail .Corrupt { message: "vec3 shorter than 3" } }
+    let .Some(x) = arr[0].as_f32() else { fail .Corrupt { message: "vec3[0] not float" } }
+    let .Some(y) = arr[1].as_f32() else { fail .Corrupt { message: "vec3[1] not float" } }
+    let .Some(z) = arr[2].as_f32() else { fail .Corrupt { message: "vec3[2] not float" } }
+    [x, y, z]
+}
+
+priv fn kv3_as_quat(v: Kv3Value) -> [f32; 4] fails { Error } {
+    let .Some(arr) = v.as_array() else { fail .Corrupt { message: "expected quat array" } }
+    if arr.len() < 4 { fail .Corrupt { message: "quat shorter than 4" } }
+    let .Some(x) = arr[0].as_f32() else { fail .Corrupt { message: "quat[0] not float" } }
+    let .Some(y) = arr[1].as_f32() else { fail .Corrupt { message: "quat[1] not float" } }
+    let .Some(z) = arr[2].as_f32() else { fail .Corrupt { message: "quat[2] not float" } }
+    let .Some(w) = arr[3].as_f32() else { fail .Corrupt { message: "quat[3] not float" } }
+    [x, y, z, w]
+}
+
+priv fn parse_nm_range(tr: Kv3Value, field: str) -> (f32, f32) fails { Error } {
+    let .Some(obj) = tr.get(field) else { fail .Corrupt { message: "vnmclip track missing $field" } }
+    let start = obj.get_f32("m_flRangeStart") ?? 0.0
+    let len = obj.get_f32("m_flRangeLength") ?? 0.0
+    if !(start.is_finite() && len.is_finite()) {
+        fail .Corrupt { message: "vnmclip track $field non-finite" }
+    }
+    (start, len)
+}
+
+priv fn decode_nm_clip_single(
+    data: Kv3Value,
+    skel: NmSkeleton,
+    name: str,
+    apply_dmx_root_turn: bool,
+) -> deadeye.pack.Clip fails { Error } {
+    let .Some(num_frames) = data.get_u64("m_nNumFrames") else {
+        fail .Corrupt { message: "vnmclip missing m_nNumFrames" }
+    }
+    if num_frames == 0 || num_frames > MAX_CLIP_FRAMES {
+        fail .Corrupt { message: "invalid vnmclip frame count $num_frames" }
+    }
+    let .Some(duration) = data.get_f32("m_flDuration") else {
+        fail .Corrupt { message: "vnmclip missing m_flDuration" }
+    }
+    if !(duration.is_finite() && duration >= 0.0) {
+        fail .Corrupt { message: "invalid vnmclip duration" }
+    }
+    let fps: f32 = if num_frames > 1 && duration > 1e-6 {
+        (num_frames - 1).to_f32() / duration
+    } else {
+        30.0
+    }
+    let is_additive = data.get_bool("m_bIsAdditive") ?? false
+
+    let .Some(tracks_arr) = data.get_array("m_trackCompressionSettings") else {
+        fail .Corrupt { message: "vnmclip missing m_trackCompressionSettings" }
+    }
+    let bone_count = skel.bones.len()
+    if tracks_arr.len() != bone_count {
+        fail .Corrupt { message: "vnmclip track count (${tracks_arr.len()}) != skeleton bones ($bone_count)" }
+    }
+
+    let tracks = Vec.with_capacity<NmTrackSettings>(bone_count)
+    for bi in 0..bone_count {
+        let tr = tracks_arr[bi]
+        let (tx_s, tx_l) = parse_nm_range(tr, "m_translationRangeX")?
+        let (ty_s, ty_l) = parse_nm_range(tr, "m_translationRangeY")?
+        let (tz_s, tz_l) = parse_nm_range(tr, "m_translationRangeZ")?
+        let read_off = tr.get_u64("m_nTrackReadOffset") ?? 0
+        let rot_static = tr.get_bool("m_bIsRotationStatic") ?? true
+        let pos_static = tr.get_bool("m_bIsTranslationStatic") ?? true
+        let const_rot: [f32; 4] = if tr.get("m_constantRotation") is .Some(cr) {
+            kv3_as_quat(cr)?
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+        if !(const_rot[0].is_finite() && const_rot[1].is_finite() && const_rot[2].is_finite() && const_rot[3].is_finite()) {
+            fail .Corrupt { message: "vnmclip track $bi non-finite constantRotation" }
+        }
+        tracks.push(NmTrackSettings {
+            tx_start: tx_s, tx_len: tx_l,
+            ty_start: ty_s, ty_len: ty_l,
+            tz_start: tz_s, tz_len: tz_l,
+            read_offset: read_off,
+            const_rot: const_rot,
+            rot_static: rot_static,
+            pos_static: pos_static,
+        })
+    }
+
+    let pose_bytes: [u8] = if data.get("m_compressedPoseData") is .Some(pd) {
+        pd.as_bytes() ?? []
+    } else {
+        []
+    }
+    if (pose_bytes.len() % 2) != 0 {
+        fail .Corrupt { message: "m_compressedPoseData has odd byte length" }
+    }
+    let u16_count = pose_bytes.len() / 2
+
+    let frame_offsets: Vec<u64> = []
+    if data.get_array("m_compressedPoseOffsets") is .Some(fo_arr) {
+        for i in 0..fo_arr.len() {
+            frame_offsets.push(fo_arr[i].as_u64() ?? 0)
+        }
+    } else {
+        for _ in 0..num_frames { frame_offsets.push(0) }
+    }
+    if frame_offsets.len() < num_frames {
+        fail .Corrupt { message: "m_compressedPoseOffsets shorter than $num_frames" }
+    }
+
+    // DMX export axis convention for character skeletons: q_dmx = (0.5, 0.5, 0.5, 0.5).
+    let q_dmx: [f32; 4] = [0.5, 0.5, 0.5, 0.5]
+    let q_dmx_inv = quat_conj(q_dmx)
+    let is_root_child = Vec.with_capacity<bool>(bone_count)
+    for bi in 0..bone_count {
+        let rc = if skel.parents[bi] is .Some(pi) {
+            skel.parents[pi.to_u64()].is_none()
+        } else {
+            false
+        }
+        is_root_child.push(rc)
+    }
+
+    let total_rows = checked_mul_u64(num_frames, bone_count, "clip locals")?
+    let locals = Vec.with_capacity<[f32; 7]>(total_rows)
+
+    for fi in 0..num_frames {
+        let f_off = frame_offsets[fi]
+        for bi in 0..bone_count {
+            let tr = tracks[bi]
+            let cursor = checked_add_u64(f_off, tr.read_offset, "pose track cursor")?
+            let rot: [f32; 4] = if tr.rot_static {
+                quat_normalize(tr.const_rot)
+            } else {
+                let c2 = checked_add_u64(cursor, 2, "pose quat end")?
+                if c2 >= u16_count { fail .Truncated { context: "m_compressedPoseData quat" } }
+                let w0 = std.bytes.load_u16_le(pose_bytes, cursor * 2)
+                let w1 = std.bytes.load_u16_le(pose_bytes, (cursor + 1) * 2)
+                let w2 = std.bytes.load_u16_le(pose_bytes, (cursor + 2) * 2)
+                cursor += 3
+                decode_nm_quat48(w0, w1, w2)
+            }
+            let pos: [f32; 3] = if tr.pos_static {
+                [tr.tx_start, tr.ty_start, tr.tz_start]
+            } else {
+                let c2 = checked_add_u64(cursor, 2, "pose pos end")?
+                if c2 >= u16_count { fail .Truncated { context: "m_compressedPoseData pos" } }
+                let ux = std.bytes.load_u16_le(pose_bytes, cursor * 2).to_f32() / 65535.0
+                let uy = std.bytes.load_u16_le(pose_bytes, (cursor + 1) * 2).to_f32() / 65535.0
+                let uz = std.bytes.load_u16_le(pose_bytes, (cursor + 2) * 2).to_f32() / 65535.0
+                [
+                    tr.tx_start + ux * tr.tx_len,
+                    tr.ty_start + uy * tr.ty_len,
+                    tr.tz_start + uz * tr.tz_len,
+                ]
+            }
+
+            if is_additive {
+                let rp = skel.ref_pos[bi]
+                pos = [pos[0] + rp[0], pos[1] + rp[1], pos[2] + rp[2]]
+                rot = quat_normalize(quat_mul(skel.ref_rot[bi], rot))
+            }
+
+            if apply_dmx_root_turn {
+                if skel.parents[bi].is_none() {
+                    rot = quat_normalize(quat_mul(q_dmx, rot))
+                } else if is_root_child[bi] {
+                    pos = quat_rotate_vec3(q_dmx_inv, pos)
+                    rot = quat_normalize(quat_mul(q_dmx_inv, rot))
+                }
+            }
+
+            locals.push([pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3]])
+        }
+    }
+
+    deadeye.pack.Clip {
+        name: name.clone(),
+        fps: fps,
+        bones: [b.clone() for b in skel.bones],
+        parents: [p for p in skel.parents],
+        locals: move locals,
+    }
+}
+
+/// Decodes a `.vnmclip_c` KV3 root against `skel` (without secondary animations).
+priv fn decode_nm_clip_kv3(data: Kv3Value, skel: NmSkeleton, name: str) -> deadeye.pack.Clip fails { Error } {
+    decode_nm_clip_single(data, skel, name, !skel.is_prop)?
+}
+
+/// Decodes raw `.vnmclip_c` bytes against `skel` (without secondary animations).
+priv fn decode_nm_clip_bytes(clip_bytes: [u8], skel: NmSkeleton, name: str) -> deadeye.pack.Clip fails { Error } {
+    let res = Resource.parse(clip_bytes)?
+    let data = res.decode_data(clip_bytes)?
+    decode_nm_clip_kv3(data.root(), skel, name)?
+}
+
+/// Decodes a `.vnmclip_c` KV3 root including any `m_secondaryAnimations` resolved via `resolve_skel`.
+pub fn decode_nm_clip_with_resolver(
+    data: Kv3Value,
+    skel: NmSkeleton,
+    name: str,
+    resolve_skel: str -> NmSkeleton fails E,
+) -> deadeye.pack.Clip fails { Error, E } {
+    let primary = decode_nm_clip_single(data, skel, name, !skel.is_prop)?
+    let .Some(secondaries) = data.get_array("m_secondaryAnimations") else {
+        return primary
+    }
+    if secondaries.is_empty() { return primary }
+
+    let sec_clips: Vec<deadeye.pack.Clip> = []
+    for i in 0..secondaries.len() {
+        let sec = secondaries[i]
+        let .Some(sp) = sec.get_str("m_skeleton") else { continue }
+        if sp.is_empty() { continue }
+        let compiled = compiled_asset_path(sp)
+        let sec_skel = resolve_skel(compiled)?
+        sec_clips.push(decode_nm_clip_single(sec, sec_skel, name, false)?)
+    }
+    if sec_clips.is_empty() { return primary }
+
+    let num_frames = primary.frames()
+    let primary_bones = primary.bones.len()
+    let total_bones = primary_bones
+    for sc in sec_clips { total_bones += sc.bones.len() }
+    if total_bones > MAX_SKINNED_BONES {
+        fail .Corrupt { message: "combined clip bone count $total_bones exceeds cap" }
+    }
+
+    let bones = Vec.with_capacity<str>(total_bones)
+    let parents = Vec.with_capacity<Option<u16>>(total_bones)
+    for b in primary.bones { bones.push(b.clone()) }
+    for p in primary.parents { parents.push(p) }
+    for sc in sec_clips {
+        let base = bones.len().to_u16()
+        for b in sc.bones { bones.push(b.clone()) }
+        for p in sc.parents {
+            if p is .Some(pi) { parents.push(.Some(pi + base)) } else { parents.push(.None) }
+        }
+    }
+
+    let total_rows = checked_mul_u64(num_frames, total_bones, "combined clip locals")?
+    let locals = Vec.with_capacity<[f32; 7]>(total_rows)
+    for frame in 0..num_frames {
+        let p_start = frame * primary_bones
+        for k in 0..primary_bones { locals.push(primary.locals[p_start + k]) }
+        for sc in sec_clips {
+            let sc_frames = sc.frames()
+            let sf = if sc_frames == 0 { 0 } else if frame >= sc_frames { sc_frames - 1 } else { frame }
+            let s_start = sf * sc.bones.len()
+            for k in 0..sc.bones.len() { locals.push(sc.locals[s_start + k]) }
+        }
+    }
+    deadeye.pack.Clip {
+        name: primary.name.clone(),
+        fps: primary.fps,
+        bones: move bones,
+        parents: move parents,
+        locals: move locals,
+    }
+}
+
+priv fn clip_skeleton_path(data: Kv3Value, res: Resource, raw: [u8]) -> str fails { Error } {
+    if data.get_str("m_skeleton") is .Some(s) && !s.is_empty() {
+        return compiled_asset_path(s)
+    }
+    if (try res.external_references(raw)) is .Ok(refs) {
+        for r in refs {
+            if r.compiled_path.ends_with(".vnmskel_c") {
+                return r.compiled_path.clone()
+            }
+        }
+    }
+    fail .Corrupt { message: "vnmclip has no .vnmskel reference" }
+}
+
+/// Loads and decodes a `.vnmclip_c` (plus its `.vnmskel_c` and secondary animations) from `pak`.
+pub fn load_nm_clip(pak: Vpk, vnmclip_entry: str, name: str) -> deadeye.pack.Clip needs { std.sys.Fs } fails { Error } {
+    let bytes = pak.read_checked(vnmclip_entry)?
+    let res = Resource.parse(bytes.view_of())?
+    let data = res.decode_data(bytes.view_of())?
+    let skel_path = clip_skeleton_path(data.root(), res, bytes.view_of())?
+    let sbytes = pak.read_checked(skel_path)?
+    let skel = NmSkeleton.from_bytes(sbytes.view_of())?
+    decode_nm_clip_with_resolver(data.root(), skel, name, { sec_path =>
+        let sb = pak.read_checked(sec_path)?
+        NmSkeleton.from_bytes(sb.view_of())?
+    })?
+}
+
+// ============================================================================
+// Skinned .vmdl_c Builder
+// ============================================================================
+
+/// Parses `m_modelSkeleton` from a `.vmdl_c` `DATA` block into topologically sorted `Joint`s
+/// with inverse bind matrices, plus the mapping `skel_idx -> joint_idx`.
+pub fn parse_model_skeleton(skel: Kv3Value) -> (Vec<deadeye.pack.Joint>, Vec<u16>) fails { Error } {
+    let .Some(names) = skel.get_array("m_boneName") else {
+        fail .Corrupt { message: "m_modelSkeleton missing m_boneName" }
+    }
+    let .Some(parents_raw) = skel.get_array("m_nParent") else {
+        fail .Corrupt { message: "m_modelSkeleton missing m_nParent" }
+    }
+    let .Some(pos_raw) = skel.get_array("m_bonePosParent") else {
+        fail .Corrupt { message: "m_modelSkeleton missing m_bonePosParent" }
+    }
+    let .Some(rot_raw) = skel.get_array("m_boneRotParent") else {
+        fail .Corrupt { message: "m_modelSkeleton missing m_boneRotParent" }
+    }
+    let scale_raw = skel.get_array("m_boneScaleParent")
+
+    let n = names.len()
+    if n == 0 || n > MAX_SKINNED_BONES || parents_raw.len() != n || pos_raw.len() != n || rot_raw.len() != n {
+        fail .Corrupt { message: "m_modelSkeleton array length mismatch ($n)" }
+    }
+
+    let parents = Vec.with_capacity<Option<u64>>(n)
+    let locals = Vec.with_capacity<[f32; 16]>(n)
+    for i in 0..n {
+        let .Some(p) = parents_raw[i].as_i64() else {
+            fail .Corrupt { message: "non-integer bone parent at $i" }
+        }
+        if p < 0 {
+            parents.push(.None)
+        } else {
+            let pu = p.to_u64()
+            if pu >= n || pu == i {
+                fail .Corrupt { message: "invalid bone parent $p for bone $i" }
+            }
+            parents.push(.Some(pu))
+        }
+        let pos = kv3_as_vec3(pos_raw[i])?
+        let rot = kv3_as_quat(rot_raw[i])?
+        let scale: f32 = if scale_raw is .Some(sr) && i < sr.len() {
+            sr[i].as_f32() ?? 1.0
+        } else {
+            1.0
+        }
+        if !(pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite()
+            && rot[0].is_finite() && rot[1].is_finite() && rot[2].is_finite() && rot[3].is_finite()
+            && scale.is_finite()) {
+            fail .Corrupt { message: "non-finite bind transform for bone $i" }
+        }
+        locals.push(mat4_from_srt(scale, rot, pos))
+    }
+
+    let depths = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let cur = i
+        let d: u64 = 0
+        while parents[cur] is .Some(p) {
+            d += 1
+            if d > n { fail .Corrupt { message: "cycle detected in m_modelSkeleton at bone $i" } }
+            cur = p
+        }
+        depths.push(d)
+    }
+
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b =>
+        if depths[a] < depths[b] { .Less }
+        else if depths[a] > depths[b] { .Greater }
+        else if a < b { .Less }
+        else if a > b { .Greater }
+        else { .Equal }
+    }
+
+    let skel_to_joint = Vec.with_capacity<u16>(n)
+    for _ in 0..n { skel_to_joint.push(0) }
+    for new_idx in 0..n {
+        skel_to_joint[order[new_idx]] = new_idx.to_u16()
+    }
+
+    let world = Vec.with_capacity<[f32; 16]>(n)
+    for _ in 0..n { world.push(mat4_identity()) }
+    for k in 0..n {
+        let old_idx = order[k]
+        if parents[old_idx] is .Some(p) {
+            world[old_idx] = mat4_mul(world[p], locals[old_idx])
+        } else {
+            world[old_idx] = locals[old_idx]
+        }
+    }
+
+    let joints = Vec.with_capacity<deadeye.pack.Joint>(n)
+    for k in 0..n {
+        let old_idx = order[k]
+        let jname = names[old_idx].as_str() ?? ""
+        let parent_opt: Option<u16> = if parents[old_idx] is .Some(p) {
+            .Some(skel_to_joint[p])
+        } else {
+            .None
+        }
+        joints.push(deadeye.pack.Joint {
+            name: move jname,
+            parent: parent_opt,
+            inverse_bind: mat4_invert_affine(world[old_idx]),
+        })
+    }
+    (move joints, move skel_to_joint)
+}
+
+pub fn read_blend_indices_attr(vb: VertexBuffer, f: InputField, vi: u64) -> [u16; 4] fails { Error } {
+    if vi >= vb.element_count { fail .Truncated { context: "BLENDINDICES vertex" } }
+    let base = checked_add_u64(checked_mul_u64(vi, vb.stride, "BLENDINDICES stride")?, f.offset, "BLENDINDICES off")?
+    let d = vb.data.view_of()
+    match f.format {
+        30 | 28 => {
+            if base + 4 > d.len() { fail .Truncated { context: "BLENDINDICES u8x4" } }
+            [d[base].to_u16(), d[base + 1].to_u16(), d[base + 2].to_u16(), d[base + 3].to_u16()]
+        }
+        12 => {
+            if base + 8 > d.len() { fail .Truncated { context: "BLENDINDICES u16x4" } }
+            [
+                std.bytes.load_u16_le(d, base),
+                std.bytes.load_u16_le(d, base + 2),
+                std.bytes.load_u16_le(d, base + 4),
+                std.bytes.load_u16_le(d, base + 6),
+            ]
+        }
+        36 => {
+            if base + 4 > d.len() { fail .Truncated { context: "BLENDINDICES u16x2" } }
+            [std.bytes.load_u16_le(d, base), std.bytes.load_u16_le(d, base + 2), 0, 0]
+        }
+        _ => fail .Corrupt { message: "unsupported BLENDINDICES format ${f.format}" }
+    }
+}
+
+pub fn read_blend_weights_attr(vb: VertexBuffer, f: InputField, vi: u64) -> [f32; 4] fails { Error } {
+    if vi >= vb.element_count { fail .Truncated { context: "BLENDWEIGHT vertex" } }
+    let base = checked_add_u64(checked_mul_u64(vi, vb.stride, "BLENDWEIGHT stride")?, f.offset, "BLENDWEIGHT off")?
+    let d = vb.data.view_of()
+    match f.format {
+        28 => {
+            if base + 4 > d.len() { fail .Truncated { context: "BLENDWEIGHT u8x4" } }
+            [d[base].to_f32() / 255.0, d[base + 1].to_f32() / 255.0, d[base + 2].to_f32() / 255.0, d[base + 3].to_f32() / 255.0]
+        }
+        35 => {
+            if base + 4 > d.len() { fail .Truncated { context: "BLENDWEIGHT u16x2" } }
+            [std.bytes.load_u16_le(d, base).to_f32() / 65535.0, std.bytes.load_u16_le(d, base + 2).to_f32() / 65535.0, 0.0, 0.0]
+        }
+        11 => {
+            if base + 8 > d.len() { fail .Truncated { context: "BLENDWEIGHT u16x4" } }
+            [
+                std.bytes.load_u16_le(d, base).to_f32() / 65535.0,
+                std.bytes.load_u16_le(d, base + 2).to_f32() / 65535.0,
+                std.bytes.load_u16_le(d, base + 4).to_f32() / 65535.0,
+                std.bytes.load_u16_le(d, base + 6).to_f32() / 65535.0,
+            ]
+        }
+        2 => {
+            if base + 16 > d.len() { fail .Truncated { context: "BLENDWEIGHT f32x4" } }
+            [
+                std.f32.from_bits(std.bytes.load_u32_le(d, base)),
+                std.f32.from_bits(std.bytes.load_u32_le(d, base + 4)),
+                std.f32.from_bits(std.bytes.load_u32_le(d, base + 8)),
+                std.f32.from_bits(std.bytes.load_u32_le(d, base + 12)),
+            ]
+        }
+        _ => fail .Corrupt { message: "unsupported BLENDWEIGHT format ${f.format}" }
+    }
+}
+
+priv fn read_model_normal(vb: VertexBuffer, nf: InputField, vi: u64, compressed_nt: bool) -> [f32; 3] {
+    if compressed_nt && nf.format == 42 {
+        if vb.read_raw4(nf, vi) is .Some(raw4) {
+            let packed = raw4[0].to_u32() | (raw4[1].to_u32() << 8) | (raw4[2].to_u32() << 16) | (raw4[3].to_u32() << 24)
+            let (dn, _) = decompress_normal_tangent_r32_uint(packed)
+            return dn
+        }
+    } else if compressed_nt && nf.format == 28 {
+        if vb.read_raw4(nf, vi) is .Some(raw4) {
+            let (dn, _) = decompress_normal_tangent_rgba8(raw4)
+            return dn
+        }
+    } else if vb.read_f32x4(nf, vi) is .Some(n4) {
+        return vec3_normalize([n4[0], n4[1], n4[2]], [0.0, 0.0, 1.0])
+    }
+    [0.0, 0.0, 1.0]
+}
+
+/// Resolves a `.vmat_c` material's base color texture + `g_vColorTint` factor from `pak`,
+/// decoding BCn -> RGBA8 and resizing to at most `max_texels` on the longest side.
+pub fn load_vmat_base_color(
+    pak: Vpk,
+    mat_path: str,
+    max_texels_in: u32,
+) -> (u32, u32, Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let max_texels: u32 = if max_texels_in == 0 { 1 } else { max_texels_in }
+    if mat_path.is_empty() {
+        return (1, 1, [255, 255, 255, 255])
+    }
+    let compiled = compiled_asset_path(mat_path)
+    if !pak.has_entry(compiled) {
+        return (1, 1, [255, 255, 255, 255])
+    }
+    let mbytes = pak.read_checked(compiled)?
+    let mres = Resource.parse(mbytes.view_of())?
+    let mdata = mres.decode_data(mbytes.view_of())?
+    let mroot = mdata.root()
+
+    let color_tex: Option<str> = .None
+    if mroot.get_array("m_textureParams") is .Some(params) {
+        let wanted: [str; 3] = ["g_tColor", "g_tColorA", "g_tColor1"]
+        for wname in wanted {
+            for i in 0..params.len() {
+                if params[i].get_str("m_name") is .Some(pn) && pn == wname {
+                    if params[i].get_str("m_pValue") is .Some(p) && !p.is_empty() {
+                        color_tex = .Some(move p)
+                        break
+                    }
+                }
+            }
+            if color_tex.is_some() { break }
+        }
+    }
+
+    let translucent = false
+    if mroot.get_array("m_intParams") is .Some(iparams) {
+        for i in 0..iparams.len() {
+            let pname = iparams[i].get_str("m_name") ?? ""
+            let val = iparams[i].get_i64("m_nValue") ?? 0
+            if val != 0 && (pname == "F_TRANSLUCENT" || pname == "F_ALPHA_TEST" || pname == "F_ADDITIVE_BLEND" || pname == "F_BLEND_MODE") {
+                translucent = true
+            }
+        }
+    }
+
+    let factor: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    if mroot.get_array("m_vectorParams") is .Some(vparams) {
+        for i in 0..vparams.len() {
+            if vparams[i].get_str("m_name") is .Some(pn) && pn == "g_vColorTint" {
+                if vparams[i].get_array("m_value") is .Some(arr) && arr.len() >= 3 {
+                    for c in 0..3 {
+                        if arr[c].as_f32() is .Some(v) && v.is_finite() {
+                            factor[c] = srgb_to_linear(v.clamp(0.0, 1.0))
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    let .Some(tex_path) = color_tex else {
+        return (1, 1, [
+            (factor[0].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+            (factor[1].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+            (factor[2].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+            (factor[3].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+        ])
+    }
+    let tex_compiled = compiled_asset_path(tex_path)
+    let tbytes = pak.read_checked(tex_compiled)?
+    let (w, h, rgba) = decode_vtex_rgba8(tbytes.view_of())?
+
+    if !translucent {
+        let px_count = rgba.len() / 4
+        for p in 0..px_count { rgba[p * 4 + 3] = 255 }
+    }
+
+    // Collapse constant 4x4 BC blocks to 1x1.
+    let tw = w
+    let th = h
+    let out_rgba = move rgba
+    let is_const_4x4 = if w == 4 && h == 4 && out_rgba.len() == 64 {
+        for p in 1..16u64 {
+            if out_rgba[p * 4] != out_rgba[0] || out_rgba[p * 4 + 1] != out_rgba[1]
+                || out_rgba[p * 4 + 2] != out_rgba[2] || out_rgba[p * 4 + 3] != out_rgba[3] {
+                break false
+            }
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+    if is_const_4x4 {
+        tw = 1
+        th = 1
+        out_rgba = [out_rgba[0], out_rgba[1], out_rgba[2], out_rgba[3]]
+    } else {
+        let max_dim = if w >= h { w } else { h }
+        if max_dim > max_texels {
+            let nw = (w.to_u64() * max_texels.to_u64() / max_dim.to_u64()).to_u32()
+            let nh = (h.to_u64() * max_texels.to_u64() / max_dim.to_u64()).to_u32()
+            tw = if nw == 0 { 1 } else { nw }
+            th = if nh == 0 { 1 } else { nh }
+            out_rgba = resize_rgba8(out_rgba.view_of(), w, h, tw, th)?
+        }
+    }
+
+    let has_tint = (factor[0] - 1.0).abs() > 1e-6 || (factor[1] - 1.0).abs() > 1e-6
+        || (factor[2] - 1.0).abs() > 1e-6 || (factor[3] - 1.0).abs() > 1e-6
+    if has_tint {
+        let px_count = out_rgba.len() / 4
+        for p in 0..px_count {
+            for c in 0..4u64 {
+                out_rgba[p * 4 + c] = (out_rgba[p * 4 + c].to_f32() * factor[c]).round().clamp(0.0, 255.0).to_u8()
+            }
+        }
+    }
+    (tw, th, move out_rgba)
+}
+
+/// Builds a skinned model (bind-pose Hammer units) from raw `.vmdl_c` bytes and a material resolver.
+pub fn build_skinned_from_bytes(
+    bytes: [u8],
+    resolve_material: str -> (u32, u32, Vec<u8>) fails E,
+) -> deadeye.pack.Skinned fails { Error, E } {
+    let res = Resource.parse(bytes)?
+    let data = res.decode_data(bytes)?
+    let root = data.root()
+    let .Some(skel_kv) = root.get("m_modelSkeleton") else {
+        fail .Corrupt { message: "vmdl DATA missing m_modelSkeleton" }
+    }
+    let (joints, skel_to_joint) = parse_model_skeleton(skel_kv)?
+    let joint_count = joints.len()
+
+    let remap_table: Vec<i64> = []
+    if root.get_array("m_remappingTable") is .Some(arr) {
+        for i in 0..arr.len() { remap_table.push(arr[i].as_i64() ?? 0) }
+    }
+    let remap_starts: Vec<u64> = []
+    if root.get_array("m_remappingTableStarts") is .Some(arr) {
+        for i in 0..arr.len() { remap_starts.push(arr[i].as_u64() ?? 0) }
+    }
+
+    let embedded = decode_resource_meshes(res, bytes)?
+    if embedded.is_empty() {
+        fail .Corrupt { message: "vmdl has no embedded meshes" }
+    }
+
+    let restrict_viewmodel = for em in embedded {
+        if em.name == "viewmodel" || em.name.ends_with(".viewmodel") {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let joint_by_name = Map.new<str, u16>()
+    for ji in 0..joint_count {
+        joint_by_name.insert(joints[ji].name.clone(), ji.to_u16())
+    }
+
+    let parts: Vec<deadeye.pack.Part> = []
+    for mesh_idx in 0..embedded.len() {
+        let em = embedded[mesh_idx]
+        if restrict_viewmodel && !(em.name == "viewmodel" || em.name.ends_with(".viewmodel")) {
+            continue
+        }
+        let .Some(mdat_idx) = em.mdat_block else { continue }
+        if mdat_idx >= res.blocks.len() { continue }
+        let mdat = res.decode_kv3_block(bytes, res.blocks[mdat_idx])?.root
+
+        let r_start: u64 = if mesh_idx < remap_starts.len() { remap_starts[mesh_idx] } else { 0 }
+        let r_end_raw: u64 = if mesh_idx + 1 < remap_starts.len() { remap_starts[mesh_idx + 1] } else { remap_table.len() }
+        let r_end = if r_end_raw > remap_table.len() { remap_table.len() } else { r_end_raw }
+        let has_mesh_remap = r_start < r_end
+
+        let mdat_bone_to_joint: Vec<u16> = []
+        if !has_mesh_remap {
+            if mdat.get("m_skeleton") is .Some(ms) && ms.get_array("m_bones") is .Some(barr) {
+                for bi in 0..barr.len() {
+                    let bname = barr[bi].get_str("m_boneName") ?? ""
+                    mdat_bone_to_joint.push(joint_by_name.lookup(bname) ?? 0)
+                }
+            }
+        }
+
+        let .Some(scene_objects) = mdat.get_array("m_sceneObjects") else { continue }
+        for so_i in 0..scene_objects.len() {
+            let .Some(draw_calls) = scene_objects[so_i].get_array("m_drawCalls") else { continue }
+            for dc_i in 0..draw_calls.len() {
+                let dc = draw_calls[dc_i]
+                let prim = dc.get_str("m_nPrimitiveType") ?? "RENDER_PRIM_TRIANGLES"
+                if prim != "RENDER_PRIM_TRIANGLES" { continue }
+
+                let vb_h: u64 = if dc.get_array("m_vertexBuffers") is .Some(arr) && !arr.is_empty() {
+                    arr[0].get_u64("m_hBuffer") ?? 0
+                } else {
+                    continue
+                }
+                let ib_h: u64 = if dc.get("m_indexBuffer") is .Some(ibv) {
+                    ibv.get_u64("m_hBuffer") ?? 0
+                } else {
+                    continue
+                }
+                if vb_h >= em.vertex_buffers.len() || ib_h >= em.index_buffers.len() {
+                    fail .Corrupt { message: "vmdl draw call buffer handle out of range" }
+                }
+                let vb = em.vertex_buffers[vb_h]
+                let ib = em.index_buffers[ib_h]
+                let .Some(idx_f) = vb.find_field("BLENDINDICES", 0) else { continue }
+                let .Some(pos_f) = vb.find_field("POSITION", 0) else {
+                    fail .Corrupt { message: "skinned VB missing POSITION" }
+                }
+                let norm_f = vb.find_field("NORMAL", 0)
+                let uv_f = vb.find_field("TEXCOORD", 0)
+                let wgt_f_opt = vb.find_field("BLENDWEIGHT", 0)
+                let wgt_f = if wgt_f_opt.is_some() { move wgt_f_opt } else { vb.find_field("BLENDWEIGHTS", 0) }
+
+                let base_vertex = dc.get_u64("m_nBaseVertex") ?? 0
+                let start_index = dc.get_u64("m_nStartIndex") ?? 0
+                let index_count = dc.get_u64("m_nIndexCount") ?? 0
+                if index_count < 3 || (index_count % 3) != 0 { continue }
+                let compressed_nt = dc.get_bool("m_bUseCompressedNormalTangent") ?? false
+                let mat_path = dc.get_str("m_material") ?? ""
+
+                let vcount = vb.element_count
+                let positions = Vec.with_capacity<[f32; 3]>(vcount)
+                let normals = Vec.with_capacity<[f32; 3]>(vcount)
+                let uvs = Vec.with_capacity<[f32; 2]>(vcount)
+                let bones = Vec.with_capacity<[u16; 4]>(vcount)
+                let weights = Vec.with_capacity<[f32; 4]>(vcount)
+
+                for vi in 0..vcount {
+                    let .Some(p4) = vb.read_f32x4(pos_f, vi) else {
+                        fail .Truncated { context: "skinned POSITION" }
+                    }
+                    if !(p4[0].is_finite() && p4[1].is_finite() && p4[2].is_finite()) {
+                        fail .Corrupt { message: "non-finite skinned vertex position" }
+                    }
+                    positions.push([p4[0], p4[1], p4[2]])
+
+                    if norm_f is .Some(nf) {
+                        normals.push(read_model_normal(vb, nf, vi, compressed_nt))
+                    } else {
+                        normals.push([0.0, 0.0, 1.0])
+                    }
+                    if uv_f is .Some(uf) {
+                        let u4 = vb.read_f32x4(uf, vi) ?? [0.0, 0.0, 0.0, 1.0]
+                        uvs.push([u4[0], u4[1]])
+                    } else {
+                        uvs.push([0.0, 0.0])
+                    }
+
+                    let raw_b = read_blend_indices_attr(vb, idx_f, vi)?
+                    let raw_w: [f32; 4] = if wgt_f is .Some(wf) {
+                        read_blend_weights_attr(vb, wf, vi)?
+                    } else {
+                        [1.0, 0.0, 0.0, 0.0]
+                    }
+                    let sum = raw_w[0] + raw_w[1] + raw_w[2] + raw_w[3]
+                    let norm_w: [f32; 4] = if sum.is_finite() && sum > 1e-6 {
+                        [raw_w[0] / sum, raw_w[1] / sum, raw_w[2] / sum, raw_w[3] / sum]
+                    } else {
+                        [1.0, 0.0, 0.0, 0.0]
+                    }
+                    let final_b: [u16; 4] = [0, 0, 0, 0]
+                    for c in 0..4u64 {
+                        if norm_w[c] > 0.0 {
+                            let r = raw_b[c].to_u64()
+                            let mapped: u16 = if has_mesh_remap && r_start + r < r_end {
+                                let si = remap_table[r_start + r]
+                                if si >= 0 && si.to_u64() < skel_to_joint.len() { skel_to_joint[si.to_u64()] } else { 0 }
+                            } else if !mdat_bone_to_joint.is_empty() && r < mdat_bone_to_joint.len() {
+                                mdat_bone_to_joint[r]
+                            } else if r < skel_to_joint.len() {
+                                skel_to_joint[r]
+                            } else {
+                                0
+                            }
+                            final_b[c] = if mapped.to_u64() < joint_count { mapped } else { 0 }
+                        }
+                    }
+                    bones.push(final_b)
+                    weights.push(norm_w)
+                }
+
+                let raw_indices = ib.slice_u32(start_index, index_count)?
+                let indices = Vec.with_capacity<u32>(raw_indices.len())
+                for ri in raw_indices {
+                    let idx = ri.to_u64() + base_vertex
+                    if idx >= vcount { fail .Corrupt { message: "skinned index $idx >= $vcount" } }
+                    indices.push(idx.to_u32())
+                }
+
+                let (tw, th, rgba) = resolve_material(mat_path)?
+                parts.push(deadeye.pack.Part {
+                    positions: move positions,
+                    normals: move normals,
+                    uvs: move uvs,
+                    bones: move bones,
+                    weights: move weights,
+                    indices: move indices,
+                    width: tw,
+                    height: th,
+                    rgba: move rgba,
+                })
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        fail .Corrupt { message: "vmdl produced no skinned mesh parts" }
+    }
+    let skinned = deadeye.pack.Skinned { joints: move joints, parts: move parts }
+    try { deadeye.pack.validate_skinned("skinned", skinned)? } catch {
+        e => fail from_pack_error(e)
+    }
+    skinned
+}
+
+/// Builds one skinned model directly from `pak01_dir.vpk`.
+pub fn build_skinned(pak: Vpk, vmdl_entry: str, max_texels: u32) -> deadeye.pack.Skinned needs { std.sys.Fs } fails { Error } {
+    let bytes = pak.read_checked(vmdl_entry)?
+    build_skinned_from_bytes(bytes.view_of(), { mat_path =>
+        match (try load_vmat_base_color(pak, mat_path, max_texels)) {
+            .Ok(tex) => move tex
+            .Err(_) => (1, 1, [150, 150, 150, 255])
+        }
+    })?
+}
+
+// ============================================================================
+// Player & ViewModel Asset Registries & Pack Builders
+// ============================================================================
+
+/// Returns `(vpk_path, clip_name)` for all player movement & death clips in `players-v1.pack`.
+pub fn player_movement_files() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let cats: [str; 4] = ["knife", "pistol", "rifle", "grenade"]
+    for cat in cats {
+        let names: Vec<str> = if cat == "grenade" {
+            ["idle", "idle_crouch", "throw_overhand", "throw_underhand", "crouch_throw_far", "crouch_throw_near"]
+        } else {
+            [
+                "idle", "idle_crouch", "jump_n", "jump_stand", "jump_crouch_stand",
+                "run_n", "run_s", "run_e", "run_w",
+                "walk_n", "walk_e", "walk_w", "walk_s",
+                "crouch_n", "crouch_s", "crouch_e", "crouch_w",
+            ]
+        }
+        for nm in names {
+            let key = "${nm}_${cat}"
+            out.push(("animation/anims/world/$cat/_default_$cat/$key.vnmclip_c", move key))
+        }
+    }
+    let deaths: [str; 3] = ["death_chest_a", "death_rknee_a", "death_gut_a"]
+    for d in deaths {
+        out.push(("animation/anims/world/shared/$d.vnmclip_c", d.clone()))
+    }
+    out
+}
+
+/// Returns `(glove_name, model_dir)` pairs for `viewmodel.pack`.
+pub fn viewmodel_gloves() -> Vec<(str, str)> {
+    [
+        ("t_gloves", "glove_fingerless"),
+        ("ct_gloves", "glove_hardknuckle"),
+        ("studded_bloodhound_gloves", "glove_bloodhound"),
+        ("studded_brokenfang_gloves", "glove_brokenfang"),
+        ("studded_hydra_gloves", "glove_hydra"),
+        ("sporty_gloves", "glove_sporty"),
+        ("slick_gloves", "glove_slick"),
+        ("leather_handwraps", "glove_handwrap"),
+        ("motorcycle_gloves", "glove_motorcycle"),
+        ("specialist_gloves", "glove_specialist"),
+    ]
+}
+
+/// Returns `(item_name, model_subpath, clip_folder)` triples for `viewmodel.pack`.
+pub fn viewmodel_items() -> Vec<(str, str, str)> {
+    [
+        ("smokegrenade", "grenade/smokegrenade/weapon_smokegrenade", "grenade/grenade_smokegrenade"),
+        ("flashbang", "grenade/flashbang/weapon_flashbang", "grenade/grenade_flashbang"),
+        ("hegrenade", "grenade/hegrenade/weapon_hegrenade", "grenade/grenade_hegrenade"),
+        ("molotov", "grenade/molotov/weapon_molotov", "grenade/grenade_molotov"),
+        ("incgrenade", "grenade/incendiary/weapon_incendiarygrenade", "grenade/grenade_incendiary"),
+        ("decoy", "grenade/decoy/weapon_decoy", "grenade/_default_grenade"),
+        ("deagle", "deagle/weapon_pist_deagle", "pistol/pistol_deagle"),
+        ("elite", "elite/weapon_pist_elite", "pistol/pistol_elite"),
+        ("fiveseven", "fiveseven/weapon_pist_fiveseven", "pistol/pistol_fiveseven"),
+        ("glock", "glock18/weapon_pist_glock18", "pistol/pistol_glock18"),
+        ("hkp2000", "hkp2000/weapon_pist_hkp2000", "pistol/pistol_hkp2000"),
+        ("usp_silencer", "usp_silencer/weapon_pist_usp_silencer", "pistol/pistol_hkp2000"),
+        ("p250", "p250/weapon_pist_p250", "pistol/pistol_p250"),
+        ("cz75a", "cz75a/weapon_pist_cz75a", "pistol/pistol_cz75a"),
+        ("tec9", "tec9/weapon_pist_tec9", "pistol/pistol_tec9"),
+        ("revolver", "revolver/weapon_pist_revolver", "pistol/pistol_revolver"),
+        ("taser", "taser/weapon_pist_taser", "pistol/pistol_taser"),
+        ("ak47", "ak47/weapon_rif_ak47", "rifle/rifle_ak"),
+        ("aug", "aug/weapon_rif_aug", "rifle/rifle_aug"),
+        ("awp", "awp/weapon_snip_awp", "rifle/rifle_awp"),
+        ("bizon", "bizon/weapon_smg_bizon", "rifle/rifle_bizon"),
+        ("famas", "famas/weapon_rif_famas", "rifle/rifle_famas"),
+        ("g3sg1", "g3sg1/weapon_snip_g3sg1", "rifle/rifle_g3sg1"),
+        ("galilar", "galilar/weapon_rif_galilar", "rifle/rifle_galilar"),
+        ("m249", "m249/weapon_mach_m249", "rifle/rifle_m249"),
+        ("m4a1", "m4a4/weapon_rif_m4a4", "rifle/rifle_m4a4"),
+        ("m4a1_silencer", "m4a1_silencer/weapon_rif_m4a1_silencer", "rifle/rifle_m4a4"),
+        ("mac10", "mac10/weapon_smg_mac10", "rifle/rifle_mac10"),
+        ("mag7", "mag7/weapon_shot_mag7", "rifle/rifle_mag7"),
+        ("mp5sd", "mp5sd/weapon_smg_mp5sd", "rifle/rifle_mp5sd"),
+        ("mp7", "mp7/weapon_smg_mp7", "rifle/rifle_mp7"),
+        ("mp9", "mp9/weapon_smg_mp9", "rifle/rifle_mp9"),
+        ("negev", "negev/weapon_mach_negev", "rifle/rifle_negev"),
+        ("nova", "nova/weapon_shot_nova", "rifle/rifle_nova"),
+        ("p90", "p90/weapon_smg_p90", "rifle/rifle_p90"),
+        ("sawedoff", "sawedoff/weapon_shot_sawedoff", "rifle/rifle_sawedoff"),
+        ("scar20", "scar20/weapon_snip_scar20", "rifle/rifle_scar20"),
+        ("sg556", "sg556/weapon_rif_sg556", "rifle/rifle_sg556"),
+        ("ssg08", "ssg08/weapon_snip_ssg08", "rifle/rifle_ssg08"),
+        ("ump45", "ump45/weapon_smg_ump45", "rifle/rifle_ump45"),
+        ("xm1014", "xm1014/weapon_shot_xm1014", "rifle/rifle_xm1014"),
+        ("c4", "c4/weapon_c4", "equipment/c4"),
+        ("knife", "knife/knife_default_ct/weapon_knife_default_ct", "knife/_default_knife"),
+        ("knife_t", "knife/knife_default_t/weapon_knife_default_t", "knife/knife_default_t"),
+        ("bayonet", "knife/knife_bayonet/weapon_knife_bayonet", "knife/knife_bayonet"),
+        ("knife_css", "knife/knife_css/weapon_knife_css", "knife/knife_css"),
+        ("knife_flip", "knife/knife_flip/weapon_knife_flip", "knife/knife_flip"),
+        ("knife_gut", "knife/knife_gut/weapon_knife_gut", "knife/knife_gut"),
+        ("knife_karambit", "knife/knife_karambit/weapon_knife_karambit", "knife/knife_karambit"),
+        ("knife_m9_bayonet", "knife/knife_m9/weapon_knife_m9", "knife/knife_m9"),
+        ("knife_tactical", "knife/knife_tactical/weapon_knife_tactical", "knife/knife_tactical"),
+        ("knife_falchion", "knife/knife_falchion/weapon_knife_falchion", "knife/knife_falchion"),
+        ("knife_survival_bowie", "knife/knife_bowie/weapon_knife_bowie", "knife/knife_bowie"),
+        ("knife_butterfly", "knife/knife_butterfly/weapon_knife_butterfly", "knife/knife_butterfly"),
+        ("knife_push", "knife/knife_push/weapon_knife_push", "knife/knife_push"),
+        ("knife_cord", "knife/knife_cord/weapon_knife_cord", "knife/knife_cord"),
+        ("knife_canis", "knife/knife_canis/weapon_knife_canis", "knife/knife_canis"),
+        ("knife_ursus", "knife/knife_ursus/weapon_knife_ursus", "knife/knife_ursus"),
+        ("knife_gypsy_jackknife", "knife/knife_navaja/weapon_knife_navaja", "knife/knife_navaja"),
+        ("knife_outdoor", "knife/knife_outdoor/weapon_knife_outdoor", "knife/knife_outdoor"),
+        ("knife_stiletto", "knife/knife_stiletto/weapon_knife_stiletto", "knife/knife_stiletto"),
+        ("knife_widowmaker", "knife/knife_talon/weapon_knife_talon", "knife/knife_talon"),
+        ("knife_skeleton", "knife/knife_skeleton/weapon_knife_skeleton", "knife/knife_skeleton"),
+        ("knife_kukri", "knife/knife_kukri/weapon_knife_kukri", "knife/knife_kukri"),
+    ]
+}
+
+/// Builds `PlayersPack` (`ctm_sas`, `tm_phoenix`, and movement/death clips) from an open `pak01_dir.vpk`.
+pub fn build_players_from_vpk(pak: Vpk) -> deadeye.pack.PlayersPack needs { std.sys.Fs } fails { Error } {
+    let ct = build_skinned(pak, "agents/models/ctm_sas/ctm_sas.vmdl_c", VIEWMODEL_TEXELS)?
+    let t = build_skinned(pak, "agents/models/tm_phoenix/tm_phoenix.vmdl_c", VIEWMODEL_TEXELS)?
+    let entries = player_movement_files()
+    let clips: Vec<deadeye.pack.Clip> = []
+    for (file, key) in entries {
+        if !pak.has_local_entry(file) { continue }
+        if (try load_nm_clip(pak, file, key)) is .Ok(c) {
+            clips.push(move c)
+        }
+    }
+    let has_idle = for c in clips {
+        if c.name == "idle_rifle" { break true }
+    } else {
+        false
+    }
+    if !has_idle {
+        fail .Missing { path: "animation/anims/world/rifle/_default_rifle/idle_rifle.vnmclip_c" }
+    }
+    let pp = deadeye.pack.PlayersPack { ct: move ct, t: move t, clips: move clips }
+    try { pp.validate()? } catch { e => fail from_pack_error(e) }
+    pp
+}
+
+priv fn is_kept_viewmodel_clip(stem: str) -> bool {
+    if stem.contains("lookat") || stem.contains("inspect") { return false }
+    stem.contains("draw") || stem.contains("idle") || stem.contains("pullpin") || stem.contains("throw")
+}
+
+/// Builds `ViewModels` (`arms`, available `gloves`, and available `items` with kept clips) from `pak01_dir.vpk`.
+pub fn build_viewmodels_from_vpk(pak: Vpk) -> deadeye.pack.ViewModels needs { std.sys.Fs } fails { Error } {
+    let arms = build_skinned(pak, VIEWMODEL_ARMS_PATH, VIEWMODEL_TEXELS)?
+
+    // Index all viewmodel `.vnmclip_c` entries by folder.
+    let prefix = "animation/anims/viewmodel/"
+    let suffix = ".vnmclip_c"
+    let by_dir = Map.new<str, Vec<(str, str)>>()
+    for e in pak.directory.entries {
+        if !e.path.starts_with(prefix) || !e.path.ends_with(suffix) { continue }
+        let rest = e.path[prefix.len()..e.path.len() - suffix.len()].clone()
+        let slash: Option<u64> = .None
+        for i in 0..rest.len() { if rest.byte(i) == 47 { slash = .Some(i) } }
+        let .Some(sp) = slash else { continue }
+        let dir = rest[0..sp].clone()
+        let stem = rest[sp + 1..rest.len()].clone()
+        let list = by_dir.remove(dir) ?? []
+        list.push((move stem, e.path.clone()))
+        by_dir.insert(move dir, move list)
+    }
+
+    let gloves: Vec<deadeye.pack.GloveModel> = []
+    for (gname, gmodel) in viewmodel_gloves() {
+        let entry = "agents/models/shared/arms/$gmodel/$gmodel.vmdl_c"
+        if !pak.has_local_entry(entry) { continue }
+        if (try build_skinned(pak, entry, VIEWMODEL_TEXELS)) is .Ok(sk) {
+            gloves.push(deadeye.pack.GloveModel { name: gname.clone(), model: move sk })
+        }
+    }
+
+    let items: Vec<deadeye.pack.ViewModelItem> = []
+    for (iname, imodel, folder) in viewmodel_items() {
+        let entry = "weapons/models/$imodel.vmdl_c"
+        if !pak.has_local_entry(entry) { continue }
+        let .Ok(sk) = try build_skinned(pak, entry, VIEWMODEL_TEXELS) else { continue }
+        let clips: Vec<deadeye.pack.Clip> = []
+        if by_dir.get_view(folder) is .Some(files) {
+            let sorted: Vec<(str, str)> = []
+            for fi in 0..files.len() {
+                sorted.push((files[fi].0.clone(), files[fi].1.clone()))
+            }
+            sorted.sort_by { a, b =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            }
+            for (stem, cpath) in sorted {
+                if !is_kept_viewmodel_clip(stem) || !pak.has_local_entry(cpath) { continue }
+                if (try load_nm_clip(pak, cpath, stem)) is .Ok(c) {
+                    clips.push(move c)
+                }
+            }
+        }
+        items.push(deadeye.pack.ViewModelItem { name: iname.clone(), model: move sk, clips: move clips })
+    }
+
+    let vm = deadeye.pack.ViewModels {
+        version: deadeye.pack.VIEWMODEL_VERSION,
+        arms: move arms,
+        gloves: move gloves,
+        items: move items,
+    }
+    try { vm.validate()? } catch { e => fail from_pack_error(e) }
+    vm
+}

@@ -1,0 +1,290 @@
+namespace deadeye
+
+@derive(Copy)
+struct Stage {
+    side: f32
+    rail: f32
+    center: f32
+    height: f32
+    width: f32
+    compact: bool
+}
+
+const LIVE_H: f32 = 56.0
+const ROUNDS_H: f32 = 40.0
+const TRACK_H: f32 = 38.0
+const BUTTONS_H: f32 = 54.0
+
+fn stage(w: f32, h: f32) -> Stage {
+    let height = std.num.max(100.0, h - HEADER_H - LIVE_H - ROUNDS_H - TRACK_H - BUTTONS_H)
+    let rail = std.num.clamp(std.f32.floor((w - height - 50.0) / 2.0), 230.0, 316.0)
+    let center = std.num.max(w - 2.0 * rail, 100.0)
+    Stage { height, rail, center, width: w, side: std.num.min(center, height), compact: height < 575.0 }
+}
+
+fn alive_count(r: Review, side: u8) -> str {
+    let n: u64 = 0
+    let samples: u64 = 0
+    let expected: u64 = 0
+    let team = if side == 3 { r.summary.rounds[r.round].ct } else { 1 - r.summary.rounds[r.round].ct }
+    for p in r.summary.players {
+        if p.team == team { expected += 1 }
+    }
+    for a in r.frame.players {
+        if a.sample.side != side { continue }
+        samples += 1
+        if a.alive { n += 1 }
+    }
+    if samples == 0 { return "—" }
+    if samples < std.num.min(5u64, expected) { return "$n+" }
+    "$n"
+}
+
+fn live_phase(r: Review) -> str {
+    let rnd = r.summary.rounds[r.round]
+    let b = r.frame.bomb
+    if r.tick >= rnd.end && rnd.confirmed { return if rnd.winner == 3 { "CT WIN" } else if rnd.winner == 2 { "T WIN" } else { "ENDED" } }
+    if r.tick < rnd.live { return "FREEZE" }
+    if b.defusing != 0 { return "DEFUSING" }
+    if b.state == "planted" { return "C4  ${b.site}" }
+    if b.state == "planting" { return "PLANTING" }
+    "ROUND ${rnd.number}"
+}
+
+fn App.live_score(s: App, mut v: ui.View<Msg>, layout: Stage) {
+    let r = s.review
+    let rnd = r.summary.rounds[r.round]
+    let scores = rnd.score(r.tick)
+    let ct = rnd.ct
+    let t = 1 - ct
+    let ct_name = r.summary.teams[ct]
+    let t_name = r.summary.teams[t]
+    let danger = r.frame.bomb.state == "planted" || r.frame.bomb.defusing != 0
+    let left = if layout.width < 1200.0 { 224.0 } else { 269.0 }
+    v.row("live", ui.Box { h: px(LIVE_H), gap: 11.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center,
+        style: color_box(mut v, SURFACE) }) { mut v =>
+        v.row("map", ui.Box { w: px(left), align: .Center, gap: 8.0 }) { mut v =>
+            icon_button(mut v, "back", "chevron.left", "Go back", .Bare, .Back)
+            badge(mut v, s, r.summary.map, 30.0)
+            cell(mut v, "map", map_name(r.summary.map), .Fill, 15.0, INK, ui.FACE_BOLD, .Left)
+            icon_button(mut v, "info", "info.circle", "Recording and map evidence", .Quiet, .Dialog(.Assets))
+        }
+        cell(mut v, "ct-name", ct_name, .Fill, 16.0, CT, ui.FACE_SEMIBOLD, .Right)
+        cell(mut v, "ct", "${scores[ct]}", px(37.0), 26.0, CT, ui.FACE_BOLD, .Center)
+        v.col("clock", ui.Box { w: px(92.0), align: .Center, gap: 0.0 }) { mut v =>
+            let ink = if danger { DANGER } else { INK }
+            text(mut v, "phase", live_phase(r), 10.0, if danger { DANGER } else { DIM }, ui.FACE_BOLD)
+            text(mut v, "time", timestamp(r.clock_at(r.tick)), 25.0, ink, ui.FACE_TABULAR_MONO)
+        }
+        cell(mut v, "t", "${scores[t]}", px(37.0), 26.0, T, ui.FACE_BOLD, .Center)
+        cell(mut v, "t-name", t_name, .Fill, 16.0, T, ui.FACE_SEMIBOLD, .Left)
+        v.row("tools", ui.Box { w: px(left), gap: 6.0, justify: .End, align: .Center }) { mut v =>
+            if s.page == .World {
+                let mode = s.world.mode
+                small(mut v, "xray", "X-ray", if s.prefs.xray { .Selected } else { .Bare }, .Xray)
+                small(mut v, "follow", "Follow", if mode == .Follow { .Selected } else { .Bare }, .Camera(.Follow))
+                small(mut v, "eyes", "Eyes", if mode == .Eyes { .Selected } else { .Bare }, .Camera(.Eyes))
+                small(mut v, "free", "Free", if mode == .Free { .Selected } else { .Bare }, .Camera(.Free))
+            } else {
+                if s.radar.images.transform.split.is_some() {
+                    small(mut v, "floor", if s.camera.lower { "Lower" } else { "Upper" }, .Button, .Floor)
+                }
+                small(mut v, "follow", "Follow", if s.camera.follow { .Selected } else { .Button }, .Follow)
+                small(mut v, "study", "Analyze", if s.tools || s.layer != .Plain { .Selected } else { .Button }, .Tools)
+            }
+        }
+    }
+}
+
+fn actor_status(r: Review, a: deadeye.playback.Actor) -> str {
+    let p = a.sample
+    if !a.alive { return "Dead" }
+    if a.flash > 0.0 { return "Flashed" }
+    if r.frame.bomb.defusing == a.id { return "Defusing" }
+    if r.frame.bomb.id == a.id && r.frame.bomb.state == "planting" { return "Planting" }
+    if r.frame.bomb.id == a.id && r.frame.bomb.state == "carried" { return "C4" }
+    if (p.status_bits & 2048) != 0 { return "Reload" }
+    if (p.status_bits & 2) != 0 { return "Kit" }
+    if (p.status_bits & 1) != 0 { return "Helm" }
+    ""
+}
+
+fn App.actor_row(s: App, mut v: ui.View<Msg>, layout: Stage, i: u64, side: u8, h: f32) {
+    let r = s.review
+    let player = r.summary.players[i]
+    let a = r.actor(player.id)
+    let active = r.selected == player.id
+    let alive = if a is .Some(person) { person.alive } else { false }
+    let color = slot_color(side)
+    let ink = if active { ACTION } else if !alive { DIM } else { INK }
+    let edge: f32 = if layout.rail > 260.0 { 12.0 } else { 8.0 }
+    v.row_at("player", i, ui.Box { h: px(h), align: .Center, style: band(mut v, active, 0) }) { mut v =>
+        v.on_click(.Player(player.id))
+        v.describe(0, "Select ${player.name}")
+        v.rect("stripe", ui.Box { w: px(3.0), h: .Fill, style: if active { color_box(mut v, ACTION) } else { ui.StyleId.none() } })
+        v.spacer("gutter", px(edge - 3.0), px(1.0))
+        slot(mut v, side, i + 1, alive || a.is_none())
+        v.spacer("gap", px(9.0), px(1.0))
+        v.col("details", ui.Box { gap: if layout.compact { 2.0 } else { 4.0 } }) { mut v =>
+            v.row("player", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                cell(mut v, "name", player.name, .Fill, 14.0, ink, ui.FACE_SEMIBOLD, .Left)
+                if a is .Some(actor) {
+                    let p = actor.sample
+                    if alive && !p.has_pos { text(mut v, "unknown", "No position", 11.0, T, ui.FACE_MEDIUM) }
+                    else if alive && s.page == .Radar && s.radar.images.transform.lower(p.z) != s.camera.lower {
+                        let lower = !s.camera.lower
+                        symbol(mut v, "floor", if lower { "arrow.down.circle" } else { "arrow.up.circle" }, 13.0, color)
+                        v.describe(0, if lower { "Lower floor" } else { "Upper floor" })
+                    }
+                    let label = actor_status(r, actor)
+                    if !label.is_empty() {
+                        text(mut v, "status", label, 11.0, if label == "C4" || label == "Flashed" { T } else { DIM }, ui.FACE_MEDIUM)
+                    }
+                    if alive {
+                        let hp = actor.sample.health
+                        text(mut v, "health", "$hp", 13.0, if hp < 30 { DANGER } else { color }, ui.FACE_TABULAR_MONO)
+                    }
+                }
+            }
+            if a is .Some(actor) {
+                let p = actor.sample
+                let value = std.num.clamp(p.health, 0, 100).to_f32()
+                let width = layout.rail - 2.0 * edge - 31.0
+                v.stack("hp", ui.Box { h: px(3.0), style: color_box(mut v, LINE) }) { mut v =>
+                    if alive && value > 0.0 {
+                        v.rect("bar", ui.Box { w: px(value * width / 100.0), h: px(3.0), style: color_box(mut v, color) })
+                    }
+                }
+                v.row("gear", ui.Box { h: px(17.0), gap: 6.0, align: .Center }) { mut v =>
+                    let weapon = if !alive { if actor.death is .Some(t) { "Out  +${elapsed(r, r.round, t)}" } else { "Eliminated" } }
+                        else { deadeye.playback.weapon(p.active_weapon) }
+                    cell(mut v, "weapon", weapon, .Fill, 12.0, if alive { SUB } else { DIM }, ui.FACE_MEDIUM, .Left)
+                    if alive {
+                        symbol(mut v, "vest", "shield.fill", 10.0, DIM)
+                        text(mut v, "armor", "${p.armor}", 11.0, SUB, ui.FACE_TABULAR_MONO)
+                    }
+                    text(mut v, "cash", cash(.Some(p.money)), 11.0, if alive { GOOD } else { DIM }, ui.FACE_TABULAR_MONO)
+                }
+            } else { caption(mut v, "missing", "No sample at this tick") }
+        }
+        v.spacer("outer", px(edge), px(1.0))
+    }
+    line(mut v, "rule$i")
+}
+
+fn loadout(p: bloodhound.datasets.PlayerTick) -> str {
+    let items: Vec<str> = []
+    if p.smoke_grenades > 0 { items.push("Smoke") }
+    if p.flashbangs > 0 { items.push(if p.flashbangs == 1 { "Flash" } else { "Flash ×${p.flashbangs}" }) }
+    if p.he_grenades > 0 { items.push("HE") }
+    if p.fire_grenades > 0 { items.push("Fire") }
+    if p.decoy_grenades > 0 { items.push("Decoy") }
+    if items.is_empty() { return "No grenades" }
+    std.text.join(items, "   ·   ")
+}
+
+fn App.focus_stats(s: App, mut v: ui.View<Msg>, layout: Stage) {
+    let r = s.review
+    v.col("focus", ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+        v.row("top", ui.Box { h: px(23.0), align: .Center, gap: 8.0 }) { mut v =>
+            caption(mut v, "selected", "Focus")
+            cell(mut v, "actor", r.name(r.selected), .Fill, 14.0, ACTION, ui.FACE_SEMIBOLD, .Left)
+            if s.page.playback() { small(mut v, "names", if s.prefs.names { "Hide names" } else { "Names" }, .Bare, .Names) }
+        }
+        if r.actor(r.selected) is .Some(a) {
+            let p = a.sample
+            if a.alive {
+                let primary = deadeye.playback.weapon(p.primary_weapon)
+                let pistol = deadeye.playback.weapon(p.secondary_weapon)
+                cell(mut v, "weapons", "$primary    ·    $pistol", .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left)
+                cell(mut v, "utility", loadout(p), .Fill, 12.0, DIM, ui.FACE_MEDIUM, .Left)
+                if !layout.compact {
+                    let location = if !p.has_pos { "Position unavailable" }
+                        else { "${rounded(p.x)}, ${rounded(p.y)}, ${rounded(p.z)}" }
+                    cell(mut v, "position", location, .Fill, 12.0, DIM, ui.FACE_TABULAR_MONO, .Left)
+                }
+            } else if a.death is .Some(tick) {
+                text(mut v, "dead", "Eliminated at tick $tick", 13.0, DIM, ui.FACE_MEDIUM)
+                small(mut v, "watch", "Review death", .Button, .Watch { round: r.round, tick, id: a.id })
+            } else { caption(mut v, "missing", "No live position") }
+        }
+        v.space()
+        let b = r.frame.bomb
+        let state = if b.state.is_empty() { "No recorded state" }
+            else if b.state == "carried" { "With ${r.name(b.id)}" }
+            else if b.defusing > 0 { "Defusing  ${b.site}" }
+            else { "${b.state}  ${b.site}" }
+        v.row("bomb", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            text(mut v, "c4", "C4", 12.0, T, ui.FACE_BOLD)
+            cell(mut v, "state", state, .Fill, 13.0, if b.state == "planted" { DANGER } else { SUB }, ui.FACE_MEDIUM, .Left)
+        }
+    }
+}
+
+fn App.kill_feed(s: App, mut v: ui.View<Msg>, h: f32) {
+    let r = s.review
+    let n = r.frame.kills.len()
+    let shown = std.num.min(n, std.num.max(1.0, (h - 43.0) / 31.0).to_u64())
+    v.col("feed", ui.Box { h: .Fill, style: color_box(mut v, SURFACE) }) { mut v =>
+        v.row("title", ui.Box { h: px(39.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            text(mut v, "label", "Kill feed", 13.0, INK, ui.FACE_SEMIBOLD)
+            v.space()
+            small(mut v, "log", "Round events", .Bare, .Dialog(.Log))
+        }
+        if n == 0 {
+            v.row("none", ui.Box { pad: ui.Insets.xy(12.0, 5.0) }) { mut v => caption(mut v, "none", "No kills yet this round") }
+        }
+        for i in 0..shown {
+            let index = r.frame.kills[n - 1 - i]
+            let k = r.data.kills[index]
+            let victim = k.victim_steamid ?? 0
+            let attacker = k.attacker_name ?? "World"
+            let target = k.victim_name ?? "Unknown"
+            let gun = deadeye.playback.label(k.weapon)
+            v.row_at("kill", index, ui.Box { h: px(31.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0),
+                style: band(mut v, r.cue == .Kill(index), i + 1) }) { mut v =>
+                v.on_click(.Watch { round: r.round, tick: k.tick, id: victim, cue: .Kill(index) })
+                v.describe(0, "$attacker killed $target with $gun")
+                cell(mut v, "attacker", attacker, .Fill, 12.0, event_color(k.attacker_side), ui.FACE_SEMIBOLD, .Right)
+                cell(mut v, "gun", gun, px(62.0), 11.0, SUB, ui.FACE_MEDIUM, .Center)
+                cell(mut v, "victim", target, .Fill, 12.0, event_color(k.victim_side), ui.FACE_SEMIBOLD, .Left)
+            }
+        }
+    }
+}
+
+fn App.rail(s: App, mut v: ui.View<Msg>, layout: Stage, ct: bool) {
+    let r = s.review
+    let rnd = r.summary.rounds[r.round]
+    let team = if ct { rnd.ct } else { 1 - rnd.ct }
+    let side: u8 = if ct { 3 } else { 2 }
+    let color = slot_color(side)
+    let label = if ct { "CT" } else { "T" }
+    let buy = if ct { rnd.ct_buy } else { rnd.t_buy }
+    let money = if ct { rnd.ct_value } else { rnd.t_value }
+    let row_h = std.num.clamp(std.f32.floor((layout.height - 178.0) / 5.0) - 1.0, 53.0, 78.0)
+    let rows_h = 5.0 * (row_h + 1.0)
+    let key = if ct { "ct" } else { "t" }
+    v.col(key, ui.Box { w: px(layout.rail), h: .Fill, style: color_box(mut v, SURFACE) }) { mut v =>
+        v.row("status", ui.Box { h: px(40.0), pad: ui.Insets.xy(12.0, 0.0), gap: 9.0, align: .Center,
+            style: color_box(mut v, RAISED) }) { mut v =>
+            text(mut v, "side", "$label   ${alive_count(r, side)} alive", 13.0, color, ui.FACE_BOLD)
+            v.space()
+            let gear = if layout.rail >= 276.0 { "Start   ${buy_label(buy)}" } else { "Start gear" }
+            caption(mut v, "buy", gear)
+            text(mut v, "equipment", cash(money), 12.0, SUB, ui.FACE_TABULAR_MONO)
+        }
+        v.scroll("roster$team", ui.Box { h: px(rows_h) }) { mut v =>
+            for i in 0..r.summary.players.len() {
+                if r.summary.players[i].team == team { s.actor_row(mut v, layout, i, side, row_h) }
+            }
+        }
+        if ct { s.focus_stats(mut v, layout) }
+        else { s.kill_feed(mut v, layout.height - rows_h - 40.0) }
+    }
+}
+
+
+fn event_color(side: Option<str>) -> u32 {
+    if side == .Some("counter-terrorist") { CT } else if side == .Some("terrorist") { T } else { DIM }
+}

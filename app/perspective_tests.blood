@@ -1,0 +1,290 @@
+namespace deadeye.perspective
+
+priv fn recorded() -> deadeye.playback.Frame {
+    let sample = bloodhound.datasets.PlayerTick {
+        tick: 16, steamid: 42, has_steamid: true, side: 3, has_pos: true,
+        x: 32.0, y: 0.0, z: 0.0, has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0,
+        velocity: 0.0, pitch: 0.0, yaw: 0.0, health: 90, armor: 100, equipment_value: 4100,
+        equipment_value_round_start: 4100, money: 200, active_weapon: 9, primary_weapon: 9,
+        secondary_weapon: 30, he_grenades: 0, flashbangs: 0, smoke_grenades: 0,
+        fire_grenades: 0, decoy_grenades: 0, status_bits: 1, flash_duration: 0.0,
+        name_idx: 0, inventory_mask: 0,
+    }
+    deadeye.playback.Frame { players: [deadeye.playback.Actor { id: 42, sample, alive: true }] }
+}
+
+priv fn studio() -> deadeye.spatial.Assets {
+    let a = deadeye.spatial.Assets.empty()
+    a.mesh = bloodhound.geometry.Mesh {
+        vertices: [
+            [-512.0, -512.0, 0.0], [512.0, -512.0, 0.0],
+            [512.0, 512.0, 0.0], [-512.0, 512.0, 0.0],
+            [-64.0, -512.0, 0.0], [-64.0, 512.0, 0.0],
+            [-64.0, 512.0, 256.0], [-64.0, -512.0, 256.0],
+        ],
+        triangles: [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
+    }
+    a.visibility = bloodhound.geometry.VisibilityMesh.build(a.mesh)
+    a
+}
+
+test "perspective respects recorded yaw, pitch and crouch without extrapolating missing positions" {
+    let a = studio()
+    let f = recorded()
+    let c = Camera {}
+    c.select(.Eyes, f, 42)
+    c.turn(10.0, 20.0)
+    let first = viewpoint(c, a.visibility, f, 42)
+    assert first.is_some()
+    if first is .Some(v) {
+        assert v.eye == [32.0, 0.0, 64.0]
+        assert v.forward == [1.0, 0.0, 0.0]
+        assert v.right == [0.0, -1.0, 0.0]
+        assert scene(f, 42, v, 16).triangles.is_empty()
+    }
+    f.players[0].sample.yaw = 90.0
+    f.players[0].sample.pitch = 30.0
+    f.players[0].sample.status_bits = 8
+    if viewpoint(c, a.visibility, f, 42) is .Some(v) {
+        assert v.eye[2] == 46.0
+        assert std.f32.abs(v.forward[0]) < 0.001
+        assert std.f32.abs(v.forward[1] - 0.8660) < 0.001
+        assert std.f32.abs(v.forward[2] + 0.5) < 0.001
+    } else { assert false }
+    assert viewpoint(c, a.visibility, f, 11).is_none()
+    f.players[0].alive = false
+    assert viewpoint(c, a.visibility, f, 42).is_none()
+    assert viewpoint(Camera {}, a.visibility, f, 42).is_some()
+    f.players[0].sample.has_pos = false
+    assert viewpoint(c, a.visibility, f, 42).is_none()
+    c.select(.Free, f, 42)
+    assert !c.seeded && viewpoint(c, a.visibility, f, 42).is_none()
+    f.players[0].sample.has_pos = true
+    c.seed_free(f, 42)
+    assert c.seeded && viewpoint(c, a.visibility, f, 42).is_some()
+    let before = c.position
+    f.players[0].sample.x += 10.0
+    c.seed_free(f, 42)
+    assert c.position == before
+}
+
+test "perspective clips the follow camera before walls and moves free cameras independently" {
+    let a = studio()
+    let f = recorded()
+    let c = Camera {}
+    if viewpoint(c, a.visibility, f, 42) is .Some(v) {
+        assert v.eye[0] > -64.0 && v.eye[0] < -48.0
+        assert a.visibility.is_visible(eyes(f.players[0].sample), v.eye)
+    } else { assert false }
+    c.zoom(99.0)
+    assert c.magnification == 3.0
+    let .Some(close) = viewpoint(c, a.visibility, f, 42) else { assert false; return }
+    assert !scene(f, 42, close, 16).triangles.is_empty()
+    c.select(.Follow, f, 42)
+    f.players[0].sample.x = -46.0
+    if viewpoint(c, a.visibility, f, 42) is .Some(v) {
+        assert v.eye[2] > 176.0
+        assert v.eye[0] > -64.0 && a.visibility.is_visible(eyes(f.players[0].sample), v.eye)
+        assert !scene(f, 42, v, 16).triangles.is_empty()
+    } else { assert false }
+    f.players[0].sample.x = 32.0
+    c.select(.Free, f, 42)
+    c.travel(12.0, 21.0, -3.0)
+    assert c.position == [44.0, -21.0, 61.0]
+    c.turn(52.0, -500.0)
+    assert c.pitch == -89.0 && c.yaw < 360.0
+    c.zoom(99.0)
+    assert c.magnification == 3.5
+    f.players.clear()
+    assert viewpoint(c, a.visibility, f, 42).is_some()
+    c.select(.Follow, f, 42)
+    assert viewpoint(c, a.visibility, f, 42).is_none()
+}
+
+test "perspective keeps recorded trails separate from estimated smoke volumes" {
+    let f = recorded()
+    f.utility.push(deadeye.playback.Effect {
+        id: 42, kind: "smoke", start: 5, end: 16, x: 2.0, y: 3.0, z: 4.0,
+        path: [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]],
+    })
+    let v = view_at(eyes(f.players[0].sample), 0.0, 0.0, true, 0.0)
+    let flight = scene(f, 42, v, 16)
+    assert flight.zones.is_empty() && !flight.triangles.is_empty()
+    f.utility[0].path.clear()
+    let land = scene(f, 42, v, 16)
+    assert land.triangles.is_empty() && land.zones.len() == 1
+    assert land.zones[0] == [2.0, 3.0, 56.0, deadeye.spatial.SMOKE_RADIUS]
+    f.utility[0].kind = "fire"
+    let fire = scene(f, 42, v, 16)
+    assert !fire.triangles.is_empty()
+    assert fire.zones[0] == [2.0, 3.0, 4.0, -deadeye.spatial.FIRE_RADIUS]
+}
+
+@derive(Copy)
+priv struct TestMonitor {
+    width: f32 = 160.0
+    height: f32 = 112.0
+}
+
+impl ui.App<u64> for TestMonitor {
+    fn draw(s: TestMonitor, mut v: ui.View<u64>) {
+        v.image("frame", ui.Size { w: s.width, h: s.height }, image())
+    }
+    fn on(mut _s: TestMonitor, _message: u64, mut _cmds: ui.Cmds<u64>) {}
+}
+
+priv fn pixels(mut sh: ui.Window, mut w: ui.Scene<u64>, a: deadeye.spatial.Assets,
+               f: deadeye.playback.Frame, mode: Mode) -> Vec<u8>
+    needs { ui.WindowHost, ui.MacUnsafeHost, Metal } {
+    let c = Camera {}
+    c.select(mode, f, 42)
+    if !render(mut sh, 160, 112, c, a, f, 42, 16) { return [] }
+    w.invalidate()
+    let kind = w.step_host(TestMonitor {}, mut sh)
+    let _ = sh.present_offscreen(mut w, kind, false)
+    let bytes: Vec<u8> = Vec.filled(160 * 112 * 4, 0)
+    let n = bytes.len()
+    if sh.read_pixels(mut bytes.items.slice_mut(0, n)) != n { return [] }
+    bytes
+}
+
+test "perspective renders distinct, repeatable Metal images and releases the texture" {
+    provide { ui.WindowHost, ui.MacUnsafeHost, Metal } {
+        warmup()
+        let sh = ui.Window.open(160.0, 112.0, "Perspective", .Dark, .Headless { scale: .Scale1x })
+        defer { sh.close() }
+        assert sh.is_open()
+        let w = ui.Scene.open<u64>(1, 160.0, 112.0)
+        defer w.close()
+        let a = studio()
+        let f = recorded()
+        assert !prepare(sh.host_handle(), bloodhound.geometry.Mesh.empty())
+        a.mesh.triangles[0][2] = 8
+        assert !prepare(sh.host_handle(), a.mesh)
+        a.mesh.triangles[0][2] = 2
+        assert prepare(sh.host_handle(), a.mesh)
+        assert !render(mut sh, 0, 112, Camera {}, a, f, 42, 16)
+        assert !render(mut sh, 160, 112, Camera {}, a, f, 404, 16)
+        let chase = pixels(mut sh, mut w, a, f, .Follow)
+        let pov = pixels(mut sh, mut w, a, f, .Eyes)
+        let again = pixels(mut sh, mut w, a, f, .Follow)
+        f.utility.push(deadeye.playback.Effect {
+            id: 42, kind: "smoke", start: 10, end: 30, x: 125.0, y: 0.0, z: 0.0,
+        })
+        let smoked = pixels(mut sh, mut w, a, f, .Eyes)
+        f.utility[0].kind = "fire"
+        let burning = pixels(mut sh, mut w, a, f, .Eyes)
+        assert !smoked.is_empty() && !burning.is_empty()
+        assert smoked != pov && burning != pov && smoked != burning
+        close(mut sh)
+        assert !chase.is_empty() && !pov.is_empty()
+        assert chase != pov && chase == again
+        assert !render(mut sh, 160, 112, Camera {}, a, f, 42, 16)
+    }
+}
+
+// Exercise the real worker and playback frame in an isolated library.
+// Sample across whole matches to include both empty lanes and active utility.
+test "perspective benchmark on a local demo" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, Metal } {
+        let sh = ui.Window.open(960.0, 600.0, "Perspective", .Dark, .Headless { scale: .Retina2x })
+        defer { sh.close() }
+        assert sh.is_open()
+        assert sh.pixel_size() == ui.PixelSize { w: 1920, h: 1200 }
+        let .Some(path) = std.sys.Env.var("DEADEYE_TEST_DEMO") else {
+            let fixture = studio()
+            let frame = recorded()
+            let camera = Camera {}
+            camera.select(.Free, frame, 42)
+            camera.travel(0.0, 0.0, 20.0)
+            assert prepare(sh.host_handle(), fixture.mesh)
+            defer { close(mut sh) }
+            assert render(mut sh, 1920, 1200, camera, fixture, frame, 42, 16)
+            return
+        }
+        let root = std.sys.Env.var("DEADEYE_SPATIAL_ROOT") ?? ""
+        let dir = std.r#test.TempDir.with_prefix("deadeye-perspective")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert deadeye.ingest.run(dir.path(), "probe", path) == 0
+        let report = deadeye.ingest.read_job(dir.path(), "probe") ?? deadeye.ingest.Report {}
+        assert report.success
+        let m = deadeye.ingest.load(dir.path(), report.key)?
+        let a = deadeye.spatial.load(m.map_name, root)
+        a.check_positions(m)
+        if !a.has_mesh() {
+            assert !prepare(sh.host_handle(), a.mesh)
+            std.sys.Stdio.write_out("Verified 3D fallback. No timing without map geometry.\n")?
+            return
+        }
+        let summary = deadeye.game.describe(m)
+        let index = deadeye.playback.index(m)
+        let t0 = std.perf.now_ns()
+        assert prepare(sh.host_handle(), a.mesh)
+        let init_ns = std.perf.now_ns() - t0
+        defer { close(mut sh) }
+        let monitor = TestMonitor { width: 960.0, height: 600.0 }
+        let w = ui.Scene.open<u64>(1, monitor.width, monitor.height)
+        defer w.close()
+        let timings: Vec<u64> = []
+        let first_ns: u64 = 0
+        for r in summary.rounds {
+            let live = r.live.to_i64()
+            let span = r.end.to_i64() - live
+            if span <= 0 { continue }
+            for j in 0..12 {
+                let tick = (live + j.to_i64() * span / 12).to_i32()
+                let frame = deadeye.playback.smooth(m, index, r.start, tick, r.last)
+                for actor in frame.players {
+                    if !actor.alive || !known(actor.sample) { continue }
+                    let camera = Camera {}
+                    let mode: Mode = match j % 3 { 0 => .Follow, 1 => .Eyes, _ => .Free }
+                    camera.select(mode, frame, actor.id)
+                    if mode == .Free { camera.travel(-42.0, 10.0, 32.0); camera.turn(-20.0, 32.0) }
+                    let before = std.perf.now_ns()
+                    let ok = render(mut sh, 1920, 1200, camera, a, frame, actor.id, tick)
+                    let ns = std.perf.now_ns() - before
+                    assert ok
+                    if first_ns == 0 { first_ns = ns } else { timings.push(ns) }
+                    w.invalidate()
+                    let step = w.step_host(monitor, mut sh)
+                    let _ = sh.present_offscreen(mut w, step, false)
+                    break
+                }
+            }
+        }
+        assert !timings.is_empty()
+        timings.sort()
+        let n = timings.len()
+        let p50 = timings[(n * 50 - 1) / 100]
+        let p95 = timings[(n * 95 - 1) / 100]
+        std.sys.Stdio.write_out("${m.map_name} triangles=${a.visibility.tri_count} init_ns=$init_ns first_ns=$first_ns frames=$n p50_ns=$p50 p95_ns=$p95\n")?
+    }
+}
+
+// Depth and contact shadows must not leak a silhouette through a solid wall.
+test "perspective occludes a player behind static geometry" {
+    provide { ui.WindowHost, ui.MacUnsafeHost, Metal } {
+        let sh = ui.Window.open(160.0, 112.0, "Perspective", .Dark, .Headless { scale: .Scale1x })
+        defer { sh.close() }
+        assert sh.is_open()
+        let w = ui.Scene.open<u64>(1, 160.0, 112.0)
+        defer w.close()
+        let a = studio()
+        assert prepare(sh.host_handle(), a.mesh)
+        defer { close(mut sh) }
+        let f = recorded()
+        f.players[0].sample.yaw = 180.0
+        let empty = pixels(mut sh, mut w, a, f, .Eyes)
+        let target = f.players[0].sample
+        target.steamid = 11
+        target.x = -210.0
+        target.side = 2
+        target.yaw = 0.0
+        f.players.push(deadeye.playback.Actor { id: 11, sample: target, alive: true })
+        let behind = pixels(mut sh, mut w, a, f, .Eyes)
+        f.players[1].sample.x = -32.0
+        let visible = pixels(mut sh, mut w, a, f, .Eyes)
+        assert !empty.is_empty() && !visible.is_empty()
+        assert empty == behind && visible != behind
+    }
+}

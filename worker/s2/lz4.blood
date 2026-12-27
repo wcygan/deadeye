@@ -1,0 +1,439 @@
+namespace deadeye.source2
+
+/// Standard LZ4 Frame magic (`04 22 4d 18`, little-endian `0x184D2204`).
+pub const LZ4_FRAME_MAGIC: u32 = 0x184D_2204
+priv const LZ4_SKIPPABLE_MIN: u32 = 0x184D_2A50
+priv const LZ4_SKIPPABLE_MAX: u32 = 0x184D_2A5F
+
+/// Returns `true` when `bytes` begins with the LZ4 frame magic (`04 22 4d 18`).
+pub fn is_lz4_frame(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && std.bytes.load_u32_le(bytes, 0) == LZ4_FRAME_MAGIC
+}
+
+/// Decompresses a raw LZ4 block into an output vector of exact `expected_size` bytes.
+pub fn decompress_lz4_block(input: [u8], expected_size: u64) -> Vec<u8> fails { Error } {
+    let empty: [u8; 0] = []
+    decompress_lz4_block_with_dict(input, expected_size, empty)?
+}
+
+/// Decompresses a raw LZ4 block with an optional preceding rolling dictionary (`dict`, up to 64 KiB)
+/// into an output vector of exact `expected_size` bytes.
+pub fn decompress_lz4_block_with_dict(input: [u8], expected_size: u64, dict: [u8]) -> Vec<u8> fails { Error } {
+    let out = Vec.with_capacity<u8>(expected_size)
+    decompress_lz4_block_append(input, expected_size, dict, mut out)?
+    out
+}
+
+/// Appends a raw LZ4 block (with optional external dictionary) into `out`, verifying exact output length.
+priv fn decompress_lz4_block_append(
+    input: [u8],
+    max_out: u64,
+    dict: [u8],
+    mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    let start_len = out.len()
+    let in_len = input.len()
+    let ip: u64 = 0
+    let dict_len = dict.len()
+
+    if in_len == 0 {
+        if max_out == 0 { return 0 }
+        fail .Decompress { message: "empty LZ4 block for non-zero expected output" }
+    }
+
+    while ip < in_len {
+        let token = input[ip]
+        ip += 1
+
+        // 1. Literal length
+        let lit_len = (token >> 4).to_u64()
+        if lit_len == 15 {
+            let extra: u8 = 255
+            while extra == 255 {
+                if ip >= in_len {
+                    fail .Decompress { message: "truncated LZ4 literal length" }
+                }
+                extra = input[ip]
+                ip += 1
+                lit_len = checked_add_u64(lit_len, extra.to_u64(), "LZ4 literal length")?
+            }
+        }
+        let lit_end = checked_add_u64(ip, lit_len, "LZ4 literals")?
+        if lit_end > in_len {
+            fail .Decompress { message: "LZ4 literals run past end of input" }
+        }
+        let produced = out.len() - start_len
+        if lit_len > max_out || produced > max_out - lit_len {
+            fail .Decompress { message: "LZ4 literal copy exceeds output limit" }
+        }
+        for i in ip..lit_end {
+            out.push(input[i])
+        }
+        ip = lit_end
+
+        // End of block occurs immediately after the final literal sequence.
+        if ip >= in_len {
+            break
+        }
+
+        // 2. Match offset (u16 LE, non-zero)
+        if in_len - ip < 2 {
+            fail .Decompress { message: "truncated LZ4 match offset" }
+        }
+        let offset = std.bytes.load_u16_le(input, ip).to_u64()
+        ip += 2
+        if offset == 0 {
+            fail .Decompress { message: "invalid zero LZ4 match offset" }
+        }
+
+        // 3. Match length (4 + low nibble + extended bytes)
+        let match_len = (token & 0x0F).to_u64() + 4
+        if (token & 0x0F) == 15 {
+            let extra: u8 = 255
+            while extra == 255 {
+                if ip >= in_len {
+                    fail .Decompress { message: "truncated LZ4 match length" }
+                }
+                extra = input[ip]
+                ip += 1
+                match_len = checked_add_u64(match_len, extra.to_u64(), "LZ4 match length")?
+            }
+        }
+        let produced_now = out.len() - start_len
+        if match_len > max_out || produced_now > max_out - match_len {
+            fail .Decompress { message: "LZ4 match copy exceeds output limit" }
+        }
+
+        let avail = produced_now + dict_len
+        if offset > avail {
+            fail .Decompress { message: "LZ4 match offset $offset exceeds history $avail" }
+        }
+
+        // Copy byte-by-byte so overlapping matches (including offset == 1 RLE) are exact.
+        if offset <= produced_now {
+            for _ in 0..match_len {
+                let b = out[out.len() - offset]
+                out.push(b)
+            }
+        } else {
+            // Match begins inside external dictionary and may cross into `out`.
+            let from_dict = offset - produced_now
+            let dict_pos = dict_len - from_dict
+            let take_dict = if match_len < from_dict { match_len } else { from_dict }
+            for k in 0..take_dict {
+                out.push(dict[dict_pos + k])
+            }
+            let rem = match_len - take_dict
+            for _ in 0..rem {
+                let b = out[out.len() - offset]
+                out.push(b)
+            }
+        }
+    }
+
+    out.len() - start_len
+}
+
+/// Pure-Blood xxHash32 (seed 0) used to verify LZ4 frame header and content checksums.
+@overflow(wrap)
+pub fn xxh32(data: [u8], seed: u32) -> u32 {
+    let p1: u32 = 0x9E37_79B1
+    let p2: u32 = 0x85EB_CA77
+    let p3: u32 = 0xC2B2_AE3D
+    let p4: u32 = 0x27D4_EB2F
+    let p5: u32 = 0x1656_67B1
+
+    let n = data.len()
+    let pos: u64 = 0
+    let h: u32 = if n >= 16 {
+        let v1 = seed + p1 + p2
+        let v2 = seed + p2
+        let v3 = seed
+        let v4 = seed - p1
+        let limit = n - 16
+        while pos <= limit {
+            v1 = (v1 + std.bytes.load_u32_le(data, pos) * p2).rotate_left(13) * p1
+            v2 = (v2 + std.bytes.load_u32_le(data, pos + 4) * p2).rotate_left(13) * p1
+            v3 = (v3 + std.bytes.load_u32_le(data, pos + 8) * p2).rotate_left(13) * p1
+            v4 = (v4 + std.bytes.load_u32_le(data, pos + 12) * p2).rotate_left(13) * p1
+            pos += 16
+        }
+        v1.rotate_left(1) + v2.rotate_left(7) + v3.rotate_left(12) + v4.rotate_left(18)
+    } else {
+        seed + p5
+    }
+    h = h + n.to_u32()
+
+    while pos + 4 <= n {
+        h = (h + std.bytes.load_u32_le(data, pos) * p3).rotate_left(17) * p4
+        pos += 4
+    }
+    while pos < n {
+        h = (h + data[pos].to_u32() * p5).rotate_left(11) * p1
+        pos += 1
+    }
+
+    h ^= h >> 15
+    h = h * p2
+    h ^= h >> 13
+    h = h * p3
+    h ^= h >> 16
+    h
+}
+
+/// Decompresses an LZ4 Frame (`04 22 4d 18`) stream up to `max_out` bytes.
+pub fn decompress_lz4_frame(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    let n = input.len()
+    if n < 7 {
+        fail .Truncated { context: "LZ4 frame header" }
+    }
+
+    let decoded_any = false
+    while pos < n {
+        if n - pos < 4 {
+            fail .Truncated { context: "LZ4 frame magic" }
+        }
+        let magic = std.bytes.load_u32_le(input, pos)
+        pos += 4
+
+        // Skippable frame
+        if magic >= LZ4_SKIPPABLE_MIN && magic <= LZ4_SKIPPABLE_MAX {
+            if n - pos < 4 { fail .Truncated { context: "LZ4 skippable frame size" } }
+            let skip_len = std.bytes.load_u32_le(input, pos).to_u64()
+            pos += 4
+            let next = checked_add_u64(pos, skip_len, "LZ4 skippable frame")?
+            if next > n { fail .Truncated { context: "LZ4 skippable frame payload" } }
+            pos = next
+            continue
+        }
+
+        if magic != LZ4_FRAME_MAGIC {
+            if decoded_any { break }
+            fail .InvalidMagic { context: "LZ4 frame" }
+        }
+        decoded_any = true
+
+        let desc_start = pos
+        if n - pos < 3 { fail .Truncated { context: "LZ4 frame descriptor" } }
+        let flg = input[pos]
+        let bd = input[pos + 1]
+        pos += 2
+
+        let version = (flg >> 6) & 0x03
+        if version != 1 {
+            fail .UnsupportedVersion { context: "LZ4 frame", found: version.to_u32() }
+        }
+        if (flg & 0x02) != 0 {
+            fail .Corrupt { message: "LZ4 frame reserved FLG bit set" }
+        }
+        let block_indep = (flg & 0x20) != 0
+        let has_block_checksum = (flg & 0x10) != 0
+        let has_content_size = (flg & 0x08) != 0
+        let has_content_checksum = (flg & 0x04) != 0
+        let has_dict_id = (flg & 0x01) != 0
+
+        let max_block_id = (bd >> 4) & 0x07
+        let max_block_size: u64 = match max_block_id {
+            4 => 64 * 1024
+            5 => 256 * 1024
+            6 => 1024 * 1024
+            7 => 4 * 1024 * 1024
+            _ => fail .Corrupt { message: "invalid LZ4 frame block max size id $max_block_id" }
+        }
+
+        let declared_size: Option<u64> = if has_content_size {
+            if n - pos < 8 { fail .Truncated { context: "LZ4 frame content size" } }
+            let sz = std.bytes.load_u64_le(input, pos)
+            pos += 8
+            if sz > max_out {
+                fail .Decompress { message: "LZ4 frame declared size $sz exceeds cap $max_out" }
+            }
+            .Some(sz)
+        } else {
+            .None
+        }
+
+        if has_dict_id {
+            if n - pos < 4 { fail .Truncated { context: "LZ4 frame dict id" } }
+            pos += 4
+        }
+
+        if pos >= n { fail .Truncated { context: "LZ4 frame header checksum" } }
+        let hc = input[pos]
+        let expected_hc = ((xxh32(input[desc_start..pos], 0) >> 8) & 0xFF).to_u8()
+        if hc != expected_hc {
+            fail .Corrupt { message: "LZ4 frame header checksum mismatch" }
+        }
+        pos += 1
+
+        let frame_start = out.len()
+        // Decode blocks until EndMark (0x00000000)
+        while true {
+            if n - pos < 4 { fail .Truncated { context: "LZ4 block size" } }
+            let raw_size = std.bytes.load_u32_le(input, pos)
+            pos += 4
+            if raw_size == 0 {
+                break
+            }
+            let uncompressed_block = (raw_size & 0x8000_0000) != 0
+            let block_len = (raw_size & 0x7FFF_FFFF).to_u64()
+            if block_len > max_block_size {
+                fail .Corrupt { message: "LZ4 frame block size $block_len exceeds max $max_block_size" }
+            }
+            let block_end = checked_add_u64(pos, block_len, "LZ4 frame block")?
+            if block_end > n {
+                fail .Truncated { context: "LZ4 frame block payload" }
+            }
+            let block_slice = input[pos..block_end]
+            pos = block_end
+
+            if has_block_checksum {
+                if n - pos < 4 { fail .Truncated { context: "LZ4 block checksum" } }
+                let want_bc = std.bytes.load_u32_le(input, pos)
+                pos += 4
+                let got_bc = xxh32(block_slice, 0)
+                if got_bc != want_bc {
+                    fail .Corrupt { message: "LZ4 block checksum mismatch" }
+                }
+            }
+
+            let rem_cap = max_out - out.len()
+            if uncompressed_block {
+                if block_len > rem_cap {
+                    fail .Decompress { message: "LZ4 uncompressed block exceeds max output $max_out" }
+                }
+                for b in block_slice { out.push(b) }
+            } else {
+                let block_cap = if max_block_size < rem_cap { max_block_size } else { rem_cap }
+                if block_indep {
+                    let empty: [u8; 0] = []
+                    let _ = decompress_lz4_block_append(block_slice, block_cap, empty, mut out)?
+                } else {
+                    // Dependent blocks may reference up to 64 KiB of prior frame output.
+                    let hist_total = out.len() - frame_start
+                    let hist_take = if hist_total > 65536 { 65536 } else { hist_total }
+                    let hist_start = out.len() - hist_take
+                    let dict = out.slice(hist_start, out.len())
+                    let _ = decompress_lz4_block_append(block_slice, block_cap, dict.view_of(), mut out)?
+                }
+            }
+        }
+
+        let frame_out = out.len() - frame_start
+        if declared_size is .Some(want) && frame_out != want {
+            fail .Decompress { message: "LZ4 frame produced $frame_out bytes, expected $want" }
+        }
+        if has_content_checksum {
+            if n - pos < 4 { fail .Truncated { context: "LZ4 content checksum" } }
+            let want_cc = std.bytes.load_u32_le(input, pos)
+            pos += 4
+            let got_cc = xxh32(out.view_of()[frame_start..out.len()], 0)
+            if got_cc != want_cc {
+                fail .Corrupt { message: "LZ4 frame content checksum mismatch" }
+            }
+        }
+    }
+
+    if !decoded_any {
+        fail .InvalidMagic { context: "LZ4 frame" }
+    }
+    out
+}
+
+/// Minimal standards-compliant LZ4 block compressor (hash-table match finder, great for tests & round-trips).
+priv fn compress_lz4_block(input: [u8]) -> Vec<u8> {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(n + (n / 255) + 16)
+    if n == 0 {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    // 4096-entry hash table storing last seen position + 1 (0 = empty).
+    let table = Vec.with_capacity<u64>(4096)
+    for _ in 0..4096 { table.push(0) }
+
+    let anchor: u64 = 0
+    let pos: u64 = 0
+    let match_limit = if n >= 12 { n - 12 } else { 0 }
+
+    while pos < match_limit {
+        let v = std.bytes.load_u32_le(input, pos)
+        let h = ((v.wrapping_mul(2654435761u32)) >> 20).to_u64() & 0xFFF
+        let prev = table[h]
+        table[h] = pos + 1
+
+        if prev > 0 {
+            let ref_pos = prev - 1
+            let dist = pos - ref_pos
+            if dist > 0 && dist <= 65535 && std.bytes.load_u32_le(input, ref_pos) == v {
+                let mlen: u64 = 4
+                let max_mlen = (n - 5) - pos
+                while mlen < max_mlen && input[ref_pos + mlen] == input[pos + mlen] {
+                    mlen += 1
+                }
+                let lit_len = pos - anchor
+                let lit_nib = if lit_len >= 15 { 15u8 } else { lit_len.to_u8() }
+                let mat_rem = mlen - 4
+                let mat_nib = if mat_rem >= 15 { 15u8 } else { mat_rem.to_u8() }
+                out.push_byte((lit_nib << 4) | mat_nib)
+                if lit_len >= 15 {
+                    let rem = lit_len - 15
+                    while rem >= 255 { out.push_byte(255); rem -= 255 }
+                    out.push_byte(rem.to_u8())
+                }
+                out.push_bytes(input[anchor..pos])
+                out.push_u16_le(dist.to_u16())
+                if mat_rem >= 15 {
+                    let rem = mat_rem - 15
+                    while rem >= 255 { out.push_byte(255); rem -= 255 }
+                    out.push_byte(rem.to_u8())
+                }
+                pos += mlen
+                anchor = pos
+                continue
+            }
+        }
+        pos += 1
+    }
+
+    // Final literals
+    let last_lit = n - anchor
+    let lit_nib = if last_lit >= 15 { 15u8 } else { last_lit.to_u8() }
+    out.push_byte(lit_nib << 4)
+    if last_lit >= 15 {
+        let rem = last_lit - 15
+        while rem >= 255 { out.push_byte(255); rem -= 255 }
+        out.push_byte(rem.to_u8())
+    }
+    out.push_bytes(input[anchor..n])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Wraps `input` into a valid LZ4 Frame (`04 22 4d 18`) with content size and xxHash32 checksums.
+priv fn compress_lz4_frame(input: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(LZ4_FRAME_MAGIC)
+    let desc_start = out.len()
+    // FLG: version=01, B.Indep=1, B.Checksum=0, C.Size=1, C.Checksum=1 -> 0x6C
+    out.push_byte(0x6C)
+    // BD: max block size = 4 MiB (7 << 4 = 0x70)
+    out.push_byte(0x70)
+    out.push_u64_le(input.len())
+    let hc = ((xxh32(out.view_of()[desc_start..out.len()], 0) >> 8) & 0xFF).to_u8()
+    out.push_byte(hc)
+
+    if !input.is_empty() {
+        let comp = compress_lz4_block(input)
+        if comp.len() < input.len() {
+            out.push_u32_le(comp.len().to_u32())
+            out.push_bytes(comp.view_of())
+        } else {
+            out.push_u32_le(input.len().to_u32() | 0x8000_0000)
+            out.push_bytes(input)
+        }
+    }
+    out.push_u32_le(0) // EndMark
+    out.push_u32_le(xxh32(input, 0))
+    std.bytes.Bytes.into_vec(move out)
+}

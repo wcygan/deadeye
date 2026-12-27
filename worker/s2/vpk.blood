@@ -1,0 +1,383 @@
+namespace deadeye.source2
+
+/// First four bytes of every VPK v2 directory file.
+pub const VPK_SIGNATURE: u32 = 0x55AA_1234
+/// Archive index indicating the file payload lives inline in the directory VPK.
+pub const VPK_IN_DIRECTORY: u16 = 0x7FFF
+/// VPK v2 fixed header length (seven u32 fields).
+pub const VPK_HEADER_LEN: u64 = 28
+priv const VPK_ENTRY_LEN: u64 = 18
+priv const VPK_TERMINATOR: u16 = 0xFFFF
+
+/// One file entry inside a VPK v2 directory.
+pub struct VpkEntry {
+    pub path: str
+    pub crc: u32
+    pub preload_start: u64
+    pub preload_len: u64
+    pub archive: u16
+    pub offset: u32
+    pub length: u32
+}
+
+pub fn VpkEntry.size(e: VpkEntry) -> u64 {
+    e.preload_len + e.length.to_u64()
+}
+
+/// Parsed VPK v2 directory index.
+pub struct VpkDirectory {
+    pub entries: Vec<VpkEntry>
+    pub data_start: u64
+    priv by_path: Map<str, u64>
+}
+
+pub fn VpkDirectory.find_index(d: VpkDirectory, path: str) -> Option<u64> {
+    d.by_path.lookup(path)
+}
+
+pub fn VpkDirectory.entry(d: VpkDirectory, path: str) -> Option<VpkEntry> {
+    let .Some(idx) = d.by_path.lookup(path) else { return .None }
+    let e = d.entries[idx]
+    .Some(VpkEntry {
+        path: e.path.clone(),
+        crc: e.crc,
+        preload_start: e.preload_start,
+        preload_len: e.preload_len,
+        archive: e.archive,
+        offset: e.offset,
+        length: e.length,
+    })
+}
+
+priv fn join_vpk_path(folder: str, name: str, ext: str) -> str {
+    let file = if ext == " " || ext.is_empty() { name.clone() } else { "$name.$ext" }
+    if folder == " " || folder.is_empty() { file } else { "$folder/$file" }
+}
+
+/// Parses a VPK version 2 directory from raw directory-file bytes.
+pub fn parse_vpk_directory(bytes: [u8]) -> VpkDirectory fails { Error } {
+    if bytes.len() < VPK_HEADER_LEN {
+        fail .Truncated { context: "VPK header" }
+    }
+    let sig = std.bytes.load_u32_le(bytes, 0)
+    if sig != VPK_SIGNATURE {
+        fail .InvalidMagic { context: "VPK directory" }
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != 2 {
+        fail .UnsupportedVersion { context: "VPK", found: version }
+    }
+    let tree_len = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let tree_end = checked_add_u64(VPK_HEADER_LEN, tree_len, "VPK tree")?
+    if tree_end > bytes.len() {
+        fail .Truncated { context: "VPK tree runs past file" }
+    }
+
+    let tree = bytes[0..tree_end]
+    let at: u64 = VPK_HEADER_LEN
+    let cap: u64 = if tree_len > 1_000_000 { 65536 } else { 256 }
+    let entries = Vec.with_capacity<VpkEntry>(cap)
+    let by_path = Map.new<str, u64>()
+
+    while true {
+        let (ext, next1) = read_cstr_at(tree, at, 256, "VPK extension")?
+        at = next1
+        if ext.is_empty() { break }
+
+        while true {
+            let (folder, next2) = read_cstr_at(tree, at, 1024, "VPK folder")?
+            at = next2
+            if folder.is_empty() { break }
+
+            while true {
+                let (name, next3) = read_cstr_at(tree, at, 1024, "VPK filename")?
+                at = next3
+                if name.is_empty() { break }
+
+                if tree_end - at < VPK_ENTRY_LEN {
+                    fail .Truncated { context: "VPK entry" }
+                }
+                let crc = std.bytes.load_u32_le(tree, at)
+                let preload_len = std.bytes.load_u16_le(tree, at + 4).to_u64()
+                let archive = std.bytes.load_u16_le(tree, at + 6)
+                let offset = std.bytes.load_u32_le(tree, at + 8)
+                let length = std.bytes.load_u32_le(tree, at + 12)
+                let term = std.bytes.load_u16_le(tree, at + 16)
+                if term != VPK_TERMINATOR {
+                    fail .Corrupt { message: "VPK entry terminator is not 0xFFFF" }
+                }
+                at += VPK_ENTRY_LEN
+                let preload_start = at
+                let preload_end = checked_add_u64(preload_start, preload_len, "VPK preload")?
+                if preload_end > tree_end {
+                    fail .Truncated { context: "VPK preload bytes" }
+                }
+                at = preload_end
+
+                let full = join_vpk_path(folder, name, ext)
+                let idx = entries.len()
+                by_path.insert(full.clone(), idx)
+                entries.push(VpkEntry {
+                    path: move full,
+                    crc: crc,
+                    preload_start: preload_start,
+                    preload_len: preload_len,
+                    archive: archive,
+                    offset: offset,
+                    length: length,
+                })
+            }
+        }
+    }
+
+    VpkDirectory {
+        entries: move entries,
+        data_start: tree_end,
+        by_path: move by_path,
+    }
+}
+
+/// Formats a 3-digit zero-padded archive suffix (`000`, `012`, `107`).
+pub fn format_archive_index(index: u16) -> str {
+    let n = index.to_u64()
+    if n < 10 { "00$n" }
+    else if n < 100 { "0$n" }
+    else { "$n" }
+}
+
+/// Computes the sibling numbered archive path (`pak01_dir.vpk` + 3 -> `pak01_003.vpk`).
+pub fn vpk_archive_path(dir_vpk_path: str, index: u16) -> str {
+    let slash_pos: Option<u64> = .None
+    for i in 0..dir_vpk_path.len() {
+        if dir_vpk_path.byte(i) == 47 { slash_pos = .Some(i) }
+    }
+    let parent = if slash_pos is .Some(p) {
+        if p == 0 { "/" } else { dir_vpk_path[0..p].clone() }
+    } else {
+        ""
+    }
+    let file = if slash_pos is .Some(p) {
+        dir_vpk_path[p + 1..dir_vpk_path.len()].clone()
+    } else {
+        dir_vpk_path.clone()
+    }
+    let stem = if file.ends_with(".vpk") {
+        file[0..file.len() - 4].clone()
+    } else {
+        file
+    }
+    let base = if stem.ends_with("_dir") {
+        stem[0..stem.len() - 4].clone()
+    } else {
+        stem
+    }
+    let leaf = "${base}_${format_archive_index(index)}.vpk"
+    if parent.is_empty() { leaf } else { std.path.join(parent, leaf) }
+}
+
+/// Read-only memory-mapped VPK v2 archive (`<map>.vpk` or `pak01_dir.vpk`).
+pub linear struct Vpk {
+    pub path: str
+    priv map: std.ReadMap
+    pub directory: VpkDirectory
+}
+
+priv fn close_read_map(move m: std.ReadMap) -> bool {
+    try {
+        std.ReadMap.close(move m)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Opens a VPK v2 directory file read-only via memory mapping.
+pub fn Vpk.open(path: str) -> Vpk needs { std.sys.Fs } fails { Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot open VPK $path" }
+    }
+    errdefer { let _ = close_read_map(move map) }
+    let directory = parse_vpk_directory(map.view_of())?
+    Vpk { path: path.clone(), map: move map, directory: move directory }
+}
+
+/// Opens a VPK v2 directory from an owned in-memory `std.bytes.Bytes` buffer (for synthetic tests).
+pub fn Vpk.from_bytes(path: str, move bytes: std.bytes.Bytes) -> Vpk fails { Error } {
+    let map = std.ReadMap.from_bytes(move bytes)
+    errdefer { let _ = close_read_map(move map) }
+    let directory = parse_vpk_directory(map.view_of())?
+    Vpk { path: path.clone(), map: move map, directory: move directory }
+}
+
+/// Releases the memory mapping backing `v`.
+pub fn Vpk.close(move v: Vpk) {
+    match move v {
+        Vpk { map, .. } => { let _ = close_read_map(move map) }
+    }
+}
+
+priv fn vpk_entry_count(v: Vpk) -> u64 {
+    v.directory.entries.len()
+}
+
+pub fn Vpk.has_entry(v: Vpk, path: str) -> bool {
+    v.directory.find_index(path).is_some()
+}
+
+pub fn Vpk.archive_path(v: Vpk, index: u16) -> str {
+    vpk_archive_path(v.path, index)
+}
+
+/// Returns `true` when `path` exists in the VPK directory and its backing archive is present on disk.
+pub fn Vpk.has_local_entry(v: Vpk, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(idx) = v.directory.find_index(path) else { return false }
+    let e = v.directory.entries[idx]
+    if e.length == 0 || e.archive == VPK_IN_DIRECTORY { return true }
+    let arch = v.archive_path(e.archive)
+    let .Ok(info) = try std.sys.Fs.lstat(arch) else { return false }
+    info.kind == .File
+}
+
+/// Reads an entry by index without CRC verification.
+pub fn Vpk.read_entry_by_index(v: Vpk, idx: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if idx >= v.directory.entries.len() {
+        fail .Missing { path: "entry #$idx" }
+    }
+    let e = v.directory.entries[idx]
+    let mapped = v.map.view_of()
+    let preload = mapped[e.preload_start..e.preload_start + e.preload_len]
+    let length = e.length.to_u64()
+
+    let out = std.bytes.Bytes.with_capacity(e.preload_len + length)
+    if e.preload_len > 0 {
+        out.push_bytes(preload)
+    }
+    if length == 0 {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    if e.archive == VPK_IN_DIRECTORY {
+        let start = checked_add_u64(v.directory.data_start, e.offset.to_u64(), "VPK inline offset")?
+        let end = checked_add_u64(start, length, "VPK inline end")?
+        if end > mapped.len() {
+            fail .Truncated { context: "VPK inline entry ${e.path}" }
+        }
+        out.push_bytes(mapped[start..end])
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let arch_path = v.archive_path(e.archive)
+    let fd = try { std.sys.Fs.open(arch_path, .Read)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot open archive $arch_path" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = try { std.sys.Fs.read_exact_at(fd, e.offset.to_u64(), length)? } catch {
+        std.sys.IoError { .. } => fail .Truncated { context: "VPK archive $arch_path for ${e.path}" }
+    }
+    out.push_bytes(chunk.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads a file from the VPK without CRC verification.
+pub fn Vpk.read(v: Vpk, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let .Some(idx) = v.directory.find_index(path) else {
+        fail .Missing { path: path.clone() }
+    }
+    v.read_entry_by_index(idx)?
+}
+
+/// Reads a file from the VPK and verifies its IEEE CRC-32 against the directory entry.
+pub fn Vpk.read_checked(v: Vpk, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let .Some(idx) = v.directory.find_index(path) else {
+        fail .Missing { path: path.clone() }
+    }
+    let expected = v.directory.entries[idx].crc
+    let bytes = v.read_entry_by_index(idx)?
+    let found = std.hash.crc32(bytes.view_of())
+    if found != expected {
+        fail .CrcMismatch { path: path.clone(), expected: expected, found: found }
+    }
+    bytes
+}
+
+/// Entry descriptor for building a synthetic VPK v2 archive in tests.
+pub struct SyntheticVpkFile {
+    pub ext: str
+    pub folder: str
+    pub name: str
+    pub preload: Vec<u8>
+    pub rest: Vec<u8>
+    pub archive: u16
+}
+
+/// Builds a valid VPK v2 directory buffer and numbered archive payloads (for tests).
+priv fn build_synthetic_vpk(files: Vec<SyntheticVpkFile>) -> (Vec<u8>, Map<u16, Vec<u8>>) {
+    let tree = std.bytes.Bytes.new()
+    let inline = std.bytes.Bytes.new()
+    let archives = Map.new<u16, Vec<u8>>()
+
+    // Collect distinct extensions in order.
+    let exts: Vec<str> = []
+    for f in files {
+        if !exts.contains(f.ext) { exts.push(f.ext.clone()) }
+    }
+    for ext in exts {
+        tree.push_str(ext)
+        tree.push_byte(0)
+        let folders: Vec<str> = []
+        for f in files {
+            if f.ext == ext && !folders.contains(f.folder) {
+                folders.push(f.folder.clone())
+            }
+        }
+        for folder in folders {
+            tree.push_str(folder)
+            tree.push_byte(0)
+            for f in files {
+                if f.ext == ext && f.folder == folder {
+                    tree.push_str(f.name)
+                    tree.push_byte(0)
+                    let full = std.bytes.Bytes.with_capacity(f.preload.len() + f.rest.len())
+                    full.push_bytes(f.preload.view_of())
+                    full.push_bytes(f.rest.view_of())
+                    let crc = std.hash.crc32(full.view_of())
+
+                    let offset: u32 = if f.archive == VPK_IN_DIRECTORY {
+                        let off = inline.len().to_u32()
+                        inline.push_bytes(f.rest.view_of())
+                        off
+                    } else {
+                        let existing = archives.remove(f.archive) ?? []
+                        let off = existing.len().to_u32()
+                        for b in f.rest { existing.push(b) }
+                        archives.insert(f.archive, move existing)
+                        off
+                    }
+
+                    tree.push_u32_le(crc)
+                    tree.push_u16_le(f.preload.len().to_u16())
+                    tree.push_u16_le(f.archive)
+                    tree.push_u32_le(offset)
+                    tree.push_u32_le(f.rest.len().to_u32())
+                    tree.push_u16_le(VPK_TERMINATOR)
+                    tree.push_bytes(f.preload.view_of())
+                }
+            }
+            tree.push_byte(0)
+        }
+        tree.push_byte(0)
+    }
+    tree.push_byte(0)
+
+    let out = std.bytes.Bytes.with_capacity(VPK_HEADER_LEN + tree.len() + inline.len())
+    out.push_u32_le(VPK_SIGNATURE)
+    out.push_u32_le(2)
+    out.push_u32_le(tree.len().to_u32())
+    out.push_u32_le(inline.len().to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_bytes(tree.view_of())
+    out.push_bytes(inline.view_of())
+    (std.bytes.Bytes.into_vec(move out), move archives)
+}

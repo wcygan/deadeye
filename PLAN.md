@@ -1,0 +1,25 @@
+# Deadeye implementation plan
+
+The release test is a real, offline review. Find a player, open a death five seconds early, inspect the support angle and reopen a bookmark at its original tick.
+
+## Working end to end
+
+- [x] Study the Deadeye interface prototype, the pinned Bloodhound API and the installed Blood packages.
+- [x] Launch a native Metal window with the original mark, render a calibrated radar and route keyboard and pointer input.
+- [x] Import demos in a 4-worker parallel child pool (`1,888 MB/s` across 10 pro demos), recover incomplete work and deduplicate by content. The offline folder test imported 188 recordings.
+- [x] Persist the library, filters, favorites, resume position and timestamped notes. The packaged app reopened a saved player and exact tick after restart.
+- [x] Verify player statistics, round boundaries, economy and team identities through side changes. Independent checks covered 4,084 rounds.
+- [x] Connect the scoreboard and event list to deterministic playback with exact marker selection, time controls, utility, floor and camera controls.
+- [x] Add evidence panels for sightlines, trades, control, movement, utility and engagement patterns, plus 3D tactical overlays (wall-only X-ray outlines, 60 ms bullet tracers, muzzle glows, 3D analysis rays and stacked Name+HP tags). Link opening paths across rounds and recordings.
+- [x] Reconstruct native 3D views on the same clock. Keep the 2D, roster and event workflows available when assets are missing.
+- [x] Add realistic CS2 3D rendering via a pure-Blood `NADESPK` v5 pack reader (`app/pack/`), a pure-Blood Source 2 extractor (`worker/s2/`, including BC1–BC7/BC6H decoders, AnimGraph2 `.vnmskel_c`/`.vnmclip_c`, `--pack-shared`, `--dedup-textures`, `--compact` VPK-linked mode and idempotent on-demand `--fetch-map`), and a 6-pass Apple Silicon Metal 3 TBDR renderer (`native/metal/` + `app/render3d.blood`) with zero-copy `mmap` GPU uploads, FP16 PBR/lightmap/fog/GTAO/bloom shaders + FP32 Hable/LUT post (`deadeye-m3-v9.metallib`, 69 PSOs with parallel P-core compile), GPU-driven `MTLIndirectCommandBuffer` (`WorldRes` argument buffer) + 2-pass SPD Hi-Z occlusion culling, hardware MSAA depth resolve (`depth2d<float>`), fused single-TG exposure + 3-dispatch 13-tap Karis/Jimenez `RG11B10Float` bloom, half-res 1× skybox, `max_tex_dim=1024` Low/Medium cap, single-batch upfront zero-copy mip-0 uploads on a non-blocking `world3d_work` background lane (progressive mip-2→0 streaming retained as an optional mode), `.m3bin`, `vmidx-*.bin`, and `povfin-*.bin` v2 (`4.2 KB`) sidecar caches, persistent `DEYE_M3_SHARED_TEX_FLAG` shared assets, 3-map VRAM LRU cache (`0.28 ms` match switch), async CPU/GPU UI overlap, `32³` voxel smoke flood-fill + HE blast holes, CS2 sniper/rifle scope & FOV zoom, first-person flashbang whiteout, stateless snapshot-derived POV weapon equip/reload timing (no spurious draw animations on POV switch/seek), lazy per-weapon `pov-v1.pack` clip loading, continuous subtick + velocity-interpolated viewmodel and character animations, third-person held weapons, spatialized CoreAudio replay cues (`app/audio.blood` + `native/audio.m`), and automatic collision-mesh fallback.
+- [x] Implement the cross-platform C23 Vulkan 1.3 backend + 51 GLSL 4.60 shaders (`native/vulkan/`, `scripts/compile-vk-shaders.sh`) matching `deye_m3_*` byte-for-byte (compile-checked with 0 warnings on macOS; awaiting live runtime validation on Linux/Windows GPUs).
+- [x] Package and verify an ad hoc signed local macOS application. Check the file picker, Finder launches, keyboard shortcuts, native file-drop destination, bookmarks and offline operation.
+
+## Final verification
+
+- [x] Compare first-frame times with sequential and concurrent loads. Four of five maps improved. All 15 paired renders matched. Swapped geometry and navigation were rejected independently.
+- [x] Run [167 tests](TESTING.md) (`blood test --release`) plus 17 real-pack tests and 11 real-`render3d` tests in optimized runs with **0 Deadeye lint advisories**. Verify live reviews in the packaged app, all three window sizes, `2880 × 1800` and `3832 × 2400` Retina captures, live `BLOOD_UI_METAL_TRACE=1` (`drops=0`, `64.8` changed frames/sec), 6/6 multi-worker interruption tests, and [speed-limit benchmarks](docs/performance.md#realistic-3d-metal-3) (Mirage `3.47 ms`, Inferno `4.89 ms` High / `5.31 ms` Ultra at `2880 × 1800`, Inferno RSS `-57%` to `-61%`; Dust II `v9` `4.78 ms` median at `3832 × 2400`).
+- [x] Complete the [user guide](docs/guide.md), [architecture notes](ARCHITECTURE.md), [measurements](docs/performance.md), [package instructions](README.md#run-on-a-mac) and privacy check. The personal app and review captures remain outside Git.
+
+The C23 Vulkan 1.3 backend (`native/vulkan/`) implements the `deye_m3_*` renderer ABI and compiles cleanly on macOS, while Linux and Windows windowing, packaging and live GPU runtime execution remain to be validated on target hardware. Distribution signing, notarization, publishing and third-party usability testing are outside this local build.

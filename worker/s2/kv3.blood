@@ -1,0 +1,1301 @@
+namespace deadeye.source2
+
+/// Standard `KV3_FORMAT_GENERIC` GUID (`7412167c-06e9-4698-aff2-e63eb59037e7`).
+pub const KV3_FORMAT_GENERIC: [u8; 16] = [
+    0x7C, 0x16, 0x12, 0x74, 0xE9, 0x06, 0x98, 0x46,
+    0xAF, 0xF2, 0xE6, 0x3E, 0xB5, 0x90, 0x37, 0xE7,
+]
+
+priv const KV3_MAGIC_V0: u32 = 0x0356_4B56 // "VKV\x03"
+priv const KV3_MAGIC_V1: u32 = 0x4B56_3301 // "\x013VK"
+priv const KV3_MAGIC_V2: u32 = 0x4B56_3302
+priv const KV3_MAGIC_V3: u32 = 0x4B56_3303
+priv const KV3_MAGIC_V4: u32 = 0x4B56_3304
+priv const KV3_MAGIC_V5: u32 = 0x4B56_3305
+
+priv const KV3_TRAILER: u32 = 0xFF_EE_DD_00
+priv const MAX_KV3_UNCOMPRESSED: u64 = 128 * 1024 * 1024
+priv const MAX_KV3_STRINGS: u64 = 2_000_000
+priv const MAX_KV3_COLLECTION: u64 = 4_000_000
+priv const MAX_KV3_BLOCKS: u64 = 1_000_000
+priv const MAX_KV3_DEPTH: u64 = 128
+
+priv const V0_ENC_UNCOMPRESSED: [u8; 16] = [
+    0x46, 0x1A, 0x79, 0x95, 0xBC, 0x95, 0x6C, 0x4F,
+    0xA7, 0x0B, 0x05, 0xBC, 0xA1, 0xB7, 0xDF, 0xD2,
+]
+priv const V0_ENC_LZSS: [u8; 16] = [
+    0x8A, 0x34, 0x47, 0x68, 0xA1, 0x63, 0x5C, 0x4F,
+    0xA1, 0x97, 0x53, 0x80, 0x6F, 0xD9, 0xB1, 0x19,
+]
+priv const V0_ENC_LZ4: [u8; 16] = [
+    0x7C, 0x16, 0x12, 0x74, 0xE9, 0x06, 0x98, 0x46,
+    0xAF, 0xF2, 0xE6, 0x3E, 0xB5, 0x90, 0x37, 0xE7,
+]
+
+@derive(Copy, Eq)
+pub enum Kv3Compression {
+    Uncompressed
+    Lz4
+    Zstd
+    Lz4Framed
+    LegacyLzss
+}
+
+@derive(Copy, Eq)
+pub enum Kv3Flag {
+    None
+    Resource
+    ResourceName
+    Panorama
+    SoundEvent
+    SubClass
+    EntityName
+    NoUnbound
+    Unknown { code: u8 }
+}
+
+pub fn Kv3Flag.from_v3(b: u8) -> Kv3Flag {
+    match b {
+        0 => .None
+        1 => .Resource
+        2 => .ResourceName
+        3 => .Panorama
+        4 => .SoundEvent
+        5 => .SubClass
+        6 => .EntityName
+        7 => .NoUnbound
+        _ => .Unknown { code: b }
+    }
+}
+
+pub fn Kv3Flag.from_v0_v2(b: u8) -> Kv3Flag {
+    match b {
+        0 => .None
+        1 => .Resource
+        2 => .ResourceName
+        8 => .Panorama
+        16 => .SoundEvent
+        32 => .SubClass
+        64 => .EntityName
+        _ => .Unknown { code: b }
+    }
+}
+
+pub fn Kv3Flag.prefix(f: Kv3Flag) -> Option<str> {
+    match f {
+        .Resource => .Some("resource")
+        .ResourceName => .Some("resource_name")
+        .Panorama => .Some("panorama")
+        .SoundEvent => .Some("soundevent")
+        .SubClass => .Some("subclass")
+        .EntityName => .Some("entity_name")
+        .None | .NoUnbound | .Unknown { .. } => .None
+    }
+}
+
+pub struct Kv3Field {
+    pub key: str
+    pub value: Kv3Value
+}
+
+pub enum Kv3Kind {
+    Null
+    Bool { value: bool }
+    Int64 { value: i64 }
+    UInt64 { value: u64 }
+    Float { value: f64 }
+    String { value: str }
+    BinaryBlob { bytes: Vec<u8> }
+    Array { items: Vec<Kv3Value> }
+    Object { fields: Vec<Kv3Field> }
+}
+
+pub struct Kv3Value {
+    pub flag: Kv3Flag
+    pub kind: Kv3Kind
+}
+
+pub fn Kv3Value.plain(move kind: Kv3Kind) -> Kv3Value {
+    Kv3Value { flag: .None, kind: move kind }
+}
+
+pub fn Kv3Value.flagged(flag: Kv3Flag, move kind: Kv3Kind) -> Kv3Value {
+    Kv3Value { flag: flag, kind: move kind }
+}
+
+pub struct Kv3Document {
+    pub version: u8
+    pub format: [u8; 16]
+    pub compression: Kv3Compression
+    pub root: Kv3Value
+}
+
+/// Returns `true` when `bytes` starts with a Binary KV3 (`v0`–`v5`) magic.
+pub fn is_kv3_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 4 { return false }
+    let m = std.bytes.load_u32_le(bytes, 0)
+    m == KV3_MAGIC_V0 || m == KV3_MAGIC_V1 || m == KV3_MAGIC_V2
+        || m == KV3_MAGIC_V3 || m == KV3_MAGIC_V4 || m == KV3_MAGIC_V5
+}
+
+// --- Kv3Value accessors ---
+
+pub fn Kv3Value.is_null(v: Kv3Value) -> bool {
+    v.kind is .Null
+}
+
+pub fn Kv3Value.as_bool(v: Kv3Value) -> Option<bool> {
+    match v.kind {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.as_i64(v: Kv3Value) -> Option<i64> {
+    match v.kind {
+        .Int64 { value } => .Some(value)
+        .UInt64 { value } => if value <= std.i64.MAX.to_u64() { .Some(value.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.as_u64(v: Kv3Value) -> Option<u64> {
+    match v.kind {
+        .UInt64 { value } => .Some(value)
+        .Int64 { value } => if value >= 0 { .Some(value.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.as_u32_lossy(v: Kv3Value) -> Option<u32> {
+    match v.kind {
+        .UInt64 { value } => if value <= std.u32.MAX.to_u64() { .Some(value.to_u32()) } else { .None }
+        .Int64 { value } => {
+            if value >= 0 && value <= std.u32.MAX.to_i64() {
+                .Some(value.to_u32())
+            } else if value >= std.i32.MIN.to_i64() && value < 0 {
+                .Some(value.to_i32().to_u32())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.as_f64(v: Kv3Value) -> Option<f64> {
+    match v.kind {
+        .Float { value } => .Some(value)
+        .Int64 { value } => .Some(value.to_f64())
+        .UInt64 { value } => .Some(value.to_f64())
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.as_f32(v: Kv3Value) -> Option<f32> {
+    if v.as_f64() is .Some(x) { .Some(x.to_f32()) } else { .None }
+}
+
+pub fn Kv3Value.as_str(v: Kv3Value) -> Option<str> {
+    match v.kind {
+        .String { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.as_bytes(v: Kv3Value) -> Option<[u8]> {
+    match v.kind {
+        .BinaryBlob { bytes } => .Some(bytes.view_of())
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.as_array(v: Kv3Value) -> Option<[Kv3Value]> {
+    match v.kind {
+        .Array { items } => .Some(items.view_of())
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.as_object(v: Kv3Value) -> Option<[Kv3Field]> {
+    match v.kind {
+        .Object { fields } => .Some(fields.view_of())
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.get(v: view Kv3Value, key: str) -> Option<view Kv3Value> {
+    match v.kind {
+        .Object { fields } => {
+            for i in 0..fields.len() {
+                if fields[i].key == key {
+                    return .Some(fields[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.get_ci(v: view Kv3Value, key: str) -> Option<view Kv3Value> {
+    match v.kind {
+        .Object { fields } => {
+            for i in 0..fields.len() {
+                if eq_ascii_ci(fields[i].key, key) {
+                    return .Some(fields[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Kv3Value.get_bool(v: Kv3Value, key: str) -> Option<bool> {
+    if v.get(key) is .Some(x) { x.as_bool() } else { .None }
+}
+
+pub fn Kv3Value.get_i64(v: Kv3Value, key: str) -> Option<i64> {
+    if v.get(key) is .Some(x) { x.as_i64() } else { .None }
+}
+
+pub fn Kv3Value.get_u64(v: Kv3Value, key: str) -> Option<u64> {
+    if v.get(key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+pub fn Kv3Value.get_f64(v: Kv3Value, key: str) -> Option<f64> {
+    if v.get(key) is .Some(x) { x.as_f64() } else { .None }
+}
+
+pub fn Kv3Value.get_f32(v: Kv3Value, key: str) -> Option<f32> {
+    if v.get(key) is .Some(x) { x.as_f32() } else { .None }
+}
+
+pub fn Kv3Value.get_str(v: Kv3Value, key: str) -> Option<str> {
+    if v.get(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+pub fn Kv3Value.get_bytes(v: Kv3Value, key: str) -> Option<[u8]> {
+    if v.get(key) is .Some(x) { x.as_bytes() } else { .None }
+}
+
+pub fn Kv3Value.get_array(v: Kv3Value, key: str) -> Option<[Kv3Value]> {
+    if v.get(key) is .Some(x) { x.as_array() } else { .None }
+}
+
+pub fn Kv3Value.get_object(v: Kv3Value, key: str) -> Option<[Kv3Field]> {
+    if v.get(key) is .Some(x) { x.as_object() } else { .None }
+}
+
+// --- Internal binary cursor & decompression ---
+
+@derive(Copy)
+priv struct Cursor {
+    data: [u8]
+    pos: u64
+}
+
+priv fn Cursor.new(data: [u8]) -> Cursor {
+    Cursor { data: data, pos: 0 }
+}
+
+priv fn Cursor.rem_len(c: Cursor) -> u64 {
+    if c.pos >= c.data.len() { 0 } else { c.data.len() - c.pos }
+}
+
+priv fn Cursor.rem_slice(c: Cursor) -> [u8] {
+    if c.pos >= c.data.len() { c.data[c.data.len()..c.data.len()] }
+    else { c.data[c.pos..c.data.len()] }
+}
+
+priv fn Cursor.take(mut c: Cursor, len: u64, ctx: str) -> [u8] fails { Error } {
+    if len > c.rem_len() { fail .Truncated { context: ctx.clone() } }
+    let start = c.pos
+    c.pos += len
+    c.data[start..c.pos]
+}
+
+priv fn Cursor.u8(mut c: Cursor, ctx: str) -> u8 fails { Error } {
+    if c.pos >= c.data.len() { fail .Truncated { context: ctx.clone() } }
+    let b = c.data[c.pos]
+    c.pos += 1
+    b
+}
+
+priv fn Cursor.i16(mut c: Cursor, ctx: str) -> i16 fails { Error } {
+    let s = c.take(2, ctx)?
+    std.bytes.load_i16_le(s, 0)
+}
+
+priv fn Cursor.u16(mut c: Cursor, ctx: str) -> u16 fails { Error } {
+    let s = c.take(2, ctx)?
+    std.bytes.load_u16_le(s, 0)
+}
+
+priv fn Cursor.i32(mut c: Cursor, ctx: str) -> i32 fails { Error } {
+    let s = c.take(4, ctx)?
+    std.bytes.load_i32_le(s, 0)
+}
+
+priv fn Cursor.u32(mut c: Cursor, ctx: str) -> u32 fails { Error } {
+    let s = c.take(4, ctx)?
+    std.bytes.load_u32_le(s, 0)
+}
+
+priv fn Cursor.f32(mut c: Cursor, ctx: str) -> f32 fails { Error } {
+    std.f32.from_bits(c.u32(ctx)?)
+}
+
+priv fn Cursor.i64(mut c: Cursor, ctx: str) -> i64 fails { Error } {
+    let s = c.take(8, ctx)?
+    std.bytes.load_i64_le(s, 0)
+}
+
+priv fn Cursor.u64(mut c: Cursor, ctx: str) -> u64 fails { Error } {
+    let s = c.take(8, ctx)?
+    std.bytes.load_u64_le(s, 0)
+}
+
+priv fn Cursor.f64(mut c: Cursor, ctx: str) -> f64 fails { Error } {
+    std.f64.from_bits(c.u64(ctx)?)
+}
+
+priv fn Cursor.cstr(mut c: Cursor, ctx: str) -> str fails { Error } {
+    let (s, next) = read_cstr_at(c.data, c.pos, 1024 * 1024, ctx)?
+    c.pos = next
+    s
+}
+
+priv struct Streams {
+    bytes: Cursor
+    shorts: Cursor
+    ints: Cursor
+    doubles: Cursor
+}
+
+priv fn read_guid16(bytes: [u8], at: u64, ctx: str) -> [u8; 16] fails { Error } {
+    if at > bytes.len() || bytes.len() - at < 16 { fail .Truncated { context: ctx.clone() } }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = bytes[at + i] }
+    out
+}
+
+priv fn eq_guid16(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0..16 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn check_limit(what: str, size: u64, limit: u64) fails { Error } {
+    if size > limit {
+        fail .Corrupt { message: "KV3 $what exceeds safety limit ($size > $limit)" }
+    }
+}
+
+priv fn decompress_zstd_exact(input: [u8], expected_size: u64) -> Vec<u8> fails { Error } {
+    let decoded = try { std.compress.zstd.decompress(input, expected_size + 1)? } catch {
+        e => fail .Decompress { message: "KV3 Zstd: ${std.text.show(e)}" }
+    }
+    if decoded.len() != expected_size {
+        fail .Decompress { message: "KV3 Zstd produced ${decoded.len()} bytes, expected $expected_size" }
+    }
+    decoded
+}
+
+priv fn decompress_kv3_payload(
+    method: u32,
+    input: [u8],
+    uncompressed_size: u64,
+) -> (Vec<u8>, Kv3Compression) fails { Error } {
+    check_limit("uncompressed buffer", uncompressed_size, MAX_KV3_UNCOMPRESSED)?
+    match method {
+        0 => {
+            if input.len() < uncompressed_size {
+                fail .Truncated { context: "KV3 uncompressed payload" }
+            }
+            let b = std.bytes.Bytes.with_capacity(uncompressed_size)
+            b.push_bytes(input[0..uncompressed_size])
+            (std.bytes.Bytes.into_vec(move b), .Uncompressed)
+        }
+        1 => {
+            if is_lz4_frame(input) {
+                let out = decompress_lz4_frame(input, uncompressed_size)?
+                if out.len() != uncompressed_size {
+                    fail .Decompress { message: "KV3 LZ4 frame produced ${out.len()} bytes, expected $uncompressed_size" }
+                }
+                (move out, .Lz4Framed)
+            } else {
+                let out = decompress_lz4_block(input, uncompressed_size)?
+                if out.len() != uncompressed_size {
+                    fail .Decompress { message: "KV3 LZ4 block produced ${out.len()} bytes, expected $uncompressed_size" }
+                }
+                (move out, .Lz4)
+            }
+        }
+        2 => {
+            let out = decompress_zstd_exact(input, uncompressed_size)?
+            (move out, .Zstd)
+        }
+        _ => fail .Corrupt { message: "unsupported KV3 compression method $method" }
+    }
+}
+
+/// Valve legacy `KV3_ENCODING_BINARY_BLOCK_COMPRESSED` (LZSS) for v0.
+priv fn decompress_v0_lzss(input: [u8]) -> Vec<u8> fails { Error } {
+    let cur = Cursor.new(input)
+    let out: Vec<u8> = []
+    let flags: u32 = 0
+    let bits_left: u8 = 0
+    while true {
+        if bits_left == 0 {
+            if cur.rem_len() == 0 { break }
+            flags = cur.u16("v0 lzss flags")?.to_u32()
+            bits_left = 16
+        }
+        let is_match = (flags & 1) != 0
+        flags = flags >> 1
+        bits_left -= 1
+        if !is_match {
+            out.push(cur.u8("v0 lzss literal")?)
+            check_limit("v0 lzss output", out.len(), MAX_KV3_UNCOMPRESSED)?
+        } else {
+            let b0 = cur.u8("v0 lzss match lo")?.to_u32()
+            let b1 = cur.u8("v0 lzss match hi")?.to_u32()
+            let dist = (((b0 & 0x0F) << 8) | b1).to_u64() + 1
+            let nib = b0 >> 4
+            let match_len: u64 = if nib == 0 {
+                cur.u8("v0 lzss ext len")?.to_u64() + 18
+            } else if nib == 1 {
+                break
+            } else {
+                (nib + 2).to_u64()
+            }
+            if dist == 0 || dist > out.len() {
+                fail .Decompress { message: "v0 lzss backreference out of range" }
+            }
+            check_limit("v0 lzss output", checked_add_u64(out.len(), match_len, "v0 lzss")?, MAX_KV3_UNCOMPRESSED)?
+            for _ in 0..match_len {
+                let byte = out[out.len() - dist]
+                out.push(byte)
+            }
+        }
+    }
+    out
+}
+
+priv fn strip_kv3_trailer(bytes: [u8]) -> [u8] {
+    if bytes.len() >= 4 && std.bytes.load_u32_le(bytes, bytes.len() - 4) == KV3_TRAILER {
+        bytes[0..bytes.len() - 4]
+    } else {
+        bytes
+    }
+}
+
+priv fn verify_optional_trailer(rest: [u8]) fails { Error } {
+    if rest.len() >= 4 {
+        let t = std.bytes.load_u32_le(rest, 0)
+        if t != KV3_TRAILER {
+            fail .Corrupt { message: "KV3 binary blocks trailer mismatch ($t)" }
+        }
+    }
+}
+
+priv fn split_blocks(raw: [u8], lengths: Vec<u64>) -> Vec<Vec<u8>> fails { Error } {
+    let out = Vec.with_capacity<Vec<u8>>(lengths.len())
+    let pos: u64 = 0
+    for len in lengths {
+        let end = checked_add_u64(pos, len, "KV3 binary block")?
+        if end > raw.len() { fail .Truncated { context: "KV3 binary block slice" } }
+        let b = std.bytes.Bytes.with_capacity(len)
+        b.push_bytes(raw[pos..end])
+        out.push(std.bytes.Bytes.into_vec(move b))
+        pos = end
+    }
+    out
+}
+
+priv fn decompress_binary_blocks(
+    method: u32,
+    frame_size: u16,
+    frame_sizes_bytes: [u8],
+    block_lengths: Vec<u64>,
+    input: [u8],
+    uncompressed_size: u64,
+) -> Vec<Vec<u8>> fails { Error } {
+    check_limit("binary blocks", uncompressed_size, MAX_KV3_UNCOMPRESSED)?
+    if block_lengths.is_empty() { return [] }
+    if uncompressed_size == 0 {
+        let empty_blocks = Vec.with_capacity<Vec<u8>>(block_lengths.len())
+        for _ in 0..block_lengths.len() { empty_blocks.push([]) }
+        return empty_blocks
+    }
+    match method {
+        0 => {
+            if input.len() < uncompressed_size {
+                fail .Truncated { context: "KV3 uncompressed binary blocks" }
+            }
+            verify_optional_trailer(input[uncompressed_size..input.len()])?
+            split_blocks(input[0..uncompressed_size], block_lengths)?
+        }
+        1 => {
+            if is_lz4_frame(input) {
+                let raw = decompress_lz4_frame(input, uncompressed_size)?
+                return split_blocks(raw.view_of(), block_lengths)?
+            }
+            let fsz = frame_size.to_u64()
+            if fsz == 0 || frame_sizes_bytes.is_empty() {
+                let payload = strip_kv3_trailer(input)
+                let raw = decompress_lz4_block(payload, uncompressed_size)?
+                return split_blocks(raw.view_of(), block_lengths)?
+            }
+            // Valve framed LZ4 blocks with 64 KiB rolling dictionary across frames.
+            let decoded = Vec.with_capacity<u8>(uncompressed_size)
+            let fs_cur = Cursor.new(frame_sizes_bytes)
+            let in_pos: u64 = 0
+            let blobs = Vec.with_capacity<Vec<u8>>(block_lengths.len())
+            for block_len in block_lengths {
+                let block_start = decoded.len()
+                let block_end = checked_add_u64(block_start, block_len, "LZ4 binary block")?
+                if block_end > uncompressed_size {
+                    fail .Truncated { context: "LZ4 binary block total length" }
+                }
+                let rem = block_len
+                while rem > 0 {
+                    let comp_len = fs_cur.u16("LZ4 block frame size")?.to_u64()
+                    let in_end = checked_add_u64(in_pos, comp_len, "LZ4 frame slice")?
+                    if in_end > input.len() { fail .Truncated { context: "LZ4 frame data" } }
+                    let comp_slice = input[in_pos..in_end]
+                    in_pos = in_end
+
+                    let want = if rem < fsz { rem } else { fsz }
+                    let hist_take = if decoded.len() > 65536 { 65536 } else { decoded.len() }
+                    let dict = decoded.slice(decoded.len() - hist_take, decoded.len())
+                    let piece = decompress_lz4_block_with_dict(comp_slice, want, dict.view_of())?
+                    if piece.len() != want {
+                        fail .Decompress { message: "LZ4 block frame produced ${piece.len()} bytes, expected $want" }
+                    }
+                    for b in piece { decoded.push(b) }
+                    rem -= want
+                }
+                blobs.push(decoded.slice(block_start, block_end))
+            }
+            verify_optional_trailer(input[in_pos..input.len()])?
+            blobs
+        }
+        2 => {
+            let payload = strip_kv3_trailer(input)
+            let raw = decompress_zstd_exact(payload, uncompressed_size)?
+            split_blocks(raw.view_of(), block_lengths)?
+        }
+        _ => fail .Corrupt { message: "unsupported KV3 binary blocks compression $method" }
+    }
+}
+
+priv fn resolve_kv3_string(strings: Vec<str>, index: i32) -> str fails { Error } {
+    if index == -1 { return "" }
+    if index < 0 || index.to_u64() >= strings.len() {
+        fail .Corrupt { message: "KV3 string index $index out of range (${strings.len()})" }
+    }
+    strings[index.to_u64()].clone()
+}
+
+priv fn wrap_kv3_flag(flag: Kv3Flag, move kind: Kv3Kind) -> Kv3Value {
+    Kv3Value { flag: flag, kind: move kind }
+}
+
+// --- Public entry point ---
+
+/// Decodes a Source 2 Binary KV3 (`v0`–`v5`) payload into a typed `Kv3Document`.
+pub fn decode_kv3(bytes: [u8]) -> Kv3Document fails { Error } {
+    if bytes.len() < 4 { fail .Truncated { context: "KV3 magic" } }
+    let magic = std.bytes.load_u32_le(bytes, 0)
+    if magic == KV3_MAGIC_V0 { decode_v0(bytes)? }
+    else if magic == KV3_MAGIC_V1 { decode_v1(bytes)? }
+    else if magic == KV3_MAGIC_V2 { decode_v2_v4(bytes, 2)? }
+    else if magic == KV3_MAGIC_V3 { decode_v2_v4(bytes, 3)? }
+    else if magic == KV3_MAGIC_V4 { decode_v2_v4(bytes, 4)? }
+    else if magic == KV3_MAGIC_V5 { decode_v5(bytes)? }
+    else { fail .InvalidMagic { context: "Binary KV3" } }
+}
+
+// --- v0 decoder ---
+
+priv fn decode_v0(bytes: [u8]) -> Kv3Document fails { Error } {
+    if bytes.len() < 36 { fail .Truncated { context: "KV3 v0 header" } }
+    let encoding = read_guid16(bytes, 4, "v0 encoding GUID")?
+    let format = read_guid16(bytes, 20, "v0 format GUID")?
+    let rest = bytes[36..bytes.len()]
+
+    let (payload, compression): (Vec<u8>, Kv3Compression) = if eq_guid16(encoding, V0_ENC_UNCOMPRESSED) {
+        let b = std.bytes.Bytes.with_capacity(rest.len())
+        b.push_bytes(rest)
+        (std.bytes.Bytes.into_vec(move b), .Uncompressed)
+    } else if eq_guid16(encoding, V0_ENC_LZ4) {
+        let uncompressed_size = read_u32_at(rest, 0, "v0 lz4 size")?.to_u64()
+        decompress_kv3_payload(1, rest[4..rest.len()], uncompressed_size)?
+    } else if eq_guid16(encoding, V0_ENC_LZSS) {
+        (decompress_v0_lzss(rest)?, .LegacyLzss)
+    } else {
+        fail .Corrupt { message: "unsupported KV3 v0 encoding GUID" }
+    }
+
+    let cur = Cursor.new(payload.view_of())
+    let string_count = cur.u32("v0 string count")?.to_u64()
+    check_limit("string count", string_count, MAX_KV3_STRINGS)?
+    let strings = Vec.with_capacity<str>(if string_count > 4096 { 4096 } else { string_count })
+    for _ in 0..string_count {
+        strings.push(cur.cstr("v0 string table")?)
+    }
+    let root = read_v0_value(mut cur, strings, 0)?
+    Kv3Document { version: 0, format: format, compression: compression, root: move root }
+}
+
+priv fn read_v0_value(mut cur: Cursor, strings: Vec<str>, depth: u64) -> Kv3Value fails { Error } {
+    if depth >= MAX_KV3_DEPTH { fail .Corrupt { message: "KV3 recursion limit exceeded" } }
+    let raw = cur.u8("v0 type byte")?
+    let flag: Kv3Flag = if (raw & 0x80) != 0 {
+        Kv3Flag.from_v0_v2(cur.u8("v0 flag byte")?)
+    } else {
+        .None
+    }
+    let v = read_v0_typed(mut cur, strings, raw & 0x7F, depth)?
+    wrap_kv3_flag(flag, move v)
+}
+
+priv fn read_v0_typed(mut cur: Cursor, strings: Vec<str>, ty: u8, depth: u64) -> Kv3Kind fails { Error } {
+    if depth >= MAX_KV3_DEPTH { fail .Corrupt { message: "KV3 recursion limit exceeded" } }
+    match ty {
+        1 => .Null
+        2 => .Bool { value: cur.u8("v0 bool")? != 0 }
+        3 => .Int64 { value: cur.i64("v0 i64")? }
+        4 => .UInt64 { value: cur.u64("v0 u64")? }
+        5 => .Float { value: cur.f64("v0 f64")? }
+        6 => .String { value: resolve_kv3_string(strings, cur.i32("v0 str idx")?)? }
+        7 => {
+            let len = cur.u32("v0 blob len")?.to_u64()
+            check_limit("binary blob", len, MAX_KV3_UNCOMPRESSED)?
+            let sl = cur.take(len, "v0 blob")?
+            let b = std.bytes.Bytes.with_capacity(len)
+            b.push_bytes(sl)
+            .BinaryBlob { bytes: std.bytes.Bytes.into_vec(move b) }
+        }
+        8 => {
+            let len = cur.u32("v0 array len")?.to_u64()
+            check_limit("array len", len, MAX_KV3_COLLECTION)?
+            let items = Vec.with_capacity<Kv3Value>(if len > 1024 { 1024 } else { len })
+            for _ in 0..len { items.push(read_v0_value(mut cur, strings, depth + 1)?) }
+            .Array { items: move items }
+        }
+        9 => {
+            let len = cur.u32("v0 object len")?.to_u64()
+            check_limit("object len", len, MAX_KV3_COLLECTION)?
+            let fields = Vec.with_capacity<Kv3Field>(if len > 1024 { 1024 } else { len })
+            for _ in 0..len {
+                let key = resolve_kv3_string(strings, cur.i32("v0 key idx")?)?
+                let val = read_v0_value(mut cur, strings, depth + 1)?
+                fields.push(Kv3Field { key: move key, value: move val })
+            }
+            .Object { fields: move fields }
+        }
+        10 => {
+            let len = cur.u32("v0 typed array len")?.to_u64()
+            check_limit("typed array len", len, MAX_KV3_COLLECTION)?
+            let sub_raw = cur.u8("v0 sub type")?
+            let sub_flag: Kv3Flag = if (sub_raw & 0x80) != 0 {
+                Kv3Flag.from_v0_v2(cur.u8("v0 sub flag")?)
+            } else {
+                .None
+            }
+            let sub_ty = sub_raw & 0x7F
+            let items = Vec.with_capacity<Kv3Value>(if len > 1024 { 1024 } else { len })
+            for _ in 0..len {
+                let v = read_v0_typed(mut cur, strings, sub_ty, depth + 1)?
+                items.push(wrap_kv3_flag(sub_flag, move v))
+            }
+            .Array { items: move items }
+        }
+        11 => .Int64 { value: cur.i32("v0 i32")?.to_i64() }
+        12 => .UInt64 { value: cur.u32("v0 u32")?.to_u64() }
+        13 => .Bool { value: true }
+        14 => .Bool { value: false }
+        15 => .Int64 { value: 0 }
+        16 => .Int64 { value: 1 }
+        17 => .Float { value: 0.0 }
+        18 => .Float { value: 1.0 }
+        19 => .Float { value: cur.f32("v0 f32")?.to_f64() }
+        20 => .Int64 { value: cur.i16("v0 i16")?.to_i64() }
+        21 => .UInt64 { value: cur.u16("v0 u16")?.to_u64() }
+        22 => .Int64 { value: cur.u8("v0 i8")?.to_i8().to_i64() }
+        23 => .UInt64 { value: cur.u8("v0 u8")?.to_u64() }
+        _ => fail .Corrupt { message: "unsupported KV3 v0 type $ty" }
+    }
+}
+
+// --- v1..v5 stream decoder ---
+
+priv struct StreamState {
+    version: u8
+    strings: Vec<str>
+    main: Streams
+    has_aux: bool
+    aux: Streams
+    has_obj_lens: bool
+    obj_lens: Cursor
+    types: Cursor
+    blocks: Vec<Vec<u8>>
+    next_block: u64
+}
+
+priv fn StreamState.verify_exhausted(st: StreamState) fails { Error } {
+    if st.types.rem_len() != 0 { fail .Corrupt { message: "trailing KV3 type bytes" } }
+    if st.next_block != st.blocks.len() { fail .Corrupt { message: "unconsumed KV3 binary blocks" } }
+    if st.has_obj_lens && st.obj_lens.rem_len() != 0 {
+        fail .Corrupt { message: "trailing KV3 object lengths" }
+    }
+    if st.main.bytes.rem_len() != 0 || st.main.shorts.rem_len() != 0
+        || st.main.ints.rem_len() != 0 || st.main.doubles.rem_len() != 0 {
+        fail .Corrupt { message: "trailing KV3 main stream bytes" }
+    }
+    if st.has_aux {
+        if st.aux.bytes.rem_len() != 0 || st.aux.shorts.rem_len() != 0
+            || st.aux.ints.rem_len() != 0 || st.aux.doubles.rem_len() != 0 {
+            fail .Corrupt { message: "trailing KV3 aux stream bytes" }
+        }
+    }
+}
+
+priv fn StreamState.read_type_and_flag(mut st: StreamState) -> (u8, Kv3Flag) fails { Error } {
+    let raw = st.types.u8("KV3 type byte")?
+    let flag: Kv3Flag = if (raw & 0x80) != 0 {
+        let fb = st.types.u8("KV3 flag byte")?
+        if st.version >= 3 { Kv3Flag.from_v3(fb) } else { Kv3Flag.from_v0_v2(fb) }
+    } else {
+        .None
+    }
+    (raw & 0x7F, flag)
+}
+
+priv fn StreamState.read_u8_stream(mut st: StreamState, use_aux: bool, ctx: str) -> u8 fails { Error } {
+    if use_aux && st.has_aux { st.aux.bytes.u8(ctx)? } else { st.main.bytes.u8(ctx)? }
+}
+
+priv fn StreamState.read_i16_stream(mut st: StreamState, use_aux: bool, ctx: str) -> i16 fails { Error } {
+    if use_aux && st.has_aux { st.aux.shorts.i16(ctx)? } else { st.main.shorts.i16(ctx)? }
+}
+
+priv fn StreamState.read_u16_stream(mut st: StreamState, use_aux: bool, ctx: str) -> u16 fails { Error } {
+    if use_aux && st.has_aux { st.aux.shorts.u16(ctx)? } else { st.main.shorts.u16(ctx)? }
+}
+
+priv fn StreamState.read_i32_stream(mut st: StreamState, use_aux: bool, ctx: str) -> i32 fails { Error } {
+    if use_aux && st.has_aux { st.aux.ints.i32(ctx)? } else { st.main.ints.i32(ctx)? }
+}
+
+priv fn StreamState.read_u32_stream(mut st: StreamState, use_aux: bool, ctx: str) -> u32 fails { Error } {
+    if use_aux && st.has_aux { st.aux.ints.u32(ctx)? } else { st.main.ints.u32(ctx)? }
+}
+
+priv fn StreamState.read_f32_stream(mut st: StreamState, use_aux: bool, ctx: str) -> f32 fails { Error } {
+    if use_aux && st.has_aux { st.aux.ints.f32(ctx)? } else { st.main.ints.f32(ctx)? }
+}
+
+priv fn StreamState.read_i64_stream(mut st: StreamState, use_aux: bool, ctx: str) -> i64 fails { Error } {
+    if use_aux && st.has_aux { st.aux.doubles.i64(ctx)? } else { st.main.doubles.i64(ctx)? }
+}
+
+priv fn StreamState.read_u64_stream(mut st: StreamState, use_aux: bool, ctx: str) -> u64 fails { Error } {
+    if use_aux && st.has_aux { st.aux.doubles.u64(ctx)? } else { st.main.doubles.u64(ctx)? }
+}
+
+priv fn StreamState.read_f64_stream(mut st: StreamState, use_aux: bool, ctx: str) -> f64 fails { Error } {
+    if use_aux && st.has_aux { st.aux.doubles.f64(ctx)? } else { st.main.doubles.f64(ctx)? }
+}
+
+priv fn StreamState.read_value(mut st: StreamState, use_aux: bool, depth: u64) -> Kv3Value fails { Error } {
+    if depth >= MAX_KV3_DEPTH { fail .Corrupt { message: "KV3 recursion limit exceeded" } }
+    let (ty, flag) = st.read_type_and_flag()?
+    let val = st.read_typed(ty, use_aux, depth)?
+    wrap_kv3_flag(flag, move val)
+}
+
+priv fn StreamState.read_typed(mut st: StreamState, ty: u8, use_aux: bool, depth: u64) -> Kv3Kind fails { Error } {
+    if depth >= MAX_KV3_DEPTH { fail .Corrupt { message: "KV3 recursion limit exceeded" } }
+    match ty {
+        1 => .Null
+        2 => .Bool { value: st.read_u8_stream(use_aux, "bool")? != 0 }
+        3 => .Int64 { value: st.read_i64_stream(use_aux, "i64")? }
+        4 => .UInt64 { value: st.read_u64_stream(use_aux, "u64")? }
+        5 => .Float { value: st.read_f64_stream(use_aux, "f64")? }
+        6 => {
+            let idx = st.read_i32_stream(use_aux, "string idx")?
+            .String { value: resolve_kv3_string(st.strings, idx)? }
+        }
+        7 => {
+            if st.version <= 1 {
+                let len = st.read_u32_stream(use_aux, "v1 blob len")?.to_u64()
+                check_limit("binary blob", len, MAX_KV3_UNCOMPRESSED)?
+                let sl = if use_aux && st.has_aux {
+                    st.aux.bytes.take(len, "v1 blob")?
+                } else {
+                    st.main.bytes.take(len, "v1 blob")?
+                }
+                let b = std.bytes.Bytes.with_capacity(len)
+                b.push_bytes(sl)
+                .BinaryBlob { bytes: std.bytes.Bytes.into_vec(move b) }
+            } else {
+                let idx = st.next_block
+                if idx >= st.blocks.len() {
+                    fail .Corrupt { message: "KV3 binary block $idx out of bounds (${st.blocks.len()})" }
+                }
+                st.next_block += 1
+                let empty: Vec<u8> = []
+                let blob = std.mem.replace(mut st.blocks[idx], move empty)
+                .BinaryBlob { bytes: move blob }
+            }
+        }
+        8 => {
+            let len = st.main.ints.u32("array len")?.to_u64()
+            check_limit("array len", len, MAX_KV3_COLLECTION)?
+            let items = Vec.with_capacity<Kv3Value>(if len > 1024 { 1024 } else { len })
+            for _ in 0..len { items.push(st.read_value(false, depth + 1)?) }
+            .Array { items: move items }
+        }
+        9 => {
+            let len: u64 = if st.has_obj_lens {
+                st.obj_lens.u32("v5 object len")?.to_u64()
+            } else {
+                st.main.ints.u32("object len")?.to_u64()
+            }
+            check_limit("object len", len, MAX_KV3_COLLECTION)?
+            let fields = Vec.with_capacity<Kv3Field>(if len > 1024 { 1024 } else { len })
+            for _ in 0..len {
+                let key_idx = st.main.ints.i32("object key idx")?
+                let key = resolve_kv3_string(st.strings, key_idx)?
+                let val = st.read_value(false, depth + 1)?
+                fields.push(Kv3Field { key: move key, value: move val })
+            }
+            .Object { fields: move fields }
+        }
+        10 => {
+            let len = st.main.ints.u32("typed array len")?.to_u64()
+            check_limit("typed array len", len, MAX_KV3_COLLECTION)?
+            let (sub_ty, sub_flag) = st.read_type_and_flag()?
+            let items = Vec.with_capacity<Kv3Value>(if len > 1024 { 1024 } else { len })
+            for _ in 0..len {
+                let v = st.read_typed(sub_ty, false, depth + 1)?
+                items.push(wrap_kv3_flag(sub_flag, move v))
+            }
+            .Array { items: move items }
+        }
+        11 => .Int64 { value: st.read_i32_stream(use_aux, "i32")?.to_i64() }
+        12 => .UInt64 { value: st.read_u32_stream(use_aux, "u32")?.to_u64() }
+        13 => .Bool { value: true }
+        14 => .Bool { value: false }
+        15 => .Int64 { value: 0 }
+        16 => .Int64 { value: 1 }
+        17 => .Float { value: 0.0 }
+        18 => .Float { value: 1.0 }
+        19 => .Float { value: st.read_f32_stream(use_aux, "f32")?.to_f64() }
+        20 => .Int64 { value: st.read_i16_stream(use_aux, "i16")?.to_i64() }
+        21 => .UInt64 { value: st.read_u16_stream(use_aux, "u16")?.to_u64() }
+        22 => .Int64 { value: st.read_u8_stream(use_aux, "i8")?.to_i8().to_i64() }
+        23 => .UInt64 { value: st.read_u8_stream(use_aux, "u8")?.to_u64() }
+        24 => {
+            let len = st.main.bytes.u8("byte-len typed array")?.to_u64()
+            let (sub_ty, sub_flag) = st.read_type_and_flag()?
+            let items = Vec.with_capacity<Kv3Value>(len)
+            for _ in 0..len {
+                let v = st.read_typed(sub_ty, false, depth + 1)?
+                items.push(wrap_kv3_flag(sub_flag, move v))
+            }
+            .Array { items: move items }
+        }
+        25 => {
+            let len = st.main.bytes.u8("aux byte-len typed array")?.to_u64()
+            let (sub_ty, sub_flag) = st.read_type_and_flag()?
+            let items = Vec.with_capacity<Kv3Value>(len)
+            for _ in 0..len {
+                let v = st.read_typed(sub_ty, true, depth + 1)?
+                items.push(wrap_kv3_flag(sub_flag, move v))
+            }
+            .Array { items: move items }
+        }
+        26 => .UInt64 { value: 0 }
+        27 => .UInt64 { value: 1 }
+        _ => fail .Corrupt { message: "unsupported KV3 value type $ty" }
+    }
+}
+
+priv fn empty_streams(buf: [u8]) -> Streams {
+    let e = buf[0..0]
+    Streams { bytes: Cursor.new(e), shorts: Cursor.new(e), ints: Cursor.new(e), doubles: Cursor.new(e) }
+}
+
+priv fn decode_v1(bytes: [u8]) -> Kv3Document fails { Error } {
+    if bytes.len() < 40 { fail .Truncated { context: "KV3 v1 header" } }
+    let format = read_guid16(bytes, 4, "v1 format GUID")?
+    let method = read_u32_at(bytes, 20, "v1 compression")?
+    let count_bytes = read_u32_at(bytes, 24, "v1 count_bytes")?.to_u64()
+    let count_ints = read_u32_at(bytes, 28, "v1 count_ints")?.to_u64()
+    let count_doubles = read_u32_at(bytes, 32, "v1 count_doubles")?.to_u64()
+    let uncompressed_size = read_u32_at(bytes, 36, "v1 uncompressed_size")?.to_u64()
+
+    let (payload, compression) = decompress_kv3_payload(method, bytes[40..bytes.len()], uncompressed_size)?
+    let p = payload.view_of()
+    let pos: u64 = 0
+    let bytes_end = checked_add_u64(pos, count_bytes, "v1 bytes")?
+    if bytes_end > p.len() { fail .Truncated { context: "v1 bytes" } }
+    let byte_slice = p[pos..bytes_end]
+
+    pos = align_up_pow2(bytes_end, 4)?
+    let ints_end = checked_add_u64(pos, checked_mul_u64(count_ints, 4, "v1 ints")?, "v1 ints")?
+    if ints_end > p.len() { fail .Truncated { context: "v1 ints" } }
+    let int_slice = p[pos..ints_end]
+
+    pos = align_up_pow2(ints_end, 8)?
+    let doubles_end = checked_add_u64(pos, checked_mul_u64(count_doubles, 8, "v1 doubles")?, "v1 doubles")?
+    if doubles_end > p.len() { fail .Truncated { context: "v1 doubles" } }
+    let double_slice = p[pos..doubles_end]
+    pos = doubles_end
+
+    let main = Streams {
+        bytes: Cursor.new(byte_slice),
+        shorts: Cursor.new(p[0..0]),
+        ints: Cursor.new(int_slice),
+        doubles: Cursor.new(double_slice),
+    }
+    let string_count = main.ints.u32("v1 string count")?.to_u64()
+    check_limit("string count", string_count, MAX_KV3_STRINGS)?
+
+    if p.len() - pos < 4 { fail .Truncated { context: "v1 trailer" } }
+    let trailer = std.bytes.load_u32_le(p, p.len() - 4)
+    if trailer != KV3_TRAILER { fail .Corrupt { message: "KV3 v1 trailer mismatch" } }
+    let st_cur = Cursor.new(p[pos..p.len() - 4])
+    let strings = Vec.with_capacity<str>(if string_count > 4096 { 4096 } else { string_count })
+    for _ in 0..string_count { strings.push(st_cur.cstr("v1 strings")?) }
+    let types = Cursor.new(st_cur.rem_slice())
+
+    let st = StreamState {
+        version: 1,
+        strings: move strings,
+        main: main,
+        has_aux: false,
+        aux: empty_streams(p),
+        has_obj_lens: false,
+        obj_lens: Cursor.new(p[0..0]),
+        types: types,
+        blocks: [],
+        next_block: 0,
+    }
+    let root = st.read_value(false, 0)?
+    st.verify_exhausted()?
+    Kv3Document { version: 1, format: format, compression: compression, root: move root }
+}
+
+priv fn decode_v2_v4(bytes: [u8], version: u8) -> Kv3Document fails { Error } {
+    let hdr_len: u64 = if version >= 4 { 72 } else { 64 }
+    if bytes.len() < hdr_len { fail .Truncated { context: "KV3 v2-v4 header" } }
+    let format = read_guid16(bytes, 4, "v2-v4 format GUID")?
+    let method = read_u32_at(bytes, 20, "v2-v4 compression")?
+    let frame_size = read_u16_at(bytes, 26, "v2-v4 frame_size")?
+    let count_bytes = read_u32_at(bytes, 28, "v2-v4 count_bytes")?.to_u64()
+    let count_ints = read_u32_at(bytes, 32, "v2-v4 count_ints")?.to_u64()
+    let count_doubles = read_u32_at(bytes, 36, "v2-v4 count_doubles")?.to_u64()
+    let st_size = read_u32_at(bytes, 40, "v2-v4 st_size")?.to_u64()
+    let uncompressed_size = read_u32_at(bytes, 48, "v2-v4 uncompressed_size")?.to_u64()
+    let compressed_size = read_u32_at(bytes, 52, "v2-v4 compressed_size")?.to_u64()
+    let count_blocks = read_u32_at(bytes, 56, "v2-v4 count_blocks")?.to_u64()
+    let size_blocks_uncomp = read_u32_at(bytes, 60, "v2-v4 size_blocks")?.to_u64()
+    let count_shorts: u64 = if version >= 4 { read_u32_at(bytes, 64, "v4 count_shorts")?.to_u64() } else { 0 }
+    check_limit("block count", count_blocks, MAX_KV3_BLOCKS)?
+
+    let payload_in_file = if method == 0 { uncompressed_size } else { compressed_size }
+    let payload_end = checked_add_u64(hdr_len, payload_in_file, "v2-v4 payload")?
+    if payload_end > bytes.len() { fail .Truncated { context: "v2-v4 payload" } }
+    let (payload, compression) = decompress_kv3_payload(method, bytes[hdr_len..payload_end], uncompressed_size)?
+
+    let p = payload.view_of()
+    let pos: u64 = 0
+    let bytes_end = checked_add_u64(pos, count_bytes, "v2-v4 bytes")?
+    if bytes_end > p.len() { fail .Truncated { context: "v2-v4 bytes" } }
+    let byte_slice = p[pos..bytes_end]
+    pos = bytes_end
+
+    let short_slice: [u8] = if version >= 4 && count_shorts > 0 {
+        pos = align_up_pow2(pos, 2)?
+        let shorts_end = checked_add_u64(pos, checked_mul_u64(count_shorts, 2, "v4 shorts")?, "v4 shorts")?
+        if shorts_end > p.len() { fail .Truncated { context: "v4 shorts" } }
+        let s = p[pos..shorts_end]
+        pos = shorts_end
+        s
+    } else {
+        p[0..0]
+    }
+
+    pos = align_up_pow2(pos, 4)?
+    let ints_end = checked_add_u64(pos, checked_mul_u64(count_ints, 4, "v2-v4 ints")?, "v2-v4 ints")?
+    if ints_end > p.len() { fail .Truncated { context: "v2-v4 ints" } }
+    let int_slice = p[pos..ints_end]
+
+    pos = align_up_pow2(ints_end, 8)?
+    let doubles_end = checked_add_u64(pos, checked_mul_u64(count_doubles, 8, "v2-v4 doubles")?, "v2-v4 doubles")?
+    if doubles_end > p.len() { fail .Truncated { context: "v2-v4 doubles" } }
+    let double_slice = p[pos..doubles_end]
+    pos = doubles_end
+
+    let st_end = checked_add_u64(pos, st_size, "v2-v4 strings/types")?
+    if st_end > p.len() { fail .Truncated { context: "v2-v4 strings/types" } }
+    let st_slice = p[pos..st_end]
+    pos = st_end
+
+    let block_lengths = Vec.with_capacity<u64>(if count_blocks > 1024 { 1024 } else { count_blocks })
+    for _ in 0..count_blocks {
+        block_lengths.push(read_u32_at(p, pos, "v2-v4 block len")?.to_u64())
+        pos += 4
+    }
+
+    let trailer = read_u32_at(p, pos, "v2-v4 trailer")?
+    if trailer != KV3_TRAILER { fail .Corrupt { message: "KV3 v2-v4 trailer mismatch" } }
+    pos += 4
+    let frame_sizes_bytes = if pos <= p.len() { p[pos..p.len()] } else { p[0..0] }
+
+    let blocks: Vec<Vec<u8>> = if count_blocks > 0 {
+        let rem_blocks = if payload_end <= bytes.len() { bytes[payload_end..bytes.len()] } else { bytes[0..0] }
+        decompress_binary_blocks(method, frame_size, frame_sizes_bytes, block_lengths, rem_blocks, size_blocks_uncomp)?
+    } else {
+        []
+    }
+
+    let main = Streams {
+        bytes: Cursor.new(byte_slice),
+        shorts: Cursor.new(short_slice),
+        ints: Cursor.new(int_slice),
+        doubles: Cursor.new(double_slice),
+    }
+    let string_count = main.ints.u32("v2-v4 string count")?.to_u64()
+    check_limit("string count", string_count, MAX_KV3_STRINGS)?
+    let st_cur = Cursor.new(st_slice)
+    let strings = Vec.with_capacity<str>(if string_count > 4096 { 4096 } else { string_count })
+    for _ in 0..string_count { strings.push(st_cur.cstr("v2-v4 strings")?) }
+    let types = Cursor.new(st_cur.rem_slice())
+
+    let st = StreamState {
+        version: version,
+        strings: move strings,
+        main: main,
+        has_aux: false,
+        aux: empty_streams(p),
+        has_obj_lens: false,
+        obj_lens: Cursor.new(p[0..0]),
+        types: types,
+        blocks: move blocks,
+        next_block: 0,
+    }
+    let root = st.read_value(false, 0)?
+    st.verify_exhausted()?
+    Kv3Document { version: version, format: format, compression: compression, root: move root }
+}
+
+priv fn decode_v5(bytes: [u8]) -> Kv3Document fails { Error } {
+    let hdr_len: u64 = 120
+    if bytes.len() < hdr_len { fail .Truncated { context: "KV3 v5 header" } }
+    let format = read_guid16(bytes, 4, "v5 format GUID")?
+    let method = read_u32_at(bytes, 20, "v5 compression")?
+    let frame_size = read_u16_at(bytes, 26, "v5 frame_size")?
+
+    let b0_count_bytes = read_u32_at(bytes, 28, "v5 b0_bytes")?.to_u64()
+    let b0_count_ints = read_u32_at(bytes, 32, "v5 b0_ints")?.to_u64()
+    let b0_count_doubles = read_u32_at(bytes, 36, "v5 b0_doubles")?.to_u64()
+    let types_size = read_u32_at(bytes, 40, "v5 types_size")?.to_u64()
+
+    let compressed_total = read_u32_at(bytes, 52, "v5 compressed_total")?.to_u64()
+    let count_blocks = read_u32_at(bytes, 56, "v5 count_blocks")?.to_u64()
+    let size_blocks_uncomp = read_u32_at(bytes, 60, "v5 size_blocks")?.to_u64()
+    let b0_count_shorts = read_u32_at(bytes, 64, "v5 b0_shorts")?.to_u64()
+    let frame_sizes_len = read_u32_at(bytes, 68, "v5 frame_sizes_len")?.to_u64()
+
+    let b0_uncomp = read_u32_at(bytes, 72, "v5 b0_uncomp")?.to_u64()
+    let b0_comp = read_u32_at(bytes, 76, "v5 b0_comp")?.to_u64()
+    let b1_uncomp = read_u32_at(bytes, 80, "v5 b1_uncomp")?.to_u64()
+    let b1_comp = read_u32_at(bytes, 84, "v5 b1_comp")?.to_u64()
+
+    let b1_count_bytes = read_u32_at(bytes, 88, "v5 b1_bytes")?.to_u64()
+    let b1_count_shorts = read_u32_at(bytes, 92, "v5 b1_shorts")?.to_u64()
+    let b1_count_ints = read_u32_at(bytes, 96, "v5 b1_ints")?.to_u64()
+    let b1_count_doubles = read_u32_at(bytes, 100, "v5 b1_doubles")?.to_u64()
+    let count_objects = read_u32_at(bytes, 108, "v5 count_objects")?.to_u64()
+
+    check_limit("object count", count_objects, MAX_KV3_COLLECTION)?
+    check_limit("block count", count_blocks, MAX_KV3_BLOCKS)?
+
+    let b0_file_len = if method == 0 { b0_uncomp } else { b0_comp }
+    let b1_file_len = if method == 0 { b1_uncomp } else { b1_comp }
+    let b0_end = checked_add_u64(hdr_len, b0_file_len, "v5 b0")?
+    let b1_end = checked_add_u64(b0_end, b1_file_len, "v5 b1")?
+    if b1_end > bytes.len() { fail .Truncated { context: "v5 b0/b1 payloads" } }
+
+    let (b0_vec, compression) = decompress_kv3_payload(method, bytes[hdr_len..b0_end], b0_uncomp)?
+    let (b1_vec, _) = decompress_kv3_payload(method, bytes[b0_end..b1_end], b1_uncomp)?
+    let b0 = b0_vec.view_of()
+    let b1 = b1_vec.view_of()
+
+    // Parse b0 (auxiliary buffer)
+    let b0_pos: u64 = 0
+    let b0_bytes_end = checked_add_u64(b0_pos, b0_count_bytes, "v5 b0 bytes")?
+    if b0_bytes_end > b0.len() { fail .Truncated { context: "v5 b0 bytes" } }
+    let b0_bytes_all = b0[b0_pos..b0_bytes_end]
+    b0_pos = b0_bytes_end
+
+    let aux_shorts: [u8] = if b0_count_shorts > 0 {
+        b0_pos = align_up_pow2(b0_pos, 2)?
+        let end = checked_add_u64(b0_pos, checked_mul_u64(b0_count_shorts, 2, "v5 b0 shorts")?, "v5 b0 shorts")?
+        if end > b0.len() { fail .Truncated { context: "v5 b0 shorts" } }
+        let s = b0[b0_pos..end]
+        b0_pos = end
+        s
+    } else {
+        b0[0..0]
+    }
+
+    let aux_ints: Cursor = if b0_count_ints > 0 {
+        b0_pos = align_up_pow2(b0_pos, 4)?
+        let end = checked_add_u64(b0_pos, checked_mul_u64(b0_count_ints, 4, "v5 b0 ints")?, "v5 b0 ints")?
+        if end > b0.len() { fail .Truncated { context: "v5 b0 ints" } }
+        let s = b0[b0_pos..end]
+        b0_pos = end
+        Cursor.new(s)
+    } else {
+        Cursor.new(b0[0..0])
+    }
+
+    let count_strings: u64 = if b0_count_ints > 0 { aux_ints.u32("v5 string count")?.to_u64() } else { 0 }
+    check_limit("string count", count_strings, MAX_KV3_STRINGS)?
+    let b0_str_cur = Cursor.new(b0_bytes_all)
+    let strings = Vec.with_capacity<str>(if count_strings > 4096 { 4096 } else { count_strings })
+    for _ in 0..count_strings { strings.push(b0_str_cur.cstr("v5 strings")?) }
+    let aux_bytes = Cursor.new(b0_str_cur.rem_slice())
+
+    let aux_doubles: [u8] = if b0_count_doubles > 0 {
+        b0_pos = align_up_pow2(b0_pos, 8)?
+        let end = checked_add_u64(b0_pos, checked_mul_u64(b0_count_doubles, 8, "v5 b0 doubles")?, "v5 b0 doubles")?
+        if end > b0.len() { fail .Truncated { context: "v5 b0 doubles" } }
+        b0[b0_pos..end]
+    } else {
+        b0[0..0]
+    }
+
+    let aux = Streams {
+        bytes: aux_bytes,
+        shorts: Cursor.new(aux_shorts),
+        ints: aux_ints,
+        doubles: Cursor.new(aux_doubles),
+    }
+
+    // Parse b1 (main buffer)
+    let b1_pos: u64 = 0
+    let obj_end = checked_add_u64(b1_pos, checked_mul_u64(count_objects, 4, "v5 obj lens")?, "v5 obj lens")?
+    if obj_end > b1.len() { fail .Truncated { context: "v5 object lengths" } }
+    let object_lengths = Cursor.new(b1[b1_pos..obj_end])
+    b1_pos = obj_end
+
+    let b1_bytes_end = checked_add_u64(b1_pos, b1_count_bytes, "v5 b1 bytes")?
+    if b1_bytes_end > b1.len() { fail .Truncated { context: "v5 b1 bytes" } }
+    let b1_bytes = b1[b1_pos..b1_bytes_end]
+    b1_pos = b1_bytes_end
+
+    let b1_shorts: [u8] = if b1_count_shorts > 0 {
+        b1_pos = align_up_pow2(b1_pos, 2)?
+        let end = checked_add_u64(b1_pos, checked_mul_u64(b1_count_shorts, 2, "v5 b1 shorts")?, "v5 b1 shorts")?
+        if end > b1.len() { fail .Truncated { context: "v5 b1 shorts" } }
+        let s = b1[b1_pos..end]
+        b1_pos = end
+        s
+    } else {
+        b1[0..0]
+    }
+
+    let b1_ints: [u8] = if b1_count_ints > 0 {
+        b1_pos = align_up_pow2(b1_pos, 4)?
+        let end = checked_add_u64(b1_pos, checked_mul_u64(b1_count_ints, 4, "v5 b1 ints")?, "v5 b1 ints")?
+        if end > b1.len() { fail .Truncated { context: "v5 b1 ints" } }
+        let s = b1[b1_pos..end]
+        b1_pos = end
+        s
+    } else {
+        b1[0..0]
+    }
+
+    let b1_doubles: [u8] = if b1_count_doubles > 0 {
+        b1_pos = align_up_pow2(b1_pos, 8)?
+        let end = checked_add_u64(b1_pos, checked_mul_u64(b1_count_doubles, 8, "v5 b1 doubles")?, "v5 b1 doubles")?
+        if end > b1.len() { fail .Truncated { context: "v5 b1 doubles" } }
+        let s = b1[b1_pos..end]
+        b1_pos = end
+        s
+    } else {
+        b1[0..0]
+    }
+
+    let types_end = checked_add_u64(b1_pos, types_size, "v5 types")?
+    if types_end > b1.len() { fail .Truncated { context: "v5 types" } }
+    let types_slice = b1[b1_pos..types_end]
+    b1_pos = types_end
+
+    let block_lengths = Vec.with_capacity<u64>(if count_blocks > 1024 { 1024 } else { count_blocks })
+    for _ in 0..count_blocks {
+        block_lengths.push(read_u32_at(b1, b1_pos, "v5 block len")?.to_u64())
+        b1_pos += 4
+    }
+
+    let trailer = read_u32_at(b1, b1_pos, "v5 b1 trailer")?
+    if trailer != KV3_TRAILER { fail .Corrupt { message: "KV3 v5 b1 trailer mismatch" } }
+    b1_pos += 4
+
+    let fs_end = checked_add_u64(b1_pos, frame_sizes_len, "v5 frame sizes")?
+    if fs_end > b1.len() { fail .Truncated { context: "v5 frame sizes" } }
+    let frame_sizes_bytes = b1[b1_pos..fs_end]
+
+    let blocks: Vec<Vec<u8>> = if count_blocks > 0 {
+        let blocks_src: [u8] = if method == 2 {
+            let b01 = b0_comp + b1_comp
+            let blocks_comp = if compressed_total > b01 { compressed_total - b01 } else { 0 }
+            if blocks_comp > 0 {
+                let end = checked_add_u64(b1_end, blocks_comp, "v5 zstd blocks")?
+                if end > bytes.len() { fail .Truncated { context: "v5 zstd blocks" } }
+                bytes[b1_end..end]
+            } else {
+                bytes[b1_end..bytes.len()]
+            }
+        } else {
+            bytes[b1_end..bytes.len()]
+        }
+        decompress_binary_blocks(method, frame_size, frame_sizes_bytes, block_lengths, blocks_src, size_blocks_uncomp)?
+    } else {
+        []
+    }
+
+    let main = Streams {
+        bytes: Cursor.new(b1_bytes),
+        shorts: Cursor.new(b1_shorts),
+        ints: Cursor.new(b1_ints),
+        doubles: Cursor.new(b1_doubles),
+    }
+    let st = StreamState {
+        version: 5,
+        strings: move strings,
+        main: main,
+        has_aux: true,
+        aux: aux,
+        has_obj_lens: true,
+        obj_lens: object_lengths,
+        types: Cursor.new(types_slice),
+        blocks: move blocks,
+        next_block: 0,
+    }
+    let root = st.read_value(false, 0)?
+    st.verify_exhausted()?
+    Kv3Document { version: 5, format: format, compression: compression, root: move root }
+}

@@ -1,0 +1,63 @@
+namespace deadeye
+
+// Inspect metadata only. Presence alone is insufficient to vouch for a
+// replay. The worker verifies the cache binding and checksum when opening it.
+@derive(Copy, Eq)
+enum CacheSize { Missing, Unavailable, Present(u64) }
+
+@derive(Copy, Eq)
+struct Usage {
+    count: u64 = 0
+    bytes: u64 = 0
+    complete: bool = true
+}
+
+fn cache_size(root: str, key: str) -> CacheSize needs { std.sys.Fs } {
+    let file = deadeye.ingest.cache_path(root, key)
+    if file.is_empty() { return .Unavailable }
+    match (try std.sys.Fs.lstat(std.path.join(root, "cache"))) {
+        .Ok(s) => if s.kind != .Dir { return .Unavailable }
+        .Err(e) => return if e.kind is .NotFound { .Missing } else { .Unavailable }
+    }
+    match (try std.sys.Fs.lstat(file)) {
+        .Ok(s) => if s.kind == .File { .Present(s.len) } else { .Unavailable }
+        .Err(e) => if e.kind is .NotFound { .Missing } else { .Unavailable }
+    }
+}
+
+// Runs on the folder worker. Include only regular replay files named by
+// Deadeye, including completed caches left by interrupted imports.
+fn cache_usage(root: str) -> Usage needs { std.sys.Fs } {
+    if root.is_empty() { return Usage { complete: false } }
+    let path = std.path.join(root, "cache")
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(s) => if s.kind != .Dir { return Usage { complete: false } }
+        .Err(e) => return Usage { complete: e.kind is .NotFound }
+    }
+    let .Ok(files) = try std.sys.Fs.list(path) else { return Usage { complete: false } }
+    let usage = Usage {}
+    for f in files {
+        if f.kind != .File { continue }
+        let key = f.name.strip_suffix(".bhc") ?? ""
+        if !deadeye.ingest.valid_key(key) { continue }
+        let .Ok(stat) = try std.sys.Fs.lstat(std.path.join(path, f.name)) else { usage.complete = false; continue }
+        if stat.kind != .File || stat.len > std.u64.MAX - usage.bytes { usage.complete = false; continue }
+        usage.count += 1
+        usage.bytes += stat.len
+    }
+    usage
+}
+
+fn App.inspect_match(mut s: App, key: str) needs { std.sys.Fs } {
+    s.library.selected = key.clone()
+    s.cache = cache_size(s.root, key)
+    s.dialog = .Storage
+}
+
+fn App.usage_label(s: App) -> str {
+    if s.measuring { return "Measuring replay caches…" }
+    let .Some(report) = s.usage else { return "Replay storage unavailable" }
+    if !report.complete { return "Some replay files could not be measured" }
+    let count = quantity(report.count, "replay cache")
+    "$count    ·    ${file_size(report.bytes)}"
+}

@@ -1,0 +1,199 @@
+namespace deadeye
+
+fn App.map_controls(s: App, mut v: ui.View<Msg>) {
+    if s.page == .Radar && !s.tools && s.layer != .Plain {
+        v.col("layer-hint", ui.Box { h: .Fill, align: .Start, pad: ui.Insets.xy(10.0, 9.0) }) { mut v =>
+            v.row("layer", ui.Box { w: .Hug, align: .Center, gap: 3.0,
+                style: panel(mut v, RAIL, STROKE, 6.0) }) { mut v =>
+                small(mut v, "open", layer_name(s.layer), .Bare, .Tools)
+                icon_button(mut v, "clear", "xmark", "Clear analysis layer", .Quiet, .ClearLayer)
+            }
+        }
+    }
+    v.col("zoom", ui.Box { h: .Fill, gap: 5.0, align: .End, justify: .Start, pad: ui.Insets.xy(9.0, 9.0) }) { mut v =>
+        icon_button(mut v, "plus", "plus", "Zoom in", .Button, .Zoom { factor: 1.25 })
+        icon_button(mut v, "minus", "minus", "Zoom out", .Button, .Zoom { factor: 0.8 })
+        icon_button(mut v, "reset", "scope", "Center view", .Button, .Center)
+    }
+}
+
+priv fn eyes_crosshair(mut v: ui.View<Msg>, layout: Stage) {
+    let cx = std.f32.floor(layout.center * 0.5)
+    let cy = std.f32.floor(layout.height * 0.5)
+    let gap: f32 = 3.0
+    let arm: f32 = 6.0
+    let thick: f32 = 1.5
+    let half = thick * 0.5
+    let outline = ui.Color.from_rgb(0x0A0C0E, 0.85)
+    let green = ui.Color.from_rgb(0x4EE468, 0.94)
+    v.col("crosshair", ui.Box.fill()) { mut v =>
+        // 1px dark outline behind each arm for high contrast against bright Mirage walls & dark tunnels.
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx - gap - arm - 1.0, y: cy - half - 1.0, w: arm + 2.0, h: thick + 2.0 }, fill: outline })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx + gap - 1.0, y: cy - half - 1.0, w: arm + 2.0, h: thick + 2.0 }, fill: outline })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx - half - 1.0, y: cy - gap - arm - 1.0, w: thick + 2.0, h: arm + 2.0 }, fill: outline })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx - half - 1.0, y: cy + gap - 1.0, w: thick + 2.0, h: arm + 2.0 }, fill: outline })
+        // Crisp CS2-style inner reticle arms.
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx - gap - arm, y: cy - half, w: arm, h: thick }, fill: green })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx + gap, y: cy - half, w: arm, h: thick }, fill: green })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx - half, y: cy - gap - arm, w: thick, h: arm }, fill: green })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: cx - half, y: cy + gap, w: thick, h: arm }, fill: green })
+    }
+}
+
+priv struct TagBox {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    tag: deadeye.render3d.PlayerTag
+    short: str
+}
+
+priv fn world_player_tags(s: App, mut v: ui.View<Msg>, layout: Stage) {
+    if !s.prefs.names || s.world.mode == .Eyes || s.world3d.last_tags.is_empty() { return }
+    let pill_h: f32 = 19.0
+    let max_y = std.f32.max(4.0, layout.height - pill_h - 38.0)
+    let boxes = Vec.with_capacity<TagBox>(s.world3d.last_tags.len())
+    for tag in s.world3d.last_tags {
+        let name = s.review.name(tag.id)
+        let short = if name.len() > 14 { name[0..name.floor_char_boundary(14)].clone() } else { move name }
+        let pill_w: f32 = std.f32.clamp(42.0 + short.len().to_f32() * 6.4, 72.0, 142.0)
+        let px_x = std.f32.clamp(tag.x_norm * layout.center - pill_w * 0.5, 4.0, std.f32.max(4.0, layout.center - pill_w - 4.0))
+        let px_y = std.f32.clamp(tag.y_norm * layout.height - pill_h - 4.0, 4.0, max_y)
+        boxes.push(TagBox { x: px_x, y: px_y, w: pill_w, h: pill_h, tag, short: move short })
+    }
+    // Sort by x ascending so overlap-avoidance nudges nearby teammate tags cleanly without jitter.
+    let n = boxes.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && boxes[j - 1].x > boxes[j].x {
+            boxes.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    for i in 0..n {
+        for _ in 0..6 {
+            let hit = for j in 0..i {
+                let a = boxes[i]
+                let b = boxes[j]
+                if a.x < b.x + b.w + 3.0 && a.x + a.w + 3.0 > b.x
+                    && a.y < b.y + b.h + 2.0 && a.y + a.h + 2.0 > b.y {
+                    let up = b.y - a.h - 2.0
+                    boxes[i].y = if up >= 4.0 { up } else { std.f32.min(max_y, b.y + b.h + 2.0) }
+                    break true
+                }
+            } else { false }
+            if !hit { break }
+        }
+    }
+    v.col("world-tags", ui.Box.fill()) { mut v =>
+        for b in boxes {
+            let tag = b.tag
+            let accent = if tag.selected { ACTION } else { slot_color(tag.side) }
+            let hp_col = if tag.health < 30 { DANGER } else { slot_color(tag.side) }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: b.x, y: b.y, w: b.w, h: b.h },
+                fill: ui.Color.from_rgb(0x121317, 0.84),
+                radius: 4.0,
+            })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: b.x, y: b.y + 2.0, w: 3.0, h: b.h - 4.0 },
+                fill: rgb(accent),
+                radius: 1.5,
+            })
+            let _ = v.paint_text(b.short, ui.PaintText {
+                at: ui.Rect { x: b.x + 6.0, y: b.y + 2.0, w: b.w - 34.0, h: b.h - 4.0 },
+                font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left),
+                color: rgb(if tag.selected { ACTION } else { INK }),
+                trim_cap: true,
+            })
+            let _ = v.paint_text("${tag.health}", ui.PaintText {
+                at: ui.Rect { x: b.x + b.w - 27.0, y: b.y + 2.0, w: 23.0, h: b.h - 4.0 },
+                font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right),
+                color: rgb(hp_col),
+                trim_cap: true,
+            })
+        }
+    }
+}
+
+fn App.world_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
+    if s.world_ok {
+        v.image("world", ui.Size { w: layout.center, h: layout.height }, deadeye.perspective.image())
+        if s.world.mode == .Eyes && s.world3d_active && !s.world3d.last_scoped {
+            eyes_crosshair(mut v, layout)
+        }
+        if s.world3d_active {
+            world_player_tags(s, mut v, layout)
+        }
+        stage_input(mut v, "3D view. Drag to turn the free or follow camera.", [])
+        v.col("info", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets.xy(8.0, 12.0) }) { mut v =>
+            let hint = if s.world3d_active {
+                match s.world.mode {
+                    .Eyes => "Realistic 3D   ·   First-person view"
+                    .Free => "Realistic 3D   ·   Free camera   ·   Drag to look   ·   WASD to move   ·   Q/E for height"
+                    .Follow => "Realistic 3D   ·   Follow camera   ·   Drag to orbit   ·   Scroll to zoom"
+                }
+            } else {
+                match s.world.mode {
+                    .Eyes => "Static collision fallback   ·   Reconstructed eye position"
+                    .Free => "Static collision fallback   ·   Free camera   ·   WASD to move"
+                    .Follow => "Static collision fallback   ·   Follow camera   ·   Drag to orbit"
+                }
+            }
+            let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(RAIL, 0.87)), radius: 5.0 })
+            v.row("hint", ui.Box { w: .Hug, gap: 10.0, align: .Center, style, pad: ui.Insets.xy(11.0, 6.0) }) { mut v =>
+                text(mut v, "label", hint, 12.0, SUB, ui.FACE_MEDIUM)
+                if !s.world3d_active && s.pack_path.is_empty() {
+                    small(mut v, "setup-3d", "Set up 3D pack", .Button, .Dialog(.Assets))
+                }
+            }
+        }
+        s.map_controls(mut v)
+    } else if s.world3d_loading {
+        empty_state(mut v, EmptyState { icon: "cube.transparent", heading: "Loading 3D map…",
+                info: "Preparing geometry, materials, and lighting in the background." }, "Return to radar", .Go(.Radar))
+    } else if !s.spatial.has_mesh() && s.pack_path.is_empty() {
+        empty_state(mut v, EmptyState { icon: "cube.transparent", heading: "3D geometry unavailable",
+                info: "Choose a trusted geometry or 3D map packs folder in Settings." }, "Return to radar", .Go(.Radar))
+    } else if !s.world_loaded && !s.world3d.ready {
+        empty_state(mut v, EmptyState { icon: "cube.transparent", heading: "3D view unavailable",
+                info: "The renderer could not start on this device." }, "Return to radar", .Go(.Radar))
+    } else if !deadeye.perspective.has_pose(s.review.frame, s.review.selected) && !(s.world.mode == .Free && s.world.seeded) {
+        empty_state(mut v, EmptyState { icon: "eye.slash", heading: "Player position unavailable",
+                info: "Select another player or seek to a recorded position." }, "Return to radar", .Go(.Radar))
+    } else if s.world.mode == .Eyes && s.review.actor(s.review.selected) is .Some(a) && !a.alive {
+        empty_state(mut v, EmptyState { icon: "eye.slash", heading: "Player eliminated",
+                info: "Choose a living player or use a free camera." }, "Use free camera", .Camera(.Free))
+    } else {
+        empty_state(mut v, EmptyState { icon: "cube.transparent", heading: "Could not draw this frame",
+                info: "Try a different tick or continue on the radar." }, "Return to radar", .Go(.Radar))
+    }
+}
+
+fn App.replay(s: App, mut v: ui.View<Msg>) {
+    if !s.review.ready() { return }
+    let layout = stage(v.width(), v.height())
+    s.live_score(mut v, layout)
+    v.row("stage", ui.Box { h: px(layout.height), align: .Center, style: color_box(mut v, SHADE) }) { mut v =>
+        s.rail(mut v, layout, true)
+        v.stack("center", ui.Box { w: px(layout.center), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if s.page == .World {
+                s.world_view(mut v, layout)
+            } else if s.radar.id.is_none() {
+                empty_state(mut v, EmptyState { icon: "map", heading: if s.camera.lower { "Lower radar unavailable" } else { "Radar unavailable" },
+                    info: if s.radar.images.rejected { "Recorded positions do not fit this radar. Check the map version." }
+                    else { "Choose a folder with radar images and map coordinates." } }, "Open settings", .Go(.Settings))
+            } else {
+                v.row("stage", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => s.radar_view(mut v, layout) }
+                s.map_controls(mut v)
+            }
+        }
+        if s.tools && s.page == .Radar { s.inspector(mut v, layout) }
+        else { s.rail(mut v, layout, false) }
+    }
+    s.round_strip(mut v, ROUNDS_H)
+    s.timeline(mut v, layout)
+    s.transport(mut v, layout)
+}
+

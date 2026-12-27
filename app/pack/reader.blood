@@ -1,0 +1,2193 @@
+namespace deadeye.pack
+
+priv fn checked_end(offset: u64, len: u64) -> u64 fails { Error } {
+    try { offset.checked_add(len)? } catch {
+        std.Overflow {} => fail .Truncated
+    }
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { Error } {
+    try { a.checked_mul(b)? } catch {
+        std.Overflow {} => fail .Invalid { message: "integer overflow in size calculation" }
+    }
+}
+
+/// Decodes `Source` from Postcard wire format.
+pub fn decode_source(mut d: Decoder) -> Source fails { Error } {
+    let map = d.read_str()?
+    let game_build = d.read_str()?
+    let export_hash = d.read_str()?
+    Source { map: move map, game_build: move game_build, export_hash: move export_hash }
+}
+
+pub fn encode_source(mut e: Encoder, s: Source) {
+    e.write_str(s.map)
+    e.write_str(s.game_build)
+    e.write_str(s.export_hash)
+}
+
+pub fn decode_section(mut d: Decoder) -> Section fails { Error } {
+    let kind = SectionKind.from_tag(d.read_variant()?)?
+    let offset = d.read_u64()?
+    let len = d.read_u64()?
+    Section { kind: kind, offset: offset, len: len }
+}
+
+pub fn encode_section(mut e: Encoder, s: Section) {
+    e.write_variant(s.kind.tag())
+    e.write_u64(s.offset)
+    e.write_u64(s.len)
+}
+
+pub fn Contents.decode(bytes: [u8]) -> Contents fails { Error } {
+    let d = Decoder.new(bytes)
+    let source = decode_source(mut d)?
+    let n = d.read_count(3)?
+    let sections = Vec.with_capacity<Section>(n)
+    for _ in 0..n {
+        sections.push(decode_section(mut d)?)
+    }
+    Contents { source: move source, sections: move sections }
+}
+
+pub fn Contents.encode(c: Contents) -> std.bytes.Bytes {
+    let e = Encoder.new()
+    encode_source(mut e, c.source)
+    e.write_len(c.sections.len())
+    for s in c.sections {
+        encode_section(mut e, s)
+    }
+    e.into_bytes()
+}
+
+// --- Scene codec ---
+
+priv fn decode_span(mut d: Decoder) -> Span fails { Error } {
+    let offset = d.read_u64()?
+    let len = d.read_u64()?
+    Span { offset: offset, len: len }
+}
+
+priv fn encode_span(mut e: Encoder, s: Span) {
+    e.write_u64(s.offset)
+    e.write_u64(s.len)
+}
+
+priv fn decode_opt_span(mut d: Decoder) -> Option<Span> fails { Error } {
+    if d.read_option_tag()? { .Some(decode_span(mut d)?) } else { .None }
+}
+
+priv fn encode_opt_span(mut e: Encoder, s: Option<Span>) {
+    if s is .Some(v) { e.write_option_tag(true); encode_span(mut e, v) }
+    else { e.write_option_tag(false) }
+}
+
+priv fn decode_uv_encoding(mut d: Decoder) -> UvEncoding fails { Error } {
+    let tag = d.read_variant()?
+    match tag {
+        0 => {
+            let offset = d.read_f32_2()?
+            let scale = d.read_f32_2()?
+            .Unorm16 { offset: offset, scale: scale }
+        }
+        1 => .Float32
+        _ => fail .BadVariant { tag: tag }
+    }
+}
+
+priv fn encode_uv_encoding(mut e: Encoder, enc: UvEncoding) {
+    match enc {
+        .Unorm16 { offset, scale } => {
+            e.write_variant(0)
+            e.write_f32_2(offset)
+            e.write_f32_2(scale)
+        }
+        .Float32 => e.write_variant(1)
+    }
+}
+
+priv fn decode_uv_span(mut d: Decoder) -> UvSpan fails { Error } {
+    let span = decode_span(mut d)?
+    let encoding = decode_uv_encoding(mut d)?
+    UvSpan { span: span, encoding: encoding }
+}
+
+priv fn encode_uv_span(mut e: Encoder, u: UvSpan) {
+    encode_span(mut e, u.span)
+    encode_uv_encoding(mut e, u.encoding)
+}
+
+priv fn decode_lightmap_uv(mut d: Decoder) -> LightmapUv fails { Error } {
+    let uv = decode_span(mut d)?
+    let tag = d.read_variant()?
+    let from: UvSet = match tag {
+        0 => .Texcoord1
+        1 => .Texcoord2
+        _ => fail .BadVariant { tag: tag }
+    }
+    LightmapUv { uv: uv, from: from }
+}
+
+priv fn encode_lightmap_uv(mut e: Encoder, l: LightmapUv) {
+    encode_span(mut e, l.uv)
+    e.write_variant(match l.from { .Texcoord1 => 0, .Texcoord2 => 1 })
+}
+
+priv fn decode_bounds(mut d: Decoder) -> Bounds fails { Error } {
+    let min = d.read_f32_3()?
+    let max = d.read_f32_3()?
+    Bounds { min: min, max: max }
+}
+
+priv fn encode_bounds(mut e: Encoder, b: Bounds) {
+    e.write_f32_3(b.min)
+    e.write_f32_3(b.max)
+}
+
+priv fn decode_draw(mut d: Decoder) -> Draw fails { Error } {
+    let name = d.read_str()?
+    let model = d.read_f32_16()?
+    let vertex_count = d.read_u32()?
+    let positions = decode_span(mut d)?
+    let uv0 = decode_uv_span(mut d)?
+    let uv1: Option<UvSpan> = if d.read_option_tag()? { .Some(decode_uv_span(mut d)?) } else { .None }
+    let lightmap: Option<LightmapUv> = if d.read_option_tag()? { .Some(decode_lightmap_uv(mut d)?) } else { .None }
+    let frames = decode_span(mut d)?
+    let colors = decode_opt_span(mut d)?
+    let paint = decode_opt_span(mut d)?
+    let indices = decode_span(mut d)?
+    let if_tag = d.read_variant()?
+    let index_format: IndexFormat = match if_tag {
+        0 => .U16
+        1 => .U32
+        _ => fail .BadVariant { tag: if_tag }
+    }
+    let index_count = d.read_u32()?
+    let instances: Option<Instances> = if d.read_option_tag()? {
+        let count = d.read_u32()?
+        let transforms = decode_span(mut d)?
+        .Some(Instances { count: count, transforms: transforms })
+    } else {
+        .None
+    }
+    let material = d.read_u32()?
+    let bounds = decode_bounds(mut d)?
+    Draw {
+        name: move name,
+        model: model,
+        vertex_count: vertex_count,
+        positions: positions,
+        uv0: uv0,
+        uv1: uv1,
+        lightmap: lightmap,
+        frames: frames,
+        colors: colors,
+        paint: paint,
+        indices: indices,
+        index_format: index_format,
+        index_count: index_count,
+        instances: instances,
+        material: material,
+        bounds: bounds,
+    }
+}
+
+priv fn encode_draw(mut e: Encoder, d: Draw) {
+    e.write_str(d.name)
+    e.write_f32_16(d.model)
+    e.write_u32(d.vertex_count)
+    encode_span(mut e, d.positions)
+    encode_uv_span(mut e, d.uv0)
+    if d.uv1 is .Some(u) { e.write_option_tag(true); encode_uv_span(mut e, u) }
+    else { e.write_option_tag(false) }
+    if d.lightmap is .Some(l) { e.write_option_tag(true); encode_lightmap_uv(mut e, l) }
+    else { e.write_option_tag(false) }
+    encode_span(mut e, d.frames)
+    encode_opt_span(mut e, d.colors)
+    encode_opt_span(mut e, d.paint)
+    encode_span(mut e, d.indices)
+    e.write_variant(match d.index_format { .U16 => 0, .U32 => 1 })
+    e.write_u32(d.index_count)
+    if d.instances is .Some(inst) {
+        e.write_option_tag(true)
+        e.write_u32(inst.count)
+        encode_span(mut e, inst.transforms)
+    } else {
+        e.write_option_tag(false)
+    }
+    e.write_u32(d.material)
+    encode_bounds(mut e, d.bounds)
+}
+
+priv fn decode_layer(mut d: Decoder) -> Layer fails { Error } {
+    let color = d.read_opt_u32()?
+    let normal = d.read_opt_u32()?
+    let height = d.read_opt_u32()?
+    let uv_set = d.read_u8()?
+    let uv = d.read_f32_6()?
+    let adjust = d.read_color_matrix()?
+    let tint_adjust = d.read_color_matrix()?
+    let model_tint = d.read_bool()?
+    let tint_mask = d.read_f32_2()?
+    let height_scale = d.read_f32()?
+    let height_zero = d.read_f32()?
+    let softness = d.read_f32()?
+    let underlying = d.read_f32()?
+    let mask_with_height = d.read_f32()?
+    let normal_contrast = d.read_f32()?
+    let roughness = d.read_f32_2()?
+    let metalness = d.read_bool()?
+    let vertex_color = d.read_u8()?
+    let facing: Option<Facing> = if d.read_option_tag()? {
+        let direction = d.read_f32_3()?
+        let min = d.read_f32()?
+        let max = d.read_f32()?
+        .Some(Facing { direction: direction, min: min, max: max })
+    } else {
+        .None
+    }
+    Layer {
+        color: color,
+        normal: normal,
+        height: height,
+        uv_set: uv_set,
+        uv: uv,
+        adjust: adjust,
+        tint_adjust: tint_adjust,
+        model_tint: model_tint,
+        tint_mask: tint_mask,
+        height_scale: height_scale,
+        height_zero: height_zero,
+        softness: softness,
+        underlying: underlying,
+        mask_with_height: mask_with_height,
+        normal_contrast: normal_contrast,
+        roughness: roughness,
+        metalness: metalness,
+        vertex_color: vertex_color,
+        facing: facing,
+    }
+}
+
+priv fn encode_layer(mut e: Encoder, l: Layer) {
+    e.write_opt_u32(l.color)
+    e.write_opt_u32(l.normal)
+    e.write_opt_u32(l.height)
+    e.write_u8(l.uv_set)
+    e.write_f32_6(l.uv)
+    e.write_color_matrix(l.adjust)
+    e.write_color_matrix(l.tint_adjust)
+    e.write_bool(l.model_tint)
+    e.write_f32_2(l.tint_mask)
+    e.write_f32(l.height_scale)
+    e.write_f32(l.height_zero)
+    e.write_f32(l.softness)
+    e.write_f32(l.underlying)
+    e.write_f32(l.mask_with_height)
+    e.write_f32(l.normal_contrast)
+    e.write_f32_2(l.roughness)
+    e.write_bool(l.metalness)
+    e.write_u8(l.vertex_color)
+    if l.facing is .Some(f) {
+        e.write_option_tag(true)
+        e.write_f32_3(f.direction)
+        e.write_f32(f.min)
+        e.write_f32(f.max)
+    } else {
+        e.write_option_tag(false)
+    }
+}
+
+priv fn decode_wetness(mut d: Decoder) -> Wetness fails { Error } {
+    let puddle_height = d.read_f32()?
+    let puddle_roughness = d.read_f32()?
+    let puddle_softness = d.read_f32()?
+    let puddle_strength = d.read_f32()?
+    let wetness_strength = d.read_f32()?
+    let edge_strength = d.read_f32()?
+    let edge_spread = d.read_f32()?
+    let edge_softness = d.read_f32()?
+    let darkening = d.read_f32_3()?
+    let sediment_color = d.read_f32_3()?
+    let sediment_opacity = d.read_f32()?
+    let vertical_puddles = d.read_bool()?
+    Wetness {
+        puddle_height: puddle_height,
+        puddle_roughness: puddle_roughness,
+        puddle_softness: puddle_softness,
+        puddle_strength: puddle_strength,
+        wetness_strength: wetness_strength,
+        edge_strength: edge_strength,
+        edge_spread: edge_spread,
+        edge_softness: edge_softness,
+        darkening: darkening,
+        sediment_color: sediment_color,
+        sediment_opacity: sediment_opacity,
+        vertical_puddles: vertical_puddles,
+    }
+}
+
+priv fn encode_wetness(mut e: Encoder, w: Wetness) {
+    e.write_f32(w.puddle_height)
+    e.write_f32(w.puddle_roughness)
+    e.write_f32(w.puddle_softness)
+    e.write_f32(w.puddle_strength)
+    e.write_f32(w.wetness_strength)
+    e.write_f32(w.edge_strength)
+    e.write_f32(w.edge_spread)
+    e.write_f32(w.edge_softness)
+    e.write_f32_3(w.darkening)
+    e.write_f32_3(w.sediment_color)
+    e.write_f32(w.sediment_opacity)
+    e.write_bool(w.vertical_puddles)
+}
+
+priv fn decode_tint_mask(mut d: Decoder) -> TintMask fails { Error } {
+    let texture = d.read_opt_u32()?
+    let constant = d.read_f32()?
+    let uv2 = d.read_bool()?
+    TintMask { texture: texture, constant: constant, uv2: uv2 }
+}
+
+priv fn encode_tint_mask(mut e: Encoder, tm: TintMask) {
+    e.write_opt_u32(tm.texture)
+    e.write_f32(tm.constant)
+    e.write_bool(tm.uv2)
+}
+
+priv fn decode_self_illum(mut d: Decoder) -> SelfIllum fails { Error } {
+    let mask = d.read_opt_u32()?
+    let mono = d.read_bool()?
+    let color = d.read_f32_3()?
+    let albedo_factor = d.read_f32()?
+    let scroll_speed = d.read_f32_2()?
+    let uv2 = d.read_bool()?
+    SelfIllum {
+        mask: mask,
+        mono: mono,
+        color: color,
+        albedo_factor: albedo_factor,
+        scroll_speed: scroll_speed,
+        uv2: uv2,
+    }
+}
+
+priv fn encode_self_illum(mut e: Encoder, si: SelfIllum) {
+    e.write_opt_u32(si.mask)
+    e.write_bool(si.mono)
+    e.write_f32_3(si.color)
+    e.write_f32(si.albedo_factor)
+    e.write_f32_2(si.scroll_speed)
+    e.write_bool(si.uv2)
+}
+
+priv fn decode_detail(mut d: Decoder) -> Detail fails { Error } {
+    let tag = d.read_variant()?
+    let mode: DetailMode = match tag {
+        0 => .Mod2x
+        1 => .Overlay
+        2 => .Normal
+        3 => .OverlayNormal
+        _ => fail .BadVariant { tag: tag }
+    }
+    let color = d.read_opt_u32()?
+    let color_mono = d.read_bool()?
+    let mask = d.read_opt_u32()?
+    let normal = d.read_opt_u32()?
+    let uv = d.read_f32_6()?
+    let blend_factor = d.read_f32()?
+    let blend_to_full = d.read_f32()?
+    let normal_strength = d.read_f32()?
+    let uv2_color = d.read_bool()?
+    let uv2_mask = d.read_bool()?
+    let srgb_overlay = d.read_bool()?
+    Detail {
+        mode: mode,
+        color: color,
+        color_mono: color_mono,
+        mask: mask,
+        normal: normal,
+        uv: uv,
+        blend_factor: blend_factor,
+        blend_to_full: blend_to_full,
+        normal_strength: normal_strength,
+        uv2_color: uv2_color,
+        uv2_mask: uv2_mask,
+        srgb_overlay: srgb_overlay,
+    }
+}
+
+priv fn encode_detail(mut e: Encoder, dt: Detail) {
+    e.write_variant(match dt.mode {
+        .Mod2x => 0
+        .Overlay => 1
+        .Normal => 2
+        .OverlayNormal => 3
+    })
+    e.write_opt_u32(dt.color)
+    e.write_bool(dt.color_mono)
+    e.write_opt_u32(dt.mask)
+    e.write_opt_u32(dt.normal)
+    e.write_f32_6(dt.uv)
+    e.write_f32(dt.blend_factor)
+    e.write_f32(dt.blend_to_full)
+    e.write_f32(dt.normal_strength)
+    e.write_bool(dt.uv2_color)
+    e.write_bool(dt.uv2_mask)
+    e.write_bool(dt.srgb_overlay)
+}
+
+priv fn decode_shading(mut d: Decoder) -> Shading fails { Error } {
+    let tag = d.read_variant()?
+    match tag {
+        0 => .Generic
+        1 => {
+            let n = d.read_count(64)?
+            let layers = Vec.with_capacity<Layer>(n)
+            for _ in 0..n { layers.push(decode_layer(mut d)?) }
+            let new_blending = d.read_bool()?
+            let tint = d.read_f32_3()?
+            let tint_amount = d.read_f32()?
+            let wetness = d.read_bool()?
+            let wetness_params: Option<Wetness> = if d.read_option_tag()? {
+                .Some(decode_wetness(mut d)?)
+            } else {
+                .None
+            }
+            .Environment {
+                params: Environment {
+                    layers: move layers,
+                    new_blending: new_blending,
+                    tint: tint,
+                    tint_amount: tint_amount,
+                    wetness: wetness,
+                    wetness_params: wetness_params,
+                },
+            }
+        }
+        2 => {
+            let color2 = d.read_opt_u32()?
+            let modulation = d.read_opt_u32()?
+            let tint1 = d.read_f32_3()?
+            let tint2 = d.read_f32_3()?
+            let fancy = d.read_u8()?
+            let softness = d.read_f32()?
+            let uv2_scale = d.read_f32_2()?
+            .Layered {
+                params: Layered {
+                    color2: color2,
+                    modulation: modulation,
+                    tint1: tint1,
+                    tint2: tint2,
+                    fancy: fancy,
+                    softness: softness,
+                    uv2_scale: uv2_scale,
+                },
+            }
+        }
+        3 => {
+            let additive = d.read_bool()?
+            let m0 = d.read_opt_f32_4()?
+            let m1 = d.read_opt_f32_4()?
+            let m2 = d.read_opt_f32_4()?
+            let t0 = d.read_opt_u32()?
+            let t1 = d.read_opt_u32()?
+            let t2 = d.read_opt_u32()?
+            let color_boost = d.read_f32()?
+            let opacity = d.read_f32()?
+            let fade = d.read_f32_4()?
+            let fresnel = d.read_f32_4()?
+            let feather = d.read_f32_2()?
+            .Effects {
+                params: EffectsShading {
+                    additive: additive,
+                    masks: [m0, m1, m2],
+                    mask_textures: [t0, t1, t2],
+                    color_boost: color_boost,
+                    opacity: opacity,
+                    fade: fade,
+                    fresnel: fresnel,
+                    feather: feather,
+                },
+            }
+        }
+        4 => .Unlit { additive: d.read_bool()? }
+        5 => .Black
+        6 => {
+            let mtag = d.read_variant()?
+            let metalness: Metalness = match mtag {
+                0 => .Constant { value: d.read_f32()? }
+                1 => .BaseColorAlpha
+                2 => .TextureGreen { texture: d.read_u32()? }
+                _ => fail .BadVariant { tag: mtag }
+            }
+            let roughness_scale = d.read_f32()?
+            let roughness_bias = d.read_f32()?
+            let ao_scale = d.read_f32()?
+            let specular_direct = d.read_bool()?
+            let specular_indirect = d.read_bool()?
+            let tint_mask: Option<TintMask> = if d.read_option_tag()? {
+                .Some(decode_tint_mask(mut d)?)
+            } else {
+                .None
+            }
+            let self_illum: Option<SelfIllum> = if d.read_option_tag()? {
+                .Some(decode_self_illum(mut d)?)
+            } else {
+                .None
+            }
+            let detail: Option<Detail> = if d.read_option_tag()? {
+                .Some(decode_detail(mut d)?)
+            } else {
+                .None
+            }
+            .Complex {
+                params: Complex {
+                    metalness: metalness,
+                    roughness_scale: roughness_scale,
+                    roughness_bias: roughness_bias,
+                    ao_scale: ao_scale,
+                    specular_direct: specular_direct,
+                    specular_indirect: specular_indirect,
+                    tint_mask: tint_mask,
+                    self_illum: self_illum,
+                    detail: move detail,
+                },
+            }
+        }
+        7 => {
+            let color0 = d.read_opt_u32()?
+            let layer0_mask = d.read_opt_u32()?
+            let layer1_color = d.read_opt_u32()?
+            let layer2_color = d.read_opt_u32()?
+            let layer2_cubemap = d.read_opt_u32()?
+            let tint_mask: Option<TintMask> = if d.read_option_tag()? {
+                .Some(decode_tint_mask(mut d)?)
+            } else {
+                .None
+            }
+            let transmissive_mask = d.read_opt_u32()?
+            let metalness_from_color_alpha = d.read_bool()?
+            let metalness = d.read_f32()?
+            let layer_offsets = d.read_f32_2()?
+            let refraction = d.read_f32_2()?
+            let layer1_blur = d.read_f32_2()?
+            let layer2_blur = d.read_f32_2()?
+            let layer1_emissive = d.read_f32_3()?
+            let layer2_emissive = d.read_f32_3()?
+            let layer2_emissive_fresnel = d.read_f32()?
+            .Parallax {
+                params: Parallax {
+                    color0: color0,
+                    layer0_mask: layer0_mask,
+                    layer1_color: layer1_color,
+                    layer2_color: layer2_color,
+                    layer2_cubemap: layer2_cubemap,
+                    tint_mask: tint_mask,
+                    transmissive_mask: transmissive_mask,
+                    metalness_from_color_alpha: metalness_from_color_alpha,
+                    metalness: metalness,
+                    layer_offsets: layer_offsets,
+                    refraction: refraction,
+                    layer1_blur: layer1_blur,
+                    layer2_blur: layer2_blur,
+                    layer1_emissive: layer1_emissive,
+                    layer2_emissive: layer2_emissive,
+                    layer2_emissive_fresnel: layer2_emissive_fresnel,
+                },
+            }
+        }
+        _ => fail .BadVariant { tag: tag }
+    }
+}
+
+priv fn encode_shading(mut e: Encoder, s: Shading) {
+    match s {
+        .Generic => e.write_variant(0)
+        .Environment { params } => {
+            e.write_variant(1)
+            e.write_len(params.layers.len())
+            for l in params.layers { encode_layer(mut e, l) }
+            e.write_bool(params.new_blending)
+            e.write_f32_3(params.tint)
+            e.write_f32(params.tint_amount)
+            e.write_bool(params.wetness)
+            if params.wetness_params is .Some(w) {
+                e.write_option_tag(true)
+                encode_wetness(mut e, w)
+            } else {
+                e.write_option_tag(false)
+            }
+        }
+        .Layered { params } => {
+            e.write_variant(2)
+            e.write_opt_u32(params.color2)
+            e.write_opt_u32(params.modulation)
+            e.write_f32_3(params.tint1)
+            e.write_f32_3(params.tint2)
+            e.write_u8(params.fancy)
+            e.write_f32(params.softness)
+            e.write_f32_2(params.uv2_scale)
+        }
+        .Effects { params } => {
+            e.write_variant(3)
+            e.write_bool(params.additive)
+            for i in 0..3 { e.write_opt_f32_4(params.masks[i]) }
+            for i in 0..3 { e.write_opt_u32(params.mask_textures[i]) }
+            e.write_f32(params.color_boost)
+            e.write_f32(params.opacity)
+            e.write_f32_4(params.fade)
+            e.write_f32_4(params.fresnel)
+            e.write_f32_2(params.feather)
+        }
+        .Unlit { additive } => {
+            e.write_variant(4)
+            e.write_bool(additive)
+        }
+        .Black => e.write_variant(5)
+        .Complex { params } => {
+            e.write_variant(6)
+            match params.metalness {
+                .Constant { value } => { e.write_variant(0); e.write_f32(value) }
+                .BaseColorAlpha => e.write_variant(1)
+                .TextureGreen { texture } => { e.write_variant(2); e.write_u32(texture) }
+            }
+            e.write_f32(params.roughness_scale)
+            e.write_f32(params.roughness_bias)
+            e.write_f32(params.ao_scale)
+            e.write_bool(params.specular_direct)
+            e.write_bool(params.specular_indirect)
+            if params.tint_mask is .Some(tm) { e.write_option_tag(true); encode_tint_mask(mut e, tm) }
+            else { e.write_option_tag(false) }
+            if params.self_illum is .Some(si) { e.write_option_tag(true); encode_self_illum(mut e, si) }
+            else { e.write_option_tag(false) }
+            if params.detail is .Some(dt) { e.write_option_tag(true); encode_detail(mut e, dt) }
+            else { e.write_option_tag(false) }
+        }
+        .Parallax { params } => {
+            e.write_variant(7)
+            e.write_opt_u32(params.color0)
+            e.write_opt_u32(params.layer0_mask)
+            e.write_opt_u32(params.layer1_color)
+            e.write_opt_u32(params.layer2_color)
+            e.write_opt_u32(params.layer2_cubemap)
+            if params.tint_mask is .Some(tm) { e.write_option_tag(true); encode_tint_mask(mut e, tm) }
+            else { e.write_option_tag(false) }
+            e.write_opt_u32(params.transmissive_mask)
+            e.write_bool(params.metalness_from_color_alpha)
+            e.write_f32(params.metalness)
+            e.write_f32_2(params.layer_offsets)
+            e.write_f32_2(params.refraction)
+            e.write_f32_2(params.layer1_blur)
+            e.write_f32_2(params.layer2_blur)
+            e.write_f32_3(params.layer1_emissive)
+            e.write_f32_3(params.layer2_emissive)
+            e.write_f32(params.layer2_emissive_fresnel)
+        }
+    }
+}
+
+priv fn decode_material(mut d: Decoder) -> Material fails { Error } {
+    let name = d.read_str()?
+    let shader = d.read_str()?
+    let shading = decode_shading(mut d)?
+    let base_color = d.read_opt_u32()?
+    let base_color_factor = d.read_f32_4()?
+    let normal = d.read_opt_u32()?
+    let occlusion = d.read_opt_u32()?
+    let atag = d.read_variant()?
+    let alpha: AlphaMode = match atag {
+        0 => .Opaque
+        1 => .Mask { cutoff: d.read_f32()? }
+        2 => .Blend
+        _ => fail .BadVariant { tag: atag }
+    }
+    let double_sided = d.read_bool()?
+    Material {
+        name: move name,
+        shader: move shader,
+        shading: move shading,
+        base_color: base_color,
+        base_color_factor: base_color_factor,
+        normal: normal,
+        occlusion: occlusion,
+        alpha: alpha,
+        double_sided: double_sided,
+    }
+}
+
+priv fn encode_material(mut e: Encoder, m: Material) {
+    e.write_str(m.name)
+    e.write_str(m.shader)
+    encode_shading(mut e, m.shading)
+    e.write_opt_u32(m.base_color)
+    e.write_f32_4(m.base_color_factor)
+    e.write_opt_u32(m.normal)
+    e.write_opt_u32(m.occlusion)
+    match m.alpha {
+        .Opaque => e.write_variant(0)
+        .Mask { cutoff } => { e.write_variant(1); e.write_f32(cutoff) }
+        .Blend => e.write_variant(2)
+    }
+    e.write_bool(m.double_sided)
+}
+
+pub fn decode_texture(mut d: Decoder) -> Texture fails { Error } {
+    let name = d.read_str()?
+    let ftag = d.read_variant()?
+    let format: TextureFormat = match ftag {
+        0 => .Bc1
+        1 => .Bc3
+        2 => .Bc4
+        3 => .Bc5
+        4 => .Bc6h
+        5 => .Bc7
+        6 => .Rgba8
+        _ => fail .BadVariant { tag: ftag }
+    }
+    let srgb = d.read_bool()?
+    let stag = d.read_variant()?
+    let semantic: Semantic = match stag {
+        0 => .Color
+        1 => .Data
+        2 => .NormalHemiOct
+        3 => .NormalRgb
+        4 => .Irradiance
+        5 => .IrradianceDirection
+        6 => .Shadows
+        7 => .Sky
+        8 => .EnvMap
+        9 => .ProbeIrradiance
+        10 => .ProbeShadows
+        _ => fail .BadVariant { tag: stag }
+    }
+    let width = d.read_u32()?
+    let height = d.read_u32()?
+    let layers = d.read_u32()?
+    let volume = d.read_bool()?
+    let sttag = d.read_variant()?
+    let storage: TextureStorage = match sttag {
+        0 => .Local { chunk: d.read_u32()? }
+        1 => .Shared { key: d.read_u64_2()? }
+        _ => fail .BadVariant { tag: sttag }
+    }
+    let mip_count = d.read_count(6)?
+    let mips = Vec.with_capacity<Mip>(mip_count)
+    for _ in 0..mip_count {
+        let mw = d.read_u32()?
+        let mh = d.read_u32()?
+        let moff = d.read_u64()?
+        let mbpr = d.read_u32()?
+        let mrows = d.read_u32()?
+        let mlayers = d.read_u32()?
+        mips.push(Mip {
+            width: mw,
+            height: mh,
+            offset: moff,
+            bytes_per_row: mbpr,
+            rows: mrows,
+            layers: mlayers,
+        })
+    }
+    let srctag = d.read_variant()?
+    let source: TextureSource = match srctag {
+        0 => {
+            let file = d.read_str()?
+            let first_mip = d.read_u32()?
+            .ByName { file: move file, first_mip: first_mip }
+        }
+        1 => {
+            let param = d.read_str()?
+            let file = d.read_str()?
+            let first_mip = d.read_u32()?
+            .ByTextureParams { param: move param, file: move file, first_mip: first_mip }
+        }
+        2 => .ExportImage { image: d.read_u32()? }
+        3 => {
+            let vpk = d.read_str()?
+            let entry = d.read_str()?
+            .MapVpk { vpk: move vpk, entry: move entry }
+        }
+        _ => fail .BadVariant { tag: srctag }
+    }
+    Texture {
+        name: move name,
+        format: format,
+        srgb: srgb,
+        semantic: semantic,
+        width: width,
+        height: height,
+        layers: layers,
+        volume: volume,
+        storage: storage,
+        mips: move mips,
+        source: move source,
+    }
+}
+
+pub fn encode_texture(mut e: Encoder, t: Texture) {
+    e.write_str(t.name)
+    e.write_variant(t.format.tag().to_u32())
+    e.write_bool(t.srgb)
+    e.write_variant(match t.semantic {
+        .Color => 0
+        .Data => 1
+        .NormalHemiOct => 2
+        .NormalRgb => 3
+        .Irradiance => 4
+        .IrradianceDirection => 5
+        .Shadows => 6
+        .Sky => 7
+        .EnvMap => 8
+        .ProbeIrradiance => 9
+        .ProbeShadows => 10
+    })
+    e.write_u32(t.width)
+    e.write_u32(t.height)
+    e.write_u32(t.layers)
+    e.write_bool(t.volume)
+    match t.storage {
+        .Local { chunk } => { e.write_variant(0); e.write_u32(chunk) }
+        .Shared { key } => { e.write_variant(1); e.write_u64_2(key) }
+    }
+    e.write_len(t.mips.len())
+    for m in t.mips {
+        e.write_u32(m.width)
+        e.write_u32(m.height)
+        e.write_u64(m.offset)
+        e.write_u32(m.bytes_per_row)
+        e.write_u32(m.rows)
+        e.write_u32(m.layers)
+    }
+    match t.source {
+        .ByName { file, first_mip } => {
+            e.write_variant(0)
+            e.write_str(file)
+            e.write_u32(first_mip)
+        }
+        .ByTextureParams { param, file, first_mip } => {
+            e.write_variant(1)
+            e.write_str(param)
+            e.write_str(file)
+            e.write_u32(first_mip)
+        }
+        .ExportImage { image } => {
+            e.write_variant(2)
+            e.write_u32(image)
+        }
+        .MapVpk { vpk, entry } => {
+            e.write_variant(3)
+            e.write_str(vpk)
+            e.write_str(entry)
+        }
+    }
+}
+
+pub fn decode_chunk(mut d: Decoder) -> Chunk fails { Error } {
+    let offset = d.read_u64()?
+    let len = d.read_u64()?
+    Chunk { offset: offset, len: len }
+}
+
+pub fn encode_chunk(mut e: Encoder, c: Chunk) {
+    e.write_u64(c.offset)
+    e.write_u64(c.len)
+}
+
+priv fn decode_lightmaps(mut d: Decoder) -> Lightmaps fails { Error } {
+    let irradiance = d.read_u32()?
+    let directional = d.read_opt_u32()?
+    let shadows = d.read_opt_u32()?
+    let sun_channel = d.read_opt_u8()?
+    Lightmaps {
+        irradiance: irradiance,
+        directional: directional,
+        shadows: shadows,
+        sun_channel: sun_channel,
+    }
+}
+
+priv fn encode_lightmaps(mut e: Encoder, l: Lightmaps) {
+    e.write_u32(l.irradiance)
+    e.write_opt_u32(l.directional)
+    e.write_opt_u32(l.shadows)
+    e.write_opt_u8(l.sun_channel)
+}
+
+priv fn decode_probe_volume(mut d: Decoder) -> ProbeVolume fails { Error } {
+    let to_local = d.read_f32_16()?
+    let atlas_scale = d.read_f32_3()?
+    let atlas_offset = d.read_f32_3()?
+    let border_min = d.read_f32_3()?
+    let border_max = d.read_f32_3()?
+    let inverse_edge = d.read_f32_3()?
+    let bounds_extend = d.read_f32_3()?
+    let priority = d.read_i32()?
+    let bounds = decode_bounds(mut d)?
+    ProbeVolume {
+        to_local: to_local,
+        atlas_scale: atlas_scale,
+        atlas_offset: atlas_offset,
+        border_min: border_min,
+        border_max: border_max,
+        inverse_edge: inverse_edge,
+        bounds_extend: bounds_extend,
+        priority: priority,
+        bounds: bounds,
+    }
+}
+
+priv fn encode_probe_volume(mut e: Encoder, v: ProbeVolume) {
+    e.write_f32_16(v.to_local)
+    e.write_f32_3(v.atlas_scale)
+    e.write_f32_3(v.atlas_offset)
+    e.write_f32_3(v.border_min)
+    e.write_f32_3(v.border_max)
+    e.write_f32_3(v.inverse_edge)
+    e.write_f32_3(v.bounds_extend)
+    e.write_i32(v.priority)
+    encode_bounds(mut e, v.bounds)
+}
+
+priv fn decode_env_map_volume(mut d: Decoder) -> EnvMapVolume fails { Error } {
+    let to_local = d.read_f32_16()?
+    let box_mins = d.read_f32_3()?
+    let box_maxs = d.read_f32_3()?
+    let proj_mins = d.read_f32_3()?
+    let proj_maxs = d.read_f32_3()?
+    let inv_edge = d.read_f32_3()?
+    let array_index = d.read_u32()?
+    let projection = d.read_u8()?
+    let priority = d.read_i32()?
+    let normalization_sh = d.read_opt_f32_4()?
+    let bounds = decode_bounds(mut d)?
+    EnvMapVolume {
+        to_local: to_local,
+        box_mins: box_mins,
+        box_maxs: box_maxs,
+        proj_mins: proj_mins,
+        proj_maxs: proj_maxs,
+        inv_edge: inv_edge,
+        array_index: array_index,
+        projection: projection,
+        priority: priority,
+        normalization_sh: normalization_sh,
+        bounds: bounds,
+    }
+}
+
+priv fn encode_env_map_volume(mut e: Encoder, v: EnvMapVolume) {
+    e.write_f32_16(v.to_local)
+    e.write_f32_3(v.box_mins)
+    e.write_f32_3(v.box_maxs)
+    e.write_f32_3(v.proj_mins)
+    e.write_f32_3(v.proj_maxs)
+    e.write_f32_3(v.inv_edge)
+    e.write_u32(v.array_index)
+    e.write_u8(v.projection)
+    e.write_i32(v.priority)
+    e.write_opt_f32_4(v.normalization_sh)
+    encode_bounds(mut e, v.bounds)
+}
+
+priv fn decode_light(mut d: Decoder) -> Light fails { Error } {
+    let ktag = d.read_variant()?
+    let kind: LightKind = match ktag {
+        0 => {
+            let inner_cos = d.read_f32()?
+            let outer_cos = d.read_f32()?
+            let shape = d.read_u8()?
+            let luminaire_size = d.read_f32()?
+            let size_params = d.read_f32_2()?
+            .Omni {
+                inner_cos: inner_cos,
+                outer_cos: outer_cos,
+                shape: shape,
+                luminaire_size: luminaire_size,
+                size_params: size_params,
+            }
+        }
+        1 => {
+            let half_size = d.read_f32_2()?
+            let inv_near = d.read_f32()?
+            let softness = d.read_f32_2()?
+            let skirt_near = d.read_f32()?
+            let shape = d.read_f32()?
+            let shear = d.read_f32_2()?
+            let luminaire_size = d.read_f32()?
+            let luminaire_shape = d.read_u8()?
+            .Barn {
+                half_size: half_size,
+                inv_near: inv_near,
+                softness: softness,
+                skirt_near: skirt_near,
+                shape: shape,
+                shear: shear,
+                luminaire_size: luminaire_size,
+                luminaire_shape: luminaire_shape,
+            }
+        }
+        2 => {
+            let half_size = d.read_f32_2()?
+            let shape = d.read_u8()?
+            .Rect { half_size: half_size, shape: shape }
+        }
+        _ => fail .BadVariant { tag: ktag }
+    }
+    let position = d.read_f32_3()?
+    let direction = d.read_f32_3()?
+    let right = d.read_f32_3()?
+    let up = d.read_f32_3()?
+    let color = d.read_f32_3()?
+    let range = d.read_f32()?
+    let skirt = d.read_f32()?
+    let min_roughness = d.read_f32()?
+    let render_diffuse = d.read_bool()?
+    let render_specular = d.read_bool()?
+    let shadow_channel = d.read_opt_u8()?
+    let bounds = decode_bounds(mut d)?
+    Light {
+        kind: kind,
+        position: position,
+        direction: direction,
+        right: right,
+        up: up,
+        color: color,
+        range: range,
+        skirt: skirt,
+        min_roughness: min_roughness,
+        render_diffuse: render_diffuse,
+        render_specular: render_specular,
+        shadow_channel: shadow_channel,
+        bounds: bounds,
+    }
+}
+
+priv fn encode_light(mut e: Encoder, l: Light) {
+    match l.kind {
+        .Omni { inner_cos, outer_cos, shape, luminaire_size, size_params } => {
+            e.write_variant(0)
+            e.write_f32(inner_cos)
+            e.write_f32(outer_cos)
+            e.write_u8(shape)
+            e.write_f32(luminaire_size)
+            e.write_f32_2(size_params)
+        }
+        .Barn { half_size, inv_near, softness, skirt_near, shape, shear, luminaire_size, luminaire_shape } => {
+            e.write_variant(1)
+            e.write_f32_2(half_size)
+            e.write_f32(inv_near)
+            e.write_f32_2(softness)
+            e.write_f32(skirt_near)
+            e.write_f32(shape)
+            e.write_f32_2(shear)
+            e.write_f32(luminaire_size)
+            e.write_u8(luminaire_shape)
+        }
+        .Rect { half_size, shape } => {
+            e.write_variant(2)
+            e.write_f32_2(half_size)
+            e.write_u8(shape)
+        }
+    }
+    e.write_f32_3(l.position)
+    e.write_f32_3(l.direction)
+    e.write_f32_3(l.right)
+    e.write_f32_3(l.up)
+    e.write_f32_3(l.color)
+    e.write_f32(l.range)
+    e.write_f32(l.skirt)
+    e.write_f32(l.min_roughness)
+    e.write_bool(l.render_diffuse)
+    e.write_bool(l.render_specular)
+    e.write_opt_u8(l.shadow_channel)
+    encode_bounds(mut e, l.bounds)
+}
+
+priv fn decode_gradient_fog(mut d: Decoder) -> GradientFog fails { Error } {
+    let start = d.read_f32()?
+    let end = d.read_f32()?
+    let falloff = d.read_f32()?
+    let height = d.read_bool()?
+    let height_start = d.read_f32()?
+    let height_end = d.read_f32()?
+    let vertical_exponent = d.read_f32()?
+    let color = d.read_f32_3()?
+    let max_opacity = d.read_f32()?
+    GradientFog {
+        start: start,
+        end: end,
+        falloff: falloff,
+        height: height,
+        height_start: height_start,
+        height_end: height_end,
+        vertical_exponent: vertical_exponent,
+        color: color,
+        max_opacity: max_opacity,
+    }
+}
+
+priv fn encode_gradient_fog(mut e: Encoder, f: GradientFog) {
+    e.write_f32(f.start)
+    e.write_f32(f.end)
+    e.write_f32(f.falloff)
+    e.write_bool(f.height)
+    e.write_f32(f.height_start)
+    e.write_f32(f.height_end)
+    e.write_f32(f.vertical_exponent)
+    e.write_f32_3(f.color)
+    e.write_f32(f.max_opacity)
+}
+
+priv fn decode_cubemap_fog(mut d: Decoder) -> CubemapFog fails { Error } {
+    let start = d.read_f32()?
+    let end = d.read_f32()?
+    let falloff = d.read_f32()?
+    let height = d.read_bool()?
+    let height_start = d.read_f32()?
+    let height_end = d.read_f32()?
+    let height_exponent = d.read_f32()?
+    let max_opacity = d.read_f32()?
+    let lod_bias = d.read_f32()?
+    let sky_scale = d.read_f32()?
+    CubemapFog {
+        start: start,
+        end: end,
+        falloff: falloff,
+        height: height,
+        height_start: height_start,
+        height_end: height_end,
+        height_exponent: height_exponent,
+        max_opacity: max_opacity,
+        lod_bias: lod_bias,
+        sky_scale: sky_scale,
+    }
+}
+
+priv fn encode_cubemap_fog(mut e: Encoder, f: CubemapFog) {
+    e.write_f32(f.start)
+    e.write_f32(f.end)
+    e.write_f32(f.falloff)
+    e.write_bool(f.height)
+    e.write_f32(f.height_start)
+    e.write_f32(f.height_end)
+    e.write_f32(f.height_exponent)
+    e.write_f32(f.max_opacity)
+    e.write_f32(f.lod_bias)
+    e.write_f32(f.sky_scale)
+}
+
+priv fn decode_post(mut d: Decoder) -> Post fails { Error } {
+    let tonemap: Option<Tonemap> = if d.read_option_tag()? {
+        .Some(Tonemap {
+            exposure_bias: d.read_f32()?,
+            shoulder_strength: d.read_f32()?,
+            linear_strength: d.read_f32()?,
+            linear_angle: d.read_f32()?,
+            toe_strength: d.read_f32()?,
+            toe_num: d.read_f32()?,
+            toe_denom: d.read_f32()?,
+            white_point: d.read_f32()?,
+        })
+    } else {
+        .None
+    }
+    let exposure: Option<Exposure> = if d.read_option_tag()? {
+        .Some(Exposure {
+            enabled: d.read_bool()?,
+            min: d.read_f32()?,
+            max: d.read_f32()?,
+            compensation: d.read_f32()?,
+        })
+    } else {
+        .None
+    }
+    let bloom: Option<Bloom> = if d.read_option_tag()? {
+        let mtag = d.read_variant()?
+        let mode: BloomMode = match mtag {
+            0 => .Add
+            1 => .Screen
+            2 => .Blur
+            _ => fail .BadVariant { tag: mtag }
+        }
+        .Some(Bloom {
+            mode: mode,
+            strength: d.read_f32()?,
+            screen: d.read_f32()?,
+            blur: d.read_f32()?,
+            threshold: d.read_f32()?,
+            threshold_width: d.read_f32()?,
+            opacity: d.read_f32()?,
+        })
+    } else {
+        .None
+    }
+    let lut: Option<Lut> = if d.read_option_tag()? {
+        let dim = d.read_u32()?
+        let weight = d.read_f32()?
+        let rgba = d.read_bytes_vec()?
+        .Some(Lut { dim: dim, weight: weight, rgba: move rgba })
+    } else {
+        .None
+    }
+    let fog: Option<CubemapFog> = if d.read_option_tag()? {
+        .Some(decode_cubemap_fog(mut d)?)
+    } else {
+        .None
+    }
+    let gradient_fog: Option<GradientFog> = if d.read_option_tag()? {
+        .Some(decode_gradient_fog(mut d)?)
+    } else {
+        .None
+    }
+    Post {
+        tonemap: tonemap,
+        exposure: exposure,
+        bloom: bloom,
+        lut: move lut,
+        fog: fog,
+        gradient_fog: gradient_fog,
+    }
+}
+
+priv fn encode_post(mut e: Encoder, p: Post) {
+    if p.tonemap is .Some(t) {
+        e.write_option_tag(true)
+        e.write_f32(t.exposure_bias)
+        e.write_f32(t.shoulder_strength)
+        e.write_f32(t.linear_strength)
+        e.write_f32(t.linear_angle)
+        e.write_f32(t.toe_strength)
+        e.write_f32(t.toe_num)
+        e.write_f32(t.toe_denom)
+        e.write_f32(t.white_point)
+    } else {
+        e.write_option_tag(false)
+    }
+    if p.exposure is .Some(ex) {
+        e.write_option_tag(true)
+        e.write_bool(ex.enabled)
+        e.write_f32(ex.min)
+        e.write_f32(ex.max)
+        e.write_f32(ex.compensation)
+    } else {
+        e.write_option_tag(false)
+    }
+    if p.bloom is .Some(b) {
+        e.write_option_tag(true)
+        e.write_variant(match b.mode { .Add => 0, .Screen => 1, .Blur => 2 })
+        e.write_f32(b.strength)
+        e.write_f32(b.screen)
+        e.write_f32(b.blur)
+        e.write_f32(b.threshold)
+        e.write_f32(b.threshold_width)
+        e.write_f32(b.opacity)
+    } else {
+        e.write_option_tag(false)
+    }
+    if p.lut is .Some(l) {
+        e.write_option_tag(true)
+        e.write_u32(l.dim)
+        e.write_f32(l.weight)
+        e.write_bytes(l.rgba.view_of())
+    } else {
+        e.write_option_tag(false)
+    }
+    if p.fog is .Some(f) {
+        e.write_option_tag(true)
+        encode_cubemap_fog(mut e, f)
+    } else {
+        e.write_option_tag(false)
+    }
+    if p.gradient_fog is .Some(f) {
+        e.write_option_tag(true)
+        encode_gradient_fog(mut e, f)
+    } else {
+        e.write_option_tag(false)
+    }
+}
+
+priv fn decode_stats(mut d: Decoder) -> Stats fails { Error } {
+    let images = d.read_u32()?
+    let base_color_images = d.read_u32()?
+    let by_name = d.read_u32()?
+    let by_texture_params = d.read_u32()?
+    let by_fallback = d.read_u32()?
+    let material_textures_game = d.read_u32()?
+    let material_textures_export = d.read_u32()?
+    let material_textures_missing = d.read_u32()?
+    let draws = d.read_u32()?
+    let skybox_draws = d.read_u32()?
+    let instanced_draws = d.read_u32()?
+    let instances = d.read_u32()?
+    let lightmapped_texcoord2 = d.read_u32()?
+    let lightmapped_texcoord1 = d.read_u32()?
+    let unlit = d.read_u32()?
+    let lightmap_rule_differs_from_web = d.read_u32()?
+    let probe_lit_by_game = d.read_u32()?
+    let lightmapped_unknown = d.read_u32()?
+    let mirrored = d.read_u32()?
+    let triangles = d.read_u64()?
+    let vertices = d.read_u64()?
+    let shading = d.read_u32_8()?
+    let n = d.read_count(2)?
+    let skipped = Vec.with_capacity<Skipped>(n)
+    for _ in 0..n {
+        let reason = d.read_str()?
+        let count = d.read_u32()?
+        skipped.push(Skipped { reason: move reason, count: count })
+    }
+    Stats {
+        images: images,
+        base_color_images: base_color_images,
+        by_name: by_name,
+        by_texture_params: by_texture_params,
+        by_fallback: by_fallback,
+        material_textures_game: material_textures_game,
+        material_textures_export: material_textures_export,
+        material_textures_missing: material_textures_missing,
+        draws: draws,
+        skybox_draws: skybox_draws,
+        instanced_draws: instanced_draws,
+        instances: instances,
+        lightmapped_texcoord2: lightmapped_texcoord2,
+        lightmapped_texcoord1: lightmapped_texcoord1,
+        unlit: unlit,
+        lightmap_rule_differs_from_web: lightmap_rule_differs_from_web,
+        probe_lit_by_game: probe_lit_by_game,
+        lightmapped_unknown: lightmapped_unknown,
+        mirrored: mirrored,
+        triangles: triangles,
+        vertices: vertices,
+        shading: shading,
+        skipped: move skipped,
+    }
+}
+
+priv fn encode_stats(mut e: Encoder, st: Stats) {
+    e.write_u32(st.images)
+    e.write_u32(st.base_color_images)
+    e.write_u32(st.by_name)
+    e.write_u32(st.by_texture_params)
+    e.write_u32(st.by_fallback)
+    e.write_u32(st.material_textures_game)
+    e.write_u32(st.material_textures_export)
+    e.write_u32(st.material_textures_missing)
+    e.write_u32(st.draws)
+    e.write_u32(st.skybox_draws)
+    e.write_u32(st.instanced_draws)
+    e.write_u32(st.instances)
+    e.write_u32(st.lightmapped_texcoord2)
+    e.write_u32(st.lightmapped_texcoord1)
+    e.write_u32(st.unlit)
+    e.write_u32(st.lightmap_rule_differs_from_web)
+    e.write_u32(st.probe_lit_by_game)
+    e.write_u32(st.lightmapped_unknown)
+    e.write_u32(st.mirrored)
+    e.write_u64(st.triangles)
+    e.write_u64(st.vertices)
+    e.write_u32_8(st.shading)
+    e.write_len(st.skipped.len())
+    for sk in st.skipped {
+        e.write_str(sk.reason)
+        e.write_u32(sk.count)
+    }
+}
+
+pub fn Scene.decode(bytes: [u8]) -> Scene fails { Error } {
+    let d = Decoder.new(bytes)
+    let draw_count = d.read_count(64)?
+    let draws = Vec.with_capacity<Draw>(draw_count)
+    for _ in 0..draw_count { draws.push(decode_draw(mut d)?) }
+
+    let mat_count = d.read_count(24)?
+    let materials = Vec.with_capacity<Material>(mat_count)
+    for _ in 0..mat_count { materials.push(decode_material(mut d)?) }
+
+    let tex_count = d.read_count(12)?
+    let textures = Vec.with_capacity<Texture>(tex_count)
+    for _ in 0..tex_count { textures.push(decode_texture(mut d)?) }
+
+    let chunk_count = d.read_count(2)?
+    let chunks = Vec.with_capacity<Chunk>(chunk_count)
+    for _ in 0..chunk_count { chunks.push(decode_chunk(mut d)?) }
+
+    let lightmaps: Option<Lightmaps> = if d.read_option_tag()? {
+        .Some(decode_lightmaps(mut d)?)
+    } else {
+        .None
+    }
+    let probes: Option<Probes> = if d.read_option_tag()? {
+        let irr = d.read_u32()?
+        let shd = d.read_opt_u32()?
+        let vn = d.read_count(64)?
+        let volumes = Vec.with_capacity<ProbeVolume>(vn)
+        for _ in 0..vn { volumes.push(decode_probe_volume(mut d)?) }
+        .Some(Probes { irradiance: irr, shadows: shd, volumes: move volumes })
+    } else {
+        .None
+    }
+    let env_maps: Option<EnvMaps> = if d.read_option_tag()? {
+        let tex = d.read_u32()?
+        let vn = d.read_count(64)?
+        let volumes = Vec.with_capacity<EnvMapVolume>(vn)
+        for _ in 0..vn { volumes.push(decode_env_map_volume(mut d)?) }
+        .Some(EnvMaps { texture: tex, volumes: move volumes })
+    } else {
+        .None
+    }
+    let light_count = d.read_count(64)?
+    let lights = Vec.with_capacity<Light>(light_count)
+    for _ in 0..light_count { lights.push(decode_light(mut d)?) }
+
+    let sun: Option<Sun> = if d.read_option_tag()? {
+        .Some(Sun { direction: d.read_f32_3()?, color: d.read_f32_3()? })
+    } else {
+        .None
+    }
+    let sky: Option<Sky> = if d.read_option_tag()? {
+        .Some(Sky { texture: d.read_u32()?, yaw: d.read_f32()?, tint: d.read_f32_3()? })
+    } else {
+        .None
+    }
+    let skybox: Option<Skybox> = if d.read_option_tag()? {
+        let sdn = d.read_count(64)?
+        let sdraws = Vec.with_capacity<Draw>(sdn)
+        for _ in 0..sdn { sdraws.push(decode_draw(mut d)?) }
+        let slm: Option<Lightmaps> = if d.read_option_tag()? {
+            .Some(decode_lightmaps(mut d)?)
+        } else {
+            .None
+        }
+        let scale = d.read_f32()?
+        let origin = d.read_f32_3()?
+        let reference = d.read_f32_3()?
+        let gfog: Option<GradientFog> = if d.read_option_tag()? {
+            .Some(decode_gradient_fog(mut d)?)
+        } else {
+            .None
+        }
+        .Some(Skybox {
+            draws: move sdraws,
+            lightmaps: slm,
+            scale: scale,
+            origin: origin,
+            reference: reference,
+            gradient_fog: gfog,
+        })
+    } else {
+        .None
+    }
+    let post = decode_post(mut d)?
+    let stats = decode_stats(mut d)?
+    Scene {
+        draws: move draws,
+        materials: move materials,
+        textures: move textures,
+        chunks: move chunks,
+        lightmaps: lightmaps,
+        probes: move probes,
+        env_maps: move env_maps,
+        lights: move lights,
+        sun: sun,
+        sky: sky,
+        skybox: move skybox,
+        post: move post,
+        stats: move stats,
+    }
+}
+
+pub fn Scene.encode(s: Scene) -> std.bytes.Bytes {
+    let e = Encoder.new()
+    e.write_len(s.draws.len())
+    for dr in s.draws { encode_draw(mut e, dr) }
+
+    e.write_len(s.materials.len())
+    for m in s.materials { encode_material(mut e, m) }
+
+    e.write_len(s.textures.len())
+    for t in s.textures { encode_texture(mut e, t) }
+
+    e.write_len(s.chunks.len())
+    for c in s.chunks { encode_chunk(mut e, c) }
+
+    if s.lightmaps is .Some(l) { e.write_option_tag(true); encode_lightmaps(mut e, l) }
+    else { e.write_option_tag(false) }
+
+    if s.probes is .Some(p) {
+        e.write_option_tag(true)
+        e.write_u32(p.irradiance)
+        e.write_opt_u32(p.shadows)
+        e.write_len(p.volumes.len())
+        for v in p.volumes { encode_probe_volume(mut e, v) }
+    } else {
+        e.write_option_tag(false)
+    }
+
+    if s.env_maps is .Some(em) {
+        e.write_option_tag(true)
+        e.write_u32(em.texture)
+        e.write_len(em.volumes.len())
+        for v in em.volumes { encode_env_map_volume(mut e, v) }
+    } else {
+        e.write_option_tag(false)
+    }
+
+    e.write_len(s.lights.len())
+    for l in s.lights { encode_light(mut e, l) }
+
+    if s.sun is .Some(sun) {
+        e.write_option_tag(true)
+        e.write_f32_3(sun.direction)
+        e.write_f32_3(sun.color)
+    } else {
+        e.write_option_tag(false)
+    }
+
+    if s.sky is .Some(sky) {
+        e.write_option_tag(true)
+        e.write_u32(sky.texture)
+        e.write_f32(sky.yaw)
+        e.write_f32_3(sky.tint)
+    } else {
+        e.write_option_tag(false)
+    }
+
+    if s.skybox is .Some(sb) {
+        e.write_option_tag(true)
+        e.write_len(sb.draws.len())
+        for dr in sb.draws { encode_draw(mut e, dr) }
+        if sb.lightmaps is .Some(l) { e.write_option_tag(true); encode_lightmaps(mut e, l) }
+        else { e.write_option_tag(false) }
+        e.write_f32(sb.scale)
+        e.write_f32_3(sb.origin)
+        e.write_f32_3(sb.reference)
+        if sb.gradient_fog is .Some(gf) { e.write_option_tag(true); encode_gradient_fog(mut e, gf) }
+        else { e.write_option_tag(false) }
+    } else {
+        e.write_option_tag(false)
+    }
+
+    encode_post(mut e, s.post)
+    encode_stats(mut e, s.stats)
+    e.into_bytes()
+}
+
+// --- Scene helpers & validation ---
+
+pub fn Scene.has_shared_textures(s: Scene) -> bool {
+    for t in s.textures {
+        if t.storage is .Shared { .. } { return true }
+    }
+    false
+}
+
+/// Returns the `(start, end)` range of texture indices stored in local chunk `chunk`.
+priv fn scene_chunk_textures(s: Scene, chunk: u32) -> (u32, u32) {
+    let found = false
+    let start: u32 = 0
+    let end: u32 = 0
+    for i in 0..s.textures.len() {
+        let in_chunk = s.textures[i].local_chunk() == .Some(chunk)
+        if !found {
+            if in_chunk {
+                found = true
+                start = i.to_u32()
+                end = start + 1
+            }
+        } else if in_chunk {
+            end = i.to_u32() + 1
+        } else {
+            break
+        }
+    }
+    (start, end)
+}
+
+/// Returns the byte `Span` inside the map pack's `Textures` section for local texture `texture`, mip `level`.
+pub fn Scene.local_mip_span(s: Scene, texture: u32, level: u64) -> Span fails { Error } {
+    if texture.to_u64() >= s.textures.len() {
+        fail .Invalid { message: "texture index $texture out of range" }
+    }
+    let t = s.textures[texture.to_u64()]
+    let .Some(chunk_idx) = t.local_chunk() else {
+        fail .Invalid { message: "texture $texture is stored in shared/textures.pack, not local" }
+    }
+    if chunk_idx.to_u64() >= s.chunks.len() {
+        fail .Invalid { message: "chunk index $chunk_idx out of range" }
+    }
+    if level >= t.mips.len() {
+        fail .Invalid { message: "mip level $level out of range for texture $texture" }
+    }
+    let c = s.chunks[chunk_idx.to_u64()]
+    let m = t.mips[level]
+    let offset = checked_end(c.offset, m.offset)?
+    Span { offset: offset, len: m.len() }
+}
+
+/// Returns the byte `Span` inside the map pack's `Textures` section for chunk `chunk`.
+pub fn Scene.chunk_span(s: Scene, chunk: u32) -> Span fails { Error } {
+    if chunk.to_u64() >= s.chunks.len() {
+        fail .Invalid { message: "chunk index $chunk out of range" }
+    }
+    s.chunks[chunk.to_u64()].span()
+}
+
+priv fn validate_span(what: str, s: Span, geometry_len: u64) fails { Error } {
+    if (s.offset % SPAN_ALIGN) != 0 {
+        fail .Invalid { message: "$what starts at ${s.offset}, not $SPAN_ALIGN-byte aligned" }
+    }
+    let end = checked_end(s.offset, s.len)?
+    if end > geometry_len {
+        fail .Invalid { message: "$what ends past Geometry section ($geometry_len bytes)" }
+    }
+}
+
+priv fn validate_stream(what: str, s: Span, vertices: u64, stride: u64, geometry_len: u64) fails { Error } {
+    validate_span(what, s, geometry_len)?
+    let want = checked_mul(vertices, stride)?
+    if s.len != want {
+        fail .Invalid { message: "$what length ${s.len} does not match $vertices * $stride" }
+    }
+}
+
+priv fn validate_draw(idx: u64, d: Draw, mat_count: u64, geometry_len: u64) fails { Error } {
+    if d.material.to_u64() >= mat_count {
+        fail .Invalid { message: "draw $idx (${d.name}) names material ${d.material} of $mat_count" }
+    }
+    let verts = d.vertex_count.to_u64()
+    validate_stream("draw $idx positions", d.positions, verts, POSITION_STRIDE, geometry_len)?
+    validate_stream("draw $idx uv0", d.uv0.span, verts, d.uv0.encoding.stride(), geometry_len)?
+    validate_stream("draw $idx frames", d.frames, verts, FRAME_STRIDE, geometry_len)?
+    if d.uv1 is .Some(u) {
+        validate_stream("draw $idx uv1", u.span, verts, u.encoding.stride(), geometry_len)?
+    }
+    if d.lightmap is .Some(lm) {
+        validate_stream("draw $idx lightmap uv", lm.uv, verts, LIGHTMAP_UV_STRIDE, geometry_len)?
+    }
+    if d.colors is .Some(c) {
+        validate_stream("draw $idx colors", c, verts, COLOR_STRIDE, geometry_len)?
+    }
+    if d.paint is .Some(p) {
+        validate_stream("draw $idx paint", p, verts, PAINT_STRIDE, geometry_len)?
+    }
+    validate_span("draw $idx indices", d.indices, geometry_len)?
+    let idx_bytes = checked_mul(d.index_count.to_u64(), d.index_format.bytes())?
+    if d.indices.len != idx_bytes || (d.index_count % 3) != 0 || d.index_count == 0 {
+        fail .Invalid { message: "draw $idx (${d.name}) has invalid index buffer" }
+    }
+    if d.instances is .Some(inst) {
+        validate_span("draw $idx instances", inst.transforms, geometry_len)?
+        let inst_bytes = checked_mul(inst.count.to_u64(), INSTANCE_STRIDE)?
+        if inst.count == 0 || inst.transforms.len != inst_bytes {
+            fail .Invalid { message: "draw $idx (${d.name}) has invalid instance table" }
+        }
+    }
+}
+
+pub fn validate_chunks(chunks: Vec<Chunk>, textures_len: u64) fails { Error } {
+    let prev_end: u64 = 0
+    for i in 0..chunks.len() {
+        let c = chunks[i]
+        if (c.offset % CHUNK_ALIGN) != 0 || (c.len % CHUNK_ALIGN) != 0 || c.offset < prev_end {
+            fail .Invalid { message: "chunk $i at ${c.offset}+${c.len} is not page-aligned or overlaps" }
+        }
+        let end = checked_end(c.offset, c.len)?
+        if end > textures_len {
+            fail .Invalid { message: "chunk $i ends past Textures section ($textures_len bytes)" }
+        }
+        prev_end = end
+    }
+}
+
+pub fn validate_texture_mips(label: str, t: Texture, chunk_len: Option<u64>) fails { Error } {
+    if t.srgb && !t.format.has_srgb() {
+        fail .Invalid { message: "$label is sRGB in a format without sRGB" }
+    }
+    if t.volume {
+        if t.mips.len() != 1 || t.layers == 0 {
+            fail .Invalid { message: "$label volume has ${t.layers} layers and ${t.mips.len()} mips" }
+        }
+    } else if t.layers != 1 && (t.layers == 0 || (t.layers % 6) != 0 || t.width != t.height) {
+        fail .Invalid { message: "$label has ${t.layers} layers of ${t.width}x${t.height}" }
+    }
+    let block = t.format.block_dim()
+    if t.width == 0 || t.height == 0 || (t.width % block) != 0 || (t.height % block) != 0 {
+        fail .Invalid { message: "$label dimensions ${t.width}x${t.height} not whole blocks" }
+    }
+    let max_dim = if t.width >= t.height { t.width } else { t.height }
+    let max_mips = (32 - max_dim.leading_zeros()).to_u64()
+    if t.mips.is_empty() || t.mips.len() > max_mips {
+        fail .Invalid { message: "$label has ${t.mips.len()} mips (max $max_mips)" }
+    }
+    for level in 0..t.mips.len() {
+        let m = t.mips[level]
+        let sh = level.to_u32()
+        let wr = t.width >> sh
+        let hr = t.height >> sh
+        let w = if wr == 0 { 1 } else { wr }
+        let h = if hr == 0 { 1 } else { hr }
+        let row = div_ceil_u32(w, block) * t.format.block_bytes()
+        if m.width != w || m.height != h || m.layers != t.layers || m.rows != div_ceil_u32(h, block) {
+            fail .Invalid { message: "$label mip $level dimensions mismatch" }
+        }
+        if (m.bytes_per_row % ROW_ALIGN) != 0 || m.bytes_per_row < row || (m.offset % ROW_ALIGN.to_u64()) != 0 {
+            fail .Invalid { message: "$label mip $level row stride or offset not aligned" }
+        }
+        if chunk_len is .Some(clen) {
+            let mend = checked_end(m.offset, m.len())?
+            if mend > clen {
+                fail .Invalid { message: "$label mip $level ends past its chunk" }
+            }
+        }
+    }
+}
+
+priv fn expect_texture(
+    textures: Vec<Texture>,
+    what: str,
+    index: u32,
+    format: TextureFormat,
+    cube: bool,
+) fails { Error } {
+    if index.to_u64() >= textures.len() {
+        fail .Invalid { message: "$what names texture $index out of range" }
+    }
+    let t = textures[index.to_u64()]
+    if t.format != format || t.srgb || t.is_cube() != cube {
+        fail .Invalid { message: "$what texture $index has wrong format/srgb/cube kind" }
+    }
+}
+
+priv fn validate_lightmaps(textures: Vec<Texture>, what: str, l: Lightmaps) fails { Error } {
+    expect_texture(textures, "$what irradiance", l.irradiance, .Bc6h, false)?
+    if l.directional is .Some(dir) {
+        expect_texture(textures, "$what directional", dir, .Bc1, false)?
+    }
+    if l.shadows is .Some(shd) {
+        if shd.to_u64() >= textures.len() {
+            fail .Invalid { message: "$what shadows texture $shd out of range" }
+        }
+        let t = textures[shd.to_u64()]
+        let ch = shadow_channels(t.format)
+        let .Some(channels) = ch else {
+            fail .Invalid { message: "$what shadows texture $shd is not a shadow mask format" }
+        }
+        if t.srgb || t.is_cube() {
+            fail .Invalid { message: "$what shadows texture $shd must be linear 2D" }
+        }
+        if l.sun_channel is .Some(sc) && sc >= channels {
+            fail .Invalid { message: "$what sun_channel $sc exceeds mask channels $channels" }
+        }
+    }
+}
+
+/// Validates every `Scene` invariant against the `Geometry` and `Textures` section lengths.
+pub fn Scene.validate(s: Scene, geometry_len: u64, textures_len: u64) fails { Error } {
+    for i in 0..s.draws.len() {
+        validate_draw(i, s.draws[i], s.materials.len(), geometry_len)?
+    }
+    if s.skybox is .Some(sb) {
+        for i in 0..sb.draws.len() {
+            validate_draw(s.draws.len() + i, sb.draws[i], s.materials.len(), geometry_len)?
+        }
+    }
+    for i in 0..s.materials.len() {
+        let m = s.materials[i]
+        for tidx in m.textures() {
+            if tidx.to_u64() >= s.textures.len() {
+                fail .Invalid { message: "material $i (${m.name}) names texture $tidx of ${s.textures.len()}" }
+            }
+        }
+        if m.alpha is .Mask { cutoff } && !cutoff.is_finite() {
+            fail .Invalid { message: "material $i (${m.name}) has non-finite alpha cutoff" }
+        }
+        match m.shading {
+            .Environment { params } => {
+                if params.layers.is_empty() || params.layers.len() > MAX_LAYERS {
+                    fail .Invalid { message: "material $i (${m.name}) has ${params.layers.len()} layers" }
+                }
+                for k in 0..params.layers.len() {
+                    let l = params.layers[k]
+                    if l.uv_set < 1 || l.uv_set > 2 {
+                        fail .Invalid { message: "material $i (${m.name}) layer $k has invalid uv_set ${l.uv_set}" }
+                    }
+                    if l.facing is .Some(f) {
+                        let d = f.direction
+                        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                        if k == 0 || (len - 1.0).abs() >= 0.001 || !(f.min >= 0.0 && f.min < f.max && f.max <= 1.0) {
+                            fail .Invalid { message: "material $i (${m.name}) layer $k has invalid facing" }
+                        }
+                    }
+                }
+            }
+            .Complex { params } => {
+                if !(params.roughness_scale.is_finite() && params.roughness_bias.is_finite() && params.ao_scale.is_finite()) {
+                    fail .Invalid { message: "material $i (${m.name}) has non-finite complex parameters" }
+                }
+            }
+            .Parallax { params } => {
+                if params.layer2_cubemap is .Some(cube) {
+                    if cube.to_u64() >= s.textures.len() {
+                        fail .Invalid { message: "material $i layer2_cubemap $cube out of range" }
+                    }
+                    let ct = s.textures[cube.to_u64()]
+                    if !ct.is_cube() || ct.srgb {
+                        fail .Invalid { message: "material $i layer2_cubemap $cube is not a linear cube map" }
+                    }
+                }
+            }
+            .Generic | .Layered { .. } | .Effects { .. } | .Unlit { .. } | .Black => {}
+        }
+    }
+
+    validate_chunks(s.chunks, textures_len)?
+
+    let has_prev_chunk = false
+    let prev_chunk: u32 = 0
+    for i in 0..s.textures.len() {
+        let t = s.textures[i]
+        let label = "texture $i (${t.name})"
+        let chunk_len: Option<u64> = match t.storage {
+            .Local { chunk } => {
+                if chunk.to_u64() >= s.chunks.len() {
+                    fail .Invalid { message: "$label names chunk $chunk of ${s.chunks.len()}" }
+                }
+                if has_prev_chunk && chunk < prev_chunk {
+                    fail .Invalid { message: "$label chunk $chunk precedes previous chunk $prev_chunk" }
+                }
+                has_prev_chunk = true
+                prev_chunk = chunk
+                .Some(s.chunks[chunk.to_u64()].len)
+            }
+            .Shared { .. } => .None
+        }
+        validate_texture_mips(label, t, chunk_len)?
+    }
+
+    if s.lightmaps is .Some(lm) {
+        validate_lightmaps(s.textures, "map lightmap", lm)?
+    }
+    if s.skybox is .Some(sb) {
+        if sb.lightmaps is .Some(slm) {
+            validate_lightmaps(s.textures, "skybox lightmap", slm)?
+        }
+        if !(sb.scale.is_finite() && sb.scale > 0.0) {
+            fail .Invalid { message: "skybox scale must be positive and finite" }
+        }
+    }
+    if s.sky is .Some(sky) {
+        expect_texture(s.textures, "sky", sky.texture, .Bc6h, true)?
+    }
+    if s.probes is .Some(p) {
+        if p.irradiance.to_u64() >= s.textures.len() {
+            fail .Invalid { message: "probes irradiance texture ${p.irradiance} out of range" }
+        }
+        let irr = s.textures[p.irradiance.to_u64()]
+        if !irr.volume || irr.format != .Bc6h || (irr.layers % 6) != 0 {
+            fail .Invalid { message: "probes irradiance is not a BC6H 6-slab volume" }
+        }
+        if p.shadows is .Some(shd) {
+            if shd.to_u64() >= s.textures.len() {
+                fail .Invalid { message: "probes shadows texture $shd out of range" }
+            }
+            let st = s.textures[shd.to_u64()]
+            if !st.volume || shadow_channels(st.format).is_none() || st.layers * 6 != irr.layers {
+                fail .Invalid { message: "probes shadows volume does not match irradiance depth" }
+            }
+        }
+    }
+    if s.env_maps is .Some(em) {
+        if em.texture.to_u64() >= s.textures.len() {
+            fail .Invalid { message: "env_maps texture ${em.texture} out of range" }
+        }
+        let et = s.textures[em.texture.to_u64()]
+        if !et.is_cube_array() || et.srgb || et.format != .Bc6h {
+            fail .Invalid { message: "env_maps texture is not a linear BC6H cube map array" }
+        }
+        let cubes = et.cube_count()
+        for i in 0..em.volumes.len() {
+            let v = em.volumes[i]
+            if v.array_index >= cubes || v.projection > 1 {
+                fail .Invalid { message: "env_map volume $i has invalid array_index or projection" }
+            }
+        }
+    }
+    let max_shadow_ch: u8 = if s.lightmaps is .Some(lm) {
+        if lm.shadows is .Some(shd) && shd.to_u64() < s.textures.len() {
+            shadow_channels(s.textures[shd.to_u64()].format) ?? 4
+        } else {
+            4
+        }
+    } else {
+        4
+    }
+    for i in 0..s.lights.len() {
+        let l = s.lights[i]
+        if !(l.range.is_finite() && l.range > 0.0 && l.min_roughness.is_finite() && l.min_roughness >= 0.0) {
+            fail .Invalid { message: "light $i has invalid range or min_roughness" }
+        }
+        if l.shadow_channel is .Some(ch) && (ch >= 4 || ch >= max_shadow_ch) {
+            fail .Invalid { message: "light $i shadow channel $ch exceeds $max_shadow_ch" }
+        }
+    }
+    if s.post.lut is .Some(lut) {
+        let d64 = lut.dim.to_u64()
+        let want = checked_mul(checked_mul(checked_mul(d64, d64)?, d64)?, 4)?
+        if lut.dim < 2 || lut.rgba.len() != want {
+            fail .Invalid { message: "LUT holds ${lut.rgba.len()} bytes, expected $want" }
+        }
+    }
+}
+
+// --- NADESPK v5 Container (`Pack`) ---
+
+/// Zero-copy read-only `NADESPK` v5 container backed by `std.ReadMap` (mmap or in-memory bytes).
+/// Uniquely owns the mapping until `Pack.close(move p)`.
+pub linear struct Pack {
+    priv map: std.ReadMap
+    pub contents: Contents
+}
+
+/// Closes a `std.ReadMap`, returning `true` if `munmap` succeeded cleanly.
+priv fn close_map_quiet(move m: std.ReadMap) -> bool {
+    try {
+        std.ReadMap.close(move m)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn parse_mapped(move map: std.ReadMap) -> Pack fails { Error } {
+    errdefer {
+        let _ = close_map_quiet(move map)
+    }
+    let bytes = map.view_of()
+    if bytes.len() < HEADER_SIZE {
+        fail .Truncated
+    }
+    for i in 0..8 {
+        if bytes[i] != MAGIC[i] {
+            fail .Magic
+        }
+    }
+    let version = std.bytes.load_u32_le(bytes, 8)
+    if version != VERSION {
+        fail .Version { found: version }
+    }
+    let table_len = std.bytes.load_u32_le(bytes, 12).to_u64()
+    let table_end = checked_end(HEADER_SIZE, table_len)?
+    if table_end > bytes.len() {
+        fail .Truncated
+    }
+    let contents = Contents.decode(bytes[HEADER_SIZE..table_end])?
+    for s in contents.sections {
+        if (s.offset % ALIGN) != 0 {
+            fail .Invalid { message: "section ${s.kind.name()} at ${s.offset} is not $ALIGN-byte aligned" }
+        }
+        if s.offset < table_end {
+            fail .Invalid { message: "section ${s.kind.name()} overlaps table of contents" }
+        }
+        let end = checked_end(s.offset, s.len)?
+        if end > bytes.len() {
+            fail .Truncated
+        }
+    }
+    Pack { map: move map, contents: move contents }
+}
+
+/// Opens a `NADESPK` v5 `.pack` file read-only via memory mapping (`std.ReadMap`).
+pub fn Pack.open(path: str) -> Pack needs { std.sys.Fs } fails { Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot map $path" }
+    }
+    parse_mapped(move map)?
+}
+
+/// Opens a `NADESPK` v5 container from an owned `std.bytes.Bytes` buffer (zero copy).
+priv fn pack_from_bytes(move bytes: std.bytes.Bytes) -> Pack fails { Error } {
+    parse_mapped(std.ReadMap.from_bytes(move bytes))?
+}
+
+/// Releases the underlying memory mapping.
+pub fn Pack.close(move p: Pack) {
+    match move p {
+        Pack { map, .. } => {
+            let _ = close_map_quiet(move map)
+        }
+    }
+}
+
+/// Total file length in bytes.
+pub fn Pack.len(p: Pack) -> u64 {
+    p.map.len()
+}
+
+/// Whole mapped file bytes (zero copy).
+pub fn Pack.bytes(p: Pack) -> [u8] {
+    p.map.view_of()
+}
+
+/// Returns the byte `Span` of section `kind` inside the pack file, if present.
+pub fn Pack.section_span(p: Pack, kind: SectionKind) -> Option<Span> {
+    for s in p.contents.sections {
+        if s.kind == kind {
+            return .Some(Span { offset: s.offset, len: s.len })
+        }
+    }
+    .None
+}
+
+pub fn Pack.has_section(p: Pack, kind: SectionKind) -> bool {
+    p.section_span(kind).is_some()
+}
+
+/// Returns a zero-copy byte slice of section `kind` directly from the memory mapping.
+pub fn Pack.section(p: Pack, kind: SectionKind) -> [u8] fails { Error } {
+    let .Some(sp) = p.section_span(kind) else {
+        fail .MissingSection { kind: kind }
+    }
+    let all = p.map.view_of()
+    all[sp.offset..sp.offset + sp.len]
+}
+
+/// Zero-copy slice of the `Geometry` section (empty slice when absent).
+pub fn Pack.geometry(p: Pack) -> [u8] {
+    let all = p.map.view_of()
+    if p.section_span(.Geometry) is .Some(sp) {
+        all[sp.offset..sp.offset + sp.len]
+    } else {
+        all[0..0]
+    }
+}
+
+/// Zero-copy slice of the `Textures` section (empty slice when absent).
+pub fn Pack.textures(p: Pack) -> [u8] {
+    let all = p.map.view_of()
+    if p.section_span(.Textures) is .Some(sp) {
+        all[sp.offset..sp.offset + sp.len]
+    } else {
+        all[0..0]
+    }
+}
+
+/// Bounds-checked zero-copy slice inside the `Geometry` section.
+priv fn pack_geometry_slice(p: Pack, span: Span) -> [u8] fails { Error } {
+    let geom = p.geometry()
+    let end = checked_end(span.offset, span.len)?
+    if end > geom.len() { fail .Truncated }
+    geom[span.offset..end]
+}
+
+/// Bounds-checked zero-copy slice inside the `Textures` section.
+priv fn pack_textures_slice(p: Pack, span: Span) -> [u8] fails { Error } {
+    let tex = p.textures()
+    let end = checked_end(span.offset, span.len)?
+    if end > tex.len() { fail .Truncated }
+    tex[span.offset..end]
+}
+
+/// Decodes and validates the `Scene` section against `Geometry` and `Textures`.
+pub fn Pack.scene(p: Pack) -> Scene fails { Error } {
+    let bytes = p.section(.Scene)?
+    let scene = Scene.decode(bytes)?
+    scene.validate(p.geometry().len(), p.textures().len())?
+    scene
+}
+
+priv fn parse_awmh(bytes: [u8], label: str) -> bloodhound.geometry.Mesh fails { Error } {
+    let mesh = try { bloodhound.geometry.Mesh.from_bytes(bytes)? } catch {
+        e => fail .Invalid { message: "$label AWMH: ${std.text.show(e)}" }
+    }
+    if mesh.triangles.is_empty() {
+        fail .Invalid { message: "$label AWMH has no triangles" }
+    }
+    for v in mesh.vertices {
+        if !(v[0].is_finite() && v[1].is_finite() && v[2].is_finite()) {
+            fail .Invalid { message: "$label AWMH has non-finite vertex coordinates" }
+        }
+    }
+    mesh
+}
+
+/// Extracts the `Collider` (`AWMH` v1) section directly into a Bloodhound `Mesh`.
+pub fn Pack.collider_mesh(p: Pack) -> bloodhound.geometry.Mesh fails { Error } {
+    parse_awmh(p.section(.Collider)?, "Collider")?
+}
+
+/// Extracts the `Collider` (`AWMH` v1) section directly into a Bloodhound `VisibilityMesh`.
+priv fn pack_collider_visibility(p: Pack) -> bloodhound.geometry.VisibilityMesh fails { Error } {
+    let mesh = p.collider_mesh()?
+    bloodhound.geometry.VisibilityMesh.build(mesh)
+}
+
+/// Extracts the `GrenadeCollider` (`AWMH` v1) section directly into a Bloodhound `Mesh`.
+pub fn Pack.grenade_collider_mesh(p: Pack) -> bloodhound.geometry.Mesh fails { Error } {
+    parse_awmh(p.section(.GrenadeCollider)?, "GrenadeCollider")?
+}
+
+// --- NADESPK v5 Container Writer ---
+
+/// Encodes a complete `NADESPK` v5 binary container with 16 KiB section alignment.
+pub fn encode_pack(source: Source, sections: Vec<SectionData>) -> std.bytes.Bytes fails { Error } {
+    let first: u64 = ALIGN
+    let placed: Vec<Section> = []
+    let table = std.bytes.Bytes.new()
+    for _ in 0..8 {
+        placed.clear()
+        let at = first
+        for sec in sections {
+            let slen = sec.bytes.len()
+            placed.push(Section { kind: sec.kind, offset: at, len: slen })
+            at = align_up(checked_end(at, slen)?, ALIGN)
+        }
+        let toc = Contents {
+            source: Source {
+                map: source.map.clone(),
+                game_build: source.game_build.clone(),
+                export_hash: source.export_hash.clone(),
+            },
+            sections: [s for s in placed],
+        }
+        table = toc.encode()
+        let table_end = checked_end(HEADER_SIZE, table.len())?
+        if table_end <= first {
+            break
+        }
+        first = align_up(table_end, ALIGN)
+    }
+    let table_end = checked_end(HEADER_SIZE, table.len())?
+    if table_end > first || table.len() > std.u32.MAX.to_u64() {
+        fail .Invalid { message: "pack table of contents exceeds header limits" }
+    }
+    let total_len = if placed.is_empty() {
+        table_end
+    } else {
+        let last = placed[placed.len() - 1]
+        checked_end(last.offset, last.len)?
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    for i in 0..8 { out.push_byte(MAGIC[i]) }
+    out.push_u32_le(VERSION)
+    out.push_u32_le(table.len().to_u32())
+    out.push_bytes(table.view_of())
+    for i in 0..sections.len() {
+        let sec_hdr = placed[i]
+        let pad = sec_hdr.offset - out.len()
+        if pad > 0 {
+            out.resize(out.len() + pad, 0)
+        }
+        out.push_bytes(sections[i].bytes.view_of())
+    }
+    out
+}
+
+/// Atomically writes a `NADESPK` v5 pack file to `path`.
+priv fn write_pack(path: str, source: Source, sections: Vec<SectionData>)
+    needs { std.sys.Fs } fails { Error } {
+    let encoded = encode_pack(source, sections)?
+    try { std.sys.Fs.write_atomic(path, encoded.view_of())? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot write $path" }
+    }
+}

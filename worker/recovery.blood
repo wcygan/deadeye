@@ -1,0 +1,78 @@
+namespace deadeye.ingest
+
+// std.sys.AtomicFile uses .<leaf>.blood-tmp-<pid>-<nonce>. Only consider
+// regular files that match an exact Deadeye leaf and both numeric fields.
+priv fn staging(name: str, cache: bool) -> Option<(str, i32)> {
+    if !name.starts_with(".") { return .None }
+    let suffix = if cache { ".bhc.blood-tmp-" } else { ".json.blood-tmp-" }
+    let parts = name.split(suffix)
+    if parts.len() != 2 || parts[0].len() < 2 { return .None }
+    let id = parts[0][1..parts[0].len()].clone()
+    if cache {
+        if !valid_key(id) { return .None }
+    } else if report_path(".", id).is_empty() { return .None }
+    let pair = parts[1].split("-")
+    if pair.len() != 2 { return .None }
+    let pid = std.num.parse_u64(pair[0]) ?? std.u64.MAX
+    let nonce: Option<u64> = try std.num.parse_u64(pair[1])
+    if pid > std.i32.MAX.to_u64() || nonce.is_none() { return .None }
+    .Some((id, pid.to_i32()))
+}
+
+priv fn files(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    if !directory(dir) { return [] }
+    std.sys.Fs.list(dir) ?? []
+}
+
+priv fn discard_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.lstat(path) else { return false }
+    stat.kind == .File && (try std.sys.Fs.remove(path)).is_ok()
+}
+
+/// Call only once the child exited and the result has been consumed. For
+/// canceled imports, remove only that worker's staging files. A completed cache
+/// may be reused and is never removed because of a late cancellation.
+pub fn cleanup_job(root: str, job: str) needs { std.sys.Fs } {
+    let path = report_path(root, job)
+    if path.is_empty() { return }
+    let dir = std.path.join(root, "jobs")
+    if !directory(dir) { return }
+    let r = read_job(root, job) ?? Report {}
+    if !r.complete {
+        for file in files(dir) {
+            let .Some((id, _)) = staging(file.name, false) else { continue }
+            if id == job { let _ = discard_file(std.path.join(dir, file.name)) }
+        }
+        if valid_key(r.key) {
+            let cache = std.path.join(root, "cache")
+            for file in files(cache) {
+                let .Some((id, pid)) = staging(file.name, true) else { continue }
+                if id == r.key && pid == r.pid { let _ = discard_file(std.path.join(cache, file.name)) }
+            }
+        }
+    }
+    let _ = discard_file(path)
+}
+
+/// An abrupt process termination may preempt cleanup_job. Reclaim only stale
+/// staging files or expired import reports, never demos or complete caches.
+pub fn recover(root: str) needs { std.sys.Fs, std.sys.Clock } {
+    if root.is_empty() { return }
+    let cutoff = std.sys.Clock.wall().ns / 1_000_000_000 - 86400
+    for leaf in ["jobs", "cache"] {
+        let dir = std.path.join(root, leaf)
+        for file in files(dir) {
+            if file.kind != .File { continue }
+            let temp = staging(file.name, leaf == "cache").is_some()
+            if !temp && (leaf != "jobs" || !file.name.ends_with(".json")) { continue }
+            let path = std.path.join(dir, file.name)
+            let .Ok(stat) = try std.sys.Fs.lstat(path) else { continue }
+            if stat.modified.ns / 1_000_000_000 >= cutoff { continue }
+            if !temp {
+                let job = file.name.strip_suffix(".json") ?? ""
+                if read_job(root, job).is_none() { continue }
+            }
+            let _ = discard_file(path)
+        }
+    }
+}

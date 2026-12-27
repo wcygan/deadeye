@@ -1,0 +1,61 @@
+namespace deadeye
+
+// One settings row makes the entire view change atomic on clean shutdown.
+// Keep the stored sort names independent of UI labels and enum ordering.
+priv const FILTER_SETTINGS: str = "library-filters-v1"
+
+@derive(std.Json, Eq)
+priv struct LibraryFilters {
+    sort: str = "newest"
+    map: str = ""
+    favorites: bool = false
+    query: str = ""
+}
+
+priv fn LibraryFilters.validate(mut f: LibraryFilters, s: App) {
+    // A first import must be visible even if the last match was removed
+    // while a filter was active. Sort order is safe to keep in all cases.
+    if s.catalog.entries.is_empty() {
+        f.map = ""
+        f.favorites = false
+        f.query = ""
+    } else if !f.map.is_empty() && !s.library.maps.contains(f.map) {
+        f.map = ""
+    }
+}
+
+fn App.restore_filters(mut s: App) {
+    let raw = s.catalog.settings.lookup(FILTER_SETTINGS) ?? ""
+    let f = std.json.decode<LibraryFilters>(raw) ?? LibraryFilters {}
+    f.validate(s)
+    s.library.sort = match f.sort {
+        "oldest" => .Oldest
+        "recent" => .Recent
+        "map" => .Map
+        "rounds" => .Rounds
+        _ => .Newest
+    }
+    s.library.map = move f.map
+    s.library.favorites = f.favorites
+    s.library.query = move f.query
+    s.filters()
+}
+
+fn App.save_filters(mut s: App) needs { std.sys.Fs } fails { deadeye.library.Error } {
+    let sort = match s.library.sort {
+        .Newest => "newest"
+        .Oldest => "oldest"
+        .Recent => "recent"
+        .Map => "map"
+        .Rounds => "rounds"
+    }
+    let f = LibraryFilters {
+        sort, map: s.library.map.clone(), favorites: s.library.favorites, query: s.library.query.clone(),
+    }
+    f.validate(s)
+    if f == (LibraryFilters {}) && !s.catalog.settings.contains(FILTER_SETTINGS) { return }
+    let value = std.json.encode(f)
+    if s.catalog.settings.get_view(FILTER_SETTINGS) is .Some(previous) && previous == value { return }
+    deadeye.library.set(s.root, FILTER_SETTINGS, value)?
+    s.catalog.settings.insert(FILTER_SETTINGS.clone(), move value)
+}

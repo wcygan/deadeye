@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadeye · Review concept</title>
+<style>
+:root{color-scheme:dark;--line:#30333a;--panel:#1c1e22;--raised:#26292f;--ink:#f4f4f5;--muted:#adb3bf;--action:#ff824c;--ct:#7bc4ff;--t:#ffd17a}
+*{box-sizing:border-box}
+body{margin:0;background:#151619;color:var(--ink);font:14px -apple-system,BlinkMacSystemFont,Arial,sans-serif;font-variant-numeric:tabular-nums}
+header,nav,footer,.row,.score,.name,.tools{display:flex;align-items:center;gap:14px}
+header{height:60px;background:#101114;border-bottom:1px solid var(--line);padding:0 24px}
+header img{width:106px;margin-right:14px}
+small,.muted{color:var(--muted)}
+small{font-size:12px}
+button{font:inherit;font-weight:550;color:inherit;border:1px solid #42464f;border-radius:6px;background:var(--raised);padding:9px 14px;cursor:pointer}
+button:hover{background:#353942}
+button:focus-visible{outline:3px solid var(--action);outline-offset:2px}
+button[aria-pressed=true]{color:var(--action);background:#39261f;border-color:var(--action)}
+.primary,.primary:hover{background:var(--action);border-color:transparent;color:#20120c}
+.primary:hover{background:#ff9a68}
+nav{height:100%;gap:18px}
+nav button{background:none;border:0;border-bottom:3px solid transparent;height:100%;border-radius:0;padding:3px 4px 0;color:var(--muted)}
+nav button[aria-pressed=true]{background:none;color:var(--ink)}
+.end{margin-left:auto}
+main{max-width:1460px;margin:auto;padding:20px 30px}
+.score{justify-content:center;gap:26px;font-size:18px;font-weight:650}
+.score strong{font-size:32px}
+.clock{text-align:center;font-size:26px;min-width:98px}
+.clock small{display:block;letter-spacing:1px;font-size:11px;margin-top:3px}
+.ct{--side:var(--ct);color:var(--side)}.t{--side:var(--t);color:var(--side)}
+.hero{border-radius:10px;background:linear-gradient(90deg,#101114dc,#101114ad,#101114de),#26292f;height:142px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:26px}
+h1{font-size:26px;letter-spacing:-.6px;margin:0 0 6px}
+h2{font-size:17px;margin:0}
+.caption{font-size:11px;letter-spacing:1.3px;font-weight:700;color:var(--muted)}
+.board{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:20px 0}
+.group,footer{border:1px solid var(--line);border-radius:9px;background:var(--panel);overflow:hidden}
+.line{display:grid;grid-template-columns:minmax(0,1fr) repeat(3,9%) 14%;text-align:right;align-items:center;padding:0 16px;height:50px}
+.line>:first-child{text-align:left}
+.line b{font-size:15px}
+.person{border:0;border-top:1px solid var(--line);width:100%;background:none;border-radius:0;font-weight:500}
+.person[aria-pressed=true]{box-shadow:inset 3px 0 var(--action);border-color:var(--line);color:var(--ink)}
+.name{min-width:0;gap:10px;font-weight:600}
+.name span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+i{width:25px;height:25px;display:grid;place-items:center;flex:none;background:#343840;border-radius:50%;font-style:normal;font-size:12px;color:var(--ink)}
+footer{padding:18px 20px;gap:24px}
+footer div{line-height:1.6}
+#replay{display:grid;grid-template-rows:64px minmax(0,1fr) 104px;gap:10px;height:calc(100dvh - 60px);min-height:592px;padding:6px 22px 16px}
+.stage{display:grid;grid-template-columns:minmax(200px,1fr) minmax(0,2.4fr) minmax(200px,1fr);gap:14px;align-items:center;min-height:0}
+.field{height:100%;width:100%;display:grid;place-items:center;container-type:size;min-height:0;background:radial-gradient(#252a31,transparent 70%)}
+.map{width:min(100cqw,100cqh);aspect-ratio:1;position:relative;background:#1c1e22;border:1px solid var(--line);border-radius:8px}
+.map img{width:100%;height:100%;display:block}
+.pin{position:absolute;transform:translate(-50%,-50%);width:23px;height:23px;display:grid;place-items:center;font-size:12px;font-weight:800;background:var(--side);color:#101114;border:2px solid #101114;box-shadow:0 1px 4px #1119}
+.pin.ct{border-radius:50%}
+.pin.t{border-radius:4px}
+.pin.selected{outline:3px solid var(--action);outline-offset:2px;z-index:1}
+.pin.out{color:white;background:#501a25}
+.strip{padding:0 14px;display:flex;align-items:center;gap:10px;height:clamp(49px,8vh,72px);text-align:left}
+.strip i{background:var(--side);color:#101114}
+.t i{border-radius:4px}
+.strip .name{flex:1;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.strip small{display:block;margin-top:5px;font-weight:400}
+.strip strong{font-size:13px}
+.strip.out{color:#a4a8b0}
+.transport{padding:12px 18px;display:grid;align-content:center;gap:14px}
+.tools{justify-content:center;gap:9px}
+.steps{display:flex;gap:5px;flex:1}
+.steps button{flex:1;font-size:13px;white-space:nowrap}
+.ticks{display:flex;flex:1;gap:4px}
+.ticks span{flex:1;text-align:center;color:var(--muted);padding:4px 0;border-bottom:2px solid var(--side);font-size:12px}
+.ticks span:nth-child(13){margin-left:12px}
+.ticks .now{background:#39261f;color:var(--action);border-color:var(--action);font-weight:800}
+[hidden]{display:none!important}
+@media(max-width:960px){main{padding:14px}.score{gap:12px}.hero{padding:14px}.stage{grid-template-columns:175px 1fr 175px;gap:6px}.strip{padding:0 7px;gap:6px}.tools,.row{gap:6px}.tools button{padding:8px}.tools .caption{display:none}}
+@media(max-width:760px){.board{grid-template-columns:1fr}.hero{grid-template-columns:1fr;height:auto;gap:12px;text-align:center}.hero .end{margin:auto}header{padding:0 10px;gap:8px}header img{display:none}header small{max-width:90px}footer,.tools{flex-wrap:wrap}.stage{grid-template-columns:1fr 1fr}.field{grid-column:1/-1;grid-row:1;height:85vw}#replay{display:block;height:auto;padding:12px}.transport{margin-top:14px}.ticks{gap:1px}.steps{flex-basis:100%}.tools .end{margin:0}.score{font-size:14px;gap:8px}.score strong{font-size:22px}.clock{font-size:20px;min-width:72px}.strip strong{display:none}.line{padding:0 10px}.strip{height:48px}}
+</style>
+<header><img src="../assets/deadeye.png" alt="Deadeye"><nav><button id="overviewTab">Overview</button><button id="replayTab">2D replay</button></nav><small class="end">Design study · Sample data</small></header>
+<main id="overview">
+<div class="hero">
+<div><h1>Mirage</h1><small>Competitive · 23 rounds</small></div>
+<div class="score">North <strong>13</strong><span class="caption">FINAL</span><strong>10</strong> Ember</div>
+<button class="end" id="open">Open replay</button></div>
+<div class="board" id="tables"></div>
+<footer><div><span class="caption">REVIEW A DEATH</span><h2 id="subject"></h2></div>
+<div class="end" id="event"></div><button class="primary" id="review">Review death →</button></footer>
+</main>
+<main id="replay" hidden>
+<div class="score"><span class="ct">North</span><strong class="ct">4</strong><div class="clock"><span id="time"></span><small>MIRAGE · R8</small></div><strong class="t">3</strong><span class="t">Ember</span></div>
+<div class="stage">
+<section id="left" class="group"></section>
+<div class="field"><div class="map" id="radar"></div></div>
+<section id="right" class="group"></section>
+</div>
+<div class="group transport">
+<div class="row"><span class="caption">ROUNDS</span><div id="ticks" class="ticks"></div></div>
+<div class="tools"><button id="back">← Overview</button><div class="steps"><button>−5 s · Approach</button><button>−2 s · Contact</button><button>Death · 1:12</button></div><span id="status" class="end" aria-live="polite"></span></div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const players=[
+ ['Rune',22,15,6,94,'M4A1-S',49,69],['nox',19,14,4,83,'AWP',41,47],['Orbit',17,16,8,80,'M4A4',25,29],['Kite',14,18,7,69,'MP9',35,35],['Vale',13,16,5,62,'M4A1-S',38,72],
+ ['Sable',21,18,4,92,'AK-47',67,69],['asher',19,16,7,86,'AK-47',74,69],['Finn',16,18,3,71,'Galil AR',64,82],['Echo',13,17,5,68,'AK-47',67,45],['Mica',10,16,8,56,'AWP',50,24]]
+let pick=5,step=0
+const side=i=>i<5?'ct':'t'
+const number=i=>i%5+1
+const press=(el,b)=>el.setAttribute('aria-pressed',String(b))
+function select(i){
+ pick=i
+ document.querySelectorAll('.person').forEach(el=>press(el,Number(el.dataset.i)===i))
+ $('subject').textContent=players[i][0]
+ $('event').innerHTML=i===5?'Round 8 · 1:12 remaining<br><small>Rune eliminated Sable · M4A1-S</small>':'<small>No sample deaths for this player. Select Sable.</small>'
+ $('review').hidden=i!==5
+ $('open').classList.toggle('primary',i!==5)
+ document.querySelectorAll('.pin').forEach((el,j)=>el.classList.toggle('selected',i===j))
+}
+function draw(){
+ $('time').textContent=['1:17','1:14','1:12'][step]
+ $('status').textContent=step===2?'Rune eliminated Sable':'Sable · '+[100,62][step]+' HP'
+ document.querySelectorAll('.steps button').forEach((b,i)=>press(b,i===step))
+ $('radar').querySelectorAll('.pin').forEach(p=>p.remove())
+ $('left').replaceChildren();$('right').replaceChildren()
+ players.forEach(([name,k,d,a,adr,gun,x,y],i)=>{
+  const dead=i===5&&step===2
+  const hp=i===5?[100,62,0][step]:100
+  const b=document.createElement('button')
+  b.className='person strip '+side(i)+(dead?' out':'')
+  b.dataset.i=i
+  b.innerHTML='<i>'+number(i)+'</i><span class="name">'+name+'<small>'+gun+'</small></span><strong>'+(dead?'Out':hp+' HP')+'</strong>'
+  b.onclick=()=>select(i)
+  $(i<5?'left':'right').append(b)
+  const mark=document.createElement('span')
+  mark.className='pin '+side(i)+(dead?' out':'')
+  mark.title=name
+  mark.textContent=dead?'×':number(i)
+  mark.style.left=(x-(i===5?[0,5,9][step]:i===6?step*2:0))+'%'
+  mark.style.top=(y+(i===5?step:0))+'%'
+  $('radar').append(mark)
+ })
+ select(pick)
+}
+function show(play){
+ $('overview').hidden=play;$('replay').hidden=!play
+ press($('overviewTab'),!play);press($('replayTab'),play)
+ if(play)draw()
+ $(play?'replayTab':'overviewTab').focus({preventScroll:true})
+ window.scrollTo(0,0)
+}
+for(let t=0;t<2;t++){
+ const g=document.createElement('section');g.className='group'
+ g.innerHTML='<div class="line caption"><b>'+(t?'Ember':'North')+'</b><span>K</span><span>D</span><span>A</span><span>ADR</span></div>'
+ players.slice(t*5,t*5+5).forEach(([name,...stats],j)=>{
+  const i=t*5+j,b=document.createElement('button')
+  b.className='line person';b.dataset.i=i;b.onclick=()=>select(i)
+  b.innerHTML='<span class="name"><i>'+name[0].toUpperCase()+'</i><span>'+name+'</span></span>'+stats.slice(0,4).map(n=>'<span>'+n+'</span>').join('')
+  g.append(b)
+ })
+ $('tables').append(g)
+}
+Array.from('ccttctctctcctctctctctct').forEach((s,i)=>{
+ const tick=document.createElement('span')
+ tick.className=(s==='c'?'ct':'t')+(i===7?' now':'')
+ tick.textContent=i+1;tick.setAttribute('aria-label','Round '+(i+1)+', '+(s==='c'?'CT':'T')+' win');tick.title='Round '+(i+1)+' · '+(s==='c'?'CT':'T')+' win';$('ticks').append(tick)
+})
+document.querySelectorAll('.steps button').forEach((b,i)=>b.onclick=()=>{step=i;draw()})
+$('overviewTab').onclick=$('back').onclick=()=>show(false)
+$('open').onclick=$('replayTab').onclick=()=>show(true)
+$('review').onclick=()=>{step=0;show(true)}
+document.onkeydown=e=>{
+ if($('replay').hidden)return
+ if(e.key==='Escape')show(false)
+ if(['ArrowLeft','ArrowRight'].includes(e.key)){
+  step=Math.max(0,Math.min(2,step+(e.key==='ArrowRight'?1:-1)));draw()
+ }
+}
+select(pick);press($('overviewTab'),true);press($('replayTab'),false)
+</script>
+</html>

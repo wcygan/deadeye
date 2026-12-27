@@ -1,0 +1,1241 @@
+namespace deadeye.source2
+
+/// `ObjectTypeFlags_t::OBJECT_TYPE_BLOCK_LIGHT` (`0x10`): VRAD light-blocker volumes, never rendered.
+priv const OBJECT_TYPE_BLOCK_LIGHT: u64 = 0x10
+/// Coplanar overlays/decals pushed +1 cm along their unit normal to prevent Z-fighting.
+priv const OVERLAY_NORMAL_OFFSET: f32 = 0.01
+/// Texture chunk target size (~32 MiB, page-aligned to 16 KiB).
+pub const TEXTURE_CHUNK_TARGET: u64 = 32 * 1024 * 1024
+
+// --- Geometry & Texture binary section builders ---
+
+/// Builds the 256-byte aligned `Geometry` binary section for a `NADESPK` v5 pack.
+pub struct GeometryBuilder {
+    pub bytes: std.bytes.Bytes
+}
+
+pub fn GeometryBuilder.new() -> GeometryBuilder {
+    GeometryBuilder { bytes: std.bytes.Bytes.new() }
+}
+
+pub fn GeometryBuilder.put(mut g: GeometryBuilder, data: [u8]) -> deadeye.pack.Span {
+    let aligned = deadeye.pack.align_up(g.bytes.len(), deadeye.pack.SPAN_ALIGN)
+    if aligned > g.bytes.len() {
+        g.bytes.resize(aligned, 0)
+    }
+    let off = g.bytes.len()
+    g.bytes.push_bytes(data)
+    deadeye.pack.Span { offset: off, len: data.len() }
+}
+
+pub fn GeometryBuilder.into_vec(move g: GeometryBuilder) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move g.bytes)
+}
+
+priv fn snorm8_byte(x: f32) -> u8 {
+    let clamped = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 }
+    (clamped * 127.0).round().to_i8().to_u8()
+}
+
+priv fn snorm16_val(x: f32) -> i16 {
+    let clamped = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 }
+    (clamped * 32767.0).round().to_i16()
+}
+
+/// Quantizes `positions` into `snorm16 × 4` (`w = 32767`, `8 B/v`) and returns `(span, restore_mat4, local_bounds)`.
+pub fn pack_positions_snorm16(
+    mut geom: GeometryBuilder,
+    positions: Vec<[f32; 3]>,
+) -> (deadeye.pack.Span, [f32; 16], deadeye.pack.Bounds) {
+    let lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for p in positions {
+        lo = [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])]
+        hi = [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])]
+    }
+    let center: [f32; 3] = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]
+    let ex = (hi[0] - lo[0]) * 0.5
+    let ey = (hi[1] - lo[1]) * 0.5
+    let ez = (hi[2] - lo[2]) * 0.5
+    let radius = ex.max(ey).max(ez).max(1e-6)
+    let restore = mat4_mul(mat4_translation(center), mat4_scale([radius, radius, radius]))
+
+    let buf = std.bytes.Bytes.with_capacity(positions.len() * 8)
+    let qlo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let qhi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for p in positions {
+        let qx = snorm16_val((p[0] - center[0]) / radius)
+        let qy = snorm16_val((p[1] - center[1]) / radius)
+        let qz = snorm16_val((p[2] - center[2]) / radius)
+        buf.push_u16_le(qx.to_u16())
+        buf.push_u16_le(qy.to_u16())
+        buf.push_u16_le(qz.to_u16())
+        buf.push_u16_le(32767)
+        let dx = (qx.to_f32() / 32767.0).max(-1.0)
+        let dy = (qy.to_f32() / 32767.0).max(-1.0)
+        let dz = (qz.to_f32() / 32767.0).max(-1.0)
+        qlo = [qlo[0].min(dx), qlo[1].min(dy), qlo[2].min(dz)]
+        qhi = [qhi[0].max(dx), qhi[1].max(dy), qhi[2].max(dz)]
+    }
+    let span = geom.put(buf.view_of())
+    (span, restore, deadeye.pack.Bounds { min: qlo, max: qhi })
+}
+
+/// Encodes UVs as `Unorm16` (`4 B/v`) when span <= `16.0`, else `Float32` (`8 B/v`).
+pub fn pack_uv_span(mut geom: GeometryBuilder, uvs: Vec<[f32; 2]>) -> deadeye.pack.UvSpan {
+    let min_u = std.f32.INFINITY
+    let max_u = std.f32.NEG_INFINITY
+    let min_v = std.f32.INFINITY
+    let max_v = std.f32.NEG_INFINITY
+    let all_finite = for uv in uvs {
+        if !(uv[0].is_finite() && uv[1].is_finite()) {
+            break false
+        }
+        min_u = min_u.min(uv[0]); max_u = max_u.max(uv[0])
+        min_v = min_v.min(uv[1]); max_v = max_v.max(uv[1])
+    } else {
+        true
+    }
+    let span_u = max_u - min_u
+    let span_v = max_v - min_v
+    if all_finite && !uvs.is_empty()
+        && span_u <= deadeye.pack.QUANTIZED_UV_MAX_SPAN
+        && span_v <= deadeye.pack.QUANTIZED_UV_MAX_SPAN {
+        let inv_u: f32 = if span_u > 0.0 { 65535.0 / span_u } else { 0.0 }
+        let inv_v: f32 = if span_v > 0.0 { 65535.0 / span_v } else { 0.0 }
+        let buf = std.bytes.Bytes.with_capacity(uvs.len() * 4)
+        for uv in uvs {
+            let qu = ((uv[0] - min_u) * inv_u).round().clamp(0.0, 65535.0).to_u16()
+            let qv = ((uv[1] - min_v) * inv_v).round().clamp(0.0, 65535.0).to_u16()
+            buf.push_u16_le(qu)
+            buf.push_u16_le(qv)
+        }
+        deadeye.pack.UvSpan {
+            span: geom.put(buf.view_of()),
+            encoding: .Unorm16 { offset: [min_u, min_v], scale: [span_u, span_v] },
+        }
+    } else {
+        let buf = std.bytes.Bytes.with_capacity(uvs.len() * 8)
+        for uv in uvs {
+            buf.push_u32_le(uv[0].to_bits())
+            buf.push_u32_le(uv[1].to_bits())
+        }
+        deadeye.pack.UvSpan { span: geom.put(buf.view_of()), encoding: .Float32 }
+    }
+}
+
+/// Encodes lightmap UVs in `[0, 1]` as `unorm16 × 2` (`4 B/v`).
+pub fn pack_lightmap_uv(mut geom: GeometryBuilder, uvs: Vec<[f32; 2]>, from: deadeye.pack.UvSet) -> deadeye.pack.LightmapUv {
+    let buf = std.bytes.Bytes.with_capacity(uvs.len() * 4)
+    for uv in uvs {
+        let qu = (uv[0].clamp(0.0, 1.0) * 65535.0).round().to_u16()
+        let qv = (uv[1].clamp(0.0, 1.0) * 65535.0).round().to_u16()
+        buf.push_u16_le(qu)
+        buf.push_u16_le(qv)
+    }
+    deadeye.pack.LightmapUv { uv: geom.put(buf.view_of()), from: from }
+}
+
+/// Encodes `snorm8 × 4` normals + `snorm8 × 4` tangents (`8 B/v`).
+pub fn pack_frames_snorm8(
+    mut geom: GeometryBuilder,
+    normals: Option<Vec<[u8; 3]>>,
+    tangents: Option<Vec<[u8; 4]>>,
+    count: u64,
+) -> deadeye.pack.Span {
+    let buf = std.bytes.Bytes.with_capacity(count * 8)
+    let def_n: [u8; 4] = [0, 127, 0, 0]
+    let def_t: [u8; 4] = [127, 0, 0, 127]
+    for i in 0..count {
+        if normals is .Some(ns) && i < ns.len() {
+            buf.push_byte(ns[i][0])
+            buf.push_byte(ns[i][1])
+            buf.push_byte(ns[i][2])
+            buf.push_byte(0)
+        } else {
+            for k in 0..4 { buf.push_byte(def_n[k]) }
+        }
+        if tangents is .Some(ts) && i < ts.len() {
+            buf.push_byte(ts[i][0])
+            buf.push_byte(ts[i][1])
+            buf.push_byte(ts[i][2])
+            let sign_b = if ts[i][3].to_i8() < 0 { snorm8_byte(-1.0) } else { snorm8_byte(1.0) }
+            buf.push_byte(sign_b)
+        } else {
+            for k in 0..4 { buf.push_byte(def_t[k]) }
+        }
+    }
+    geom.put(buf.view_of())
+}
+
+/// Encodes `unorm8 × 4` vertex colors or paint stream (`4 B/v`).
+pub fn pack_rgba8_stream(mut geom: GeometryBuilder, vals: Vec<[u8; 4]>) -> deadeye.pack.Span {
+    let buf = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for v in vals {
+        buf.push_byte(v[0]); buf.push_byte(v[1]); buf.push_byte(v[2]); buf.push_byte(v[3])
+    }
+    geom.put(buf.view_of())
+}
+
+/// Encodes triangle indices (`U16` when `vertex_count <= 65536`, else `U32`), reversing winding when mirrored.
+pub fn pack_indices(
+    mut geom: GeometryBuilder,
+    indices: Vec<u32>,
+    vertex_count: u64,
+    reverse_winding: bool,
+) -> (deadeye.pack.Span, deadeye.pack.IndexFormat) {
+    let fmt: deadeye.pack.IndexFormat = if vertex_count <= 65536 { .U16 } else { .U32 }
+    let buf = std.bytes.Bytes.with_capacity(indices.len() * fmt.bytes())
+    let tris = indices.len() / 3
+    for t in 0..tris {
+        let a = indices[t * 3]
+        let b = if reverse_winding { indices[t * 3 + 2] } else { indices[t * 3 + 1] }
+        let c = if reverse_winding { indices[t * 3 + 1] } else { indices[t * 3 + 2] }
+        if fmt == .U16 {
+            buf.push_u16_le(a.to_u16())
+            buf.push_u16_le(b.to_u16())
+            buf.push_u16_le(c.to_u16())
+        } else {
+            buf.push_u32_le(a)
+            buf.push_u32_le(b)
+            buf.push_u32_le(c)
+        }
+    }
+    (geom.put(buf.view_of()), fmt)
+}
+
+/// Encodes col-major `f32 × 16` instance matrices (`64 B/inst`).
+pub fn pack_instances(mut geom: GeometryBuilder, transforms: Vec<[f32; 16]>) -> deadeye.pack.Instances {
+    let buf = std.bytes.Bytes.with_capacity(transforms.len() * 64)
+    for m in transforms {
+        for k in 0..16 { buf.push_u32_le(m[k].to_bits()) }
+    }
+    deadeye.pack.Instances {
+        count: transforms.len().to_u32(),
+        transforms: geom.put(buf.view_of()),
+    }
+}
+
+pub fn transformed_bounds(local: deadeye.pack.Bounds, model: [f32; 16]) -> deadeye.pack.Bounds {
+    let lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for k in 0..8u32 {
+        let c: [f32; 3] = [
+            if (k & 1) == 0 { local.min[0] } else { local.max[0] },
+            if (k & 2) == 0 { local.min[1] } else { local.max[1] },
+            if (k & 4) == 0 { local.min[2] } else { local.max[2] },
+        ]
+        let w = mat4_transform_point(model, c)
+        lo = [lo[0].min(w[0]), lo[1].min(w[1]), lo[2].min(w[2])]
+        hi = [hi[0].max(w[0]), hi[1].max(w[1]), hi[2].max(w[2])]
+    }
+    deadeye.pack.Bounds { min: lo, max: hi }
+}
+
+// --- Texture section chunk builder ---
+
+pub struct TexturePackBuilder {
+    pub textures: Vec<deadeye.pack.Texture>
+    pub chunks: Vec<deadeye.pack.Chunk>
+    pub bytes: std.bytes.Bytes
+    pub compact: bool
+    priv by_key: Map<str, u32>
+    priv cur_chunk_offset: u64
+    priv cur_chunk_len: u64
+    priv has_open_chunk: bool
+}
+
+pub fn TexturePackBuilder.new_with_compact(compact: bool) -> TexturePackBuilder {
+    TexturePackBuilder {
+        textures: [],
+        chunks: [],
+        bytes: std.bytes.Bytes.new(),
+        compact: compact,
+        by_key: Map.new<str, u32>(),
+        cur_chunk_offset: 0,
+        cur_chunk_len: 0,
+        has_open_chunk: false,
+    }
+}
+
+priv fn TexturePackBuilder.close_chunk(mut tb: TexturePackBuilder) {
+    if !tb.has_open_chunk { return }
+    let padded_len = deadeye.pack.align_up(tb.cur_chunk_len, deadeye.pack.CHUNK_ALIGN)
+    let want_end = tb.cur_chunk_offset + padded_len
+    if want_end > tb.bytes.len() {
+        tb.bytes.resize(want_end, 0)
+    }
+    tb.chunks.push(deadeye.pack.Chunk { offset: tb.cur_chunk_offset, len: padded_len })
+    tb.cur_chunk_offset = want_end
+    tb.cur_chunk_len = 0
+    tb.has_open_chunk = false
+}
+
+/// Appends a pre-packed texture (256B-aligned mip bytes) into the Textures section, returning its index.
+pub fn TexturePackBuilder.add_local(
+    mut tb: TexturePackBuilder,
+    dedup_key: str,
+    move tex: deadeye.pack.Texture,
+    mip_bytes: [u8],
+) -> u32 {
+    if !dedup_key.is_empty() {
+        if tb.by_key.lookup(dedup_key) is .Some(existing) {
+            return existing
+        }
+    }
+    let aligned_mip_len = deadeye.pack.align_up(mip_bytes.len(), deadeye.pack.ROW_ALIGN.to_u64())
+    if tb.has_open_chunk && tb.cur_chunk_len > 0 && tb.cur_chunk_len + aligned_mip_len > TEXTURE_CHUNK_TARGET {
+        tb.close_chunk()
+    }
+    if !tb.has_open_chunk {
+        let start = deadeye.pack.align_up(tb.bytes.len(), deadeye.pack.CHUNK_ALIGN)
+        if start > tb.bytes.len() { tb.bytes.resize(start, 0) }
+        tb.cur_chunk_offset = start
+        tb.cur_chunk_len = 0
+        tb.has_open_chunk = true
+    }
+
+    let chunk_idx = tb.chunks.len().to_u32()
+    let base_off = deadeye.pack.align_up(tb.cur_chunk_len, deadeye.pack.ROW_ALIGN.to_u64())
+    let abs_start = tb.cur_chunk_offset + base_off
+    if abs_start > tb.bytes.len() { tb.bytes.resize(abs_start, 0) }
+    tb.bytes.push_bytes(mip_bytes)
+    let pad_end = abs_start + aligned_mip_len
+    if pad_end > tb.bytes.len() { tb.bytes.resize(pad_end, 0) }
+    tb.cur_chunk_len = base_off + aligned_mip_len
+
+    // Shift texture's per-mip offsets by `base_off` within this chunk.
+    for m in mut tex.mips {
+        m.offset += base_off
+    }
+    tex.storage = .Local { chunk: chunk_idx }
+
+    let idx = tb.textures.len().to_u32()
+    if !dedup_key.is_empty() {
+        tb.by_key.insert(dedup_key.clone(), idx)
+    }
+    tb.textures.push(move tex)
+    idx
+}
+
+/// Records a texture whose mip bytes live externally (either in `shared/textures.pack` or in a local
+/// CS2 VPK in compact mode) without writing its texel bytes into this pack's `Textures` section.
+pub fn TexturePackBuilder.add_shared(
+    mut tb: TexturePackBuilder,
+    dedup_key: str,
+    move tex: deadeye.pack.Texture,
+    key: [u64; 2],
+) -> u32 {
+    if !dedup_key.is_empty() {
+        if tb.by_key.lookup(dedup_key) is .Some(existing) {
+            return existing
+        }
+    }
+    tex.storage = .Shared { key: key }
+    let idx = tb.textures.len().to_u32()
+    if !dedup_key.is_empty() {
+        tb.by_key.insert(dedup_key.clone(), idx)
+    }
+    tb.textures.push(move tex)
+    idx
+}
+
+priv fn relative_map_vpk_name(path: str) -> str {
+    let slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { slash = .Some(i) }
+    }
+    let leaf = if slash is .Some(p) { path[p + 1..path.len()].clone() } else { path.clone() }
+    if leaf.starts_with("maps/") { leaf } else { "maps/$leaf" }
+}
+
+priv fn is_compact_omittable_semantic(semantic: deadeye.pack.Semantic) -> bool {
+    match semantic {
+        .Color | .Data | .NormalHemiOct | .NormalRgb | .Sky => true
+        .Irradiance | .IrradianceDirection | .Shadows | .EnvMap | .ProbeIrradiance | .ProbeShadows => false
+    }
+}
+
+pub fn TexturePackBuilder.finish(mut tb: TexturePackBuilder) -> (Vec<deadeye.pack.Texture>, Vec<deadeye.pack.Chunk>, Vec<u8>) {
+    tb.close_chunk()
+    let textures = std.mem.replace(mut tb.textures, [])
+    let chunks = std.mem.replace(mut tb.chunks, [])
+    let bytes = std.mem.replace(mut tb.bytes, std.bytes.Bytes.new())
+    (move textures, move chunks, std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Loads a `.vtex_c` from the VPK/unpacked sources and appends it to `tb` with proper semantic & mip sizing.
+pub fn load_and_pack_vtex(
+    unpacked_dir: str,
+    map_vpk: Vpk,
+    pak: Option<view Vpk>,
+    mut tb: TexturePackBuilder,
+    path: str,
+    semantic: deadeye.pack.Semantic,
+    srgb: bool,
+    max_size: u32,
+    param_name: str,
+) -> Option<(u32, deadeye.pack.TextureFormat, Vec<[f32; 27]>)> needs { std.sys.Fs } {
+    let compiled = compiled_asset_path(path)
+    if compiled.is_empty() { return .None }
+    let srgb_tag = if srgb { "1" } else { "0" }
+    let dedup = "${compiled}|${srgb_tag}|${max_size}"
+    if tb.by_key.lookup(dedup) is .Some(existing) {
+        let fmt = tb.textures[existing.to_u64()].format
+        return .Some((existing, fmt, []))
+    }
+    let .Ok(bytes_opt) = try read_asset_bytes(unpacked_dir, map_vpk, pak, compiled) else { return .None }
+    let .Some(bytes) = bytes_opt else { return .None }
+    let .Ok(vtex) = try parse_vtex(bytes.view_of()) else { return .None }
+
+    // Validate shape against semantic.
+    let shape_ok = match semantic {
+        .Sky => vtex.is_cube()
+        .EnvMap => vtex.is_cube_array()
+        .ProbeIrradiance | .ProbeShadows => vtex.is_volume()
+        _ => vtex.is_2d()
+    }
+    if !shape_ok { return .None }
+
+    let first_mip = first_fitting_mip(vtex.width, vtex.height, vtex.mips, max_size)
+    let in_map_vpk = map_vpk.has_entry(compiled)
+    let src: deadeye.pack.TextureSource = if in_map_vpk {
+        .MapVpk { vpk: relative_map_vpk_name(map_vpk.path), entry: compiled.clone() }
+    } else if !param_name.is_empty() {
+        .ByTextureParams { param: param_name.clone(), file: compiled.clone(), first_mip: first_mip }
+    } else {
+        .ByName { file: compiled.clone(), first_mip: first_mip }
+    }
+    let sh = [c for c in vtex.cubemap_sh]
+    let .Ok((tex, padded, key)) = try pack_vtex_mips(compiled, vtex, bytes.view_of(), first_mip, srgb, semantic, move src) else {
+        return .None
+    }
+    let fmt = tex.format
+    let idx: u32 = if tb.compact && !in_map_vpk && is_compact_omittable_semantic(semantic) {
+        tb.add_shared(dedup, move tex, key)
+    } else {
+        tb.add_local(dedup, move tex, padded.view_of())
+    }
+    .Some((idx, fmt, move sh))
+}
+
+// --- Direct Source 2 World / Model / Draw Call Extraction ---
+
+priv struct DrawCallSpec {
+    sub_scene_object: u64
+    draw_call_index: u64
+    material: str
+    base_vertex: u64
+    vertex_count: u64
+    start_index: u64
+    index_count: u64
+    vb_bindings: Vec<(u64, u64)>
+    ib_binding: (u64, u64)
+    compressed_nt: bool
+    tint_color: [f32; 3]
+    has_baked_lightmap: bool
+}
+
+priv struct LoadedSubMesh {
+    buffers: MeshBuffers
+    draw_calls: Vec<DrawCallSpec>
+}
+
+priv struct LoadedModel {
+    stem: str
+    sub_meshes: Vec<LoadedSubMesh>
+}
+
+priv fn parse_mdat_draw_calls(root: Kv3Value) -> Vec<DrawCallSpec> {
+    let out: Vec<DrawCallSpec> = []
+    let .Some(sos) = root.get_array("m_sceneObjects") else { return out }
+    for sub_idx in 0..sos.len() {
+        let .Some(dcs) = sos[sub_idx].get_array("m_drawCalls") else { continue }
+        for dc_idx in 0..dcs.len() {
+            let dc = dcs[dc_idx]
+            if dc.get_str("m_nPrimitiveType") is .Some(prim) && !prim.is_empty() && prim != "RENDER_PRIM_TRIANGLES" {
+                continue
+            }
+            let ic = dc.get_u64("m_nIndexCount") ?? 0
+            if ic < 3 || (ic % 3) != 0 { continue }
+            let bv_i = dc.get_i64("m_nBaseVertex") ?? 0
+            let base_v: u64 = if bv_i >= 0 { bv_i.to_u64() } else { 0 }
+            let vc = dc.get_u64("m_nVertexCount") ?? 0
+            let si = dc.get_u64("m_nStartIndex") ?? 0
+            let mat = dc.get_str("m_material") ?? ""
+            let comp_nt = dc.get_bool("m_bUseCompressedNormalTangent") ?? false
+            let has_lm = dc.get_bool("m_bHasBakedLightingFromLightMap") ?? false
+            let tint: [f32; 3] = [1.0, 1.0, 1.0]
+            if dc.get_array("m_vTintColor") is .Some(ta) && ta.len() >= 3 {
+                tint = [ta[0].as_f32() ?? 1.0, ta[1].as_f32() ?? 1.0, ta[2].as_f32() ?? 1.0]
+            }
+            let vbs: Vec<(u64, u64)> = []
+            if dc.get_array("m_vertexBuffers") is .Some(arr) {
+                for j in 0..arr.len() {
+                    let h = arr[j].get_i64("m_hBuffer") ?? -1
+                    if h >= 0 {
+                        vbs.push((h.to_u64(), arr[j].get_u64("m_nBindOffsetBytes") ?? 0))
+                    }
+                }
+            }
+            let ib_bind: (u64, u64) = (0, 0)
+            if dc.get("m_indexBuffer") is .Some(ib) {
+                let h = ib.get_i64("m_hBuffer") ?? 0
+                if h >= 0 {
+                    ib_bind = (h.to_u64(), ib.get_u64("m_nBindOffsetBytes") ?? 0)
+                }
+            }
+            out.push(DrawCallSpec {
+                sub_scene_object: sub_idx,
+                draw_call_index: dc_idx,
+                material: move mat,
+                base_vertex: base_v,
+                vertex_count: vc,
+                start_index: si,
+                index_count: ic,
+                vb_bindings: move vbs,
+                ib_binding: ib_bind,
+                compressed_nt: comp_nt,
+                tint_color: tint,
+                has_baked_lightmap: has_lm,
+            })
+        }
+    }
+    out
+}
+
+priv fn model_stem_from_path(path: str) -> str {
+    let slash: Option<u64> = .None
+    for i in 0..path.len() { if path.byte(i) == 47 { slash = .Some(i) } }
+    let leaf = if slash is .Some(p) { path[p + 1..path.len()].clone() } else { path.clone() }
+    if leaf.ends_with(".vmdl_c") { leaf[0..leaf.len() - 7].clone() }
+    else if leaf.ends_with(".vmesh_c") { leaf[0..leaf.len() - 8].clone() }
+    else { leaf }
+}
+
+priv fn load_compiled_model(
+    unpacked_dir: str,
+    map_vpk: Vpk,
+    pak: Option<view Vpk>,
+    model_path: str,
+) -> Option<LoadedModel> needs { std.sys.Fs } fails { Error } {
+    let .Some(bytes) = read_asset_bytes(unpacked_dir, map_vpk, pak, model_path)? else { return .None }
+    let res = Resource.parse(bytes.view_of())?
+    let stem = model_stem_from_path(compiled_asset_path(model_path))
+
+    let ref_meshes: Vec<str> = []
+    let lod_masks: Vec<u64> = []
+    if (try res.decode_data(bytes.view_of())) is .Ok(data) {
+        let root = data.root()
+        if root.get_array("m_refMeshes") is .Some(arr) {
+            for i in 0..arr.len() {
+                if arr[i].as_str() is .Some(p) && !p.is_empty() { ref_meshes.push(move p) }
+            }
+        }
+        if root.get_array("m_refLODGroupMasks") is .Some(arr) {
+            for i in 0..arr.len() { lod_masks.push(arr[i].as_u64() ?? 0) }
+        }
+    }
+
+    let embedded = decode_resource_meshes(res, bytes.view_of())?
+    let sub_meshes: Vec<LoadedSubMesh> = []
+    if !embedded.is_empty() {
+        for i in 0..embedded.len() {
+            let slot = embedded[i].mesh_index
+            let keep = (slot >= lod_masks.len() || lod_masks[slot] == 0 || (lod_masks[slot] & 1) != 0)
+                || (i >= lod_masks.len() || lod_masks[i] == 0 || (lod_masks[i] & 1) != 0)
+            if !keep { continue }
+            let dcs: Vec<DrawCallSpec> = if embedded[i].mdat_block is .Some(bi) && bi < res.blocks.len() {
+                let mdat = res.decode_kv3_block(bytes.view_of(), res.blocks[bi])?
+                parse_mdat_draw_calls(mdat.root)
+            } else {
+                []
+            }
+            if !dcs.is_empty() {
+                let buf = MeshBuffers {
+                    name: embedded[i].name.clone(),
+                    mesh_index: embedded[i].mesh_index,
+                    mdat_block: embedded[i].mdat_block,
+                    vertex_buffers: [
+                        VertexBuffer {
+                            element_count: vb.element_count,
+                            stride: vb.stride,
+                            fields: [InputField { semantic_name: f.semantic_name.clone(), semantic_index: f.semantic_index, format: f.format, offset: f.offset, slot: f.slot } for f in vb.fields],
+                            data: [b for b in vb.data],
+                        } for vb in embedded[i].vertex_buffers
+                    ],
+                    index_buffers: [
+                        IndexBuffer { element_count: ib.element_count, element_size: ib.element_size, data: [b for b in ib.data] }
+                        for ib in embedded[i].index_buffers
+                    ],
+                }
+                sub_meshes.push(LoadedSubMesh { buffers: move buf, draw_calls: move dcs })
+            }
+        }
+    } else if !ref_meshes.is_empty() {
+        for i in 0..ref_meshes.len() {
+            if i < lod_masks.len() && lod_masks[i] != 0 && (lod_masks[i] & 1) == 0 { continue }
+            let .Some(mbytes) = read_asset_bytes(unpacked_dir, map_vpk, pak, ref_meshes[i])? else { continue }
+            let mres = Resource.parse(mbytes.view_of())?
+            let dec = decode_resource_meshes(mres, mbytes.view_of())?
+            let dcs: Vec<DrawCallSpec> = if (try mres.decode_data(mbytes.view_of())) is .Ok(md) {
+                parse_mdat_draw_calls(md.root())
+            } else {
+                []
+            }
+            if !dec.is_empty() && !dcs.is_empty() {
+                let first = dec.slice(0, 1)
+                for b in move first {
+                    sub_meshes.push(LoadedSubMesh { buffers: move b, draw_calls: move dcs })
+                    break
+                }
+            }
+        }
+    }
+
+    .Some(LoadedModel { stem: move stem, sub_meshes: move sub_meshes })
+}
+
+priv fn parse_source_transform_kv3(v: Kv3Value) -> Option<[f32; 16]> {
+    let vals: [f32; 12] = [0.0; 12]
+    if v.as_array() is .Some(arr) && arr.len() >= 12 {
+        for i in 0..12 { vals[i] = arr[i].as_f32() ?? 0.0 }
+        let m = source_matrix3x4_to_scene(vals)
+        return if mat4_is_finite(m) { .Some(m) } else { .None }
+    }
+    if v.as_bytes() is .Some(b) && b.len() >= 48 {
+        for i in 0..12 { vals[i] = std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)) }
+        let m = source_matrix3x4_to_scene(vals)
+        return if mat4_is_finite(m) { .Some(m) } else { .None }
+    }
+    .None
+}
+
+priv fn parse_scene_object_tint_kv3(v: Kv3Value) -> [f32; 4] {
+    if v.as_array() is .Some(arr) && arr.len() >= 3 {
+        let r = arr[0].as_f32() ?? 1.0
+        let g = arr[1].as_f32() ?? 1.0
+        let b = arr[2].as_f32() ?? 1.0
+        let a = if arr.len() >= 4 { arr[3].as_f32() ?? 1.0 } else { 1.0 }
+        let norm_r = if r > 1.0 || g > 1.0 || b > 1.0 { srgb_to_linear((r / 255.0).clamp(0.0, 1.0)) } else { r.clamp(0.0, 4.0) }
+        let norm_g = if r > 1.0 || g > 1.0 || b > 1.0 { srgb_to_linear((g / 255.0).clamp(0.0, 1.0)) } else { g.clamp(0.0, 4.0) }
+        let norm_b = if r > 1.0 || g > 1.0 || b > 1.0 { srgb_to_linear((b / 255.0).clamp(0.0, 1.0)) } else { b.clamp(0.0, 4.0) }
+        let norm_a = if a > 1.0 { (a / 255.0).clamp(0.0, 1.0) } else { a.clamp(0.0, 1.0) }
+        return [norm_r, norm_g, norm_b, norm_a]
+    }
+    [1.0, 1.0, 1.0, 1.0]
+}
+
+priv fn parse_lightmap_uv_scale(li: Kv3Value) -> Option<[f32; 2]> {
+    if li.get_array("m_vLightmapUvScale") is .Some(arr) && arr.len() >= 2 {
+        let sx = arr[0].as_f32() ?? 1.0
+        let sy = arr[1].as_f32() ?? 1.0
+        if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 {
+            return .Some([sx, sy])
+        }
+    }
+    .None
+}
+
+/// Extracted draw paired with its sorting group (`Opaque=0`, `Blend=1`, `Effects=2`).
+pub struct RankedDraw {
+    pub group_rank: u8
+    pub order: u64
+    pub draw: deadeye.pack.Draw
+}
+
+/// Mutable state shared across main-world and skybox extraction.
+pub struct WorldExtractState {
+    pub geom: GeometryBuilder
+    pub tex: TexturePackBuilder
+    pub materials: Vec<deadeye.pack.Material>
+    pub mat_groups: Vec<MaterialGroup>
+    pub mat_foliage: Vec<bool>
+    pub mat_overlay: Vec<bool>
+    pub stats: deadeye.pack.Stats
+    priv mat_index: Map<str, u32>
+}
+
+pub fn WorldExtractState.new() -> WorldExtractState {
+    WorldExtractState.new_with_compact(false)
+}
+
+pub fn WorldExtractState.new_with_compact(compact: bool) -> WorldExtractState {
+    WorldExtractState {
+        geom: GeometryBuilder.new(),
+        tex: TexturePackBuilder.new_with_compact(compact),
+        materials: [],
+        mat_groups: [],
+        mat_foliage: [],
+        mat_overlay: [],
+        stats: deadeye.pack.Stats.empty(),
+        mat_index: Map.new<str, u32>(),
+    }
+}
+
+priv fn WorldExtractState.resolve_material(
+    mut st: WorldExtractState,
+    unpacked_dir: str,
+    map_vpk: Vpk,
+    pak: Option<view Vpk>,
+    mat_path: str,
+    tint: [f32; 4],
+) -> Option<u32> needs { std.sys.Fs } {
+    let norm = normalize_asset_path(mat_path)
+    if norm.is_empty() { return .None }
+    let key_base = if norm.ends_with("_c") { norm[0..norm.len() - 2].clone() } else { norm }
+    let tr = (tint[0].clamp(0.0, 4.0) * 1000.0).round().to_i64()
+    let tg = (tint[1].clamp(0.0, 4.0) * 1000.0).round().to_i64()
+    let tb = (tint[2].clamp(0.0, 4.0) * 1000.0).round().to_i64()
+    let ta = (tint[3].clamp(0.0, 1.0) * 1000.0).round().to_i64()
+    let cache_key = "$key_base|$tr,$tg,$tb,$ta"
+    if st.mat_index.lookup(cache_key) is .Some(existing) {
+        return .Some(existing)
+    }
+
+    let vmat_opt: Option<VmatParams> = match (try read_asset_bytes(unpacked_dir, map_vpk, pak, key_base)) {
+        .Ok(.Some(bytes)) => match (try VmatParams.from_vmat_bytes(bytes.view_of())) {
+            .Ok(vp) => .Some(move vp)
+            .Err(_) => .None
+        }
+        _ => .None
+    }
+
+    if vmat_opt is .Some(vp) {
+        if vp.is_skipped_tool(key_base) { return .None }
+        let leaf = model_stem_from_path(key_base)
+        let desc = describe_vmat(leaf, vp, tint)
+        let mat = desc.material
+        let grp = desc.group
+        let is_fol = vp.shader_name == "csgo_foliage.vfx"
+        let is_ov = vp.is_overlay()
+        for w in desc.wants {
+            if load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut st.tex, w.path, w.semantic, w.srgb, w.max_size, w.param) is .Some((tidx, fmt, _)) {
+                fill_material_slot(mut mat, w.slot, tidx, fmt)
+                st.stats.material_textures_game += 1
+            } else {
+                st.stats.material_textures_missing += 1
+            }
+        }
+        let fam = shading_family_index(mat.shading)
+        st.stats.shading[fam] += 1
+        let idx = st.materials.len().to_u32()
+        st.materials.push(move mat)
+        st.mat_groups.push(grp)
+        st.mat_foliage.push(is_fol)
+        st.mat_overlay.push(is_ov)
+        st.mat_index.insert(move cache_key, idx)
+        return .Some(idx)
+    }
+
+    if is_known_tool_material_path(key_base) { return .None }
+    let fallback_mat = deadeye.pack.Material {
+        name: model_stem_from_path(key_base),
+        shader: "",
+        shading: .Generic,
+        base_color: .None,
+        base_color_factor: tint,
+        normal: .None,
+        occlusion: .None,
+        alpha: .Opaque,
+        double_sided: false,
+    }
+    st.stats.shading[0] += 1
+    let idx = st.materials.len().to_u32()
+    st.materials.push(move fallback_mat)
+    st.mat_groups.push(.Opaque)
+    st.mat_foliage.push(false)
+    st.mat_overlay.push(false)
+    st.mat_index.insert(move cache_key, idx)
+    .Some(idx)
+}
+
+priv fn find_vb_attr(
+    buffers: MeshBuffers,
+    bindings: Vec<(u64, u64)>,
+    semantic: str,
+    index: u32,
+) -> Option<(u64, u64, InputField)> {
+    for b in bindings {
+        let h = b.0
+        let off_bytes = b.1
+        if h >= buffers.vertex_buffers.len() { continue }
+        let vb = buffers.vertex_buffers[h]
+        if vb.find_field(semantic, index) is .Some(f) {
+            let v_off = if vb.stride > 0 { off_bytes / vb.stride } else { 0 }
+            return .Some((h, v_off, move f))
+        }
+    }
+    .None
+}
+
+priv fn uvs_in_atlas(uvs: Vec<[f32; 2]>) -> bool {
+    for uv in uvs {
+        if !(uv[0] >= -0.001 && uv[0] <= 1.001 && uv[1] >= -0.001 && uv[1] <= 1.001) {
+            return false
+        }
+    }
+    !uvs.is_empty()
+}
+
+/// Extracts one draw call from `buffers` and emits a `deadeye.pack.Draw` into `st.geom`.
+priv fn emit_draw_call_to_pack(
+    mut st: WorldExtractState,
+    buffers: MeshBuffers,
+    dc: DrawCallSpec,
+    lm_scale: [f32; 2],
+    mat_idx: u32,
+    draw_name: str,
+    world_model: [f32; 16],
+    mut out: Vec<RankedDraw>,
+) fails { Error } {
+    let ib_h = dc.ib_binding.0
+    if ib_h >= buffers.index_buffers.len() { return }
+    let ib = buffers.index_buffers[ib_h]
+    if ib.element_size == 0 { return }
+    let ib_start = (dc.ib_binding.1 / ib.element_size) + dc.start_index
+    if ib_start + dc.index_count > ib.element_count { return }
+    let raw_indices = ib.slice_u32(ib_start, dc.index_count)?
+    if raw_indices.len() < 3 || (raw_indices.len() % 3) != 0 { return }
+
+    let .Some((pos_h, pos_voff, pos_field)) = find_vb_attr(buffers, dc.vb_bindings, "POSITION", 0) else { return }
+    let pos_vb = buffers.vertex_buffers[pos_h]
+    let pos_base = pos_voff + dc.base_vertex
+    if pos_base >= pos_vb.element_count { return }
+    let max_vert = pos_vb.element_count - pos_base
+
+    // Compact used vertices.
+    let remap = Map.new<u32, u32>()
+    let used: Vec<u64> = []
+    let indices = Vec.with_capacity<u32>(raw_indices.len())
+    for raw_i in raw_indices {
+        let local = raw_i.to_u64()
+        if local >= max_vert { return }
+        let id: u32 = if remap.lookup(raw_i) is .Some(existing) {
+            existing
+        } else {
+            let next = used.len().to_u32()
+            used.push(local)
+            remap.insert(raw_i, next)
+            next
+        }
+        indices.push(id)
+    }
+    if used.is_empty() { return }
+
+    let positions = Vec.with_capacity<[f32; 3]>(used.len())
+    for v in used {
+        let .Some(p) = pos_vb.read_f32x4(pos_field, pos_base + v) else { return }
+        let g = source_point_to_scene([p[0], p[1], p[2]])
+        if !(g[0].is_finite() && g[1].is_finite() && g[2].is_finite()) { return }
+        positions.push(g)
+    }
+
+    let overlay_off: f32 = if st.mat_overlay[mat_idx.to_u64()] { OVERLAY_NORMAL_OFFSET } else { 0.0 }
+    let keep_color = !st.mat_foliage[mat_idx.to_u64()]
+
+    // Normals & tangents
+    let normals_opt: Option<Vec<[u8; 3]>> = .None
+    let tangents_opt: Option<Vec<[u8; 4]>> = .None
+    if find_vb_attr(buffers, dc.vb_bindings, "NORMAL", 0) is .Some((n_h, n_voff, n_field)) {
+        let n_vb = buffers.vertex_buffers[n_h]
+        let t_attr = find_vb_attr(buffers, dc.vb_bindings, "TANGENT", 0)
+        let ns = Vec.with_capacity<[u8; 3]>(used.len())
+        let ts = Vec.with_capacity<[u8; 4]>(used.len())
+        let has_t = false
+        for out_idx in 0..used.len() {
+            let vi = n_voff + dc.base_vertex + used[out_idx]
+            let n_src: [f32; 3] = [0.0, 0.0, 1.0]
+            let t_src: Option<[f32; 4]> = .None
+            if dc.compressed_nt && n_field.format == 42 {
+                let raw4 = n_vb.read_raw4(n_field, vi) ?? [0, 0, 0, 0]
+                let packed = raw4[0].to_u32() | (raw4[1].to_u32() << 8) | (raw4[2].to_u32() << 16) | (raw4[3].to_u32() << 24)
+                let (dn, dt) = decompress_normal_tangent_r32_uint(packed)
+                n_src = dn
+                t_src = .Some(dt)
+                has_t = true
+            } else if dc.compressed_nt && n_field.format == 28 {
+                let raw4 = n_vb.read_raw4(n_field, vi) ?? [128, 128, 128, 128]
+                let (dn, dt) = decompress_normal_tangent_rgba8(raw4)
+                n_src = dn
+                t_src = .Some(dt)
+                has_t = true
+            } else {
+                let n4 = n_vb.read_f32x4(n_field, vi) ?? [0.0, 0.0, 1.0, 0.0]
+                n_src = [n4[0], n4[1], n4[2]]
+                if t_attr is .Some((t_h, t_voff, t_field)) {
+                    let t_vb = buffers.vertex_buffers[t_h]
+                    if t_vb.read_f32x4(t_field, t_voff + dc.base_vertex + used[out_idx]) is .Some(tv) {
+                        t_src = .Some(tv)
+                        has_t = true
+                    }
+                }
+            }
+            if overlay_off != 0.0 {
+                let ng = vec3_normalize([n_src[1], n_src[2], n_src[0]], [0.0, 1.0, 0.0])
+                let cur_p = positions[out_idx]
+                positions[out_idx] = [cur_p[0] + ng[0] * overlay_off, cur_p[1] + ng[1] * overlay_off, cur_p[2] + ng[2] * overlay_off]
+            }
+            ns.push([snorm8_byte(n_src[1]), snorm8_byte(n_src[2]), snorm8_byte(n_src[0])])
+            if t_src is .Some(tv) {
+                ts.push([snorm8_byte(tv[1]), snorm8_byte(tv[2]), snorm8_byte(tv[0]), snorm8_byte(if tv[3] < 0.0 { -1.0 } else { 1.0 })])
+            }
+        }
+        normals_opt = .Some(move ns)
+        if has_t && ts.len() == used.len() {
+            tangents_opt = .Some(move ts)
+        }
+    }
+
+    // UVs (0, 1, lightmap 3)
+    let uv0_vec = Vec.with_capacity<[f32; 2]>(used.len())
+    if find_vb_attr(buffers, dc.vb_bindings, "TEXCOORD", 0) is .Some((u_h, u_voff, u_f)) {
+        let uvb = buffers.vertex_buffers[u_h]
+        for v in used {
+            let u4 = uvb.read_f32x4(u_f, u_voff + dc.base_vertex + v) ?? [0.0, 0.0, 0.0, 1.0]
+            uv0_vec.push([u4[0], u4[1]])
+        }
+    } else {
+        for _ in 0..used.len() { uv0_vec.push([0.0, 0.0]) }
+    }
+
+    let uv1_opt: Option<Vec<[f32; 2]>> = if find_vb_attr(buffers, dc.vb_bindings, "TEXCOORD", 1) is .Some((u_h, u_voff, u_f)) {
+        let uvb = buffers.vertex_buffers[u_h]
+        let vec = Vec.with_capacity<[f32; 2]>(used.len())
+        for v in used {
+            let u4 = uvb.read_f32x4(u_f, u_voff + dc.base_vertex + v) ?? [0.0, 0.0, 0.0, 1.0]
+            vec.push([u4[0], u4[1]])
+        }
+        .Some(move vec)
+    } else {
+        .None
+    }
+
+    let lm_opt: Option<Vec<[f32; 2]>> = if find_vb_attr(buffers, dc.vb_bindings, "TEXCOORD", 3) is .Some((u_h, u_voff, u_f)) {
+        let uvb = buffers.vertex_buffers[u_h]
+        let vec = Vec.with_capacity<[f32; 2]>(used.len())
+        for v in used {
+            let u4 = uvb.read_f32x4(u_f, u_voff + dc.base_vertex + v) ?? [0.0, 0.0, 0.0, 1.0]
+            vec.push([u4[0] * lm_scale[0], u4[1] * lm_scale[1]])
+        }
+        .Some(move vec)
+    } else {
+        .None
+    }
+
+    let colors_span: Option<deadeye.pack.Span> = if keep_color {
+        if find_vb_attr(buffers, dc.vb_bindings, "COLOR", 0) is .Some((c_h, c_voff, c_f)) {
+            let cvb = buffers.vertex_buffers[c_h]
+            let cols = Vec.with_capacity<[u8; 4]>(used.len())
+            for v in used {
+                let vi = c_voff + dc.base_vertex + v
+                if c_f.format == 28 && cvb.read_raw4(c_f, vi) is .Some(raw4) {
+                    cols.push(raw4)
+                } else {
+                    let c4 = cvb.read_f32x4(c_f, vi) ?? [1.0, 1.0, 1.0, 1.0]
+                    cols.push([
+                        (c4[0].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+                        (c4[1].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+                        (c4[2].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+                        (c4[3].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+                    ])
+                }
+            }
+            .Some(pack_rgba8_stream(mut st.geom, cols))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let paint_span: Option<deadeye.pack.Span> = if find_vb_attr(buffers, dc.vb_bindings, "TEXCOORD", 4) is .Some((p_h, p_voff, p_f)) {
+        let pvb = buffers.vertex_buffers[p_h]
+        let ps = Vec.with_capacity<[u8; 4]>(used.len())
+        for v in used {
+            let vi = p_voff + dc.base_vertex + v
+            if p_f.format == 28 && pvb.read_raw4(p_f, vi) is .Some(raw4) {
+                ps.push(raw4)
+            } else {
+                let p4 = pvb.read_f32x4(p_f, vi) ?? [0.0, 0.0, 0.0, 0.0]
+                ps.push([
+                    (p4[0].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+                    (p4[1].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+                    (p4[2].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+                    (p4[3].clamp(0.0, 1.0) * 255.0).round().to_u8(),
+                ])
+            }
+        }
+        .Some(pack_rgba8_stream(mut st.geom, ps))
+    } else {
+        .None
+    }
+
+    let vert_count = positions.len()
+    let (pos_span, restore, local_bounds) = pack_positions_snorm16(mut st.geom, positions)
+    let model = mat4_mul(world_model, restore)
+    let mirrored = mat4_det3(model) < 0.0
+    if mirrored { st.stats.mirrored += 1 }
+    let uv0_span = pack_uv_span(mut st.geom, uv0_vec)
+
+    let lightmap: Option<deadeye.pack.LightmapUv> = .None
+    let uv1_span: Option<deadeye.pack.UvSpan> = .None
+    if lm_opt is .Some(lm_uvs) {
+        if uv1_opt is .Some(u1) {
+            uv1_span = .Some(pack_uv_span(mut st.geom, u1))
+            if dc.has_baked_lightmap || uvs_in_atlas(lm_uvs) {
+                lightmap = .Some(pack_lightmap_uv(mut st.geom, lm_uvs, .Texcoord2))
+                st.stats.lightmapped_texcoord2 += 1
+            }
+        } else {
+            if dc.has_baked_lightmap || uvs_in_atlas(lm_uvs) {
+                lightmap = .Some(pack_lightmap_uv(mut st.geom, lm_uvs, .Texcoord1))
+                st.stats.lightmapped_texcoord1 += 1
+            }
+            uv1_span = .Some(pack_uv_span(mut st.geom, lm_uvs))
+        }
+    } else if uv1_opt is .Some(u1) {
+        if dc.has_baked_lightmap && uvs_in_atlas(u1) {
+            lightmap = .Some(pack_lightmap_uv(mut st.geom, u1, .Texcoord1))
+            st.stats.lightmapped_texcoord1 += 1
+        }
+        uv1_span = .Some(pack_uv_span(mut st.geom, u1))
+    }
+    if lightmap.is_none() { st.stats.unlit += 1 }
+
+    let frames_span = pack_frames_snorm8(mut st.geom, normals_opt, tangents_opt, vert_count)
+    let index_count = indices.len().to_u32()
+    let (idx_span, idx_fmt) = pack_indices(mut st.geom, indices, vert_count, mirrored)
+    let wbounds = transformed_bounds(local_bounds, model)
+
+    st.stats.vertices += vert_count
+    st.stats.triangles += (index_count / 3).to_u64()
+    let rank = st.mat_groups[mat_idx.to_u64()].rank()
+    let ord = out.len()
+    out.push(RankedDraw {
+        group_rank: rank,
+        order: ord,
+        draw: deadeye.pack.Draw {
+            name: draw_name.clone(),
+            model: model,
+            vertex_count: vert_count.to_u32(),
+            positions: pos_span,
+            uv0: uv0_span,
+            uv1: uv1_span,
+            lightmap: lightmap,
+            frames: frames_span,
+            colors: colors_span,
+            paint: paint_span,
+            indices: idx_span,
+            index_format: idx_fmt,
+            index_count: index_count,
+            instances: .None,
+            material: mat_idx,
+            bounds: wbounds,
+        },
+    })
+}
+
+priv fn is_renderable_entity_class(cls: str) -> bool {
+    cls == "func_brush" || cls == "func_water" || cls == "func_breakable"
+        || cls == "func_illusionary" || cls == "func_wall" || cls == "func_wall_toggle"
+        || cls == "func_door" || cls == "func_door_rotating" || cls == "func_movelinear"
+        || cls == "func_rotating" || cls == "prop_static" || cls == "prop_dynamic"
+        || cls == "prop_dynamic_override" || cls == "prop_dynamic_ornament"
+        || cls == "prop_physics" || cls == "prop_physics_multiplayer" || cls == "prop_physics_override"
+        || cls == "prop_door_rotating" || cls == "prop_ragdoll"
+}
+
+/// Extracts all world-node & renderable-entity draws from one compiled Source 2 map/prefab VPK,
+/// returning `(sorted_draws, fnv1a_content_hash)`.
+pub fn extract_vpk_draws(
+    mut st: WorldExtractState,
+    map_vpk: Vpk,
+    map_name: str,
+    unpacked_dir: str,
+    pak: Option<view Vpk>,
+    entities: Vec<Entity>,
+) -> (Vec<deadeye.pack.Draw>, u64) needs { std.sys.Fs } fails { Error } {
+    let hash = std.hash.fnv1a(std.bytes.of_str(map_name).view_of())
+    let world_path = "maps/$map_name/world.vwrld_c"
+    let worldnode_paths: Vec<str> = []
+    let world_lm_scale: [f32; 2] = [1.0, 1.0]
+
+    if map_vpk.has_entry(world_path) {
+        let bytes = map_vpk.read_checked(world_path)?
+        hash = hash.rotate_left(1) ^ std.hash.fnv1a(bytes.view_of())
+        let res = Resource.parse(bytes.view_of())?
+        let data = res.decode_data(bytes.view_of())?
+        if data.root().get("m_worldLightingInfo") is .Some(li) {
+            if parse_lightmap_uv_scale(li) is .Some(sc) { world_lm_scale = sc }
+        }
+        if data.root().get_array("m_worldNodes") is .Some(nodes) {
+            for i in 0..nodes.len() {
+                if nodes[i].get_str("m_worldNodePrefix") is .Some(prefix) && !prefix.is_empty() {
+                    let norm = normalize_asset_path(prefix)
+                    worldnode_paths.push("${norm}.vwnod_c")
+                }
+            }
+        }
+    }
+    if worldnode_paths.is_empty() {
+        let prefix = "maps/$map_name/worldnodes/"
+        for e in map_vpk.directory.entries {
+            if e.path.starts_with(prefix) && e.path.ends_with(".vwnod_c") {
+                worldnode_paths.push(e.path.clone())
+            }
+        }
+        worldnode_paths.sort()
+    }
+
+    let ranked: Vec<RankedDraw> = []
+
+    for wn_path in worldnode_paths {
+        let .Some(bytes) = read_asset_bytes(unpacked_dir, map_vpk, pak, wn_path)? else { continue }
+        hash = hash.rotate_left(1) ^ std.hash.fnv1a(bytes.view_of())
+        let res = Resource.parse(bytes.view_of())?
+        let data = res.decode_data(bytes.view_of())?
+        let root = data.root()
+        let lm_scale = world_lm_scale
+        if root.get("m_nodeLightingInfo") is .Some(li) && (li.get_bool("m_bHasLightmaps") ?? false) {
+            if parse_lightmap_uv_scale(li) is .Some(sc) { lm_scale = sc }
+        }
+
+        // Standard world-node scene objects.
+        if root.get_array("m_sceneObjects") is .Some(sos) {
+            for so_idx in 0..sos.len() {
+                let so = sos[so_idx]
+                if ((so.get_u64("m_nObjectTypeFlags") ?? 0) & OBJECT_TYPE_BLOCK_LIGHT) != 0 { continue }
+                let .Some(mpath) = so.get_str("m_renderableModel") else { continue }
+                if mpath.is_empty() { continue }
+                let world_m = if so.get("m_vTransform") is .Some(tv) {
+                    parse_source_transform_kv3(tv) ?? mat4_identity()
+                } else {
+                    mat4_identity()
+                }
+                let so_tint: [f32; 4] = if so.get("m_vTintColor") is .Some(tc) {
+                    parse_scene_object_tint_kv3(tc)
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                }
+                let .Some(model) = load_compiled_model(unpacked_dir, map_vpk, pak, mpath)? else { continue }
+                let counter: u64 = 0
+                for sub in model.sub_meshes {
+                    for dc in sub.draw_calls {
+                        let tint: [f32; 4] = [
+                            so_tint[0] * dc.tint_color[0],
+                            so_tint[1] * dc.tint_color[1],
+                            so_tint[2] * dc.tint_color[2],
+                            so_tint[3],
+                        ]
+                        let dname = "${model.stem}.meshset_$counter"
+                        counter += 1
+                        if st.resolve_material(unpacked_dir, map_vpk, pak, dc.material, tint) is .Some(midx) {
+                            emit_draw_call_to_pack(mut st, sub.buffers, dc, lm_scale, midx, dname, world_m, mut ranked)?
+                        }
+                    }
+                }
+            }
+        }
+
+        // Aggregate scene objects.
+        if root.get_array("m_aggregateSceneObjects") is .Some(aggs) {
+            for a_idx in 0..aggs.len() {
+                let agg = aggs[a_idx]
+                let .Some(mpath) = agg.get_str("m_renderableModel") else { continue }
+                if mpath.is_empty() { continue }
+                let .Some(model) = load_compiled_model(unpacked_dir, map_vpk, pak, mpath)? else { continue }
+                if model.sub_meshes.is_empty() { continue }
+                let sub0 = model.sub_meshes[0]
+                let .Some(agg_meshes) = agg.get_array("m_aggregateMeshes") else { continue }
+                let xf_cursor: u64 = 0
+                for frag_idx in 0..agg_meshes.len() {
+                    let am = agg_meshes[frag_idx]
+                    let has_xf = am.get_bool("m_bHasTransform") ?? false
+                    let world_m = mat4_identity()
+                    if has_xf {
+                        if agg.get_array("m_fragmentTransforms") is .Some(xfs) && xf_cursor < xfs.len() {
+                            world_m = parse_source_transform_kv3(xfs[xf_cursor]) ?? mat4_identity()
+                        }
+                        xf_cursor += 1
+                    }
+                    if ((am.get_u64("m_objectFlags") ?? 0) & OBJECT_TYPE_BLOCK_LIGHT) != 0 { continue }
+                    let lod = am.get_u64("m_nLODGroupMask") ?? 0
+                    if lod != 0 && (lod & 1) == 0 { continue }
+                    let dc_idx = am.get_u64("m_nDrawCallIndex") ?? 0
+                    let chosen: Option<u64> = .None
+                    for k in 0..sub0.draw_calls.len() {
+                        if sub0.draw_calls[k].draw_call_index == dc_idx { chosen = .Some(k); break }
+                    }
+                    let di = chosen ?? dc_idx
+                    if di >= sub0.draw_calls.len() { continue }
+                    let dc = sub0.draw_calls[di]
+                    let ft: [f32; 4] = if am.get("m_vTintColor") is .Some(tc) {
+                        parse_scene_object_tint_kv3(tc)
+                    } else {
+                        [1.0, 1.0, 1.0, 1.0]
+                    }
+                    let tint: [f32; 4] = [ft[0] * dc.tint_color[0], ft[1] * dc.tint_color[1], ft[2] * dc.tint_color[2], 1.0]
+                    let dname = "${model.stem}_fragment$frag_idx"
+                    if st.resolve_material(unpacked_dir, map_vpk, pak, dc.material, tint) is .Some(midx) {
+                        emit_draw_call_to_pack(mut st, sub0.buffers, dc, lm_scale, midx, dname, world_m, mut ranked)?
+                    }
+                }
+            }
+        }
+    }
+
+    // Renderable entities (props, brushes, doors).
+    for ent in entities {
+        let cls = ent.classname()
+        if !is_renderable_entity_class(cls) || !ent.is_enabled() { continue }
+        if ent.get("nodraw") is .Some(nd) && (eq_ascii_ci(nd, "true") || nd == "1") { continue }
+        let .Some(mpath) = ent.get("model") else { continue }
+        if !mpath.ends_with(".vmdl") && !mpath.ends_with(".vmdl_c") { continue }
+        let renderamt = entity_f32(ent, "renderamt", 255.0)
+        if !renderamt.is_finite() || renderamt <= 0.0 { continue }
+
+        let origin = entity_vec3(ent, "origin") ?? [0.0, 0.0, 0.0]
+        let angles = entity_vec3(ent, "angles") ?? [0.0, 0.0, 0.0]
+        let sc = entity_vec3(ent, "scales") ?? [1.0, 1.0, 1.0]
+        let src_m = mat4_mul(mat4_mul(mat4_translation(origin), source_angles_rotation(angles)), mat4_scale(sc))
+        let world_m = source_mat4_to_scene(src_m)
+        if !mat4_is_finite(world_m) { continue }
+
+        let rc = entity_vec3(ent, "rendercolor") ?? [255.0, 255.0, 255.0]
+        let ent_tint: [f32; 4] = [
+            srgb_to_linear((rc[0] / 255.0).clamp(0.0, 1.0)),
+            srgb_to_linear((rc[1] / 255.0).clamp(0.0, 1.0)),
+            srgb_to_linear((rc[2] / 255.0).clamp(0.0, 1.0)),
+            (renderamt / 255.0).clamp(0.0, 1.0),
+        ]
+        let .Some(model) = load_compiled_model(unpacked_dir, map_vpk, pak, mpath)? else { continue }
+        for s_idx in 0..model.sub_meshes.len() {
+            let sub = model.sub_meshes[s_idx]
+            for dc in sub.draw_calls {
+                let tint: [f32; 4] = [
+                    ent_tint[0] * dc.tint_color[0],
+                    ent_tint[1] * dc.tint_color[1],
+                    ent_tint[2] * dc.tint_color[2],
+                    ent_tint[3],
+                ]
+                let dname = "${model.stem}.mesh_$s_idx"
+                if st.resolve_material(unpacked_dir, map_vpk, pak, dc.material, tint) is .Some(midx) {
+                    emit_draw_call_to_pack(mut st, sub.buffers, dc, world_lm_scale, midx, dname, world_m, mut ranked)?
+                }
+            }
+        }
+    }
+
+    // Sort draws: Opaque (0) -> Blend (1) -> Effects (2), preserving relative order within each bucket.
+    ranked.sort_by { a, b =>
+        if a.group_rank < b.group_rank { .Less }
+        else if a.group_rank > b.group_rank { .Greater }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else { .Equal }
+    }
+    let draws = Vec.with_capacity<deadeye.pack.Draw>(ranked.len())
+    for item in move ranked { draws.push(move item.draw) }
+    (move draws, hash)
+}

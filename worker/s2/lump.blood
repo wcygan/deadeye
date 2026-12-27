@@ -1,0 +1,875 @@
+namespace deadeye.source2
+
+/// One decoded Source 2 entity from `default_ents.vents_c`.
+pub struct Entity {
+    pub values: Map<str, str>
+}
+
+pub fn Entity.get(e: Entity, key: str) -> Option<str> {
+    e.values.lookup(key)
+}
+
+pub fn Entity.classname(e: Entity) -> str {
+    e.values.lookup("classname") ?? ""
+}
+
+pub fn Entity.is_enabled(e: Entity) -> bool {
+    if e.values.lookup("startdisabled") is .Some(v) && (eq_ascii_ci(v, "true") || v == "1") {
+        return false
+    }
+    if e.values.lookup("enabled") is .Some(v) && (eq_ascii_ci(v, "false") || v == "0") {
+        return false
+    }
+    true
+}
+
+priv fn strip_resource_prefix(raw: str) -> str {
+    let s = raw.trim()
+    let prefixes: [str; 6] = [
+        "resource_name:",
+        "resource:",
+        "panorama:",
+        "soundevent:",
+        "subclass:",
+        "entity_name:",
+    ]
+    for p in prefixes {
+        if s.starts_with(p) {
+            s = s[p.len()..s.len()].clone()
+            break
+        }
+    }
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        s = s[1..s.len() - 1].clone()
+    }
+    s
+}
+
+priv fn format_kv3_entity_value(v: Kv3Value) -> str {
+    let body = match v.kind {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int64 { value } => "$value"
+        .UInt64 { value } => "$value"
+        .Float { value } => "$value"
+        .String { value } => value.replace("\r", "").replace("\n", " ")
+        .Array { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push(format_kv3_entity_value(items[i]))
+            }
+            std.text.join(parts, " ")
+        }
+        .BinaryBlob { bytes } => "#[${bytes.len()}]"
+        .Object { .. } => "{}"
+    }
+    body
+}
+
+/// Decodes a compiled `default_ents.vents_c` resource directly into structured `Entity` records.
+pub fn decode_vents_bytes(bytes: [u8]) -> Vec<Entity> fails { Error } {
+    let res = Resource.parse(bytes)?
+    let data = res.decode_data(bytes)?
+    let root = data.root()
+    let .Some(ents) = root.get_array("m_entityKeyValues") else {
+        fail .Corrupt { message: ".vents_c missing m_entityKeyValues" }
+    }
+    let out = Vec.with_capacity<Entity>(ents.len())
+    for i in 0..ents.len() {
+        let ent = ents[i]
+        let map = Map.new<str, str>()
+        if ent.get("keyValues3Data") is .Some(kv) {
+            if kv.get_object("values") is .Some(fields) {
+                for j in 0..fields.len() {
+                    let k = ascii_lower(fields[j].key)
+                    let val = strip_resource_prefix(format_kv3_entity_value(fields[j].value))
+                    map.insert(move k, move val)
+                }
+            }
+        }
+        if map.contains("classname") {
+            out.push(Entity { values: move map })
+        }
+    }
+    out
+}
+
+/// Parses numeric tokens out of a space/comma/bracket-separated entity attribute string.
+pub fn parse_entity_numbers(raw: str) -> Vec<f32> {
+    let clean = raw.replace("[", " ").replace("]", " ").replace(",", " ").replace("\"", " ")
+    let parts = clean.split(" ")
+    let out: Vec<f32> = []
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        if (try std.num.parse_f64(t)) is .Ok(v) && v.is_finite() {
+            out.push(v.to_f32())
+        }
+    }
+    out
+}
+
+pub fn entity_vec3(e: Entity, key: str) -> Option<[f32; 3]> {
+    let .Some(raw) = e.get(key) else { return .None }
+    let nums = parse_entity_numbers(raw)
+    if nums.len() >= 3 { .Some([nums[0], nums[1], nums[2]]) } else { .None }
+}
+
+pub fn entity_f32(e: Entity, key: str, default: f32) -> f32 {
+    let .Some(raw) = e.get(key) else { return default }
+    let t = raw.trim().replace("\"", "")
+    if (try std.num.parse_f64(t)) is .Ok(v) && v.is_finite() { v.to_f32() } else { default }
+}
+
+pub fn entity_i32(e: Entity, key: str) -> Option<i32> {
+    let .Some(raw) = e.get(key) else { return .None }
+    let t = raw.trim().replace("\"", "")
+    let parsed_i: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow {} => .None
+    }
+    if parsed_i is .Some(n) { return .Some(n.to_i32()) }
+    if (try std.num.parse_f64(t)) is .Ok(f) && f.is_finite() { return .Some(f.to_i32()) }
+    .None
+}
+
+// --- Post-processing resource (`.vpost_c`) ---
+
+pub struct VpostData {
+    pub tonemap: Option<deadeye.pack.Tonemap>
+    pub bloom: Option<deadeye.pack.Bloom>
+    pub lut: Option<deadeye.pack.Lut>
+}
+
+pub fn VpostData.empty() -> VpostData {
+    VpostData { tonemap: .None, bloom: .None, lut: .None }
+}
+
+pub fn decode_vpost_bytes(bytes: [u8]) -> VpostData fails { Error } {
+    let res = Resource.parse(bytes)?
+    let data = res.decode_data(bytes)?
+    decode_vpost_kv3(data.root())
+}
+
+pub fn decode_vpost_kv3(root: Kv3Value) -> VpostData {
+    let tonemap: Option<deadeye.pack.Tonemap> = if (root.get_bool("m_bHasTonemapParams") ?? false) {
+        if root.get("m_toneMapParams") is .Some(t) {
+            .Some(deadeye.pack.Tonemap {
+                exposure_bias: t.get_f32("m_flExposureBias") ?? 0.0,
+                shoulder_strength: t.get_f32("m_flShoulderStrength") ?? 0.15,
+                linear_strength: t.get_f32("m_flLinearStrength") ?? 0.5,
+                linear_angle: t.get_f32("m_flLinearAngle") ?? 0.1,
+                toe_strength: t.get_f32("m_flToeStrength") ?? 0.2,
+                toe_num: t.get_f32("m_flToeNum") ?? 0.02,
+                toe_denom: t.get_f32("m_flToeDenom") ?? 0.3,
+                white_point: t.get_f32("m_flWhitePoint") ?? 4.0,
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let bloom: Option<deadeye.pack.Bloom> = if (root.get_bool("m_bHasBloomParams") ?? false) {
+        if root.get("m_bloomParams") is .Some(b) {
+            let mode: deadeye.pack.BloomMode = if b.get_str("m_blendMode") is .Some(ms) {
+                if ms == "BLOOM_BLEND_SCREEN" { .Screen }
+                else if ms == "BLOOM_BLEND_BLUR" { .Blur }
+                else { .Add }
+            } else if b.get_i64("m_blendMode") is .Some(mi) {
+                if mi == 1 { .Screen } else if mi == 2 { .Blur } else { .Add }
+            } else {
+                .Add
+            }
+            .Some(deadeye.pack.Bloom {
+                mode: mode,
+                strength: b.get_f32("m_flBloomStrength") ?? 0.0,
+                screen: b.get_f32("m_flScreenBloomStrength") ?? 0.0,
+                blur: b.get_f32("m_flBlurBloomStrength") ?? 0.0,
+                threshold: b.get_f32("m_flBloomThreshold") ?? 1.0,
+                threshold_width: b.get_f32("m_flBloomThresholdWidth") ?? 1.0,
+                opacity: (b.get_f32("m_nOpacityPercent") ?? 100.0) / 100.0,
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let lut: Option<deadeye.pack.Lut> = if (root.get_bool("m_bHasColorCorrection") ?? false) {
+        let dim_i = root.get_i64("m_nColorCorrectionVolumeDim") ?? 0
+        if dim_i >= 2 && dim_i <= 128 && root.get_bytes("m_colorCorrectionVolumeData") is .Some(raw) {
+            let d = dim_i.to_u64()
+            let texels = d * d * d
+            let weight = (root.get_f32("m_nOpacityPercent") ?? 100.0) / 100.0
+            if raw.len() == texels * 4 {
+                let rgba = std.bytes.Bytes.with_capacity(texels * 4)
+                for i in 0..texels {
+                    rgba.push_byte(raw[i * 4])
+                    rgba.push_byte(raw[i * 4 + 1])
+                    rgba.push_byte(raw[i * 4 + 2])
+                    rgba.push_byte(255)
+                }
+                .Some(deadeye.pack.Lut { dim: d.to_u32(), weight: weight, rgba: std.bytes.Bytes.into_vec(move rgba) })
+            } else if raw.len() == texels * 3 {
+                let rgba = std.bytes.Bytes.with_capacity(texels * 4)
+                for i in 0..texels {
+                    rgba.push_byte(raw[i * 3])
+                    rgba.push_byte(raw[i * 3 + 1])
+                    rgba.push_byte(raw[i * 3 + 2])
+                    rgba.push_byte(255)
+                }
+                .Some(deadeye.pack.Lut { dim: d.to_u32(), weight: weight, rgba: std.bytes.Bytes.into_vec(move rgba) })
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    VpostData { tonemap: tonemap, bloom: bloom, lut: move lut }
+}
+
+// --- Kelvin, Sun, Sky, Skybox, Fog, Indoor Lights, Probes, EnvMaps ---
+
+/// Tanner Helland Kelvin-to-linear-RGB conversion matching `nades_packer::entities::kelvin_to_linear_rgb`.
+pub fn kelvin_to_linear_rgb(kelvin: f32) -> [f32; 3] {
+    let temp = kelvin.clamp(1000.0, 40000.0) / 100.0
+    let r: f32 = if temp <= 66.0 {
+        1.0
+    } else {
+        (329.698_73 * (temp - 60.0).pow(-0.133_204_76) / 255.0).clamp(0.0, 1.0)
+    }
+    let g: f32 = if temp <= 66.0 {
+        ((99.470_8 * temp.ln() - 161.119_57) / 255.0).clamp(0.0, 1.0)
+    } else {
+        (288.122_16 * (temp - 60.0).pow(-0.075_514_85) / 255.0).clamp(0.0, 1.0)
+    }
+    let b: f32 = if temp >= 66.0 {
+        1.0
+    } else if temp <= 19.0 {
+        0.0
+    } else {
+        ((138.517_73 * (temp - 10.0).ln() - 305.044_8) / 255.0).clamp(0.0, 1.0)
+    }
+    [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b)]
+}
+
+/// Extracts directional sun from the first enabled `light_environment`.
+pub fn extract_sun(entities: Vec<Entity>) -> Option<deadeye.pack.Sun> {
+    for e in entities {
+        if e.classname() != "light_environment" || !e.is_enabled() { continue }
+        let angles = entity_vec3(e, "angles") ?? [0.0, 0.0, 0.0]
+        let rot = source_angles_rotation(angles)
+        let fwd_src = vec3_normalize(mat4_transform_vector(rot, [1.0, 0.0, 0.0]), [1.0, 0.0, 0.0])
+        let dir_scene = vec3_normalize([-fwd_src[1], -fwd_src[2], -fwd_src[0]], [0.0, 1.0, 0.0])
+        let color_mode = entity_i32(e, "colormode") ?? 0
+        let base: [f32; 3] = if color_mode != 0 {
+            kelvin_to_linear_rgb(entity_f32(e, "colortemperature", 6600.0))
+        } else {
+            let c = entity_vec3(e, "color") ?? [255.0, 255.0, 255.0]
+            [
+                srgb_to_linear((c[0] / 255.0).clamp(0.0, 1.0)),
+                srgb_to_linear((c[1] / 255.0).clamp(0.0, 1.0)),
+                srgb_to_linear((c[2] / 255.0).clamp(0.0, 1.0)),
+            ]
+        }
+        let intensity = (entity_f32(e, "brightness", 1.0) * entity_f32(e, "brightnessscale", 1.0)).max(0.0)
+        return .Some(deadeye.pack.Sun {
+            direction: dir_scene,
+            color: [base[0] * intensity, base[1] * intensity, base[2] * intensity],
+        })
+    }
+    .None
+}
+
+/// Extracts `light_environment`'s baked shadow mask channel (defaults to 0 when unset).
+pub fn sun_shadow_index(entities: Vec<Entity>) -> Option<u8> {
+    for e in entities {
+        if e.classname() == "light_environment" {
+            let idx = entity_i32(e, "bakedshadowindex") ?? 0
+            if idx >= 0 && idx < 4 { return .Some(idx.to_u8()) }
+            return .None
+        }
+    }
+    .None
+}
+
+pub struct SkyMeta {
+    pub material: str
+    pub yaw: f32
+    pub brightness: f32
+    pub tint_rgb: [f32; 3]
+}
+
+/// Extracts active `env_sky` metadata (preferring prefab entities if supplied).
+pub fn extract_sky_meta(prefab_entities: Vec<Entity>, map_entities: Vec<Entity>) -> Option<SkyMeta> {
+    for e in prefab_entities {
+        if e.classname() == "env_sky" && e.is_enabled() {
+            if e.get("skyname") is .Some(mat) && mat.ends_with(".vmat") {
+                let angles = entity_vec3(e, "angles") ?? [0.0, 0.0, 0.0]
+                let tint = entity_vec3(e, "tint_color") ?? [255.0, 255.0, 255.0]
+                return .Some(SkyMeta {
+                    material: move mat,
+                    yaw: angles[1],
+                    brightness: entity_f32(e, "brightnessscale", 1.0),
+                    tint_rgb: tint,
+                })
+            }
+        }
+    }
+    for e in map_entities {
+        if e.classname() == "env_sky" && e.is_enabled() {
+            if e.get("skyname") is .Some(mat) && mat.ends_with(".vmat") {
+                let angles = entity_vec3(e, "angles") ?? [0.0, 0.0, 0.0]
+                let tint = entity_vec3(e, "tint_color") ?? [255.0, 255.0, 255.0]
+                return .Some(SkyMeta {
+                    material: move mat,
+                    yaw: angles[1],
+                    brightness: entity_f32(e, "brightnessscale", 1.0),
+                    tint_rgb: tint,
+                })
+            }
+        }
+    }
+    .None
+}
+
+pub fn compute_sky_tint(meta: SkyMeta, sky_vmat: Option<VmatParams>) -> [f32; 3] {
+    let stops: f32 = if sky_vmat is .Some(v) {
+        let (a, b) = v.sky_exposure_biases()
+        a + b
+    } else {
+        0.0
+    }
+    let scale = meta.brightness * stops.exp2()
+    [
+        meta.tint_rgb[0] / 255.0 * scale,
+        meta.tint_rgb[1] / 255.0 * scale,
+        meta.tint_rgb[2] / 255.0 * scale,
+    ]
+}
+
+pub struct SkyboxRef {
+    pub prefab: str
+    pub reference_source: [f32; 3]
+}
+
+/// Extracts `skybox_reference` prefab name (`prefabs/...`) and origin from map entities.
+pub fn extract_skybox_ref(entities: Vec<Entity>) -> Option<SkyboxRef> {
+    for e in entities {
+        if e.classname() != "skybox_reference" { continue }
+        if e.get("targetmapname") is .Some(t) {
+            let norm = normalize_asset_path(t)
+            if norm.starts_with("maps/") && norm.ends_with(".vmap") {
+                let prefab = norm[5..norm.len() - 5].clone()
+                if is_valid_prefab_name(prefab) {
+                    let origin = entity_vec3(e, "origin") ?? [0.0, 0.0, 0.0]
+                    return .Some(SkyboxRef { prefab: move prefab, reference_source: origin })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Validates a skybox prefab path (`prefabs/...`) so malicious map files cannot escape the maps folder.
+pub fn is_valid_prefab_name(path: str) -> bool {
+    if !path.starts_with("prefabs/") || path.len() >= 256 { return false }
+    let parts = path.split("/")
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+                || (b >= 48 && b <= 57) || b == 95 || b == 45
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Extracts `sky_camera` `(scale, origin_source)` from a skybox prefab's entities.
+pub fn extract_sky_camera(prefab_entities: Vec<Entity>) -> (f32, [f32; 3]) {
+    for e in prefab_entities {
+        if e.classname() == "sky_camera" {
+            let scale = entity_f32(e, "scale", 1.0)
+            let origin = entity_vec3(e, "origin") ?? [0.0, 0.0, 0.0]
+            return (if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }, origin)
+        }
+    }
+    (1.0, [0.0, 0.0, 0.0])
+}
+
+/// Extracts enabled `env_gradient_fog` in scene metres.
+pub fn extract_gradient_fog(entities: Vec<Entity>) -> Option<deadeye.pack.GradientFog> {
+    for e in entities {
+        if e.classname() != "env_gradient_fog" || !e.is_enabled() { continue }
+        let color = entity_vec3(e, "fogcolor") ?? [255.0, 255.0, 255.0]
+        let strength = entity_f32(e, "fogstrength", 1.0)
+        let height_flag = if e.get("fogvertical") is .Some(v) {
+            eq_ascii_ci(v, "true") || v == "1"
+        } else {
+            false
+        }
+        return .Some(deadeye.pack.GradientFog {
+            start: entity_f32(e, "fogstart", 0.0) * INCH,
+            end: entity_f32(e, "fogend", 8000.0) * INCH,
+            falloff: entity_f32(e, "fogfalloffexponent", 1.0),
+            height: height_flag,
+            height_start: entity_f32(e, "fogstartheight", 0.0) * INCH,
+            height_end: entity_f32(e, "fogendheight", 4000.0) * INCH,
+            vertical_exponent: entity_f32(e, "fogverticalexponent", 1.0),
+            color: [color[0] / 255.0 * strength, color[1] / 255.0 * strength, color[2] / 255.0 * strength],
+            max_opacity: entity_f32(e, "fogmaxopacity", 1.0),
+        })
+    }
+    .None
+}
+
+/// Finds the master (or first) `post_processing_volume` entity's `.vpost` path and exposure parameters.
+pub fn extract_post_volume(entities: Vec<Entity>) -> (Option<str>, Option<deadeye.pack.Exposure>) {
+    let chosen: Option<u64> = .None
+    for i in 0..entities.len() {
+        let e = entities[i]
+        if e.classname() != "post_processing_volume" { continue }
+        if e.get("postprocessing").is_none() { continue }
+        if chosen.is_none() { chosen = .Some(i) }
+        if e.get("master") is .Some(m) && (eq_ascii_ci(m, "true") || m == "1") {
+            chosen = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = chosen else { return (.None, .None) }
+    let vol = entities[idx]
+    let enabled = if vol.get("enableexposure") is .Some(v) { eq_ascii_ci(v, "true") || v == "1" } else { false }
+    let exp = deadeye.pack.Exposure {
+        enabled: enabled,
+        min: entity_f32(vol, "minexposure", 1.0),
+        max: entity_f32(vol, "maxexposure", 1.0),
+        compensation: entity_f32(vol, "exposurecompensation", 0.0),
+    }
+    let vpost: Option<str> = if vol.get("postprocessing") is .Some(p) && p.ends_with(".vpost") {
+        .Some(move p)
+    } else {
+        .None
+    }
+    (move vpost, .Some(exp))
+}
+
+/// Extracts `env_cubemap_fog` and its optional sky material path.
+pub fn extract_cubemap_fog(entities: Vec<Entity>, fog_sky_exposure_bias: f32) -> (Option<deadeye.pack.CubemapFog>, Option<str>) {
+    for e in entities {
+        if e.classname() != "env_cubemap_fog" || !e.is_enabled() { continue }
+        let height_on = if e.get("cubemapheightfog") is .Some(v) { !eq_ascii_ci(v, "false") && v != "0" } else { true }
+        let src = entity_i32(e, "cubemapfogsource") ?? 0
+        let sky_mat: Option<str> = .None
+        if src == 1 {
+            if e.get("cubemapfogskyentity") is .Some(tname) {
+                for other in entities {
+                    if other.classname() == "env_sky" && other.get("targetname") == .Some(tname.clone()) {
+                        if other.get("skyname") is .Some(sm) && sm.ends_with(".vmat") {
+                            sky_mat = .Some(move sm)
+                        }
+                        break
+                    }
+                }
+            }
+        } else if src == 2 {
+            if e.get("cubemapfogskymaterial") is .Some(sm) && sm.ends_with(".vmat") {
+                sky_mat = .Some(move sm)
+            }
+        }
+        let fog = deadeye.pack.CubemapFog {
+            start: entity_f32(e, "cubemapfogstartdistance", 0.0) * INCH,
+            end: entity_f32(e, "cubemapfogenddistance", 8000.0) * INCH,
+            falloff: entity_f32(e, "cubemapfogfalloffexponent", 1.0),
+            height: height_on,
+            height_start: entity_f32(e, "cubemapfogheightstart", 0.0) * INCH,
+            height_end: entity_f32(e, "cubemapfogheightend", 4000.0) * INCH,
+            height_exponent: entity_f32(e, "cubemapfogheightexponent", 1.0),
+            max_opacity: entity_f32(e, "cubemapfogmaxopacity", 1.0),
+            lod_bias: entity_f32(e, "cubemapfoglodbiase", 0.0),
+            sky_scale: fog_sky_exposure_bias.exp2(),
+        }
+        return (.Some(fog), move sky_mat)
+    }
+    (.None, .None)
+}
+
+/// Extracts non-sun dynamic/stationary indoor direct lights (`light_omni2`, `light_barn`, `light_rect`).
+pub fn extract_indoor_lights(entities: Vec<Entity>, max_shadow_channels: u8) -> Vec<deadeye.pack.Light> {
+    let lights: Vec<deadeye.pack.Light> = []
+    let deg = std.f32.PI / 180.0
+    for e in entities {
+        let cls = e.classname()
+        if cls != "light_omni2" && cls != "light_barn" && cls != "light_rect" { continue }
+        if !e.is_enabled() { continue }
+        let dl = entity_i32(e, "directlight") ?? 2
+        if dl != 2 && dl != 3 { continue }
+
+        let render_diffuse = if e.get("renderdiffuse") is .Some(v) { !eq_ascii_ci(v, "false") && v != "0" } else { true }
+        let render_specular = (entity_i32(e, "renderspecular") ?? 1) != 0
+        if !render_diffuse && !render_specular { continue }
+
+        let base_color: [f32; 3] = if (entity_i32(e, "colormode") ?? 0) != 0 {
+            kelvin_to_linear_rgb(entity_f32(e, "colortemperature", 6600.0))
+        } else {
+            let c = entity_vec3(e, "color") ?? [255.0, 255.0, 255.0]
+            [
+                srgb_to_linear((c[0] / 255.0).clamp(0.0, 1.0)),
+                srgb_to_linear((c[1] / 255.0).clamp(0.0, 1.0)),
+                srgb_to_linear((c[2] / 255.0).clamp(0.0, 1.0)),
+            ]
+        }
+        let lin_b = entity_f32(e, "brightness", 0.0).exp2() * entity_f32(e, "brightnessscale", 1.0)
+        if !lin_b.is_finite() || lin_b <= 1e-6 { continue }
+        let color: [f32; 3] = [base_color[0] * lin_b, base_color[1] * lin_b, base_color[2] * lin_b]
+        if color[0] <= 1e-7 && color[1] <= 1e-7 && color[2] <= 1e-7 { continue }
+
+        let origin = entity_vec3(e, "origin") ?? [0.0, 0.0, 0.0]
+        let position = source_point_to_scene(origin)
+        let angles = entity_vec3(e, "angles") ?? [0.0, 0.0, 0.0]
+        let rot = source_angles_rotation(angles)
+        let direction = source_dir_to_scene(vec3_normalize(mat4_transform_vector(rot, [1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]))
+        let right = source_dir_to_scene(vec3_normalize(mat4_transform_vector(rot, [0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]))
+        let up = source_dir_to_scene(vec3_normalize(mat4_transform_vector(rot, [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]))
+        let range = entity_f32(e, "range", 512.0).max(1.0) * INCH
+        let skirt = entity_f32(e, "skirt", 0.1).clamp(0.0, 1.0)
+        let min_rough = entity_f32(e, "minroughness", 0.04).max(0.04)
+
+        let raw_sh = entity_i32(e, "bakedshadowindex") ?? (entity_i32(e, "bakelightindex") ?? -1)
+        let shadow_channel: Option<u8> = if raw_sh >= 0 && raw_sh < 4 && raw_sh.to_u8() < max_shadow_channels {
+            .Some(raw_sh.to_u8())
+        } else {
+            .None
+        }
+
+        let sp = parse_entity_numbers(e.get("size_params") ?? "")
+        let sp0 = if sp.len() > 0 { sp[0] } else { 0.0 }
+        let sp1 = if sp.len() > 1 { sp[1] } else { 0.0 }
+        let sp2 = if sp.len() > 2 { sp[2] } else { 0.0 }
+
+        let (kind, pad): (deadeye.pack.LightKind, f32) = if cls == "light_omni2" {
+            let inner_d = entity_f32(e, "inner_angle", 0.0).clamp(0.0, 180.0)
+            let outer_d = entity_f32(e, "outer_angle", 180.0).clamp(inner_d, 180.0)
+            let rs = entity_i32(e, "shape") ?? 0
+            let shape: u8 = if rs >= 0 && rs <= 3 { rs.to_u8() } else { 3 }
+            let lum = entity_f32(e, "luminaire_size", 0.0).max(0.0) * INCH
+            let sps: [f32; 2] = [sp0.max(0.0) * INCH, sp1.max(0.0) * INCH]
+            (
+                .Omni {
+                    inner_cos: (inner_d * deg).cos(),
+                    outer_cos: (outer_d * deg).cos(),
+                    shape: shape,
+                    luminaire_size: lum,
+                    size_params: sps,
+                },
+                lum.max(sps[0]),
+            )
+        } else if cls == "light_barn" {
+            let hs: [f32; 2] = [
+                (if sp.len() > 0 { sp0 } else { 16.0 }).max(0.0) * INCH,
+                (if sp.len() > 1 { sp1 } else { 16.0 }).max(0.0) * INCH,
+            ]
+            let shv = parse_entity_numbers(e.get("shear") ?? "")
+            let shear: [f32; 2] = [
+                if shv.len() > 0 { shv[0] } else { 0.0 },
+                if shv.len() > 1 { shv[1] } else { 0.0 },
+            ]
+            let ls = entity_i32(e, "luminaire_shape") ?? 0
+            let lshape: u8 = if ls < 0 { 0 } else if ls > 2 { 2 } else { ls.to_u8() }
+            (
+                .Barn {
+                    half_size: hs,
+                    inv_near: sp2 / INCH,
+                    softness: [entity_f32(e, "soft_x", 0.25).clamp(0.0, 1.0), entity_f32(e, "soft_y", 0.25).clamp(0.0, 1.0)],
+                    skirt_near: entity_f32(e, "skirt_near", 0.05).clamp(0.0, 1.0),
+                    shape: entity_f32(e, "shape", 0.0).clamp(0.0, 1.0),
+                    shear: shear,
+                    luminaire_size: entity_f32(e, "luminaire_size", 4.0).max(0.0) * INCH,
+                    luminaire_shape: lshape,
+                },
+                hs[0].max(hs[1]),
+            )
+        } else {
+            let hs: [f32; 2] = [
+                (if sp.len() > 0 { sp0 } else { 16.0 }).max(0.0) * INCH,
+                (if sp.len() > 1 { sp1 } else { 16.0 }).max(0.0) * INCH,
+            ]
+            let rs = entity_i32(e, "shape") ?? 0
+            let shape: u8 = if rs <= 0 { 0 } else { 1 }
+            (.Rect { half_size: hs, shape: shape }, hs[0].max(hs[1]))
+        }
+
+        let r_ext = range + pad
+        let bounds = deadeye.pack.Bounds {
+            min: [position[0] - r_ext, position[1] - r_ext, position[2] - r_ext],
+            max: [position[0] + r_ext, position[1] + r_ext, position[2] + r_ext],
+        }
+        if e.get("precomputedfieldsvalid") is .Some(v) && (eq_ascii_ci(v, "true") || v == "1") {
+            if entity_vec3(e, "precomputedboundsmins") is .Some(bmin)
+                && entity_vec3(e, "precomputedboundsmaxs") is .Some(bmax) {
+                let a = source_point_to_scene(bmin)
+                let b = source_point_to_scene(bmax)
+                bounds = deadeye.pack.Bounds {
+                    min: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+                    max: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
+                }
+            }
+        }
+        lights.push(deadeye.pack.Light {
+            kind: kind,
+            position: position,
+            direction: direction,
+            right: right,
+            up: up,
+            color: color,
+            range: range,
+            skirt: skirt,
+            min_roughness: min_rough,
+            render_diffuse: render_diffuse,
+            render_specular: render_specular,
+            shadow_channel: shadow_channel,
+            bounds: bounds,
+        })
+    }
+    lights
+}
+
+/// Extracts primary baked cubemap array VPK path named by cubemap entities.
+pub fn extract_env_map_texture(entities: Vec<Entity>) -> Option<str> {
+    for e in entities {
+        let cls = e.classname()
+        if cls != "env_combined_light_probe_volume" && cls != "env_cubemap_box" && cls != "env_cubemap" {
+            continue
+        }
+        if e.get("customcubemaptexture") is .Some(c) && !c.is_empty() { continue }
+        if e.get("cubemaptexture") is .Some(t) && !t.is_empty() {
+            return .Some(compiled_asset_path(t))
+        }
+    }
+    .None
+}
+
+priv fn fold_normalization_sh(coeffs: [f32; 27], rot_source: [f32; 16]) -> Option<[f32; 4]> {
+    let l0 = 0.2126 * coeffs[0] + 0.7152 * coeffs[9] + 0.0722 * coeffs[18]
+    let l1 = 0.2126 * coeffs[1] + 0.7152 * coeffs[10] + 0.0722 * coeffs[19]
+    let l2 = 0.2126 * coeffs[2] + 0.7152 * coeffs[11] + 0.0722 * coeffs[20]
+    let l3 = 0.2126 * coeffs[3] + 0.7152 * coeffs[12] + 0.0722 * coeffs[21]
+    let dc = l0 * 0.282_094_8
+    if !(dc.is_finite() && dc > 1e-6) { return .None }
+    let c1: f32 = 0.325_735
+    let dir_world = mat4_transform_vector(rot_source, [-l3 * c1, -l1 * c1, l2 * c1])
+    let s = source_dir_to_scene(dir_world)
+    if s[0].is_finite() && s[1].is_finite() && s[2].is_finite() {
+        .Some([s[0], s[1], s[2], dc])
+    } else {
+        .None
+    }
+}
+
+priv fn box_scene_bounds(to_scene: [f32; 16], lo_box: [f32; 3], hi_box: [f32; 3]) -> deadeye.pack.Bounds {
+    let lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for k in 0..8u32 {
+        let c: [f32; 3] = [
+            if (k & 1) == 0 { lo_box[0] } else { hi_box[0] },
+            if (k & 2) == 0 { lo_box[1] } else { hi_box[1] },
+            if (k & 4) == 0 { lo_box[2] } else { hi_box[2] },
+        ]
+        let s = mat4_transform_point(to_scene, c)
+        lo = [lo[0].min(s[0]), lo[1].min(s[1]), lo[2].min(s[2])]
+        hi = [hi[0].max(s[0]), hi[1].max(s[1]), hi[2].max(s[2])]
+    }
+    deadeye.pack.Bounds { min: lo, max: hi }
+}
+
+priv struct RankedEnvVolume {
+    priority: i32
+    measure: f32
+    array_index: u32
+    vol: deadeye.pack.EnvMapVolume
+}
+
+/// Extracts baked indoor cubemap volumes matching `primary_texture`, sorted by priority/size/index.
+pub fn extract_env_map_volumes(
+    entities: Vec<Entity>,
+    primary_texture: str,
+    sh: Vec<[f32; 27]>,
+    cube_count: u32,
+) -> Vec<deadeye.pack.EnvMapVolume> {
+    let ranked: Vec<RankedEnvVolume> = []
+    let sfs = source_from_scene_mat4()
+    for e in entities {
+        let cls = e.classname()
+        if cls != "env_combined_light_probe_volume" && cls != "env_cubemap_box" && cls != "env_cubemap" {
+            continue
+        }
+        if e.get("customcubemaptexture") is .Some(c) && !c.is_empty() { continue }
+        let .Some(tex) = e.get("cubemaptexture") else { continue }
+        if !eq_ascii_ci(compiled_asset_path(tex), primary_texture) { continue }
+        let aidx_i = entity_i32(e, "array_index") ?? 0
+        if aidx_i < 0 || aidx_i.to_u32() >= cube_count { continue }
+        let aidx = aidx_i.to_u32()
+
+        let origin = entity_vec3(e, "origin") ?? [0.0, 0.0, 0.0]
+        let angles = entity_vec3(e, "angles") ?? [0.0, 0.0, 0.0]
+        let rot = source_angles_rotation(angles)
+        let to_entity = mat4_invert_affine(mat4_mul(mat4_translation(origin), rot))
+        let to_local = mat4_mul(to_entity, sfs)
+        let to_scene = mat4_invert_affine(to_local)
+
+        let proj: u8 = 1
+        let bmin: [f32; 3] = [0.0, 0.0, 0.0]
+        let bmax: [f32; 3] = [0.0, 0.0, 0.0]
+        let pmin: [f32; 3] = [0.0, 0.0, 0.0]
+        let pmax: [f32; 3] = [0.0, 0.0, 0.0]
+        let fade: [f32; 3] = [0.0, 0.0, 0.0]
+        let measure: f32 = 0.0
+
+        if cls == "env_cubemap" {
+            let r = entity_f32(e, "influenceradius", 512.0).max(1.0)
+            let fd = entity_f32(e, "edge_fade_dist", 0.0)
+            proj = 0
+            bmin = [-r - 0.1, -r - 0.1, -r - 0.1]
+            bmax = [r + 0.1, r + 0.1, r + 0.1]
+            pmin = [-r, -r, -r]
+            pmax = [r, r, r]
+            fade = [fd, fd, fd]
+            measure = (4.0 / 3.0) * std.f32.PI * r * r * r
+        } else {
+            let .Some(rmin) = entity_vec3(e, "box_mins") else { continue }
+            let .Some(rmax) = entity_vec3(e, "box_maxs") else { continue }
+            let sx = (rmax[0] - rmin[0]).max(1e-3)
+            let sy = (rmax[1] - rmin[1]).max(1e-3)
+            let sz = (rmax[2] - rmin[2]).max(1e-3)
+            proj = 1
+            bmin = [rmin[0] - 0.1, rmin[1] - 0.1, rmin[2] - 0.1]
+            bmax = [rmax[0] + 0.1, rmax[1] + 0.1, rmax[2] + 0.1]
+            pmin = entity_vec3(e, "boxproject_mins") ?? rmin
+            pmax = entity_vec3(e, "boxproject_maxs") ?? rmax
+            fade = entity_vec3(e, "edge_fade_dists") ?? [0.0, 0.0, 0.0]
+            measure = sx * sy * sz
+        }
+
+        let inv_edge: [f32; 3] = [
+            if fade[0] > 0.0 { 1.0 / fade[0] } else { std.f32.MAX },
+            if fade[1] > 0.0 { 1.0 / fade[1] } else { std.f32.MAX },
+            if fade[2] > 0.0 { 1.0 / fade[2] } else { std.f32.MAX },
+        ]
+        let prio = entity_i32(e, "indoor_outdoor_level") ?? 0
+        let norm_sh: Option<[f32; 4]> = if aidx.to_u64() < sh.len() {
+            fold_normalization_sh(sh[aidx.to_u64()], rot)
+        } else {
+            .None
+        }
+        ranked.push(RankedEnvVolume {
+            priority: prio,
+            measure: measure,
+            array_index: aidx,
+            vol: deadeye.pack.EnvMapVolume {
+                to_local: to_local,
+                box_mins: bmin,
+                box_maxs: bmax,
+                proj_mins: pmin,
+                proj_maxs: pmax,
+                inv_edge: inv_edge,
+                array_index: aidx,
+                projection: proj,
+                priority: prio,
+                normalization_sh: norm_sh,
+                bounds: box_scene_bounds(to_scene, bmin, bmax),
+            },
+        })
+    }
+    ranked.sort_by { a, b =>
+        if a.priority > b.priority { .Less }
+        else if a.priority < b.priority { .Greater }
+        else if a.measure < b.measure { .Less }
+        else if a.measure > b.measure { .Greater }
+        else if a.array_index < b.array_index { .Less }
+        else if a.array_index > b.array_index { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.with_capacity<deadeye.pack.EnvMapVolume>(ranked.len())
+    for item in move ranked { out.push(move item.vol) }
+    out
+}
+
+priv struct RankedProbeVolume {
+    priority: i32
+    measure: f32
+    vol: deadeye.pack.ProbeVolume
+}
+
+/// Extracts light probe volumes matching `atlas` grid dimensions `(w, h, depth_per_slab)`.
+pub fn extract_probe_volumes(entities: Vec<Entity>, atlas: [f32; 3]) -> Vec<deadeye.pack.ProbeVolume> {
+    let ranked: Vec<RankedProbeVolume> = []
+    let sfs = source_from_scene_mat4()
+    for e in entities {
+        let cls = e.classname()
+        if cls != "env_combined_light_probe_volume" && cls != "env_light_probe_volume" { continue }
+        let .Some(ptex) = e.get("lightprobetexture") else { continue }
+        if ptex.is_empty() { continue }
+        let .Some(bmin) = entity_vec3(e, "box_mins") else { continue }
+        let .Some(bmax) = entity_vec3(e, "box_maxs") else { continue }
+        let sx = (bmax[0] - bmin[0]).max(1e-3)
+        let sy = (bmax[1] - bmin[1]).max(1e-3)
+        let sz = (bmax[2] - bmin[2]).max(1e-3)
+        let origin = entity_vec3(e, "origin") ?? [0.0, 0.0, 0.0]
+        let angles = entity_vec3(e, "angles") ?? [0.0, 0.0, 0.0]
+        let px = entity_f32(e, "light_probe_size_x", 1.0).max(1.0)
+        let py = entity_f32(e, "light_probe_size_y", 1.0).max(1.0)
+        let pz = entity_f32(e, "light_probe_size_z", 1.0).max(1.0)
+        let ox = entity_f32(e, "light_probe_atlas_x", 0.0)
+        let oy = entity_f32(e, "light_probe_atlas_y", 0.0)
+        let oz = entity_f32(e, "light_probe_atlas_z", 0.0)
+        let fade = entity_vec3(e, "edge_fade_dists") ?? [0.0, 0.0, 0.0]
+        let prio = entity_i32(e, "indoor_outdoor_level") ?? 0
+
+        let to_entity = mat4_invert_affine(mat4_mul(mat4_translation(origin), source_angles_rotation(angles)))
+        let to_box = mat4_mul(mat4_scale([1.0 / sx, 1.0 / sy, 1.0 / sz]), mat4_translation([-bmin[0], -bmin[1], -bmin[2]]))
+        let to_local = mat4_mul(mat4_mul(to_box, to_entity), sfs)
+        let to_scene = mat4_invert_affine(mat4_mul(to_entity, sfs))
+
+        let ex = fade[0] / sx
+        let ey = fade[1] / sy
+        let ez = fade[2] / sz
+        let inv_edge: [f32; 3] = [
+            if ex > 0.0 { 1.0 / ex } else { std.f32.MAX },
+            if ey > 0.0 { 1.0 / ey } else { std.f32.MAX },
+            if ez > 0.0 { 1.0 / ez } else { std.f32.MAX },
+        ]
+        ranked.push(RankedProbeVolume {
+            priority: prio,
+            measure: sx * sy * sz,
+            vol: deadeye.pack.ProbeVolume {
+                to_local: to_local,
+                atlas_scale: [px / atlas[0], py / atlas[1], pz / atlas[2]],
+                atlas_offset: [ox / atlas[0], oy / atlas[1], oz / atlas[2]],
+                border_min: [0.5 / px, 0.5 / py, (0.5 / 6.0) / pz],
+                border_max: [(px - 0.5) / px, (py - 0.5) / py, ((pz - 0.5) / 6.0) / pz],
+                inverse_edge: inv_edge,
+                bounds_extend: [0.1 / sx, 0.1 / sy, 0.1 / sz],
+                priority: prio,
+                bounds: box_scene_bounds(to_scene, bmin, bmax),
+            },
+        })
+    }
+    ranked.sort_by { a, b =>
+        if a.priority > b.priority { .Less }
+        else if a.priority < b.priority { .Greater }
+        else if a.measure < b.measure { .Less }
+        else if a.measure > b.measure { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.with_capacity<deadeye.pack.ProbeVolume>(ranked.len())
+    for item in move ranked { out.push(move item.vol) }
+    out
+}

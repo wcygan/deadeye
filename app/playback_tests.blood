@@ -1,0 +1,493 @@
+namespace deadeye.playback
+
+priv fn row(tick: i32, id: u64, x: f32) -> bloodhound.datasets.PlayerTick {
+    bloodhound.datasets.PlayerTick {
+        tick, steamid: id, has_steamid: true, side: if id == 1 { 2 } else { 3 },
+        has_pos: true, x, y: 4.0, z: -32.0, has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0,
+        velocity: 0.0, pitch: 0.0, yaw: 0.0, health: 100, armor: 90, equipment_value: 4200,
+        equipment_value_round_start: 4200, money: 800, active_weapon: bloodhound.tables.WPN_AK47,
+        primary_weapon: bloodhound.tables.WPN_AK47, secondary_weapon: bloodhound.tables.WPN_GLOCK,
+        he_grenades: 1, flashbangs: 2, smoke_grenades: 1, fire_grenades: 0, decoy_grenades: 0,
+        status_bits: 1, flash_duration: 0.0, name_idx: 65535, inventory_mask: 1
+    }
+}
+
+priv fn kill(tick: i32) -> bloodhound.datasets.Kill {
+    bloodhound.datasets.Kill {
+        tick, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(2),
+        attacker_name: .None, attacker_side: .Some("counter-terrorist"),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(1),
+        victim_name: .None, victim_side: .Some("terrorist"),
+        victim_x: .Some(14.5), victim_y: .Some(5.0), victim_z: .Some(-33.0),
+        assister_entity_id: .None, assister_entity_serial: .None, assister_steamid: .None,
+        assister_name: .None, assister_side: .None, assister_x: .None, assister_y: .None, assister_z: .None,
+        weapon: "ak47", headshot: true, assist_flash: false, dominated: 0, noscope: false,
+        penetrated: 0, revenge: 0, thrusmoke: false, hitgroup: 1, hitgroup_name: "head",
+        is_trade: false, traded_death_tick: .None, traded_steamid: .None, victim_traded: false
+    }
+}
+
+priv fn hurt(tick: i32) -> bloodhound.datasets.Damage {
+    bloodhound.datasets.Damage {
+        tick, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(2),
+        attacker_name: .None, attacker_side: .Some("counter-terrorist"),
+        attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(1),
+        victim_name: .None, victim_side: .Some("terrorist"),
+        victim_x: .None, victim_y: .None, victim_z: .None,
+        weapon: "ak47", dmg_health: 23, dmg_armor: 8, hitgroup: 2, hitgroup_name: "chest",
+        health_pre: 100, health_post: 77, armor_pre: 90, armor_post: 82
+    }
+}
+
+priv fn round_one() -> bloodhound.datasets.Round {
+    bloodhound.datasets.Round {
+        round_num: 1, start_tick: .Some(50), freeze_end_tick: .Some(100), end_tick: 300,
+        official_end_tick: .Some(350), winner: 2, winner_side: "terrorist", reason: 1,
+        reason_name: "target_bombed", is_knife_round: false
+    }
+}
+
+test "a paused seek uses the latest sample and applies intervening damage and death once" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.snapshots.push(row(101, 1, 10.0))
+    m.snapshots.push(row(101, 2, 20.0))
+    m.snapshots.push(bloodhound.datasets.PlayerTick { health: 0, ..row(105, 1, 14.5) })
+    m.snapshots.push(row(105, 2, 24.0))
+    m.kills = [kill(104)]
+    m.damages = [hurt(102)]
+    let idx = index(m)
+    let after = frame(m, idx, 100, 105)
+    assert !after.players[0].alive && after.players[0].death == .Some(104)
+    let before = frame(m, idx, 100, 101)
+    assert before.players[0].alive && before.players[0].sample.health == 100
+    assert before.kills.is_empty()
+    let hit = frame(m, idx, 100, 102)
+    assert hit.players[0].sample.health == 77 && hit.players[0].sample.armor == 82
+    assert hit.players[0].sample.tick == 101 && hit.players[0].sample.x == 10.0
+    assert weapon(hit.players[0].sample.active_weapon) == "AK-47"
+    assert hit.players[0].sample.flashbangs == 2 && hit.players[0].sample.money == 800
+    let at = frame(m, idx, 100, 104)
+    assert !at.players[0].alive && at.players[0].sample.health == 0
+    assert at.players[0].sample.x == 14.5 && at.players[0].death == .Some(104)
+    assert at.kills.len() == 1 && at.kills[0] == 0
+    let rewind = frame(m, idx, 100, 103)
+    assert rewind.players[0].alive && rewind.players[0].sample.health == 77
+    assert rewind.kills.is_empty()
+    let again = frame(m, idx, 100, 104)
+    assert again.players[0].sample.x == at.players[0].sample.x
+    assert again.kills == at.kills && again.players[0].death == at.players[0].death
+}
+
+test "sample stepping respects tick phase and a missing packet never carries a player forward" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.snapshots.push(row(101, 1, 10.0))
+    m.snapshots.push(row(101, 2, 20.0))
+    m.snapshots.push(row(109, 1, 18.0))
+    m.snapshots.push(bloodhound.datasets.PlayerTick { has_pos: false, ..row(113, 1, 0.0) })
+    let idx = index(m)
+    assert step(m, 101, true) == 109 && step(m, 109, false) == 101
+    assert step(m, 102, false) == 101 && step(m, 113, true) == 113
+    assert step(m, std.i32.MIN, false) == std.i32.MIN
+    assert frame(m, idx, 0, 100).players.is_empty()
+    assert frame(m, idx, 0, 105).players.is_empty()
+    assert frame(m, idx, 102, 103).players.is_empty()
+    assert frame(m, idx, 0, 109).players.len() == 1
+    assert !frame(m, idx, 0, 113).players[0].sample.has_pos
+    assert smooth(m, idx, 0, 103, 200).players[0].sample.x == 10.0
+    assert smooth(m, idx, 0, 111, 200).players[0].sample.x == 18.0
+}
+
+test "presentation blends nearby living positions and the short angle only inside one life" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.snapshots.push(bloodhound.datasets.PlayerTick { yaw: 179.0, ..row(101, 1, 10.0) })
+    m.snapshots.push(bloodhound.datasets.PlayerTick { yaw: -179.0, money: 1000, ..row(105, 1, 18.0) })
+    let mid = smooth(m, index(m), 0, 103, 105)
+    assert mid.players[0].sample.x == 14.0 && mid.players[0].sample.yaw == 180.0
+    assert mid.players[0].sample.money == 800
+    assert smooth(m, index(m), 0, 103, 104).players[0].sample.x == 10.0
+    m.kills = [kill(104)]
+    let death = index(m)
+    assert smooth(m, death, 0, 103, 105).players[0].sample.x == 10.0
+    assert !smooth(m, death, 0, 104, 105).players[0].alive
+    assert frame(m, death, 105, 105).players[0].alive
+    assert frame(m, death, 105, 105).kills.is_empty()
+    m.kills.clear()
+    m.snapshots.x[1] = 950.0
+    assert smooth(m, index(m), 0, 103, 105).players[0].sample.x == 10.0
+}
+
+test "a freeze-time server restart does not create ten phantom deaths" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds = [round_one()]
+    m.snapshots.push(row(97, 1, 4.0))
+    m.kills = [kill(98), kill(100)]
+    m.damages = [hurt(99)]
+    let idx = index(m)
+    let freeze = frame(m, idx, 50, 99)
+    assert freeze.players[0].alive && freeze.players[0].sample.health == 100
+    assert freeze.kills.is_empty()
+    let live = frame(m, idx, 50, 100)
+    assert live.players[0].death == .Some(100) && live.kills.len() == 1 && live.kills[0] == 1
+}
+
+priv fn bomb(tick: i32, action: str, id: u64, x: f32) -> bloodhound.datasets.BombEvent {
+    bloodhound.datasets.BombEvent {
+        tick, event: action.clone(), entity_id: .None, entity_serial: .None, steamid: .Some(id), name: .None,
+        bombsite: if action == "finish_plant" { .Some("B") } else { .None },
+        x: .Some(x), y: .Some(3.0), z: .Some(-20.0)
+    }
+}
+
+test "bomb state combines inventory and events without moving a planted charge to a defuser" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.snapshots.push(bloodhound.datasets.PlayerTick { status_bits: 4, ..row(101, 1, 12.0) })
+    m.snapshots.push(bloodhound.datasets.PlayerTick { status_bits: 4, ..row(105, 1, 18.0) })
+    m.snapshots.push(bloodhound.datasets.PlayerTick { status_bits: 256, ..row(109, 2, 20.0) })
+    m.bomb = [
+        bomb(100, "pickup", 1, 10.0), bomb(102, "drop", 1, 13.0),
+        // No pickup event. At 105 the next inventory sample proves possession.
+        bomb(106, "start_plant", 1, 19.0), bomb(107, "interrupt_plant", 1, 19.0),
+        bomb(108, "finish_plant", 1, 25.0), bomb(111, "defuse", 2, 28.0)
+    ]
+    let idx = index(m)
+    let owner = frame(m, idx, 100, 101)
+    assert owner.bomb.state == "carried" && owner.bomb.x == 12.0
+    let dropped = frame(m, idx, 100, 102)
+    assert dropped.bomb.state == "dropped" && dropped.bomb.x == 13.0
+    assert (dropped.players[0].sample.status_bits & 4) == 0
+    assert frame(m, idx, 100, 105).bomb.state == "carried"
+    assert frame(m, idx, 100, 106).bomb.state == "planting"
+    assert frame(m, idx, 100, 107).bomb.state == "carried"
+    let planted = frame(m, idx, 100, 109)
+    assert planted.bomb.state == "planted" && planted.bomb.defusing == 2
+    assert planted.bomb.site == "B" && planted.bomb.x == 25.0
+    let done = frame(m, idx, 100, 111)
+    assert done.bomb.state == "defused" && done.bomb.defusing == 0
+    assert done.bomb.plant == .Some(108) && done.bomb.x == 25.0
+    assert frame(m, idx, 112, 112).bomb.state.is_empty()
+}
+
+test "server clocks use the recorded rate and freeze at the result tick" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.rounds = [round_one()]
+    m.bomb = [bomb(180, "finish_plant", 1, 12.0)]
+    let idx = index(m)
+    let b = frame(m, idx, 50, 180).bomb
+    assert clock(b, 68, 100, 300, 32.0, 0, 0) == 1
+    assert clock(b, 100, 100, 300, 32.0, 0, 0) == 115
+    assert clock(b, 132, 100, 300, 32.0, 90, 20) == 89
+    assert clock(b, 180, 100, 300, 32.0, 0, 0) == 40
+    assert clock(b, 211, 100, 300, 32.0, 90, 20) == 20
+    assert clock(b, 212, 100, 300, 32.0, 90, 20) == 19
+    assert clock(b, 425, 100, 300, 32.0, 90, 20) == 17
+    assert frame(m, idx, 50, 299).bomb.state == "planted"
+    assert frame(m, idx, 50, 300).bomb.state == "exploded"
+}
+
+priv fn nade(tick: i32, serial: u32, x: f32) -> bloodhound.datasets.Grenade {
+    bloodhound.datasets.Grenade {
+        tick, thrower_name: .None, thrower_side: .None, thrower_steamid: .Some(1),
+        grenade_type: "smoke", entity_id: 88, entity_serial: serial,
+        x, y: 8.0, z: 9.0, start_tick: 101, end_tick: 160
+    }
+}
+
+test "a projectile path never reveals future points or persists for the smoke entity's whole lifetime" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.grenades = [nade(101, 1, 4.0), nade(101, 2, 80.0), nade(102, 1, 8.0), nade(103, 1, 12.0)]
+    m.smokes = [bloodhound.datasets.Smoke {
+        start_tick: 104, end_tick: 160, thrower_name: .None, thrower_steamid: .Some(1),
+        thrower_side: .None, entity_id: 88, entity_serial: 1, x: 12.0, y: 8.0, z: 9.0
+    }]
+    m.fires = [bloodhound.datasets.Fire {
+        start_tick: 110, end_tick: 150, thrower_name: .None, thrower_steamid: .Some(2),
+        fire_type: "molotov", thrower_side: .None, entity_id: 99, entity_serial: 1, x: 120.0, y: 24.0, z: 2.0
+    }]
+    let idx = index(m)
+    assert frame(m, idx, 100, 100).utility.is_empty()
+    assert frame(m, idx, 100, 101).utility.len() == 2
+    let flight = frame(m, idx, 100, 102)
+    assert flight.utility.len() == 1 && flight.utility[0].path.len() == 2
+    assert flight.utility[0].path[0][0] == 4.0 && flight.utility[0].x == 8.0
+    assert frame(m, idx, 100, 103).utility[0].path.len() == 3
+    let bloom = frame(m, idx, 100, 104)
+    assert bloom.utility.len() == 1 && bloom.utility[0].path.is_empty()
+    let both = frame(m, idx, 100, 110)
+    assert both.utility.len() == 2 && both.utility[1].kind == "fire"
+    assert frame(m, idx, 100, 150).utility.len() == 1
+    assert frame(m, idx, 100, 160).utility.is_empty()
+    assert frame(m, idx, 115, 116).utility.is_empty()
+}
+
+test "a blind starts between samples and expires at its recorded duration" {
+    let m = bloodhound.datasets.MatchData.empty()
+    m.tickrate = 32.0
+    m.snapshots.push(row(101, 1, 12.0))
+    m.snapshots.push(row(105, 1, 14.0))
+    m.blinds.push(bloodhound.datasets.Blind {
+        tick: 102, attacker_entity_id: .None, attacker_entity_serial: .None, attacker_steamid: .Some(2),
+        attacker_name: .None, attacker_side: .None, attacker_x: .None, attacker_y: .None, attacker_z: .None,
+        victim_entity_id: .None, victim_entity_serial: .None, victim_steamid: .Some(1),
+        victim_name: .None, victim_side: .None, victim_x: .None, victim_y: .None, victim_z: .None,
+        duration: 0.125
+    })
+    let idx = index(m)
+    assert frame(m, idx, 100, 101).players[0].flash == 0.0
+    assert frame(m, idx, 100, 102).players[0].flash == 0.125
+    assert frame(m, idx, 100, 104).players[0].flash == 0.0625
+    assert frame(m, idx, 100, 106).players[0].flash == 0.0
+}
+
+// The real-demo check targets complete competitive recordings. The identity
+// assertions cover known human players. Pre-game, discarded buys, knife rounds,
+// unassigned IDs and bot-only actions cannot be matched to a persistent player.
+@derive(Copy)
+priv struct ReplayChecks {
+    samples: u64 = 0
+    deaths: u64 = 0
+    between: u64 = 0
+    health: u64 = 0
+    bomb: u64 = 0
+    smoke: u64 = 0
+    fire: u64 = 0
+    flashes: u64 = 0
+}
+
+priv fn verify_samples(m: bloodhound.datasets.MatchData, idx: Index, summary: deadeye.game.Summary, mut totals: ReplayChecks)
+    needs { std.r#test.Asserts }
+{
+    let s = m.snapshots.view_of()
+    let hi: u64 = 0
+    while hi < s.tick.len() {
+        let t = s.tick[hi]
+        let lo = hi
+        while hi < s.tick.len() && s.tick[hi] == t { hi += 1 }
+        let .Some(r) = summary.round_at(t) else { continue }
+        let f = frame(m, idx, summary.rounds[r].start, t)
+        let count: u64 = 0
+        for j in lo..hi {
+            if !s.has_steamid[j] || s.steamid[j] == 0 || (s.side[j] != 2 && s.side[j] != 3) { continue }
+            count += 1
+            let .Some(n) = find(f.players, s.steamid[j]) else {
+                std.r#test.fail_msg("Missing snapshot row $j at tick $t")
+                return
+            }
+            let p = f.players[n].sample
+            if p.tick != t || p.side != s.side[j] || p.health != s.health[j] || p.armor != s.armor[j]
+                || p.active_weapon != s.active_weapon[j] || p.money != s.money[j]
+                || p.yaw != s.yaw[j] || p.pitch != s.pitch[j] {
+                std.r#test.fail_msg("State differs from snapshot row $j at tick $t")
+                return
+            }
+            if p.health > 0 {
+                if (p.status_bits & 4) != (s.status_bits[j] & 4) {
+                    std.r#test.fail_msg("C4 ownership differs from snapshot row $j at tick $t")
+                    return
+                }
+                if p.has_pos != s.has_pos[j] || (p.has_pos && (p.x != s.x[j] || p.y != s.y[j] || p.z != s.z[j])) {
+                    std.r#test.fail_msg("Location differs from snapshot row $j at tick $t")
+                    return
+                }
+            }
+        }
+        totals.samples += count
+        if f.players.len() != count {
+            std.r#test.fail_msg("Unexpected active roster size at tick $t")
+            return
+        }
+    }
+}
+
+priv fn verify_events(m: bloodhound.datasets.MatchData, idx: Index, summary: deadeye.game.Summary, mut totals: ReplayChecks)
+    needs { std.r#test.Asserts }
+{
+    for i in 0..m.damages.len() {
+        let d = m.damages[i]
+        let .Some(r) = summary.live_at(d.tick) else { continue }
+        let id = d.victim_steamid ?? 0
+        if id == 0 { continue }
+        // Multiple pellet impacts may share a tick. Only the last result
+        // for each victim should remain in the reconstructed frame.
+        let last = true
+        for j in (i + 1)..m.damages.len() {
+            if m.damages[j].tick != d.tick { break }
+            if m.damages[j].victim_steamid == .Some(id) { last = false; break }
+        }
+        if !last { continue }
+        let f = frame(m, idx, summary.rounds[r].start, d.tick)
+        let .Some(v) = find(f.players, id) else {
+            std.r#test.fail_msg("Missing victim of damage row $i at tick ${d.tick}")
+            return
+        }
+        totals.health += 1
+        std.r#test.assert_eq("HP after damage row $i at tick ${d.tick}", f.players[v].sample.health, d.health_post)
+    }
+    for i in 0..m.bomb.len() {
+        let b = m.bomb[i]
+        let .Some(r) = summary.live_at(b.tick) else { continue }
+        if i + 1 < m.bomb.len() && m.bomb[i + 1].tick == b.tick { continue }
+        let f = frame(m, idx, summary.rounds[r].start, b.tick)
+        let expected = match b.event {
+            "pickup" | "interrupt_plant" => "carried"
+            "start_plant" => "planting"
+            "drop" => "dropped"
+            "finish_plant" => "planted"
+            "defuse" => "defused"
+            _ => continue
+        }
+        totals.bomb += 1
+        std.r#test.assert_eq("Bomb state after row $i at tick ${b.tick}", f.bomb.state, expected)
+    }
+    for r in summary.rounds {
+        if m.rounds[r.source].reason == 1 {
+            let f = frame(m, idx, r.start, r.end)
+            std.r#test.assert_eq("Bomb at end of round ${r.number}", f.bomb.state, "exploded")
+        }
+    }
+}
+
+priv fn area_present(f: Frame, e: Effect) -> bool {
+    for item in f.utility {
+        if item.kind == e.kind && item.id == e.id && item.start == e.start && item.end == e.end
+            && item.x == e.x && item.y == e.y && item.z == e.z && item.path.is_empty() { return true }
+    }
+    false
+}
+
+priv fn verify_area(m: bloodhound.datasets.MatchData, idx: Index, summary: deadeye.game.Summary, area: Effect)
+    -> bool needs { std.r#test.Asserts } {
+    let .Some(n) = summary.live_at(area.start) else { return false }
+    if area.end <= area.start || !valid(area.x, area.y, area.z) { return false }
+    let rnd = summary.rounds[n]
+    assert area_present(frame(m, idx, rnd.start, area.start), area)
+    if area.start > rnd.start { assert !area_present(frame(m, idx, rnd.start, area.start - 1), area) }
+    if area.end <= rnd.last { assert !area_present(frame(m, idx, rnd.start, area.end), area) }
+    true
+}
+
+priv fn verify_utility(m: bloodhound.datasets.MatchData, idx: Index, summary: deadeye.game.Summary, mut totals: ReplayChecks)
+    needs { std.r#test.Asserts } {
+    for s in m.smokes {
+        let area = Effect { kind: "smoke", id: s.thrower_steamid ?? 0, start: s.start_tick, end: s.end_tick, x: s.x, y: s.y, z: s.z }
+        if verify_area(m, idx, summary, area) { totals.smoke += 1 }
+    }
+    for f in m.fires {
+        let area = Effect { kind: "fire", id: f.thrower_steamid ?? 0, start: f.start_tick, end: f.end_tick, x: f.x, y: f.y, z: f.z }
+        if verify_area(m, idx, summary, area) { totals.fire += 1 }
+    }
+    for b in m.blinds {
+        let .Some(n) = summary.live_at(b.tick) else { continue }
+        if b.duration <= 0.0 || !std.f32.is_finite(b.duration) { continue }
+        let f = frame(m, idx, summary.rounds[n].start, b.tick)
+        let .Some(i) = find(f.players, b.victim_steamid ?? 0) else { continue }
+        if !f.players[i].alive { continue }
+        // An overlapping flash can have a longer remaining duration.
+        assert f.players[i].flash >= b.duration
+        totals.flashes += 1
+    }
+}
+
+priv fn verify_reconstruction(m: bloodhound.datasets.MatchData, summary: deadeye.game.Summary, mut totals: ReplayChecks)
+    needs { std.r#test.Asserts } {
+    let idx = index(m)
+    assert !summary.rounds.is_empty()
+    let start_between = totals.between
+    for i in 0..m.kills.len() {
+        let k = m.kills[i]
+        let .Some(r) = summary.live_at(k.tick) else { continue }
+        let rnd = summary.rounds[r]
+        let id = k.victim_steamid ?? 0
+        if id == 0 || k.tick <= rnd.start { continue }
+        let at = frame(m, idx, rnd.start, k.tick)
+        let before = frame(m, idx, rnd.start, k.tick - 1)
+        let context = "Kill row $i in round ${rnd.number} at tick ${k.tick}"
+        std.r#test.assert_msg(at.kills.contains(i) && !before.kills.contains(i), "$context feed timing")
+        let .Some(victim) = find(at.players, id) else { std.r#test.fail_msg("$context missing victim"); return }
+        let .Some(prior) = find(before.players, id) else { std.r#test.fail_msg("$context missing prior sample"); return }
+        std.r#test.assert_msg(before.players[prior].alive, "$context victim already dead")
+        std.r#test.assert_msg(!at.players[victim].alive && at.players[victim].death == .Some(k.tick), "$context death timing")
+        if k.victim_x is .Some(x) && k.victim_y is .Some(y) && k.victim_z is .Some(z) {
+            let p = at.players[victim].sample
+            std.r#test.assert_msg(p.has_pos && p.x == x && p.y == y && p.z == z, "$context victim position")
+        }
+        totals.deaths += 1
+        if at.players[victim].sample.tick < k.tick { totals.between += 1 }
+    }
+    std.r#test.assert_msg(totals.between > start_between, "Choose a complete demo with a recorded kill between four-tick player samples")
+    verify_samples(m, idx, summary, mut totals)
+    verify_events(m, idx, summary, mut totals)
+    verify_utility(m, idx, summary, mut totals)
+}
+
+// By default exercise the same assertions on a tiny binary round trip.
+// DEADEYE_TEST_DEMO enables a cold import of a complete competitive match.
+test "cached replay matches sampled players and exact eliminations in a fixture or real demo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The collection option expects a disposable, fully imported library.
+        // Load one recording at a time, and avoid logging player IDs or paths.
+        if std.sys.Env.var("DEADEYE_TEST_COLLECTION") is .Some(root) {
+            let catalog = deadeye.library.load(root)?
+            assert !catalog.entries.is_empty()
+            let totals = ReplayChecks {}
+            let rounds: u64 = 0
+            let players: u64 = 0
+            for i in 0..catalog.entries.len() {
+                let entry = catalog.entries[i]
+                let m = deadeye.ingest.load(root, entry.key)?
+                let summary = deadeye.game.describe(m)
+                assert summary.rounds.len() == entry.rounds && summary.map == entry.map
+                assert summary.scores[0] == entry.score_left && summary.scores[1] == entry.score_right
+                rounds += entry.rounds
+                players += summary.players.len()
+                deadeye.game.verify_histories(m, summary)
+                verify_reconstruction(m, summary, mut totals)
+            }
+            std.sys.Stdio.write_out("collection matches=${catalog.entries.len()} rounds=$rounds players=$players snapshots=${totals.samples} deaths=${totals.deaths} between=${totals.between} health=${totals.health} bomb=${totals.bomb} smokes=${totals.smoke} fires=${totals.fire} flashes=${totals.flashes}\n")?
+            return
+        }
+        let m = if std.sys.Env.var("DEADEYE_TEST_DEMO") is .Some(source) {
+            let temp = std.r#test.TempDir.with_prefix("deadeye-playback")?
+            defer std.r#test.TempDir.close(move temp)?
+            let root = temp.path()
+            assert deadeye.ingest.run(root, "playback", source) == 0
+            let .Some(report) = deadeye.ingest.read_job(root, "playback") else { assert false; return }
+            deadeye.ingest.load(root, report.key)?
+        } else {
+            let data = bloodhound.datasets.MatchData.empty()
+            data.rounds = [round_one()]
+            data.kills = [kill(104)]
+            data.damages = [hurt(102)]
+            data.snapshots.push(row(101, 1, 10.0))
+            data.snapshots.push(row(101, 2, 20.0))
+            data.snapshots.push(bloodhound.datasets.PlayerTick { health: 0, ..row(105, 1, 14.5) })
+            data.snapshots.push(row(105, 2, 24.0))
+            bloodhound.cache.decode_match(bloodhound.cache.encode_match(data))?
+        }
+        let totals = ReplayChecks {}
+        verify_reconstruction(m, deadeye.game.describe(m), mut totals)
+    }
+}
+
+test "smooth interpolates player velocity across fractional subticks" {
+    let data = bloodhound.datasets.MatchData.empty()
+    data.rounds = [round_one()]
+    data.snapshots.push(bloodhound.datasets.PlayerTick {
+        x: 0.0, y: 0.0, z: 0.0, has_vel: true, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+        ..row(100, 1, 0.0)
+    })
+    data.snapshots.push(bloodhound.datasets.PlayerTick {
+        x: 40.0, y: 0.0, z: 0.0, has_vel: true, vx: 200.0, vy: 0.0, vz: 100.0, velocity: 200.0,
+        ..row(104, 1, 0.0)
+    })
+    let idx = index(data)
+    let f = smooth(data, idx, 100, 101, 104, 0.5)
+    assert f.players.len() == 1
+    let p = f.players[0].sample
+    // (101 - 100 + 0.5) / 4 = 0.375
+    assert std.f32.abs(p.x - 15.0) < 0.01
+    assert std.f32.abs(p.vx - 75.0) < 0.01
+    assert std.f32.abs(p.vz - 37.5) < 0.01
+    assert std.f32.abs(p.velocity - 75.0) < 0.01
+}

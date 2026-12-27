@@ -1,0 +1,2313 @@
+namespace deadeye.source2
+
+// ============================================================================
+// Synthetic Source 2 Binary Builders (for deterministic offline tests)
+// ============================================================================
+
+priv fn push_u16_le(mut b: std.bytes.Bytes, v: u16) { b.push_u16_le(v) }
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(v.to_bits()) }
+priv fn push_cstr(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_bytes(raw.view_of())
+    b.push_byte(0)
+}
+
+/// Splits a slash-separated path into a `SyntheticVpkFile` entry.
+priv fn syn_vpk_file(path: str, move data: Vec<u8>, archive: u16, preload_cap: u64) -> SyntheticVpkFile {
+    let slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { slash = .Some(i) }
+    }
+    let folder = if slash is .Some(p) { path[0..p].clone() } else { " " }
+    let leaf = if slash is .Some(p) { path[p + 1..path.len()].clone() } else { path.clone() }
+    let dot: Option<u64> = .None
+    for i in 0..leaf.len() {
+        if leaf.byte(i) == 46 { dot = .Some(i) }
+    }
+    let name = if dot is .Some(p) { leaf[0..p].clone() } else { leaf.clone() }
+    let ext = if dot is .Some(p) { leaf[p + 1..leaf.len()].clone() } else { " " }
+
+    let max_pre: u64 = if preload_cap < 65535 { preload_cap } else { 65535 }
+    let plen: u64 = if data.len() <= max_pre {
+        data.len()
+    } else if archive == VPK_IN_DIRECTORY {
+        0
+    } else {
+        max_pre
+    }
+    let preload = Vec.with_capacity<u8>(plen)
+    for i in 0..plen { preload.push(data[i]) }
+    let rest = Vec.with_capacity<u8>(data.len() - plen)
+    for i in plen..data.len() { rest.push(data[i]) }
+
+    SyntheticVpkFile {
+        ext: move ext,
+        folder: move folder,
+        name: move name,
+        preload: move preload,
+        rest: move rest,
+        archive: archive,
+    }
+}
+
+/// Builds a valid Source 2 Resource v12 container from `(tag4, payload)` blocks.
+priv fn build_resource_v12(blocks: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+    let n = blocks.len()
+    let dir_offset: u64 = 16
+    let data_start: u64 = dir_offset + n * 12
+    let offsets = Vec.with_capacity<u64>(n)
+    let cur = data_start
+    for i in 0..n {
+        cur = (cur + 3) & (3u64 ^ std.u64.MAX)
+        offsets.push(cur)
+        cur += blocks[i].1.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(cur)
+    out.push_u32_le(cur.to_u32())     // file_size
+    out.push_u16_le(12)               // header_version
+    out.push_u16_le(1)                // resource_version
+    out.push_u32_le(8)                // block_offset relative to byte 8 -> 16
+    out.push_u32_le(n.to_u32())       // block_count
+    for i in 0..n {
+        let entry_pos = out.len()
+        out.push_bytes(blocks[i].0)
+        let rel = (offsets[i] - (entry_pos + 4)).to_u32()
+        out.push_u32_le(rel)
+        out.push_u32_le(blocks[i].1.len().to_u32())
+    }
+    for i in 0..n {
+        while out.len() < offsets[i] { out.push_byte(0) }
+        out.push_bytes(blocks[i].1.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a Source 2 `RERL` block from external resource paths.
+priv fn build_rerl_block(names: Vec<str>) -> Vec<u8> {
+    let n = names.len()
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(8)
+    out.push_u32_le(n.to_u32())
+    let str_base: u64 = 8 + n * 16
+    let str_blob = std.bytes.Bytes.new()
+    for i in 0..n {
+        let str_off = str_base + str_blob.len()
+        let entry_name_pos = 8 + i * 16 + 8
+        let nb = std.bytes.of_str(names[i])
+        out.push_u64_le(std.hash.fnv1a(nb.view_of()))
+        out.push_u32_le((str_off - entry_name_pos).to_u32())
+        out.push_u32_le(0)
+        push_cstr(mut str_blob, names[i])
+    }
+    out.push_bytes(str_blob.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct Kv3V1Enc {
+    strings: Vec<str>
+    str_map: Map<str, i32>
+    bytes_s: std.bytes.Bytes
+    ints_s: std.bytes.Bytes
+    doubles_s: std.bytes.Bytes
+    types_s: std.bytes.Bytes
+}
+
+priv fn Kv3V1Enc.new() -> Kv3V1Enc {
+    Kv3V1Enc {
+        strings: [],
+        str_map: Map.new<str, i32>(),
+        bytes_s: std.bytes.Bytes.new(),
+        ints_s: std.bytes.Bytes.new(),
+        doubles_s: std.bytes.Bytes.new(),
+        types_s: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn Kv3V1Enc.intern(mut e: Kv3V1Enc, s: str) -> i32 {
+    if e.str_map.lookup(s) is .Some(id) { return id }
+    let id = e.strings.len().to_i32()
+    e.strings.push(s.clone())
+    e.str_map.insert(s.clone(), id)
+    id
+}
+
+priv fn kv3_flag_to_v1_byte(f: Kv3Flag) -> u8 {
+    match f {
+        .None => 0
+        .Resource => 1
+        .ResourceName => 2
+        .Panorama => 3
+        .SoundEvent => 4
+        .SubClass => 5
+        .EntityName => 6
+        .NoUnbound => 7
+        .Unknown { code } => code
+    }
+}
+
+priv fn Kv3V1Enc.write_type(mut e: Kv3V1Enc, ty: u8, flag: Kv3Flag) {
+    let fb = kv3_flag_to_v1_byte(flag)
+    if fb == 0 {
+        e.types_s.push_byte(ty)
+    } else {
+        e.types_s.push_byte(ty | 0x80)
+        e.types_s.push_byte(fb)
+    }
+}
+
+priv fn Kv3V1Enc.write_val(mut e: Kv3V1Enc, v: Kv3Value) {
+    match v.kind {
+        .Null => e.write_type(1, v.flag)
+        .Bool { value } => {
+            e.write_type(if value { 13 } else { 14 }, v.flag)
+        }
+        .Int64 { value } => {
+            e.write_type(3, v.flag)
+            e.doubles_s.push_u64_le(value.to_u64())
+        }
+        .UInt64 { value } => {
+            e.write_type(4, v.flag)
+            e.doubles_s.push_u64_le(value)
+        }
+        .Float { value } => {
+            e.write_type(5, v.flag)
+            e.doubles_s.push_u64_le(value.to_bits())
+        }
+        .String { value } => {
+            e.write_type(6, v.flag)
+            let id = e.intern(value)
+            e.ints_s.push_u32_le(id.to_u32())
+        }
+        .BinaryBlob { bytes } => {
+            e.write_type(7, v.flag)
+            e.ints_s.push_u32_le(bytes.len().to_u32())
+            e.bytes_s.push_bytes(bytes.view_of())
+        }
+        .Array { items } => {
+            e.write_type(8, v.flag)
+            e.ints_s.push_u32_le(items.len().to_u32())
+            for i in 0..items.len() {
+                e.write_val(items[i])
+            }
+        }
+        .Object { fields } => {
+            e.write_type(9, v.flag)
+            e.ints_s.push_u32_le(fields.len().to_u32())
+            for i in 0..fields.len() {
+                let kid = e.intern(fields[i].key)
+                e.ints_s.push_u32_le(kid.to_u32())
+                e.write_val(fields[i].value)
+            }
+        }
+    }
+}
+
+/// Encodes a `Kv3Value` into a valid Binary KV3 v1 (`VKV\x01`) payload.
+/// `compression`: 0 = uncompressed, 1 = LZ4 block, 2 = Zstd, 99 = LZ4 frame.
+priv fn encode_kv3_v1(root: Kv3Value, compression: u32) -> Vec<u8> {
+    let enc = Kv3V1Enc.new()
+    enc.ints_s.push_u32_le(0)
+    enc.write_val(root)
+
+    let str_count = enc.strings.len().to_u32()
+    let ints_vec = std.bytes.Bytes.into_vec(move enc.ints_s)
+    ints_vec[0] = (str_count & 0xFF).to_u8()
+    ints_vec[1] = ((str_count >> 8) & 0xFF).to_u8()
+    ints_vec[2] = ((str_count >> 16) & 0xFF).to_u8()
+    ints_vec[3] = ((str_count >> 24) & 0xFF).to_u8()
+
+    let bytes_vec = std.bytes.Bytes.into_vec(move enc.bytes_s)
+    let doubles_vec = std.bytes.Bytes.into_vec(move enc.doubles_s)
+    let types_vec = std.bytes.Bytes.into_vec(move enc.types_s)
+
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(bytes_vec.view_of())
+    while (payload.len() & 3) != 0 { payload.push_byte(0) }
+    payload.push_bytes(ints_vec.view_of())
+    while (payload.len() & 7) != 0 { payload.push_byte(0) }
+    payload.push_bytes(doubles_vec.view_of())
+    for s in enc.strings { push_cstr(mut payload, s) }
+    payload.push_bytes(types_vec.view_of())
+    payload.push_u32_le(0xFFEEDD00)
+
+    let uncomp_len = payload.len().to_u32()
+    let raw_payload = std.bytes.Bytes.into_vec(move payload)
+    let wire_method: u32 = if compression == 99 { 1 } else { compression }
+    let compressed: Vec<u8> = if compression == 0 {
+        move raw_payload
+    } else if compression == 1 {
+        compress_lz4_block(raw_payload.view_of())
+    } else if compression == 99 {
+        compress_lz4_frame(raw_payload.view_of())
+    } else {
+        std.compress.zstd.compress(raw_payload.view_of())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(40 + compressed.len())
+    out.push_bytes([0x01, 0x33, 0x56, 0x4B])
+    out.push_bytes(KV3_FORMAT_GENERIC)
+    out.push_u32_le(wire_method)
+    out.push_u32_le(bytes_vec.len().to_u32())
+    out.push_u32_le((ints_vec.len() / 4).to_u32())
+    out.push_u32_le((doubles_vec.len() / 8).to_u32())
+    out.push_u32_le(uncomp_len)
+    out.push_bytes(compressed.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn kv_str(s: str) -> Kv3Value { Kv3Value.plain(.String { value: s.clone() }) }
+priv fn kv_res(s: str) -> Kv3Value { Kv3Value.flagged(.Resource, .String { value: s.clone() }) }
+priv fn kv_i64(v: i64) -> Kv3Value { Kv3Value.plain(.Int64 { value: v }) }
+priv fn kv_f64(v: f64) -> Kv3Value { Kv3Value.plain(.Float { value: v }) }
+priv fn kv_bool(v: bool) -> Kv3Value { Kv3Value.plain(.Bool { value: v }) }
+priv fn kv_bytes(move b: Vec<u8>) -> Kv3Value { Kv3Value.plain(.BinaryBlob { bytes: move b }) }
+priv fn kv_arr(move items: Vec<Kv3Value>) -> Kv3Value { Kv3Value.plain(.Array { items: move items }) }
+priv fn kv_obj(move fields: Vec<Kv3Field>) -> Kv3Value { Kv3Value.plain(.Object { fields: move fields }) }
+priv fn kv_f(k: str, move v: Kv3Value) -> Kv3Field { Kv3Field { key: k.clone(), value: move v } }
+
+/// Builds a synthetic `.vtex_c` file (format 20 = BC7, 16 bytes per 4x4 block).
+priv fn build_synthetic_vtex_bc7(
+    width: u32,
+    height: u32,
+    mips: u32,
+    compress_mips: bool,
+    with_sheet: bool,
+) -> Vec<u8> {
+    let mip_payloads: Vec<Vec<u8>> = []
+    let comp_sizes: Vec<u32> = []
+    let mi = mips
+    while mi > 0 {
+        mi -= 1
+        let mw = width >> mi
+        let mh = height >> mi
+        let w = if mw == 0 { 1 } else { mw }
+        let h = if mh == 0 { 1 } else { mh }
+        let bw = (w + 3) / 4
+        let bh = (h + 3) / 4
+        let raw_len = bw.to_u64() * bh.to_u64() * 16
+        let raw = Vec.with_capacity<u8>(raw_len)
+        for j in 0..raw_len {
+            raw.push(((mi.to_u64() * 37 + j * 13 + 7) & 0xFF).to_u8())
+        }
+        if compress_mips {
+            let lz = compress_lz4_block(raw.view_of())
+            comp_sizes.push(lz.len().to_u32())
+            mip_payloads.push(move lz)
+        } else {
+            comp_sizes.push(raw.len().to_u32())
+            mip_payloads.push(move raw)
+        }
+    }
+
+    let extra_count: u32 = (if compress_mips { 1 } else { 0 }) + (if with_sheet { 1 } else { 0 })
+    let data = std.bytes.Bytes.new()
+    data.push_u16_le(1)          // version
+    data.push_u16_le(0)          // flags (2D)
+    for _ in 0..4 { push_f32_le(mut data, 0.5) }
+    data.push_u16_le(width.to_u16())
+    data.push_u16_le(height.to_u16())
+    data.push_u16_le(1)          // depth
+    data.push_byte(20)           // BC7
+    data.push_byte(mips.to_u8())
+    data.push_u32_le(0)          // picmip0_res
+    data.push_u32_le(if extra_count > 0 { 8 } else { 0 })
+    data.push_u32_le(extra_count)
+
+    let extra_payloads: Vec<(u32, Vec<u8>)> = []
+    if compress_mips {
+        let cms = std.bytes.Bytes.new()
+        cms.push_u32_le(1)             // compressed = 1
+        cms.push_u32_le(8)
+        cms.push_u32_le(mips)
+        let k = mips
+        while k > 0 {
+            k -= 1
+            cms.push_u32_le(comp_sizes[k.to_u64()])
+        }
+        extra_payloads.push((4, std.bytes.Bytes.into_vec(move cms)))
+    }
+    if with_sheet {
+        let sh = std.bytes.Bytes.new()
+        sh.push_u32_le(8)              // version
+        sh.push_u32_le(1)              // seq_count
+        sh.push_u32_le(0)
+        sh.push_u32_le(1)
+        sh.push_u32_le(16)             // frames_off relative to pos 16 -> 32
+        sh.push_u32_le(1)
+        push_f32_le(mut sh, 1.0)
+        sh.push_u32_le(0)
+        // frame at 32 (size 24)
+        push_f32_le(mut sh, 0.5)
+        sh.push_u32_le(20)             // images_off relative to pos 36 -> 56
+        sh.push_u32_le(1)
+        sh.push_u32_le(0)
+        sh.push_u32_le(0)
+        sh.push_u32_le(0)
+        // image at 56 (size 32)
+        push_f32_le(mut sh, 0.0); push_f32_le(mut sh, 0.0)
+        push_f32_le(mut sh, 0.5); push_f32_le(mut sh, 0.5)
+        push_f32_le(mut sh, 0.0); push_f32_le(mut sh, 0.0)
+        push_f32_le(mut sh, 1.0); push_f32_le(mut sh, 1.0)
+        extra_payloads.push((2, std.bytes.Bytes.into_vec(move sh)))
+    }
+
+    let extra_headers_start = data.len()
+    let payload_cur = extra_headers_start + extra_payloads.len() * 12
+    let extra_offsets = Vec.with_capacity<u64>(extra_payloads.len())
+    for i in 0..extra_payloads.len() {
+        extra_offsets.push(payload_cur)
+        payload_cur += extra_payloads[i].1.len()
+    }
+    for i in 0..extra_payloads.len() {
+        let off_field_pos = data.len() + 4
+        data.push_u32_le(extra_payloads[i].0)
+        data.push_u32_le((extra_offsets[i] - off_field_pos).to_u32())
+        data.push_u32_le(extra_payloads[i].1.len().to_u32())
+    }
+    for i in 0..extra_payloads.len() {
+        data.push_bytes(extra_payloads[i].1.view_of())
+    }
+    let data_vec = std.bytes.Bytes.into_vec(move data)
+
+    let blocks: Vec<([u8; 4], Vec<u8>)> = [(make_tag4("DATA"), move data_vec)]
+    let res_bytes = build_resource_v12(blocks)
+    let full = std.bytes.Bytes.new()
+    full.push_bytes(res_bytes.view_of())
+    for i in 0..mip_payloads.len() {
+        full.push_bytes(mip_payloads[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move full)
+}
+
+/// Builds a minimal VBIB block with 1 vertex buffer (3 vertices) and 1 index buffer (3 u16 indices).
+priv fn build_synthetic_vbib_triangle() -> Vec<u8> {
+    let vb = std.bytes.Bytes.new()
+    let verts: [([f32; 3], [f32; 2]); 3] = [
+        ([0.0, 0.0, 0.0], [0.0, 0.0]),
+        ([128.0, 0.0, 0.0], [1.0, 0.0]),
+        ([0.0, 128.0, 64.0], [0.0, 1.0]),
+    ]
+    for i in 0..3 {
+        let p = verts[i].0
+        let uv = verts[i].1
+        push_f32_le(mut vb, p[0]); push_f32_le(mut vb, p[1]); push_f32_le(mut vb, p[2])
+        push_f32_le(mut vb, 0.0); push_f32_le(mut vb, 0.0); push_f32_le(mut vb, 1.0)
+        push_f32_le(mut vb, uv[0]); push_f32_le(mut vb, uv[1])
+    }
+    let vb_data = std.bytes.Bytes.into_vec(move vb)
+
+    let ib = std.bytes.Bytes.new()
+    push_u16_le(mut ib, 0)
+    push_u16_le(mut ib, 1)
+    push_u16_le(mut ib, 2)
+    let ib_data = std.bytes.Bytes.into_vec(move ib)
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(16)
+    out.push_u32_le(1)
+    out.push_u32_le(32)
+    out.push_u32_le(1)
+
+    // VB desc at 16
+    out.push_u32_le(3)
+    out.push_u32_le(32)
+    out.push_u32_le(40)  // attr_off rel to 24 -> 64
+    out.push_u32_le(3)
+    out.push_u32_le(200) // data_off rel to 32 -> 232
+    out.push_u32_le(vb_data.len().to_u32())
+
+    // IB desc at 40
+    out.push_u32_le(3)
+    out.push_u32_le(2)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(272) // data_off rel to 56 -> 328
+    out.push_u32_le(ib_data.len().to_u32())
+
+    let attr_specs: [(str, u32, u32, u32); 3] = [
+        ("POSITION", 0, 6, 0),
+        ("NORMAL", 0, 6, 12),
+        ("TEXCOORD", 0, 16, 24),
+    ]
+    for a in attr_specs {
+        let nb = std.bytes.of_str(a.0)
+        for k in 0..32 {
+            out.push_byte(if k < nb.len() { nb[k] } else { 0 })
+        }
+        out.push_u32_le(a.1)
+        out.push_u32_le(a.2)
+        out.push_u32_le(a.3)
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+    }
+
+    out.push_bytes(vb_data.view_of())
+    out.push_bytes(ib_data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// 1. LZ4 Block & Frame Tests
+// ============================================================================
+
+test "s2 lz4 block and frame roundtrip and bounds rejection" {
+    let raw = std.bytes.Bytes.new()
+    let pat = std.bytes.of_str("deadeye-source2-")
+    for _ in 0..200 { raw.push_bytes(pat.view_of()) }
+    for _ in 0..64 { raw.push_byte(0xAA) }
+    for i in 0..128 { raw.push_byte(((i * 31 + 7) & 0xFF).to_u8()) }
+    let src = std.bytes.Bytes.into_vec(move raw)
+
+    // Block compress + decompress
+    let blk = compress_lz4_block(src.view_of())
+    assert blk.len() < src.len()
+    let dec_blk = decompress_lz4_block(blk.view_of(), src.len())?
+    assert dec_blk.len() == src.len()
+    for i in 0..src.len() { assert dec_blk[i] == src[i] }
+
+    // Rolling dictionary decode (external prefix)
+    let dict = std.bytes.of_str("prefix-dictionary-window-data-0123456789")
+    let rdict_blk: [u8; 7] = [0x06, 20, 0, 0x30, 88, 89, 90]
+    let dec_dict = decompress_lz4_block_with_dict(rdict_blk, 13, dict.view_of())?
+    assert dec_dict.len() == 13
+    for i in 0..10 { assert dec_dict[i] == dict[dict.len() - 20 + i] }
+    assert dec_dict[10] == 88 && dec_dict[11] == 89 && dec_dict[12] == 90
+
+    // Frame compress + decompress (magic 04 22 4d 18 + XXH32 checksum)
+    let frm = compress_lz4_frame(src.view_of())
+    assert is_lz4_frame(frm.view_of())
+    let dec_frm = decompress_lz4_frame(frm.view_of(), src.len() + 1024)?
+    assert dec_frm.len() == src.len()
+    for i in 0..src.len() { assert dec_frm[i] == src[i] }
+
+    // Reject corrupt checksum in frame
+    let bad_frm = frm.clone()
+    let last_idx = bad_frm.len() - 1
+    bad_frm[last_idx] = bad_frm[last_idx] ^ 0xFF
+    assert (try decompress_lz4_frame(bad_frm.view_of(), src.len() + 1024)).is_err()
+
+    // Reject truncated block, zero offset, OOB offset, output overflow
+    assert (try decompress_lz4_block([0xF0], 32)).is_err()
+    assert (try decompress_lz4_block([0x10, 65, 0, 0], 10)).is_err()
+    assert (try decompress_lz4_block([0x10, 65, 99, 0], 10)).is_err()
+    assert (try decompress_lz4_block(blk.view_of(), 8)).is_err()
+    assert (try decompress_lz4_frame(frm.view_of(), 8)).is_err()
+}
+
+// ============================================================================
+// 2. VPK v2 Archive Tests
+// ============================================================================
+
+test "s2 vpk v2 synthetic archive preload chunk and crc" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-vpk-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let inline_data = std.bytes.of_str("hello inline vpk world!")
+        let chunk_data = std.bytes.of_str("numbered archive pak01_001 payload bytes 0123456789")
+        let root_data = std.bytes.of_str("root-level-no-ext")
+
+        let files: Vec<SyntheticVpkFile> = [
+            syn_vpk_file("maps/test/world.vwrld_c", inline_data.clone(), VPK_IN_DIRECTORY, inline_data.len()),
+            syn_vpk_file("materials/wall.vmat_c", chunk_data.clone(), 1, 8),
+            syn_vpk_file("README", root_data.clone(), VPK_IN_DIRECTORY, root_data.len()),
+        ]
+        let (dir_bytes, archives) = build_synthetic_vpk(files)
+        let dir_path = std.path.join(td.path(), "pak01_dir.vpk")
+        std.sys.Fs.write(dir_path, dir_bytes)?
+        if archives.lookup(1u16) is .Some(abytes) {
+            let ap = vpk_archive_path(dir_path, 1)
+            std.sys.Fs.write(ap, abytes)?
+        }
+
+        let vpk = Vpk.open(dir_path)?
+        defer Vpk.close(move vpk)
+        assert vpk_entry_count(vpk) == 3
+        assert vpk.has_entry("maps/test/world.vwrld_c")
+        assert vpk.has_entry("materials/wall.vmat_c")
+        assert vpk.has_entry("README")
+        assert vpk.has_local_entry("materials/wall.vmat_c")
+
+        let got_inline = vpk.read_checked("maps/test/world.vwrld_c")?
+        assert got_inline.view_of() == inline_data.view_of()
+        let got_chunk = vpk.read_checked("materials/wall.vmat_c")?
+        assert got_chunk.view_of() == chunk_data.view_of()
+        let got_root = vpk.read_checked("README")?
+        assert got_root.view_of() == root_data.view_of()
+
+        // Corrupt a byte in pak01_001.vpk and verify read_checked rejects CRC mismatch
+        let ap1 = vpk_archive_path(dir_path, 1)
+        let bad_arc = std.sys.Fs.read(ap1)?
+        bad_arc[0] = bad_arc[0] ^ 0xFF
+        std.sys.Fs.write(ap1, bad_arc)?
+        assert (try vpk.read_checked("materials/wall.vmat_c")).is_err()
+
+        // Bad signature / truncated rejected
+        assert (try parse_vpk_directory([0u8, 1, 2, 3])).is_err()
+        let bad_sig = dir_bytes.clone()
+        bad_sig[0] = 0
+        assert (try parse_vpk_directory(bad_sig.view_of())).is_err()
+    }
+}
+
+// ============================================================================
+// 3. Resource v12 + RERL + KV3 (Uncompressed, LZ4 Block, LZ4 Frame, Zstd)
+// ============================================================================
+
+test "s2 resource v12 rerl kv3 uncompressed lz4 zstd and ntro" {
+    let sample_kv = kv_obj([
+        kv_f("m_name", kv_str("de_test")),
+        kv_f("m_material", kv_res("materials/wall.vmat")),
+        kv_f("m_count", kv_i64(42)),
+        kv_f("m_scale", kv_f64(1.25)),
+        kv_f("m_enabled", kv_bool(true)),
+        kv_f("m_blob", kv_bytes([1u8, 2, 3, 4, 5])),
+        kv_f("m_list", kv_arr([kv_i64(10), kv_i64(20), kv_i64(30)])),
+    ])
+
+    let modes: [u32; 4] = [0, 1, 2, 99]
+    for mode in modes {
+        let kv_bytes_enc = encode_kv3_v1(sample_kv, mode)
+        let rerl = build_rerl_block(["materials/wall.vmat", "models/crate.vmdl"])
+        let res_bytes = build_resource_v12([
+            (make_tag4("RERL"), move rerl),
+            (make_tag4("DATA"), move kv_bytes_enc),
+        ])
+        let res = Resource.parse(res_bytes.view_of())?
+        let refs = res.external_references(res_bytes.view_of())?
+        assert refs.len() == 2
+        assert refs[0].path == "materials/wall.vmat"
+        assert refs[1].path == "models/crate.vmdl"
+
+        let data = res.decode_data(res_bytes.view_of())?
+        let root = data.root()
+        assert root.get_str("m_name") == .Some("de_test")
+        assert root.get_str("m_material") == .Some("materials/wall.vmat")
+        assert root.get_i64("m_count") == .Some(42)
+        assert root.get_bool("m_enabled") == .Some(true)
+        if root.get("m_material") is .Some(mv) {
+            assert mv.flag == .Resource
+        } else {
+            assert false
+        }
+        if root.get_bytes("m_blob") is .Some(bl) {
+            assert bl.len() == 5 && bl[0] == 1 && bl[4] == 5
+        } else {
+            assert false
+        }
+        if root.get_array("m_list") is .Some(arr) {
+            assert arr.len() == 3 && arr[2].as_i64() == .Some(30)
+        } else {
+            assert false
+        }
+    }
+
+    assert (try Resource.parse([0u8, 0, 0, 0])).is_err()
+    assert (try decode_kv3([0x56, 0x4B, 0x56, 0x01, 0, 0])).is_err()
+}
+
+// ============================================================================
+// 4. Meshoptimizer Wire-Level Reference Vector Tests (v0, v1, level-3, seq)
+// ============================================================================
+
+test "s2 meshopt vertex index and sequence reference vectors" {
+    let expected_v = std.bytes.Bytes.new()
+    for i in 0..20 {
+        let iu = i.to_u32()
+        let a = iu * 3 + 100
+        let b: u32 = if (iu & 1) != 0 { 0x1234_5678 } else { 0x1234_5679 }
+        let c = (iu * 0x0101_0101) ^ 0xA500_5A00
+        expected_v.push_u32_le(a)
+        expected_v.push_u32_le(b)
+        expected_v.push_u32_le(c)
+    }
+    let exp_v_vec = std.bytes.Bytes.into_vec(move expected_v)
+
+    let vbuf_v0: [u8; 115] = [
+        160, 10, 6, 102, 102, 102, 102, 102, 102, 102, 102, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 25,
+        153, 153, 153, 153, 0, 0, 0, 0, 0, 0, 5, 42, 170, 170, 170, 170, 0, 0, 0, 6, 2, 82, 162,
+        82, 242, 82, 162, 82, 21, 238, 0, 0, 0, 21, 5, 5, 42, 170, 170, 170, 170, 0, 0, 0, 6, 1,
+        97, 145, 97, 241, 97, 145, 97, 22, 221, 0, 0, 0, 22, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 121, 86, 52, 18, 0, 90, 0, 165,
+    ]
+    let dec_v0 = meshopt_decode_vertex_buffer(vbuf_v0, 20, 12)?
+    assert dec_v0.view_of() == exp_v_vec.view_of()
+
+    let vbuf_v1: [u8; 102] = [
+        161, 169, 169, 85, 2, 6, 102, 102, 102, 102, 102, 102, 102, 15, 0, 6, 6, 6, 6, 5, 25, 153,
+        153, 153, 153, 0, 0, 0, 5, 42, 170, 170, 170, 170, 0, 0, 0, 2, 2, 82, 162, 82, 242, 82,
+        162, 82, 21, 15, 0, 21, 2, 5, 2, 5, 42, 170, 170, 170, 170, 0, 0, 0, 2, 1, 97, 145, 97,
+        241, 97, 145, 97, 22, 15, 0, 22, 1, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 121,
+        86, 52, 18, 0, 90, 0, 165, 0, 0, 0,
+    ]
+    let dec_v1 = meshopt_decode_vertex_buffer(vbuf_v1, 20, 12)?
+    assert dec_v1.view_of() == exp_v_vec.view_of()
+
+    // Level-3 v1 float/short vertex buffer exercising XOR-rotate + short-delta channels
+    let expected_l3 = std.bytes.Bytes.new()
+    for i in 0..32 {
+        let fi = i.to_f32()
+        let x: f32 = fi * 0.25 - 2.0
+        let y: f32 = (i % 5).to_f32() * 1.5
+        let z: f32 = if (i & 2) != 0 { -3.25 } else { 4.75 }
+        let u: u16 = ((i * 1024) & 0xFFFF).to_u16()
+        let v: u16 = ((65535 - i * 512) & 0xFFFF).to_u16()
+        push_f32_le(mut expected_l3, x)
+        push_f32_le(mut expected_l3, y)
+        push_f32_le(mut expected_l3, z)
+        push_u16_le(mut expected_l3, u)
+        push_u16_le(mut expected_l3, v)
+    }
+    let exp_l3_vec = std.bytes.Bytes.into_vec(move expected_l3)
+    let vbuf_v1_l3: [u8; 183] = [
+        161, 105, 105, 89, 102, 0, 2, 3, 15, 23, 7, 1, 0, 15, 10, 15, 76, 79, 143, 255, 248, 244,
+        196, 252, 24, 48, 208, 208, 48, 24, 242, 98, 226, 98, 241, 49, 113, 49, 252, 30, 10, 3,
+        112, 4, 55, 0, 67, 112, 4, 55, 0, 67, 112, 4, 55, 0, 67, 10, 15, 253, 92, 255, 213, 207,
+        253, 92, 252, 248, 252, 248, 252, 248, 255, 213, 207, 253, 92, 255, 213, 207, 252, 248,
+        252, 248, 252, 248, 252, 5, 4, 68, 68, 68, 68, 68, 68, 68, 0, 84, 85, 144, 144, 144, 144,
+        144, 144, 144, 85, 85, 144, 144, 144, 144, 144, 144, 144, 144, 5, 4, 68, 68, 68, 68, 68,
+        68, 68, 10, 8, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136, 136,
+        10, 3, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 0, 0, 0, 0, 0, 0, 0,
+        192, 0, 0, 0, 0, 0, 0, 152, 64, 0, 0, 255, 255, 82, 66, 18, 0,
+    ]
+    let dec_l3 = meshopt_decode_vertex_buffer(vbuf_v1_l3, 32, 16)?
+    assert dec_l3.view_of() == exp_l3_vec.view_of()
+
+    // Triangle index buffer (v0 & v1)
+    let exp_idx: [u32; 24] = [
+        0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5,
+        10, 11, 12, 10, 12, 11, 0, 5, 12, 12, 5, 19,
+    ]
+    let ibuf_v0: [u8; 32] = [
+        224, 240, 16, 0, 16, 255, 1, 255, 31, 255, 20, 2, 2, 65, 23, 38,
+        0, 118, 135, 86, 103, 120, 169, 134, 101, 137, 104, 152, 1, 105, 0, 0,
+    ]
+    let ibuf_v1: [u8; 32] = [
+        225, 240, 16, 0, 16, 255, 1, 255, 31, 255, 20, 2, 2, 65, 23, 38,
+        0, 118, 135, 86, 103, 120, 169, 134, 101, 137, 104, 152, 1, 105, 0, 0,
+    ]
+    let dec_i0 = meshopt_decode_index_buffer(ibuf_v0, 24, 4)?
+    let dec_i1 = meshopt_decode_index_buffer(ibuf_v1, 24, 2)?
+    for i in 0..24 {
+        assert std.bytes.load_u32_le(dec_i0.view_of(), i * 4) == exp_idx[i]
+        assert std.bytes.load_u16_le(dec_i1.view_of(), i * 2).to_u32() == exp_idx[i]
+    }
+
+    // Index sequence (0xd1)
+    let exp_seq: [u32; 10] = [0, 1, 2, 10, 3, 12, 4, 9, 100, 99]
+    let iseq_v1: [u8; 16] = [209, 0, 4, 4, 32, 26, 36, 30, 20, 145, 3, 3, 0, 0, 0, 0]
+    let dec_seq = meshopt_decode_index_sequence(iseq_v1, 10, 4)?
+    for i in 0..10 {
+        assert std.bytes.load_u32_le(dec_seq.view_of(), i * 4) == exp_seq[i]
+    }
+
+    assert (try meshopt_decode_vertex_buffer([0x00], 1, 4)).is_err()
+    assert (try meshopt_decode_index_buffer([0xE0, 0, 0], 3, 2)).is_err()
+    assert (try meshopt_decode_index_sequence([0xD0, 0], 2, 2)).is_err()
+}
+
+// ============================================================================
+// 5. VBIB / DXGI / f16 / Normal-Tangent Unpacking Tests
+// ============================================================================
+
+test "s2 vbib dxgi f16 and normal tangent unpacking" {
+    assert (f16_to_f32(0x3C00) - 1.0).abs() < 1e-6
+    assert (f16_to_f32(0xC000) + 2.0).abs() < 1e-6
+    assert f16_to_f32(0x0000) == 0.0
+
+    let (n1, t1) = decompress_normal_tangent_r32_uint(0xFFE0_0001)
+    let n1_len = (n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2]).sqrt()
+    assert (n1_len - 1.0).abs() < 1e-3
+    assert t1[3] == 1.0 || t1[3] == -1.0
+
+    let (n2, t2) = decompress_normal_tangent_r32_uint(0x402F_FDFE)
+    let n2_len = (n2[0] * n2[0] + n2[1] * n2[1] + n2[2] * n2[2]).sqrt()
+    assert (n2_len - 1.0).abs() < 1e-3
+    assert t2[3] == -1.0
+
+    let vbib_bytes = build_synthetic_vbib_triangle()
+    let (vbs, ibs) = parse_vbib_block(vbib_bytes.view_of())?
+    assert vbs.len() == 1 && ibs.len() == 1
+    assert vbs[0].element_count == 3 && vbs[0].stride == 32
+    let .Some(pf) = vbs[0].find_field("POSITION", 0) else { assert false; return }
+    let .Some(p1) = vbs[0].read_f32x4(pf, 1) else { assert false; return }
+    assert (p1[0] - 128.0).abs() < 1e-5
+    let tris = ibs[0].slice_u32(0, 3)?
+    assert tris.len() == 3 && tris[0] == 0 && tris[1] == 1 && tris[2] == 2
+}
+
+// ============================================================================
+// 6. VTEX BCn Extraction, LZ4 Mips, Sheet v8 & 256B Alignment Tests
+// ============================================================================
+
+test "s2 vtex bc7 mip extraction lz4 sheet and 256b alignment" {
+    let raw_vtex = build_synthetic_vtex_bc7(16, 16, 3, false, false)
+    let v1 = parse_vtex(raw_vtex.view_of())?
+    assert v1.width == 16 && v1.height == 16 && v1.mips == 3 && v1.format == .Bc7
+
+    let comp_vtex = build_synthetic_vtex_bc7(16, 16, 3, true, true)
+    let v2 = parse_vtex(comp_vtex.view_of())?
+    assert v2.lz4 && v2.sheet.len() == 1 && v2.sheet[0].frames.len() == 1
+    assert (v2.sheet[0].frames[0].cropped_max[0] - 0.5).abs() < 1e-5
+
+    let m0_raw = v1.read_mip(raw_vtex.view_of(), 0)?
+    let m0_comp = v2.read_mip(comp_vtex.view_of(), 0)?
+    assert m0_raw.len() == 256 && m0_raw.view_of() == m0_comp.view_of()
+
+    let (tex_meta, blob, key0) = pack_vtex_mips(
+        "materials/wall_color.vtex_c",
+        v2,
+        comp_vtex.view_of(),
+        0,
+        true,
+        .Color,
+        .ByName { file: "materials/wall_color.vtex_c", first_mip: 0 },
+    )?
+    assert tex_meta.width == 16 && tex_meta.height == 16 && tex_meta.mips.len() == 3
+    for m in tex_meta.mips {
+        assert (m.bytes_per_row % 256) == 0
+        assert (m.offset % 256) == 0
+    }
+    let key1 = deadeye.pack.texture_key_in_section(tex_meta, blob.view_of(), 0)?
+    assert key0[0] == key1[0] && key0[1] == key1[1]
+}
+
+// ============================================================================
+// 7. Materials (All 8 Shading Families) Tests
+// ============================================================================
+
+test "s2 materials all 8 shading families and tool skip" {
+    let cases: [(str, u64); 8] = [
+        ("csgo_simple.vfx", 0),                  // Generic
+        ("csgo_environment_blend.vfx", 1),       // Environment
+        ("csgo_lightmappedgeneric.vfx", 2),      // Layered
+        ("csgo_effects.vfx", 3),                 // Effects
+        ("csgo_unlitgeneric.vfx", 4),            // Unlit
+        ("csgo_black_unlit.vfx", 5),             // Black
+        ("csgo_complex.vfx", 6),                 // Complex
+        ("csgo_simple_3layer_parallax.vfx", 7),  // Parallax
+    ]
+    for c in cases {
+        let vp = VmatParams.empty()
+        vp.shader_name = c.0.clone()
+        vp.material_name = "materials/test_${c.0}"
+        vp.texture_params.insert("g_tColor", "materials/a.vtex")
+        if c.1 == 1 {
+            vp.int_params.insert("F_LAYERS", 2)
+            vp.texture_params.insert("g_tColor2", "materials/b.vtex")
+        }
+        if c.1 == 2 {
+            vp.int_params.insert("F_LAYERS", 1)
+            vp.texture_params.insert("g_tLayer2Color", "materials/b.vtex")
+        }
+        if c.1 == 6 {
+            vp.int_params.insert("F_DETAIL_TEXTURE", 1)
+            vp.texture_params.insert("g_tDetail", "materials/d.vtex")
+        }
+        if c.1 == 7 {
+            vp.texture_params.insert("g_tLayer1", "materials/p1.vtex")
+        }
+        assert !vp.is_skipped_tool(vp.material_name)
+        let desc = describe_vmat(vp.material_name, vp, [1.0, 1.0, 1.0, 1.0])
+        assert shading_family_index(desc.material.shading) == c.1
+        for w in desc.wants {
+            fill_material_slot(mut desc.material, w.slot, 7, .Bc7)
+        }
+    }
+
+    let tool = VmatParams.empty()
+    tool.shader_name = "tools_generic.vfx"
+    tool.int_attrs.insert("mapbuilder.nodraw", 1)
+    assert tool.is_skipped_tool("materials/tools/toolsnodraw.vmat")
+}
+
+// ============================================================================
+// 8. Lump / VPOST / Lighting / Fog / Probes Tests
+// ============================================================================
+
+test "s2 lump vents vpost sun fog lights probes" {
+    let w = kelvin_to_linear_rgb(6500.0)
+    assert w[0] > 0.8 && w[1] > 0.8 && w[2] > 0.8
+
+    let e_sun = Entity { values: Map.new<str, str>() }
+    e_sun.values.insert("classname", "light_environment")
+    e_sun.values.insert("enabled", "1")
+    e_sun.values.insert("angles", "45 120 0")
+    e_sun.values.insert("color", "255 240 210")
+    e_sun.values.insert("brightness", "2.5")
+
+    let e_omni = Entity { values: Map.new<str, str>() }
+    e_omni.values.insert("classname", "light_omni2")
+    e_omni.values.insert("enabled", "1")
+    e_omni.values.insert("origin", "100 200 120")
+    e_omni.values.insert("color", "255 200 150")
+    e_omni.values.insert("brightness_lumens", "1200")
+    e_omni.values.insert("range", "512")
+
+    let e_fog = Entity { values: Map.new<str, str>() }
+    e_fog.values.insert("classname", "env_gradient_fog")
+    e_fog.values.insert("fogstart", "100")
+    e_fog.values.insert("fogend", "2000")
+    e_fog.values.insert("fogcolor", "180 190 210")
+    e_fog.values.insert("fogstrength", "0.6")
+
+    let ents: Vec<Entity> = [move e_sun, move e_omni, move e_fog]
+    let .Some(sun) = extract_sun(ents) else { assert false; return }
+    assert sun.color[0] > 1.0
+    let lights = extract_indoor_lights(ents, 4)
+    assert lights.len() == 1 && lights[0].range > 10.0
+    let .Some(gfog) = extract_gradient_fog(ents) else { assert false; return }
+    assert gfog.end > gfog.start
+
+    let vpost_kv = kv_obj([
+        kv_f("m_bHasTonemapParams", kv_bool(true)),
+        kv_f("m_toneMapParams", kv_obj([
+            kv_f("m_flExposureBias", kv_f64(0.5)),
+            kv_f("m_flShoulderStrength", kv_f64(0.22)),
+            kv_f("m_flLinearStrength", kv_f64(0.30)),
+            kv_f("m_flLinearAngle", kv_f64(0.10)),
+            kv_f("m_flToeStrength", kv_f64(0.20)),
+            kv_f("m_flToeNum", kv_f64(0.01)),
+            kv_f("m_flToeDenom", kv_f64(0.30)),
+            kv_f("m_flWhitePoint", kv_f64(4.0)),
+        ])),
+        kv_f("m_bHasBloomParams", kv_bool(true)),
+        kv_f("m_bloomParams", kv_obj([
+            kv_f("m_blendMode", kv_str("BLOOM_BLEND_SCREEN")),
+            kv_f("m_flBloomStrength", kv_f64(0.4)),
+            kv_f("m_flScreenBloomStrength", kv_f64(0.3)),
+            kv_f("m_flBloomThreshold", kv_f64(1.2)),
+        ])),
+    ])
+    let vp = decode_vpost_kv3(vpost_kv)
+    assert vp.tonemap.is_some() && vp.bloom.is_some()
+}
+
+// ============================================================================
+// 9. Physics: MurmurHash2, Surface Tags, Colliders & AWMH v1 Round-Trip
+// ============================================================================
+
+test "s2 physics murmurhash2 colliders and awmh v1 roundtrip" {
+    assert murmurhash2_source2("default") == 1977497166
+    assert murmurhash2_source2("glass") == 1432157305
+    assert murmurhash2_source2("metal") == 417707814
+    assert murmurhash2_source2("Wood_Plank") == 940350824
+    assert murmurhash2_source2("concrete") == 436732118
+    assert !is_occluder("glass") && is_occluder("concrete")
+    assert stops_grenades("grenadeclip") && !stops_grenades("glass") && !stops_grenades("playerclip")
+
+    let vbytes = std.bytes.Bytes.new()
+    let tri_pts: [[f32; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [100.0, 0.0, 0.0],
+        [100.0, 100.0, 0.0],
+        [0.0, 100.0, 0.0],
+    ]
+    for p in tri_pts {
+        push_f32_le(mut vbytes, p[0]); push_f32_le(mut vbytes, p[1]); push_f32_le(mut vbytes, p[2])
+    }
+    let tbytes = std.bytes.Bytes.new()
+    tbytes.push_u32_le(0); tbytes.push_u32_le(1); tbytes.push_u32_le(2)
+    tbytes.push_u32_le(0); tbytes.push_u32_le(2); tbytes.push_u32_le(3)
+
+    let phys_kv = kv_obj([
+        kv_f("m_collisionAttributes", kv_arr([
+            kv_obj([
+                kv_f("m_CollisionGroupString", kv_str("default")),
+                kv_f("m_InteractAsStrings", kv_arr([kv_str("solid")])),
+            ]),
+        ])),
+        kv_f("m_surfacePropertyHashes", kv_arr([kv_i64(murmurhash2_source2("concrete").to_i64())])),
+        kv_f("m_parts", kv_arr([
+            kv_obj([
+                kv_f("m_rnShape", kv_obj([
+                    kv_f("m_meshes", kv_arr([
+                        kv_obj([
+                            kv_f("m_nCollisionAttributeIndex", kv_i64(0)),
+                            kv_f("m_nSurfacePropertyIndex", kv_i64(0)),
+                            kv_f("m_Mesh", kv_obj([
+                                kv_f("m_Vertices", kv_bytes(std.bytes.Bytes.into_vec(move vbytes))),
+                                kv_f("m_Triangles", kv_bytes(std.bytes.Bytes.into_vec(move tbytes))),
+                            ])),
+                        ]),
+                    ])),
+                    kv_f("m_spheres", kv_arr([
+                        kv_obj([
+                            kv_f("m_nCollisionAttributeIndex", kv_i64(0)),
+                            kv_f("m_nSurfacePropertyIndex", kv_i64(0)),
+                            kv_f("m_Sphere", kv_obj([
+                                kv_f("m_vCenter", kv_arr([kv_f64(50.0), kv_f64(50.0), kv_f64(50.0)])),
+                                kv_f("m_flRadius", kv_f64(16.0)),
+                            ])),
+                        ]),
+                    ])),
+                ])),
+            ]),
+        ])),
+    ])
+
+    let surf = default_surface_property_names()
+    let (sight, flight) = colliders_from_kv3(phys_kv, surf)?
+    assert sight.triangles.len() > 2 && flight.triangles.len() > 2
+    let awmh = sight.to_awmh()
+    let decoded_mesh = bloodhound.geometry.Mesh.from_bytes(awmh.view_of())?
+    assert decoded_mesh.triangles.len() == sight.triangles.len()
+}
+
+// ============================================================================
+// 10. End-to-End Synthetic Source 2 -> NADESPK v5 Pack Round-Trip
+// ============================================================================
+
+priv fn build_synthetic_map_vpk_files(map_name: str) -> Vec<SyntheticVpkFile> {
+    // 1. world.vwrld_c
+    let world_kv = kv_obj([
+        kv_f("m_worldNodes", kv_arr([
+            kv_obj([kv_f("m_worldNodePrefix", kv_str("maps/$map_name/worldnodes/node000"))]),
+        ])),
+        kv_f("m_entityLumps", kv_arr([kv_str("maps/$map_name/entities/default_ents.vents_c")])),
+    ])
+    let world_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(world_kv, 0))])
+
+    // 2. node000.vwnod_c referencing node000.vmdl
+    let node_kv = kv_obj([
+        kv_f("m_sceneObjects", kv_arr([
+            kv_obj([
+                kv_f("m_renderableModel", kv_res("maps/$map_name/worldnodes/node000.vmdl")),
+                kv_f("m_vTransform", kv_arr([
+                    kv_f64(1.0), kv_f64(0.0), kv_f64(0.0), kv_f64(0.0),
+                    kv_f64(0.0), kv_f64(1.0), kv_f64(0.0), kv_f64(0.0),
+                    kv_f64(0.0), kv_f64(0.0), kv_f64(1.0), kv_f64(0.0),
+                ])),
+                kv_f("m_vTintColor", kv_arr([kv_f64(1.0), kv_f64(1.0), kv_f64(1.0), kv_f64(1.0)])),
+            ]),
+        ])),
+    ])
+    let node_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(node_kv, 0))])
+
+    // 3a. node000.vmdl_c referencing node000.vmesh
+    let vmdl_kv = kv_obj([
+        kv_f("m_refMeshes", kv_arr([kv_res("maps/$map_name/worldnodes/node000.vmesh")])),
+        kv_f("m_refLODGroupMasks", kv_arr([kv_i64(1)])),
+    ])
+    let vmdl_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(vmdl_kv, 0))])
+
+    // 3b. node000.vmesh_c with DATA (LZ4-compressed KV3) + VBIB (1 triangle)
+    let mdat_kv = kv_obj([
+        kv_f("m_sceneObjects", kv_arr([
+            kv_obj([
+                kv_f("m_drawCalls", kv_arr([
+                    kv_obj([
+                        kv_f("m_material", kv_res("materials/wall.vmat")),
+                        kv_f("m_nPrimitiveType", kv_str("RENDER_PRIM_TRIANGLES")),
+                        kv_f("m_nStartIndex", kv_i64(0)),
+                        kv_f("m_nIndexCount", kv_i64(3)),
+                        kv_f("m_nVertexCount", kv_i64(3)),
+                        kv_f("m_vertexBuffers", kv_arr([kv_obj([kv_f("m_hBuffer", kv_i64(0))])])),
+                        kv_f("m_indexBuffer", kv_obj([kv_f("m_hBuffer", kv_i64(0))])),
+                    ]),
+                ])),
+            ]),
+        ])),
+    ])
+    let vmesh_res = build_resource_v12([
+        (make_tag4("DATA"), encode_kv3_v1(mdat_kv, 1)),
+        (make_tag4("VBIB"), build_synthetic_vbib_triangle()),
+    ])
+
+    // 4. materials/wall.vmat_c + materials/wall_color.vtex_c
+    let vmat_kv = kv_obj([
+        kv_f("m_materialName", kv_str("materials/wall.vmat")),
+        kv_f("m_shaderName", kv_str("csgo_complex.vfx")),
+        kv_f("m_textureParams", kv_arr([
+            kv_obj([
+                kv_f("m_name", kv_str("g_tColor")),
+                kv_f("m_pValue", kv_res("materials/wall_color.vtex")),
+            ]),
+        ])),
+    ])
+    let vmat_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(vmat_kv, 0))])
+    let vtex_res = build_synthetic_vtex_bc7(8, 8, 2, true, false)
+
+    // 5. entities/default_ents.vents_c (KV3 keyValues3Data.values format)
+    let ents_kv = kv_obj([
+        kv_f("m_entityKeyValues", kv_arr([
+            kv_obj([
+                kv_f("keyValues3Data", kv_obj([
+                    kv_f("values", kv_obj([
+                        kv_f("classname", kv_str("light_environment")),
+                        kv_f("enabled", kv_bool(true)),
+                        kv_f("angles", kv_str("50 135 0")),
+                        kv_f("color", kv_str("255 245 220")),
+                        kv_f("brightness", kv_f64(2.0)),
+                    ])),
+                ])),
+            ]),
+        ])),
+    ])
+    let vents_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(ents_kv, 0))])
+
+    // 6. world_physics.vmdl_c (with Zstd-compressed PHYS block)
+    let pv = std.bytes.Bytes.new()
+    for p in [[0.0f32, 0.0, 0.0], [128.0, 0.0, 0.0], [0.0, 128.0, 0.0]] {
+        push_f32_le(mut pv, p[0]); push_f32_le(mut pv, p[1]); push_f32_le(mut pv, p[2])
+    }
+    let pt = std.bytes.Bytes.new()
+    pt.push_u32_le(0); pt.push_u32_le(1); pt.push_u32_le(2)
+    let phys_kv = kv_obj([
+        kv_f("m_collisionAttributes", kv_arr([
+            kv_obj([
+                kv_f("m_CollisionGroupString", kv_str("default")),
+                kv_f("m_InteractAsStrings", kv_arr([kv_str("solid")])),
+            ]),
+        ])),
+        kv_f("m_surfacePropertyHashes", kv_arr([kv_i64(murmurhash2_source2("concrete").to_i64())])),
+        kv_f("m_parts", kv_arr([
+            kv_obj([
+                kv_f("m_rnShape", kv_obj([
+                    kv_f("m_meshes", kv_arr([
+                        kv_obj([
+                            kv_f("m_nCollisionAttributeIndex", kv_i64(0)),
+                            kv_f("m_nSurfacePropertyIndex", kv_i64(0)),
+                            kv_f("m_Mesh", kv_obj([
+                                kv_f("m_Vertices", kv_bytes(std.bytes.Bytes.into_vec(move pv))),
+                                kv_f("m_Triangles", kv_bytes(std.bytes.Bytes.into_vec(move pt))),
+                            ])),
+                        ]),
+                    ])),
+                ])),
+            ]),
+        ])),
+    ])
+    let phys_res = build_resource_v12([(make_tag4("PHYS"), encode_kv3_v1(phys_kv, 2))])
+
+    [
+        syn_vpk_file("maps/$map_name/world.vwrld_c", move world_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vwnod_c", move node_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vmdl_c", move vmdl_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vmesh_c", move vmesh_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("materials/wall.vmat_c", move vmat_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("materials/wall_color.vtex_c", move vtex_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/entities/default_ents.vents_c", move vents_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/world_physics.vmdl_c", move phys_res, VPK_IN_DIRECTORY, 1048576),
+    ]
+}
+
+test "s2 end-to-end synthetic source2 to nadespk v5 roundtrip" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-e2e-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let map_name = "de_testbox"
+        let vpk_dir = std.path.join(td.path(), "vpks")
+        let out_dir = std.path.join(td.path(), "packs")
+        std.sys.Fs.make_dir_all(vpk_dir)?
+
+        let (dir_bytes, _) = build_synthetic_vpk(build_synthetic_map_vpk_files(map_name))
+        std.sys.Fs.write(std.path.join(vpk_dir, "$map_name.vpk"), dir_bytes)?
+
+        let outcome = run_pack_map(map_name, vpk_dir, out_dir)?
+        assert outcome.map_name == map_name
+        assert outcome.draws == 1
+        assert outcome.materials == 1
+        assert outcome.textures == 1
+        assert outcome.collider_tris == 1
+        assert outcome.grenade_collider_tris == 1
+        assert outcome.bytes_written > 64
+
+        // Read back through deadeye.pack.Pack.open + Scene.validate + Collider + GrenadeCollider
+        let pack = deadeye.pack.Pack.open(outcome.pack_path)?
+        defer pack.close()
+        assert pack.contents.source.map == map_name
+        let scene = pack.scene()?
+        assert scene.draws.len() == 1
+        assert scene.materials.len() == 1
+        assert scene.textures.len() == 1
+        assert scene.sun.is_some()
+        let col = pack.collider_mesh()?
+        let gcol = pack.grenade_collider_mesh()?
+        assert col.triangles.len() == 1 && gcol.triangles.len() == 1
+    }
+}
+
+// ============================================================================
+// 11. Local Steam CS2 Discovery Tests (Read-Only)
+// ============================================================================
+
+test "s2 steam libraryfolders vdf discovery read-only" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-steam-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let steam_root = std.path.join(td.path(), "Steam")
+        let extra_lib = std.path.join(td.path(), "GamesLib")
+        let steamapps = std.path.join(steam_root, "steamapps")
+        std.sys.Fs.make_dir_all(steamapps)?
+
+        let cs2_root = std.path.join(extra_lib, "steamapps/common/Counter-Strike Global Offensive")
+        let maps_dir = std.path.join(cs2_root, "game/csgo/maps")
+        std.sys.Fs.make_dir_all(maps_dir)?
+        std.sys.Fs.write(std.path.join(cs2_root, "game/csgo/pak01_dir.vpk"), [0x34, 0x12, 0xAA, 0x55])?
+        std.sys.Fs.write(std.path.join(maps_dir, "de_mirage.vpk"), [0x34, 0x12, 0xAA, 0x55])?
+
+        let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"$steam_root\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"$extra_lib\"\n\t}\n}\n"
+        std.sys.Fs.write(std.path.join(steamapps, "libraryfolders.vdf"), std.bytes.of_str(vdf))?
+
+        let parsed = parse_library_folders_vdf(vdf)
+        assert parsed.len() == 2 && parsed[1] == extra_lib
+
+        let found = find_steam_cs2([steam_root])
+        assert found == .Some(cs2_root.clone())
+        assert local_cs2_map_vpk(cs2_root, "de_mirage") == .Some(std.path.join(maps_dir, "de_mirage.vpk"))
+        assert local_cs2_map_vpk(cs2_root, "de_missing") == .None
+    }
+}
+
+// ============================================================================
+// 12. Idempotent DepotDownloader, Journal, -validate, Empty-Filelist & 0600 Tests
+// ============================================================================
+
+priv fn make_fake_depot_script(script_path: str, log_path: str, fail_flag_path: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let lines: Vec<str> = [
+        "#!/bin/sh",
+        "printf '%s\\n' \"$$*\" >> \"$log_path\"",
+        "DIR=\"\"",
+        "LIST=\"\"",
+        "while [ $$# -gt 0 ]; do",
+        "  case \"$$1\" in",
+        "    -dir) DIR=\"$$2\"; shift 2 ;;",
+        "    -filelist) LIST=\"$$2\"; shift 2 ;;",
+        "    *) shift ;;",
+        "  esac",
+        "done",
+        "if [ -f \"$fail_flag_path\" ]; then",
+        "  exit 1",
+        "fi",
+        "mkdir -p \"$$DIR/.DepotDownloader\"",
+        "touch \"$$DIR/.DepotDownloader/2347770_999001.manifest\"",
+        "if [ -n \"$$LIST\" ] && [ -f \"$$LIST\" ]; then",
+        "  while IFS= read -r rel; do",
+        "    [ -z \"$$rel\" ] && continue",
+        "    mkdir -p \"$$DIR/$$(dirname \"$$rel\")\"",
+        "    printf 'stub-vpk-data' > \"$$DIR/$$rel\"",
+        "  done < \"$$LIST\"",
+        "fi",
+        "exit 0",
+        "",
+    ]
+    let body = std.text.join(lines, "\n")
+    try { std.sys.Fs.write(script_path, std.bytes.of_str(body))? } catch {
+        e => fail .Io { message: "$script_path: $e" }
+    }
+    let chmod_cmd = std.sys.Command {
+        program: "/bin/chmod",
+        args: ["+x", script_path.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let _ = try { std.sys.Process.run(chmod_cmd)? } catch {
+        std.sys.IoError { .. } => fail .Depot { message: "chmod io failed" }
+        std.sys.Nonzero { .. } => fail .Depot { message: "chmod exited nonzero" }
+    }
+}
+
+test "s2 depot idempotency short-circuit journal validate empty-filelist and atomic 0600" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-depot-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let map_name = "de_testbox"
+        let vpk_dir = std.path.join(td.path(), "vpks")
+        let out_dir = std.path.join(td.path(), "out")
+        let ro_dir = std.path.join(td.path(), "readonly_packs")
+        let staging_root = std.path.join(td.path(), "staging")
+        std.sys.Fs.make_dir_all(vpk_dir)?
+        std.sys.Fs.make_dir_all(out_dir)?
+        std.sys.Fs.make_dir_all(ro_dir)?
+
+        let fake_bin = std.path.join(td.path(), "fake_depot.sh")
+        let call_log = std.path.join(td.path(), "depot_calls.log")
+        let fail_flag = std.path.join(td.path(), "fail_now")
+        make_fake_depot_script(fake_bin, call_log, fail_flag)?
+
+        // Build one valid pack into `ro_dir`
+        let (dir_bytes, _) = build_synthetic_vpk(build_synthetic_map_vpk_files(map_name))
+        std.sys.Fs.write(std.path.join(vpk_dir, "$map_name.vpk"), dir_bytes)?
+        let packed_ro = run_pack_map(map_name, vpk_dir, ro_dir)?
+        let ro_stat = std.sys.Fs.lstat(packed_ro.pack_path)?
+        assert (ro_stat.mode & 0o777) == 0o600
+
+        // (A) Pack-level short-circuit via read_only_dirs -> 0 subprocess invocations!
+        let cancel = std.sync.Atomic.new(0u64)
+        let cfg_ro = FetchConfig {
+            map_name: map_name.clone(),
+            out_dir: out_dir.clone(),
+            staging_root: staging_root.clone(),
+            read_only_dirs: [ro_dir.clone()],
+            depot_bin: fake_bin.clone(),
+            expected_manifest: "",
+            clean_staging_after_verify: true,
+            allow_local_steam: false,
+            local_cs2_override: "",
+            compact: false,
+        }
+        let res_ro = run_fetch_map_with_hooks(cfg_ro, cancel, |_| {})?
+        assert res_ro.status == .AlreadyInstalled
+        assert res_ro.depot_invocations == 0
+        assert res_ro.pack_path == packed_ro.pack_path
+        assert (try std.sys.Fs.lstat(call_log)).is_err()
+
+        // (B) Pack-level short-circuit via out_dir -> 0 subprocess invocations!
+        let packed_out = run_pack_map(map_name, vpk_dir, out_dir)?
+        let orig_bytes = std.sys.Fs.read(packed_out.pack_path)?
+        let cfg_out = FetchConfig {
+            map_name: map_name.clone(),
+            out_dir: out_dir.clone(),
+            staging_root: staging_root.clone(),
+            read_only_dirs: [],
+            depot_bin: fake_bin.clone(),
+            expected_manifest: "",
+            clean_staging_after_verify: true,
+            allow_local_steam: false,
+            local_cs2_override: "",
+            compact: false,
+        }
+        let res_out = run_fetch_map_with_hooks(cfg_out, cancel, |_| {})?
+        assert res_out.status == .AlreadyInstalled
+        assert res_out.depot_invocations == 0
+        assert (try std.sys.Fs.lstat(call_log)).is_err()
+
+        // (C) Atomic preservation: failed re-pack into out_dir must NOT clobber existing valid pack
+        let bad_vpk_dir = std.path.join(td.path(), "bad_vpks")
+        std.sys.Fs.make_dir_all(bad_vpk_dir)?
+        assert (try run_pack_map(map_name, bad_vpk_dir, out_dir)).is_err()
+        let after_fail_bytes = std.sys.Fs.read(packed_out.pack_path)?
+        assert after_fail_bytes.view_of() == orig_bytes.view_of()
+
+        // (D) Resumable `.deadeye-fetching` journal, `-validate` ONLY on interrupted resume,
+        //     and strict refusal to invoke DepotDownloader with an empty `-filelist`.
+        let stage_dir = staging_dir_for(staging_root, "latest")
+        let df = DepotFetcher.new(fake_bin, stage_dir, "")
+
+        // First call with empty request -> 0 invocations (never calls DepotDownloader with empty filelist!)
+        df.fetch("empty", [], cancel, |_| {})?
+        assert df.invocations == 0
+        assert (try std.sys.Fs.lstat(call_log)).is_err()
+
+        // Second call fails mid-download -> journal must retain pending entry, NO -validate on fresh fetch
+        std.sys.Fs.write(fail_flag, std.bytes.of_str("1"))?
+        assert (try df.fetch("map", ["game/csgo/maps/de_testbox.vpk"], cancel, |_| {})).is_err()
+        assert df.invocations == 1
+        let journal_after_fail = read_fetch_journal(stage_dir)
+        assert journal_after_fail.len() == 1 && journal_after_fail[0] == "game/csgo/maps/de_testbox.vpk"
+        let log1 = std.sys.Fs.read_text(call_log)?
+        assert !log1.contains("-validate")
+
+        // Remove failure trigger and resume with empty requested list -> journal replays WITH -validate!
+        std.sys.Fs.remove(fail_flag)?
+        df.fetch("resume", [], cancel, |_| {})?
+        assert df.invocations == 2
+        assert read_fetch_journal(stage_dir).is_empty()
+        let log2 = std.sys.Fs.read_text(call_log)?
+        assert log2.contains("-validate")
+        assert discover_manifest_id(stage_dir) == .Some("999001")
+
+        // Calling again for the already-present file -> filtered out -> 0 additional invocations!
+        df.fetch("repeat", ["game/csgo/maps/de_testbox.vpk"], cancel, |_| {})?
+        assert df.invocations == 2
+    }
+}
+
+// ============================================================================
+// 13. Cancellation Tests
+// ============================================================================
+
+test "s2 cancellation check stops pack and fetch cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-cancel-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let cancelled = std.sync.Atomic.new(1u64)
+        let pcfg = PackConfig {
+            map_name: "de_testbox",
+            vpk_dir: td.path(),
+            out_dir: td.path(),
+            game_build: "",
+            unpacked_dir: "",
+            compact: false,
+        }
+        assert (try run_pack_map_with_hooks(pcfg, cancelled, |_| {})).is_err()
+
+        let fcfg = FetchConfig {
+            map_name: "de_testbox",
+            out_dir: td.path(),
+            staging_root: td.path(),
+            read_only_dirs: [],
+            depot_bin: "/nonexistent/depot",
+            expected_manifest: "",
+            clean_staging_after_verify: true,
+            allow_local_steam: false,
+            local_cs2_override: "",
+            compact: false,
+        }
+        assert (try run_fetch_map_with_hooks(fcfg, cancelled, |_| {})).is_err()
+    }
+}
+
+
+// ============================================================================
+// 14. Pure-Blood BCn CPU Decoder (BC1/BC3/BC4/BC5/BC6H/BC7) & Resizer Tests
+// ============================================================================
+
+@derive(Copy)
+priv struct BitWriter128 {
+    low: u64
+    high: u64
+    pos: u32
+}
+
+priv fn BitWriter128.new() -> BitWriter128 {
+    BitWriter128 { low: 0, high: 0, pos: 0 }
+}
+
+priv fn BitWriter128.push(mut bw: BitWriter128, val: u32, bits: u32) {
+    let v = val.to_u64()
+    for i in 0..bits {
+        let bit = (v >> i) & 1
+        let p = bw.pos
+        if p < 64 {
+            bw.low = bw.low | (bit << p)
+        } else if p < 128 {
+            bw.high = bw.high | (bit << (p - 64))
+        }
+        bw.pos += 1
+    }
+}
+
+priv fn BitWriter128.to_bytes(bw: BitWriter128) -> [u8; 16] {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64_le(bw.low)
+    b.push_u64_le(bw.high)
+    let v = b.view_of()
+    [
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+    ]
+}
+
+priv fn build_raw_vtex_1mip(fmt: u8, w: u16, h: u16, depth: u16, flags: u16, mip0: [u8], sheet: Option<[u8]>, lz4: bool) -> Vec<u8> {
+    let f = std.bytes.Bytes.new()
+    for _ in 0..16 { f.push_byte(0) }
+    let entry_pos: u64 = 16
+    f.push_str("DATA")
+    f.push_u32_le(0)
+    f.push_u32_le(0)
+    let data_start = f.len()
+
+    let extra_count: u32 = (if sheet.is_some() { 1 } else { 0 }) + (if lz4 { 1 } else { 0 })
+    // 40-byte VTEX header
+    f.push_u16_le(1)       // version
+    f.push_u16_le(flags)   // flags
+    for _ in 0..4 { f.push_u32_le(0) } // reflectivity
+    f.push_u16_le(w)
+    f.push_u16_le(h)
+    f.push_u16_le(depth)
+    f.push_byte(fmt)
+    f.push_byte(1)         // 1 mip
+    f.push_u32_le(0)       // picmip0
+    f.push_u32_le(8)       // extra_rel -> immediately after header
+    f.push_u32_le(extra_count)
+
+    let mip_payload: Vec<u8> = if lz4 {
+        compress_lz4_block(mip0)
+    } else {
+        let mb = std.bytes.Bytes.with_capacity(mip0.len())
+        mb.push_bytes(mip0)
+        std.bytes.Bytes.into_vec(move mb)
+    }
+
+    // Reserve extra table entries
+    let extra_table_start = f.len()
+    for _ in 0..(extra_count.to_u64() * 12) { f.push_byte(0) }
+
+    let extra_idx: u64 = 0
+    if sheet is .Some(sb) {
+        let epos = extra_table_start + extra_idx * 12
+        let pay_off = f.len()
+        f.push_bytes(sb)
+        let rel = (pay_off - (epos + 4)).to_u32()
+        let sl = f.slice_mut(epos, epos + 12)
+        sl[0] = 2; sl[1] = 0; sl[2] = 0; sl[3] = 0
+        sl[4] = (rel & 0xFF).to_u8(); sl[5] = ((rel >> 8) & 0xFF).to_u8(); sl[6] = ((rel >> 16) & 0xFF).to_u8(); sl[7] = ((rel >> 24) & 0xFF).to_u8()
+        let sz = sb.len().to_u32()
+        sl[8] = (sz & 0xFF).to_u8(); sl[9] = ((sz >> 8) & 0xFF).to_u8(); sl[10] = ((sz >> 16) & 0xFF).to_u8(); sl[11] = ((sz >> 24) & 0xFF).to_u8()
+        extra_idx += 1
+    }
+    if lz4 {
+        let epos = extra_table_start + extra_idx * 12
+        let pay_off = f.len()
+        f.push_u32_le(1) // LZ4
+        f.push_u32_le(8) // rel from pay_off+4 to sizes array at pay_off+12
+        f.push_u32_le(1) // count = 1 mip
+        f.push_u32_le(mip_payload.len().to_u32())
+        let rel = (pay_off - (epos + 4)).to_u32()
+        let sl = f.slice_mut(epos, epos + 12)
+        sl[0] = 4; sl[1] = 0; sl[2] = 0; sl[3] = 0
+        sl[4] = (rel & 0xFF).to_u8(); sl[5] = ((rel >> 8) & 0xFF).to_u8(); sl[6] = ((rel >> 16) & 0xFF).to_u8(); sl[7] = ((rel >> 24) & 0xFF).to_u8()
+        sl[8] = 16; sl[9] = 0; sl[10] = 0; sl[11] = 0
+    }
+
+    let data_size = (f.len() - data_start).to_u32()
+    let mip_off = f.len().to_u32()
+    f.push_bytes(mip_payload.view_of())
+
+    // Patch resource header & DATA block entry
+    let hdr = f.slice_mut(0, 28)
+    hdr[0] = (mip_off & 0xFF).to_u8(); hdr[1] = ((mip_off >> 8) & 0xFF).to_u8(); hdr[2] = ((mip_off >> 16) & 0xFF).to_u8(); hdr[3] = ((mip_off >> 24) & 0xFF).to_u8()
+    hdr[4] = 12; hdr[5] = 0
+    hdr[6] = 1; hdr[7] = 0
+    hdr[8] = 8; hdr[9] = 0; hdr[10] = 0; hdr[11] = 0
+    hdr[12] = 1; hdr[13] = 0; hdr[14] = 0; hdr[15] = 0
+    let drel = (data_start - (entry_pos + 4)).to_u32()
+    hdr[20] = (drel & 0xFF).to_u8(); hdr[21] = ((drel >> 8) & 0xFF).to_u8(); hdr[22] = ((drel >> 16) & 0xFF).to_u8(); hdr[23] = ((drel >> 24) & 0xFF).to_u8()
+    hdr[24] = (data_size & 0xFF).to_u8(); hdr[25] = ((data_size >> 8) & 0xFF).to_u8(); hdr[26] = ((data_size >> 16) & 0xFF).to_u8(); hdr[27] = ((data_size >> 24) & 0xFF).to_u8()
+    std.bytes.Bytes.into_vec(move f)
+}
+
+test "s2 bcn decode bc1 bc3 bc4 bc5 bc6h bc7 all modes and resize" {
+    // 1. BC1 opaque (c0=0xF800 red > c1=0x001F blue), indices 0,1,2,3 repeated
+    let bc1_op: [u8; 8] = [0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xE4, 0xE4, 0xE4]
+    let out1 = decode_bc1_rgba8(4, 4, bc1_op)?
+    assert out1.len() == 64
+    assert out1[0] == 255 && out1[1] == 0 && out1[2] == 0 && out1[3] == 255
+    assert out1[4] == 0 && out1[5] == 0 && out1[6] == 255 && out1[7] == 255
+    assert out1[8] == 170 && out1[9] == 0 && out1[10] == 85 && out1[11] == 255
+    assert out1[12] == 85 && out1[13] == 0 && out1[14] == 170 && out1[15] == 255
+
+    // 2. BC1A punch-through alpha (c0=0x001F <= c1=0xF800): idx 2 = midpoint, idx 3 = transparent black
+    let bc1_a: [u8; 8] = [0x1F, 0x00, 0x00, 0xF8, 0xE4, 0xE4, 0xE4, 0xE4]
+    let out1a = decode_bc1_rgba8(4, 4, bc1_a)?
+    assert out1a[8] == 128 && out1a[9] == 0 && out1a[10] == 128 && out1a[11] == 255
+    assert out1a[12] == 0 && out1a[13] == 0 && out1a[14] == 0 && out1a[15] == 0
+
+    // 3. BC3 (DXT5): alpha0=200 > alpha1=60, alpha indices 0,1,2,3... + green color
+    // First 4 3-bit indices: 0, 1, 2, 3 -> bits = 0 | (1<<3) | (2<<6) | (3<<9) = 0x0688
+    let bc3_blk: [u8; 16] = [
+        200, 60, 0x88, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0xE0, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+    let out3 = decode_bc3_rgba8(4, 4, bc3_blk)?
+    assert out3[0] == 0 && out3[1] == 255 && out3[2] == 0
+    assert out3[3] == 200 && out3[7] == 60 && out3[11] == 180 && out3[15] == 160
+
+    // 4. BC4 & BC5
+    let bc4_blk: [u8; 8] = [240, 30, 0x88, 0x06, 0x00, 0x00, 0x00, 0x00]
+    let out4 = decode_bc4_rgba8(4, 4, bc4_blk)?
+    assert out4[0] == 240 && out4[1] == 240 && out4[3] == 255
+    assert out4[4] == 30 && out4[8] == 210 && out4[12] == 180
+
+    let bc5_blk: [u8; 16] = [
+        240, 30, 0x88, 0x06, 0x00, 0x00, 0x00, 0x00,
+        100, 200, 0x88, 0x06, 0x00, 0x00, 0x00, 0x00,
+    ]
+    let out5 = decode_bc5_rgba8(4, 4, bc5_blk)?
+    assert out5[0] == 240 && out5[1] == 100 && out5[2] == 0 && out5[3] == 255
+    assert out5[4] == 30 && out5[5] == 200
+
+    // 5. BC6H Mode 11 (0b00011, single region, 10-bit explicit endpoints)
+    let bw6 = BitWriter128.new()
+    bw6.push(0b00011, 5) // mode 11
+    bw6.push(0, 10)      // r0 = 0
+    bw6.push(0, 10)      // g0 = 0
+    bw6.push(0, 10)      // b0 = 0
+    bw6.push(1023, 10)   // r1 = max (unquantizes to huge HDR -> clamps to 255)
+    bw6.push(512, 10)    // g1 = mid (~1.0 -> 255 or near)
+    bw6.push(0, 10)      // b1 = 0
+    // 16 indices: index 0 has 3 bits (fixup), indices 1..15 have 4 bits
+    bw6.push(0, 3)       // pixel 0 -> ep0 (0,0,0)
+    bw6.push(15, 4)      // pixel 1 -> ep1
+    for _ in 2..16 { bw6.push(0, 4) }
+    let bc6_m11 = bw6.to_bytes()
+    let out6 = decode_bc6h_rgba8(4, 4, bc6_m11)?
+    assert out6[0] == 0 && out6[1] == 0 && out6[2] == 0 && out6[3] == 255
+    assert out6[4] == 255 && out6[6] == 0 && out6[7] == 255
+    assert linear_hdr_to_u8(-1.0) == 0 && linear_hdr_to_u8(0.0) == 0 && linear_hdr_to_u8(1.0) == 255 && linear_hdr_to_u8(std.f32.NAN) == 0
+
+    // BC6H reserved mode (0b10011) -> all zeros
+    let bc6_res: [u8; 16] = [0b10011, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let h6_res = decode_bc6h_block_half(bc6_res, false)
+    assert h6_res[0] == 0 && h6_res[47] == 0
+
+    // 6. BC7 ALL 8 MODES (0..=7) + reserved mode 8
+    // Mode 6: 1 subset, 7-bit RGBA + 1 P-bit per endpoint = exact 8-bit RGBA!
+    let bw_m6 = BitWriter128.new()
+    bw_m6.push(0b1000000, 7) // mode 6 (6 zeros then 1)
+    bw_m6.push(100, 7); bw_m6.push(20, 7)  // R0=200 (with p=0), R1=41 (with p=1)
+    bw_m6.push(50, 7);  bw_m6.push(80, 7)  // G0=100, G1=161
+    bw_m6.push(10, 7);  bw_m6.push(120, 7) // B0=20, B1=241
+    bw_m6.push(127, 7); bw_m6.push(64, 7)  // A0=254, A1=129
+    bw_m6.push(0, 1);   bw_m6.push(1, 1)   // P0=0, P1=1
+    bw_m6.push(0, 3)    // pixel 0 (fixup 3-bit) -> index 0 -> ep0
+    bw_m6.push(15, 4)   // pixel 1 (4-bit) -> index 15 -> ep1
+    for _ in 2..16 { bw_m6.push(0, 4) }
+    let out7_m6 = decode_bc7_rgba8(4, 4, bw_m6.to_bytes())?
+    assert out7_m6[0] == 200 && out7_m6[1] == 100 && out7_m6[2] == 20 && out7_m6[3] == 254
+    assert out7_m6[4] == 41 && out7_m6[5] == 161 && out7_m6[6] == 241 && out7_m6[7] == 129
+
+    // Mode 5: 1 subset, 2-bit rotation=1 (swap A & R), 7-bit RGB, 8-bit A, 2-bit color & alpha indices
+    let bw_m5 = BitWriter128.new()
+    bw_m5.push(0b100000, 6) // mode 5
+    bw_m5.push(1, 2)        // rotation = 1 (swap R and A)
+    bw_m5.push(127, 7); bw_m5.push(0, 7)  // R0=255, R1=0
+    bw_m5.push(64, 7);  bw_m5.push(64, 7) // G0=129, G1=129
+    bw_m5.push(0, 7);   bw_m5.push(0, 7)  // B0=0, B1=0
+    bw_m5.push(42, 8);  bw_m5.push(42, 8) // A0=42, A1=42
+    // 16 color indices (px0=1 bit, rest=2 bits) + 16 alpha indices
+    bw_m5.push(0, 1)
+    for _ in 1..16 { bw_m5.push(0, 2) }
+    bw_m5.push(0, 1)
+    for _ in 1..16 { bw_m5.push(0, 2) }
+    let out7_m5 = decode_bc7_rgba8(4, 4, bw_m5.to_bytes())?
+    // After rotation=1 swap(R, A): R should be 42 and A should be 255!
+    assert out7_m5[0] == 42 && out7_m5[1] == 129 && out7_m5[2] == 0 && out7_m5[3] == 255
+
+    // Mode 4: 1 subset, rotation=0, index_selection=1 (color uses 3-bit, alpha uses 2-bit)
+    let bw_m4 = BitWriter128.new()
+    bw_m4.push(0b10000, 5) // mode 4
+    bw_m4.push(0, 2)       // rotation = 0
+    bw_m4.push(1, 1)       // index_selection_bit = 1
+    bw_m4.push(0, 5); bw_m4.push(31, 5)  // R: 0..255
+    bw_m4.push(0, 5); bw_m4.push(0, 5)   // G: 0..0
+    bw_m4.push(0, 5); bw_m4.push(0, 5)   // B: 0..0
+    bw_m4.push(0, 6); bw_m4.push(63, 6)  // A: 0..255
+    // Primary (2-bit, used for alpha when idx_sel=1): px0=0, px1=3 (alpha=255)
+    bw_m4.push(0, 1); bw_m4.push(3, 2)
+    for _ in 2..16 { bw_m4.push(0, 2) }
+    // Secondary (3-bit, used for color when idx_sel=1): px0=0, px1=7 (R=255)
+    bw_m4.push(0, 2); bw_m4.push(7, 3)
+    for _ in 2..16 { bw_m4.push(0, 3) }
+    let out7_m4 = decode_bc7_rgba8(4, 4, bw_m4.to_bytes())?
+    assert out7_m4[0] == 0 && out7_m4[3] == 0
+    assert out7_m4[4] == 255 && out7_m4[7] == 255
+
+    // Mode 0 (3-subset), Mode 1 (2-subset shared P), Mode 2 (3-subset), Mode 3 (2-subset), Mode 7 (2-subset RGBA)
+    for mode_id in [0u32, 1, 2, 3, 7] {
+        let bwm = BitWriter128.new()
+        bwm.push(1u32 << mode_id, mode_id + 1)
+        let outm = decode_bc7_rgba8(4, 4, bwm.to_bytes())?
+        assert outm.len() == 64
+        if mode_id != 7 {
+            // Modes 0, 1, 2, 3 always emit opaque alpha = 255!
+            assert outm[3] == 255 && outm[63] == 255
+        }
+    }
+    // BC7 reserved mode (>= 8 -> all zero first byte) -> transparent black
+    let out7_res = decode_bc7_rgba8(4, 4, [0u8; 16])?
+    assert out7_res[0] == 0 && out7_res[3] == 0 && out7_res[63] == 0
+
+    // 7. VTEX decode dispatch across formats + truncation guard
+    let vtex_bc7 = build_raw_vtex_1mip(20, 4, 4, 1, 0, bw_m6.to_bytes(), .None, false)
+    let (vw, vh, vrgba) = decode_vtex_rgba8(vtex_bc7.view_of())?
+    assert vw == 4 && vh == 4 && vrgba[0] == 200 && vrgba[3] == 254
+
+    // 8. Resizer: uniform color preservation + premultiplied alpha zero-bleed
+    let src_u = Vec.with_capacity<u8>(8 * 8 * 4)
+    for _ in 0..64 { src_u.push(42); src_u.push(128); src_u.push(210); src_u.push(255) }
+    let dst_u = resize_rgba8(src_u.view_of(), 8, 8, 4, 4)?
+    assert dst_u.len() == 64 && dst_u[0] == 42 && dst_u[1] == 128 && dst_u[2] == 210 && dst_u[3] == 255
+
+    // Premultiplied alpha: left half transparent red (255,0,0,0), right half opaque green (0,255,0,255)
+    let src_a = Vec.with_capacity<u8>(4 * 4 * 4)
+    for _ in 0..4 {
+        for x in 0..4 {
+            if x < 2 { src_a.push(255); src_a.push(0); src_a.push(0); src_a.push(0) }
+            else { src_a.push(0); src_a.push(255); src_a.push(0); src_a.push(255) }
+        }
+    }
+    let dst_a = resize_rgba8(src_a.view_of(), 4, 4, 2, 2)?
+    // Right pixel must stay pure green with zero red bleed even across Lanczos-3 alpha blending!
+    assert dst_a[4] == 0 && dst_a[5] == 255 && dst_a[6] == 0 && dst_a[7] > 200
+}
+
+// ============================================================================
+// 15. AnimGraph2 (.vnmskel_c / .vnmclip_c) & Model Skeleton Tests
+// ============================================================================
+
+priv fn syn_nm_range(s: f64, l: f64) -> Kv3Value {
+    kv_obj([kv_f("m_flRangeStart", kv_f64(s)), kv_f("m_flRangeLength", kv_f64(l))])
+}
+
+priv fn syn_nm_track(xs: f64, xl: f64, ys: f64, yl: f64, zs: f64, zl: f64, off: i64, rs: bool, ps: bool) -> Kv3Value {
+    kv_obj([
+        kv_f("m_translationRangeX", syn_nm_range(xs, xl)),
+        kv_f("m_translationRangeY", syn_nm_range(ys, yl)),
+        kv_f("m_translationRangeZ", syn_nm_range(zs, zl)),
+        kv_f("m_nTrackReadOffset", kv_i64(off)),
+        kv_f("m_bIsRotationStatic", kv_bool(rs)),
+        kv_f("m_bIsTranslationStatic", kv_bool(ps)),
+        kv_f("m_constantRotation", kv_arr([kv_f64(0.0), kv_f64(0.0), kv_f64(0.0), kv_f64(1.0)])),
+    ])
+}
+
+priv fn syn_embedded_skinned_mesh(name: str) -> Kv3Value {
+    kv_obj([
+        kv_f("m_Name", kv_str(name)),
+        kv_f("m_nDataBlock", kv_i64(2)),
+        kv_f("m_vertexBuffers", kv_arr([
+            kv_obj([
+                kv_f("m_nBlockIndex", kv_i64(3)),
+                kv_f("m_nElementCount", kv_i64(3)),
+                kv_f("m_nElementSizeInBytes", kv_i64(40)),
+                kv_f("m_inputLayoutFields", kv_arr([
+                    kv_obj([kv_f("m_pSemanticName", kv_str("POSITION")), kv_f("m_nSemanticIndex", kv_i64(0)), kv_f("m_Format", kv_i64(6)), kv_f("m_nOffset", kv_i64(0))]),
+                    kv_obj([kv_f("m_pSemanticName", kv_str("NORMAL")), kv_f("m_nSemanticIndex", kv_i64(0)), kv_f("m_Format", kv_i64(6)), kv_f("m_nOffset", kv_i64(12))]),
+                    kv_obj([kv_f("m_pSemanticName", kv_str("TEXCOORD")), kv_f("m_nSemanticIndex", kv_i64(0)), kv_f("m_Format", kv_i64(16)), kv_f("m_nOffset", kv_i64(24))]),
+                    kv_obj([kv_f("m_pSemanticName", kv_str("BLENDINDICES")), kv_f("m_nSemanticIndex", kv_i64(0)), kv_f("m_Format", kv_i64(30)), kv_f("m_nOffset", kv_i64(32))]),
+                    kv_obj([kv_f("m_pSemanticName", kv_str("BLENDWEIGHT")), kv_f("m_nSemanticIndex", kv_i64(0)), kv_f("m_Format", kv_i64(28)), kv_f("m_nOffset", kv_i64(36))]),
+                ])),
+            ]),
+        ])),
+        kv_f("m_indexBuffers", kv_arr([
+            kv_obj([
+                kv_f("m_nBlockIndex", kv_i64(4)),
+                kv_f("m_nElementCount", kv_i64(3)),
+                kv_f("m_nElementSizeInBytes", kv_i64(2)),
+            ]),
+        ])),
+    ])
+}
+
+test "s2 animgraph2 vnmskel vnmclip quat48 dmx root turn additive and secondary" {
+    // Known CS2 48-bit smallest-three quaternion vectors
+    let q_arm = decode_nm_quat48(0xC000, 0xBFFF, 0x7500)
+    let dot_arm = (q_arm[0] * 2.1576881e-5 + q_arm[1] * -2.1582808e-5 + q_arm[2] * 0.58561224 + q_arm[3] * 0.8105914).abs()
+    assert (1.0 - dot_arm) < 1e-5
+
+    let q_clav = decode_nm_quat48(0x3F8D, 0xC2AE, 0x00CB)
+    let dot_clav = (q_clav[0] * -0.0049417876 + q_clav[1] * 0.7151303 + q_clav[2] * 0.029629126 + q_clav[3] * -0.69834536).abs()
+    assert (1.0 - dot_clav) < 1e-5
+
+    let q_sp = decode_nm_quat48(0xAD49, 0xBB65, 0x497B)
+    let dot_sp = (q_sp[0] * -0.20675649 + q_sp[1] * -0.050863698 + q_sp[2] * 0.10477014 + q_sp[3] * 0.9714359).abs()
+    assert (1.0 - dot_sp) < 1e-5
+
+    // Out-of-order model skeleton -> depth-sorted joints + inverse bind check
+    let skel_kv = kv_obj([
+        kv_f("m_boneName", kv_arr([kv_str("root_motion"), kv_str("spine_0"), kv_str("pelvis")])),
+        kv_f("m_nParent", kv_arr([kv_i64(-1), kv_i64(2), kv_i64(0)])),
+        kv_f("m_bonePosParent", kv_arr([
+            kv_arr([kv_f64(0.0), kv_f64(0.0), kv_f64(0.0)]),
+            kv_arr([kv_f64(1.0), kv_f64(0.0), kv_f64(0.0)]),
+            kv_arr([kv_f64(0.0), kv_f64(42.0), kv_f64(-3.0)]),
+        ])),
+        kv_f("m_boneRotParent", kv_arr([
+            kv_arr([kv_f64(0.5), kv_f64(0.5), kv_f64(0.5), kv_f64(0.5)]),
+            kv_arr([kv_f64(0.0), kv_f64(0.0), kv_f64(0.0), kv_f64(1.0)]),
+            kv_arr([kv_f64(0.5), kv_f64(0.5), kv_f64(0.5), kv_f64(0.5)]),
+        ])),
+    ])
+    let (joints, remap) = parse_model_skeleton(skel_kv)?
+    assert joints.len() == 3
+    assert joints[0].name == "root_motion" && joints[1].name == "pelvis" && joints[2].name == "spine_0"
+    assert joints[0].parent.is_none() && joints[1].parent == .Some(0) && joints[2].parent == .Some(1)
+    assert remap[0] == 0 && remap[1] == 2 && remap[2] == 1
+    let mapped = mat4_transform_point(joints[1].inverse_bind, [-3.0, 0.0, 42.0])
+    assert mapped[0].abs() < 1e-4 && mapped[1].abs() < 1e-4 && mapped[2].abs() < 1e-4
+
+    // AnimGraph2 clip with static + dynamic 48-bit quat + 16-bit translation + DMX root turn
+    let nm_skel = NmSkeleton {
+        bones: ["root_motion", "pelvis", "spine_0"],
+        parents: [.None, .Some(0), .Some(1)],
+        ref_pos: [[0.0, 0.0, 0.0], [-3.0, 0.0, 42.0], [1.0, 0.0, 0.0]],
+        ref_rot: [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]],
+        is_prop: false,
+    }
+    let words: [u16; 18] = [
+        0x6CEA, 0xEC63, 0x126D, 0xC528, 0x3250, 0x0000, 0xC000, 0xBFFF, 0x7500,
+        0x6CEA, 0xEC63, 0x126D, 0xFFFF, 0x0000, 0xFFFF, 0xC000, 0xBFFF, 0x7500,
+    ]
+    let pblob = std.bytes.Bytes.with_capacity(36)
+    for w in words { pblob.push_u16_le(w) }
+
+    let clip_kv = kv_obj([
+        kv_f("m_nNumFrames", kv_i64(2)),
+        kv_f("m_flDuration", kv_f64(0.5)),
+        kv_f("m_compressedPoseData", kv_bytes(std.bytes.Bytes.into_vec(move pblob))),
+        kv_f("m_compressedPoseOffsets", kv_arr([kv_i64(0), kv_i64(9)])),
+        kv_f("m_trackCompressionSettings", kv_arr([
+            syn_nm_track(0.0, 0.1, 0.0, 0.1, 0.0, 0.1, 0, true, true),
+            syn_nm_track(-4.0, 2.0, 2.0, 1.0, 38.0, 2.0, 0, false, false),
+            syn_nm_track(1.0, 0.1, 0.0, 0.1, 0.0, 0.1, 6, false, true),
+        ])),
+    ])
+    let clip = decode_nm_clip_kv3(clip_kv, nm_skel, "test_run")?
+    assert clip.frames() == 2 && (clip.fps - 2.0).abs() < 1e-5
+    // Frame 0 root_motion has DMX root turn (0.5, 0.5, 0.5, 0.5)
+    assert (clip.locals[0][3] - 0.5).abs() < 1e-5 && (clip.locals[0][6] - 0.5).abs() < 1e-5
+    // Frame 1 pelvis: Hammer [-2, 2, 40] rotated by q_dmx_inv -> [2, 40, -2]
+    let p1 = clip.locals[4]
+    assert (p1[0] - 2.0).abs() < 1e-4 && (p1[1] - 40.0).abs() < 1e-4 && (p1[2] + 2.0).abs() < 1e-4
+
+    // Additive + Secondary prop animation (no DMX root turn on secondary, frame clamping)
+    let sec_skel = NmSkeleton {
+        bones: ["weapon", "pin"],
+        parents: [.None, .Some(0)],
+        ref_pos: [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]],
+        ref_rot: [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]],
+        is_prop: true,
+    }
+    let sec_anim = kv_obj([
+        kv_f("m_skeleton", kv_str("weapon.vnmskel")),
+        kv_f("m_nNumFrames", kv_i64(1)),
+        kv_f("m_flDuration", kv_f64(0.0)),
+        kv_f("m_bIsAdditive", kv_bool(false)),
+        kv_f("m_compressedPoseData", kv_bytes([])),
+        kv_f("m_compressedPoseOffsets", kv_arr([kv_i64(0)])),
+        kv_f("m_trackCompressionSettings", kv_arr([
+            syn_nm_track(0.0, 0.1, 0.0, 0.1, 0.0, 0.1, 0, true, true),
+            syn_nm_track(0.5, 0.1, -0.5, 0.1, 2.5, 0.1, 0, true, true),
+        ])),
+    ])
+    let add_clip_kv = kv_obj([
+        kv_f("m_nNumFrames", kv_i64(2)),
+        kv_f("m_flDuration", kv_f64(0.5)),
+        kv_f("m_bIsAdditive", kv_bool(true)),
+        kv_f("m_compressedPoseData", kv_bytes([])),
+        kv_f("m_compressedPoseOffsets", kv_arr([kv_i64(0), kv_i64(0)])),
+        kv_f("m_trackCompressionSettings", kv_arr([
+            syn_nm_track(0.0, 0.1, 0.0, 0.1, 0.0, 0.1, 0, true, true),
+            syn_nm_track(0.5, 0.1, 1.0, 0.1, -2.0, 0.1, 0, true, true),
+            syn_nm_track(0.0, 0.1, 0.0, 0.1, 0.0, 0.1, 0, true, true),
+        ])),
+        kv_f("m_secondaryAnimations", kv_arr([move sec_anim])),
+    ])
+    let combined = decode_nm_clip_with_resolver(add_clip_kv, nm_skel, "add_sec", { p =>
+        assert p == "weapon.vnmskel_c"
+        NmSkeleton {
+            bones: [b.clone() for b in sec_skel.bones],
+            parents: [pa for pa in sec_skel.parents],
+            ref_pos: [rp for rp in sec_skel.ref_pos],
+            ref_rot: [rr for rr in sec_skel.ref_rot],
+            is_prop: sec_skel.is_prop,
+        }
+    })?
+    assert combined.bones.len() == 5 && combined.parents[3].is_none() && combined.parents[4] == .Some(3)
+    // Secondary pin keeps exact [0.5, -0.5, 2.5] on both frames (clamped from 1 frame)
+    assert (combined.locals[4][0] - 0.5).abs() < 1e-5 && (combined.locals[9][2] - 2.5).abs() < 1e-5
+    // Corrupt inputs rejected cleanly
+    assert (try NmSkeleton.from_bytes([0u8; 16])).is_err()
+    assert (try decode_nm_clip_bytes([0u8; 16], nm_skel, "bad")).is_err()
+}
+
+// ============================================================================
+// 16. Synthetic Shared Packs (players-v1, viewmodel, effects) Round-Trip Tests
+// ============================================================================
+
+priv fn build_synthetic_skinned_vmdl(mesh_name: str, extra_world_mesh: bool, mat_path: str) -> Vec<u8> {
+    // 3 vertices: POSITION (f32x3 @ 0) + NORMAL (f32x3 @ 12) + TEXCOORD (f32x2 @ 24)
+    //             + BLENDINDICES (u8x4 @ 32) + BLENDWEIGHT (u8x4 @ 36) => stride = 40
+    let vb = std.bytes.Bytes.new()
+    let verts: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]
+    for i in 0..3 {
+        push_f32_le(mut vb, verts[i][0]); push_f32_le(mut vb, verts[i][1]); push_f32_le(mut vb, verts[i][2])
+        push_f32_le(mut vb, 0.0); push_f32_le(mut vb, 0.0); push_f32_le(mut vb, 1.0)
+        push_f32_le(mut vb, if i == 1 { 1.0 } else { 0.0 }); push_f32_le(mut vb, if i == 2 { 1.0 } else { 0.0 })
+        vb.push_byte(0); vb.push_byte(1); vb.push_byte(0); vb.push_byte(0)
+        vb.push_byte(128); vb.push_byte(127); vb.push_byte(0); vb.push_byte(0)
+    }
+    let ib = std.bytes.Bytes.new()
+    ib.push_u16_le(0); ib.push_u16_le(1); ib.push_u16_le(2)
+
+    let data_kv = kv_obj([
+        kv_f("m_modelSkeleton", kv_obj([
+            kv_f("m_boneName", kv_arr([kv_str("root_motion"), kv_str("wpn")])),
+            kv_f("m_nParent", kv_arr([kv_i64(-1), kv_i64(0)])),
+            kv_f("m_bonePosParent", kv_arr([
+                kv_arr([kv_f64(0.0), kv_f64(0.0), kv_f64(0.0)]),
+                kv_arr([kv_f64(2.0), kv_f64(0.0), kv_f64(10.0)]),
+            ])),
+            kv_f("m_boneRotParent", kv_arr([
+                kv_arr([kv_f64(0.0), kv_f64(0.0), kv_f64(0.0), kv_f64(1.0)]),
+                kv_arr([kv_f64(0.0), kv_f64(0.0), kv_f64(0.0), kv_f64(1.0)]),
+            ])),
+        ])),
+        kv_f("m_remappingTable", kv_arr([kv_i64(0), kv_i64(1)])),
+        kv_f("m_remappingTableStarts", kv_arr([kv_i64(0)])),
+    ])
+
+    let mdat_kv = kv_obj([
+        kv_f("m_sceneObjects", kv_arr([
+            kv_obj([
+                kv_f("m_drawCalls", kv_arr([
+                    kv_obj([
+                        kv_f("m_material", kv_res(mat_path)),
+                        kv_f("m_nPrimitiveType", kv_str("RENDER_PRIM_TRIANGLES")),
+                        kv_f("m_nBaseVertex", kv_i64(0)),
+                        kv_f("m_nVertexCount", kv_i64(3)),
+                        kv_f("m_nStartIndex", kv_i64(0)),
+                        kv_f("m_nIndexCount", kv_i64(3)),
+                        kv_f("m_vertexBuffers", kv_arr([kv_obj([kv_f("m_hBuffer", kv_i64(0))])])),
+                        kv_f("m_indexBuffer", kv_obj([kv_f("m_hBuffer", kv_i64(0))])),
+                    ]),
+                ])),
+            ]),
+        ])),
+    ])
+
+    let em_list: Vec<Kv3Value> = [syn_embedded_skinned_mesh(mesh_name)]
+    if extra_world_mesh { em_list.push(syn_embedded_skinned_mesh("glove.worldmodel")) }
+    let ctrl_kv = kv_obj([kv_f("embedded_meshes", kv_arr(move em_list))])
+
+    // Blocks: 0=DATA, 1=CTRL, 2=MDAT, 3=MVTX, 4=MIDX
+    build_resource_v12([
+        (make_tag4("DATA"), encode_kv3_v1(data_kv, 0)),
+        (make_tag4("CTRL"), encode_kv3_v1(ctrl_kv, 0)),
+        (make_tag4("MDAT"), encode_kv3_v1(mdat_kv, 0)),
+        (make_tag4("MVTX"), std.bytes.Bytes.into_vec(move vb)),
+        (make_tag4("MIDX"), std.bytes.Bytes.into_vec(move ib)),
+    ])
+}
+
+priv fn build_synthetic_sheet_v8(frame_count: u32) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(8) // version 8
+    buf.push_u32_le(1) // 1 sequence
+    let so: u64 = 8
+    for _ in 0..32 { buf.push_byte(0) }
+    let frames_off = buf.len()
+    for _ in 0..(frame_count.to_u64() * 12) { buf.push_byte(0) }
+    for fi in 0..frame_count.to_u64() {
+        let fo = frames_off + fi * 12
+        let img_off = buf.len()
+        let u0 = fi.to_f32() / frame_count.to_f32()
+        let u1 = (fi + 1).to_f32() / frame_count.to_f32()
+        push_f32_le(mut buf, u0); push_f32_le(mut buf, 0.0); push_f32_le(mut buf, u1); push_f32_le(mut buf, 1.0)
+        push_f32_le(mut buf, u0); push_f32_le(mut buf, 0.0); push_f32_le(mut buf, u1); push_f32_le(mut buf, 1.0)
+        let fsl = buf.slice_mut(fo, fo + 12)
+        let one = 1.0f32.to_bits()
+        fsl[0] = (one & 0xFF).to_u8(); fsl[1] = ((one >> 8) & 0xFF).to_u8(); fsl[2] = ((one >> 16) & 0xFF).to_u8(); fsl[3] = ((one >> 24) & 0xFF).to_u8()
+        let rel = (img_off - (fo + 4)).to_u32()
+        fsl[4] = (rel & 0xFF).to_u8(); fsl[5] = ((rel >> 8) & 0xFF).to_u8(); fsl[6] = ((rel >> 16) & 0xFF).to_u8(); fsl[7] = ((rel >> 24) & 0xFF).to_u8()
+        fsl[8] = 1; fsl[9] = 0; fsl[10] = 0; fsl[11] = 0
+    }
+    let ssl = buf.slice_mut(so, so + 32)
+    let frel = (frames_off - (so + 8)).to_u32()
+    ssl[8] = (frel & 0xFF).to_u8(); ssl[9] = ((frel >> 8) & 0xFF).to_u8(); ssl[10] = ((frel >> 16) & 0xFF).to_u8(); ssl[11] = ((frel >> 24) & 0xFF).to_u8()
+    ssl[12] = (frame_count & 0xFF).to_u8(); ssl[13] = ((frame_count >> 8) & 0xFF).to_u8()
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn build_synthetic_shared_pak_files() -> Vec<SyntheticVpkFile> {
+    // Shared albedo material + 4x4 BC1 texture
+    let mat_kv = kv_obj([
+        kv_f("m_materialName", kv_str("materials/shared_unit.vmat")),
+        kv_f("m_shaderName", kv_str("csgo_complex.vfx")),
+        kv_f("m_textureParams", kv_arr([
+            kv_obj([kv_f("m_name", kv_str("g_tColor")), kv_f("m_pValue", kv_res("materials/shared_unit.vtex"))]),
+        ])),
+    ])
+    let mat_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(mat_kv, 0))])
+    let bc1_tex = build_raw_vtex_1mip(1, 4, 4, 1, 0, [0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xE4, 0xE4, 0xE4], .None, false)
+
+    // AnimGraph2 skeleton + clip
+    let skel_kv = kv_obj([
+        kv_f("m_boneIDs", kv_arr([kv_str("root_motion"), kv_str("wpn")])),
+        kv_f("m_parentIndices", kv_arr([kv_i64(-1), kv_i64(0)])),
+    ])
+    let skel_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(skel_kv, 0))])
+
+    let clip_kv = kv_obj([
+        kv_f("m_skeleton", kv_str("animation/skeletons/player.vnmskel")),
+        kv_f("m_nNumFrames", kv_i64(2)),
+        kv_f("m_flDuration", kv_f64(0.1)),
+        kv_f("m_compressedPoseData", kv_bytes([])),
+        kv_f("m_compressedPoseOffsets", kv_arr([kv_i64(0), kv_i64(0)])),
+        kv_f("m_trackCompressionSettings", kv_arr([
+            syn_nm_track(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true, true),
+            syn_nm_track(1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0, true, true),
+        ])),
+    ])
+    let idle_clip_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(clip_kv, 0))])
+    let draw_clip_res = build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(clip_kv, 0))])
+
+    // 128^3 RGBA8 smoke noise volume (R=100, G=40 -> R + 0.95*G = 138!), LZ4 compressed so it's tiny!
+    let n_vox = deadeye.pack.NOISE_SIZE * deadeye.pack.NOISE_SIZE * deadeye.pack.NOISE_SIZE
+    let raw_noise = Vec.with_capacity<u8>(n_vox * 4)
+    for _ in 0..n_vox { raw_noise.push(100); raw_noise.push(40); raw_noise.push(0); raw_noise.push(255) }
+    let noise_vtex = build_raw_vtex_1mip(4, 128, 128, 128, VTEX_FLAG_VOLUME, raw_noise.view_of(), .None, true)
+
+    // 4 core fire flipbooks (8x4 atlas, 2 frames in SHEET v8; a_v02 is opaque BC6H/BC1 to test luminance alpha)
+    let sheet2 = build_synthetic_sheet_v8(2)
+    let fb_rgba = Vec.with_capacity<u8>(8 * 4 * 4)
+    for _ in 0..32 { fb_rgba.push(200); fb_rgba.push(100); fb_rgba.push(50); fb_rgba.push(180) }
+    let fb_opaque = Vec.with_capacity<u8>(8 * 4 * 4)
+    for _ in 0..32 { fb_opaque.push(200); fb_opaque.push(100); fb_opaque.push(50); fb_opaque.push(255) }
+
+    let files: Vec<SyntheticVpkFile> = [
+        syn_vpk_file("materials/shared_unit.vmat_c", move mat_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("materials/shared_unit.vtex_c", move bc1_tex, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("animation/skeletons/player.vnmskel_c", move skel_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("animation/anims/world/rifle/_default_rifle/idle_rifle.vnmclip_c", move idle_clip_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("animation/anims/viewmodel/rifle/rifle_ak/draw_ak.vnmclip_c", move draw_clip_res, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("agents/models/ctm_sas/ctm_sas.vmdl_c", build_synthetic_skinned_vmdl("body", false, "materials/shared_unit.vmat"), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("agents/models/tm_phoenix/tm_phoenix.vmdl_c", build_synthetic_skinned_vmdl("body", false, "materials/shared_unit.vmat"), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file(VIEWMODEL_ARMS_PATH, build_synthetic_skinned_vmdl("arms.viewmodel", false, "materials/shared_unit.vmat"), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("agents/models/shared/arms/glove_hardknuckle/glove_hardknuckle.vmdl_c", build_synthetic_skinned_vmdl("glove.viewmodel", true, "materials/shared_unit.vmat"), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("weapons/models/ak47/weapon_rif_ak47.vmdl_c", build_synthetic_skinned_vmdl("ak47", false, "materials/shared_unit.vmat"), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file(EFFECTS_NOISE_PATH, move noise_vtex, VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_a.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_rgba.view_of(), .Some(sheet2.view_of()), false), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_b.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_rgba.view_of(), .Some(sheet2.view_of()), false), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_b_desat.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_rgba.view_of(), .Some(sheet2.view_of()), false), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("materials/particle/fire_small_sim/fire_small_sim_a_v02.vtex_c", build_raw_vtex_1mip(4, 8, 4, 1, 0, fb_opaque.view_of(), .Some(sheet2.view_of()), false), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("weapons/models/grenade/hegrenade/weapon_hegrenade.vmdl_c", build_synthetic_skinned_vmdl("he", false, "materials/shared_unit.vmat"), VPK_IN_DIRECTORY, 1048576),
+    ]
+    files
+}
+
+test "s2 shared packs synthetic generation and deadeye.pack readback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-shared-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let cs2_dir = std.path.join(td.path(), "cs2")
+        let csgo_dir = std.path.join(cs2_dir, "game/csgo")
+        let out_dir = std.path.join(td.path(), "packs")
+        std.sys.Fs.make_dir_all(csgo_dir)?
+
+        let (pak_bytes, _) = build_synthetic_vpk(build_synthetic_shared_pak_files())
+        std.sys.Fs.write(std.path.join(csgo_dir, "pak01_dir.vpk"), pak_bytes)?
+
+        let outcome = run_pack_shared(cs2_dir, out_dir, "test-shared-1")?
+        assert outcome.players_built && outcome.viewmodel_built && outcome.effects_built
+        assert !outcome.players_skipped && !outcome.viewmodel_skipped && !outcome.effects_skipped
+        assert outcome.bytes_written > 0
+
+        // 1. Read back players-v1.pack via deadeye.pack.open_players_pack
+        let pp = deadeye.pack.open_players_pack(outcome.players_path)?
+        assert pp.ct.joints.len() == 2 && pp.t.joints.len() == 2
+        assert pp.ct.parts.len() == 1 && pp.ct.parts[0].width == 4 && pp.ct.parts[0].height == 4
+        assert pp.ct.parts[0].rgba[0] == 255 && pp.ct.parts[0].rgba[3] == 255
+        assert pp.clips.len() == 1 && pp.clips[0].name == "idle_rifle" && pp.clips[0].frames() == 2
+
+        // 2. Read back viewmodel.pack via deadeye.pack.Pack.view_models
+        let vm_pack = deadeye.pack.Pack.open(outcome.viewmodel_path)?
+        defer vm_pack.close()
+        let vm = vm_pack.view_models()?
+        assert vm.version == deadeye.pack.VIEWMODEL_VERSION
+        assert vm.arms.parts.len() == 1
+        // glove_hardknuckle had both .viewmodel and .worldmodel -> filtered down to 1 .viewmodel part!
+        assert vm.gloves.len() == 1 && vm.gloves[0].name == "ct_gloves" && vm.gloves[0].model.parts.len() == 1
+        // Both hegrenade and ak47 exist in synthetic pak01; ak47 carries draw_ak clip!
+        assert vm.items.len() == 2 && vm.items[0].name == "hegrenade"
+        assert vm.items[1].name == "ak47" && vm.items[1].clips.len() == 1 && vm.items[1].clips[0].name == "draw_ak"
+
+        // 3. Read back effects.pack via deadeye.pack.Pack.effects
+        let ef_pack = deadeye.pack.Pack.open(outcome.effects_path)?
+        defer ef_pack.close()
+        let ef = ef_pack.effects()?
+        assert ef.noise.len() == 128 * 128 * 128 && ef.noise[0] == 138
+        assert ef.flipbooks.len() == 4
+        assert ef.flipbooks[0].cell == 128 && ef.flipbooks[0].sequences.len() == 1 && ef.flipbooks[0].sequences[0].count == 2
+        // Opaque a_v02 takes max(R, G, B) = 200 as alpha!
+        assert ef.flipbooks[3].name == "fire_small_sim_a_v02" && ef.flipbooks[3].rgba[3] == 200
+        assert ef.grenades.len() == 1 && ef.grenades[0].name == "hegrenade" && ef.grenades[0].parts.len() == 1
+
+        // 4. Re-running run_pack_shared is strictly idempotent (skips all 3, 0 bytes written!)
+        let second = run_pack_shared(cs2_dir, out_dir, "test-shared-1")?
+        assert !second.players_built && !second.viewmodel_built && !second.effects_built
+        assert second.players_skipped && second.viewmodel_skipped && second.effects_skipped
+        assert second.bytes_written == 0
+    }
+}
+
+// ============================================================================
+// 17. Cross-Map shared/textures.pack Deduplication, Compact Mode & VPK Resolver
+// ============================================================================
+
+priv fn build_map_vpk_with_pak_tex(map_name: str, unique_byte: u8) -> Vec<SyntheticVpkFile> {
+    let world_kv = kv_obj([
+        kv_f("m_worldNodes", kv_arr([
+            kv_obj([kv_f("m_worldNodePrefix", kv_str("maps/$map_name/worldnodes/node000"))]),
+        ])),
+    ])
+    let node_kv = kv_obj([
+        kv_f("m_sceneObjects", kv_arr([
+            kv_obj([
+                kv_f("m_renderableModel", kv_res("maps/$map_name/worldnodes/node000.vmdl")),
+                kv_f("m_vTransform", kv_arr([
+                    kv_f64(1.0), kv_f64(0.0), kv_f64(0.0), kv_f64(0.0),
+                    kv_f64(0.0), kv_f64(1.0), kv_f64(0.0), kv_f64(0.0),
+                    kv_f64(0.0), kv_f64(0.0), kv_f64(1.0), kv_f64(0.0),
+                ])),
+            ]),
+        ])),
+    ])
+    let vmdl_kv = kv_obj([
+        kv_f("m_refMeshes", kv_arr([kv_res("maps/$map_name/worldnodes/node000.vmesh")])),
+        kv_f("m_refLODGroupMasks", kv_arr([kv_i64(1)])),
+    ])
+    let mdat_kv = kv_obj([
+        kv_f("m_sceneObjects", kv_arr([
+            kv_obj([
+                kv_f("m_drawCalls", kv_arr([
+                    kv_obj([
+                        kv_f("m_material", kv_res("materials/pak_wall.vmat")),
+                        kv_f("m_nPrimitiveType", kv_str("RENDER_PRIM_TRIANGLES")),
+                        kv_f("m_nStartIndex", kv_i64(0)),
+                        kv_f("m_nIndexCount", kv_i64(3)),
+                        kv_f("m_nVertexCount", kv_i64(3)),
+                        kv_f("m_vertexBuffers", kv_arr([kv_obj([kv_f("m_hBuffer", kv_i64(0))])])),
+                        kv_f("m_indexBuffer", kv_obj([kv_f("m_hBuffer", kv_i64(0))])),
+                    ]),
+                ])),
+            ]),
+        ])),
+    ])
+    // Map-local lightmap (stays .Local even in compact mode!)
+    let lm_blk = Vec.with_capacity<u8>(16)
+    for k in 0..16u8 { lm_blk.push(unique_byte ^ k) }
+    let lm_vtex = build_raw_vtex_1mip(19, 4, 4, 1, 0, lm_blk.view_of(), .None, false)
+
+    [
+        syn_vpk_file("maps/$map_name/world.vwrld_c", build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(world_kv, 0))]), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vwnod_c", build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(node_kv, 0))]), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vmdl_c", build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(vmdl_kv, 0))]), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/worldnodes/node000.vmesh_c", build_resource_v12([
+            (make_tag4("DATA"), encode_kv3_v1(mdat_kv, 0)),
+            (make_tag4("VBIB"), build_synthetic_vbib_triangle()),
+        ]), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("maps/$map_name/lightmaps/irradiance.vtex_c", move lm_vtex, VPK_IN_DIRECTORY, 1048576),
+    ]
+}
+
+priv fn build_pak_surface_files(seed_byte: u8) -> Vec<SyntheticVpkFile> {
+    let vmat_kv = kv_obj([
+        kv_f("m_materialName", kv_str("materials/pak_wall.vmat")),
+        kv_f("m_shaderName", kv_str("csgo_complex.vfx")),
+        kv_f("m_textureParams", kv_arr([
+            kv_obj([kv_f("m_name", kv_str("g_tColor")), kv_f("m_pValue", kv_res("materials/pak_wall.vtex"))]),
+        ])),
+    ])
+    // 256x256 BC7 texture (64x64 blocks * 16 bytes = 65536 bytes = 4 pages!)
+    let raw = Vec.with_capacity<u8>(65536)
+    for i in 0..65536u64 { raw.push(((i & 0xFF).to_u8()) ^ seed_byte) }
+    let vtex = build_raw_vtex_1mip(20, 256, 256, 1, 0, raw.view_of(), .None, false)
+    [
+        syn_vpk_file("materials/pak_wall.vmat_c", build_resource_v12([(make_tag4("DATA"), encode_kv3_v1(vmat_kv, 0))]), VPK_IN_DIRECTORY, 1048576),
+        syn_vpk_file("materials/pak_wall.vtex_c", move vtex, VPK_IN_DIRECTORY, 1048576),
+    ]
+}
+
+test "s2 shared textures pack deduplication compact vpk mode and key mismatch rejection" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-compact-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let cs2_dir = std.path.join(td.path(), "cs2")
+        let csgo_dir = std.path.join(cs2_dir, "game/csgo")
+        let maps_dir = std.path.join(csgo_dir, "maps")
+        let standalone_dir = std.path.join(td.path(), "standalone")
+        let compact_dir = std.path.join(td.path(), "compact")
+        std.sys.Fs.make_dir_all(maps_dir)?
+
+        let (pak_bytes, _) = build_synthetic_vpk(build_pak_surface_files(0x5A))
+        let pak_path = std.path.join(csgo_dir, "pak01_dir.vpk")
+        std.sys.Fs.write(pak_path, pak_bytes)?
+
+        let (alpha_vpk, _) = build_synthetic_vpk(build_map_vpk_with_pak_tex("de_alpha", 0x11))
+        let (beta_vpk, _) = build_synthetic_vpk(build_map_vpk_with_pak_tex("de_beta", 0x22))
+        std.sys.Fs.write(std.path.join(maps_dir, "de_alpha.vpk"), alpha_vpk)?
+        std.sys.Fs.write(std.path.join(maps_dir, "de_beta.vpk"), beta_vpk)?
+
+        // (A) Pack two standalone maps -> deduplicate shared surface texture into shared/textures.pack
+        let sa = run_pack_map("de_alpha", cs2_dir, standalone_dir)?
+        let sb = run_pack_map("de_beta", cs2_dir, standalone_dir)?
+        assert !sa.export_hash.starts_with(COMPACT_EXPORT_PREFIX)
+        assert sb.textures == 2
+
+        let rep1 = build_shared_textures_pack(standalone_dir, "test-dedupe")?
+        assert rep1.maps_scanned == 2
+        assert rep1.maps_rewritten == 2
+        assert rep1.shared_textures == 1
+        assert rep1.shared_pack_bytes > 0
+
+        // Read back shared/textures.pack via deadeye.pack.Pack.shared_textures + resolve_mip!
+        let st_pack = deadeye.pack.Pack.open(shared_pack_file(standalone_dir, "textures.pack"))?
+        defer st_pack.close()
+        let st = st_pack.shared_textures()?
+        assert st.entries.len() == 1
+        let st_idx = deadeye.pack.SharedTextureIndex.build(st)
+
+        let alpha_pack = deadeye.pack.Pack.open(sa.pack_path)?
+        defer alpha_pack.close()
+        let alpha_scene = alpha_pack.scene()?
+        let rm0 = deadeye.pack.resolve_mip(alpha_scene, st, st_idx, 0, 0)?
+        let rm1 = deadeye.pack.resolve_mip(alpha_scene, st, st_idx, 1, 0)?
+        assert rm0.origin == .Shared && rm1.origin == .Local
+
+        // Re-running build_shared_textures_pack is strictly idempotent!
+        let rep2 = build_shared_textures_pack(standalone_dir, "test-dedupe")?
+        assert rep2.maps_rewritten == 0 && rep2.shared_textures == 1
+
+        // (B) Compact VPK-linked mode: smaller file, striker-vpk1- prefix, surface texture omitted, lightmap kept local
+        let standalone_fresh_dir = std.path.join(td.path(), "standalone_fresh")
+        let full_out = run_pack_map("de_alpha", cs2_dir, standalone_fresh_dir)?
+        let compact_out = run_pack_map_compact("de_alpha", cs2_dir, compact_dir)?
+        assert compact_out.export_hash.starts_with(COMPACT_EXPORT_PREFIX)
+        assert compact_out.bytes_written < full_out.bytes_written
+
+        let cp = deadeye.pack.Pack.open(compact_out.pack_path)?
+        defer cp.close()
+        assert is_compact_pack(cp.contents)
+        let cscene = cp.scene()?
+        assert cscene.textures.len() == 2
+        assert cscene.textures[0].shared_key().is_some()
+        assert cscene.textures[1].local_chunk().is_some()
+
+        // Resolve compact shared textures read-only from pak01_dir.vpk and verify exact mip bytes!
+        let resolved = resolve_compact_scene_textures(cs2_dir, cscene)?
+        assert resolved.table.entries.len() == 1
+        let resolved_mip = deadeye.pack.resolve_mip(cscene, resolved.table, resolved.index, 0, 0)?
+        assert resolved_mip.origin == .Shared
+
+        let fp = deadeye.pack.Pack.open(full_out.pack_path)?
+        defer fp.close()
+        let fscene = fp.scene()?
+        let full_mip = deadeye.pack.resolve_local_mip(fscene, 0, 0)?
+        let got_slice = resolved.data.view_of()[resolved_mip.offset..resolved_mip.offset + resolved_mip.len]
+        let want_slice = fp.textures()[full_mip.offset..full_mip.offset + full_mip.len]
+        assert got_slice == want_slice
+
+        // Mutate 1 byte of the VPK texture (valid VPK CRC, changed texel) -> texture_key mismatch MUST fail!
+        let (mut_pak_bytes, _) = build_synthetic_vpk(build_pak_surface_files(0xA5))
+        std.sys.Fs.write(pak_path, mut_pak_bytes)?
+        assert (try resolve_compact_scene_textures(cs2_dir, cscene)).is_err()
+
+        // Path traversal safety check for MapVpk relative paths
+        assert is_safe_map_archive_rel("maps/de_mirage.vpk")
+        assert !is_safe_map_archive_rel("maps/../escape.vpk")
+        assert !is_safe_map_archive_rel("/maps/abs.vpk")
+        assert !is_safe_map_archive_rel("a.vpk")
+    }
+}
+
+// ============================================================================
+// 18. Idempotent run_fetch_map Auto-Building Missing Shared Packs + cues-v2
+// ============================================================================
+
+test "s2 run_fetch_map auto builds missing shared packs and skips valid ones" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-fetch-shared-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let cs2_dir = std.path.join(td.path(), "cs2")
+        let csgo_dir = std.path.join(cs2_dir, "game/csgo")
+        let maps_dir = std.path.join(csgo_dir, "maps")
+        let out_dir = std.path.join(td.path(), "packs")
+        let stage_root = std.path.join(td.path(), "staging")
+        std.sys.Fs.make_dir_all(maps_dir)?
+
+        // Combine surface + shared model/effect entries into pak01_dir.vpk
+        let pak_files = build_synthetic_shared_pak_files()
+        let extra_surf = build_pak_surface_files(0x33)
+        for f in move extra_surf { pak_files.push(move f) }
+        let (pak_bytes, _) = build_synthetic_vpk(pak_files)
+        std.sys.Fs.write(std.path.join(csgo_dir, "pak01_dir.vpk"), pak_bytes)?
+
+        let (alpha_vpk, _) = build_synthetic_vpk(build_map_vpk_with_pak_tex("de_alpha", 0x11))
+        let (beta_vpk, _) = build_synthetic_vpk(build_map_vpk_with_pak_tex("de_beta", 0x22))
+        std.sys.Fs.write(std.path.join(maps_dir, "de_alpha.vpk"), alpha_vpk)?
+        std.sys.Fs.write(std.path.join(maps_dir, "de_beta.vpk"), beta_vpk)?
+
+        let cancel = std.sync.Atomic.new(0u64)
+        let cfg1 = FetchConfig {
+            map_name: "de_alpha",
+            out_dir: out_dir.clone(),
+            staging_root: stage_root.clone(),
+            read_only_dirs: [],
+            depot_bin: "",
+            expected_manifest: "",
+            clean_staging_after_verify: true,
+            allow_local_steam: true,
+            local_cs2_override: cs2_dir.clone(),
+            compact: false,
+        }
+        let r1 = run_fetch_map_with_hooks(cfg1, cancel, { _ => {} })?
+        assert r1.status == .PackedFromLocal
+        assert verify_players_pack(shared_pack_file(out_dir, "players-v1.pack"))
+        assert verify_viewmodel_pack(shared_pack_file(out_dir, "viewmodel.pack"))
+        assert verify_effects_pack(shared_pack_file(out_dir, "effects.pack"))
+
+        // Second fetch on a second map must skip all 3 already-valid shared packs!
+        let skip_check = try_pack_missing_shared(cs2_dir, out_dir, "local-steam", { _ => {} })
+        assert skip_check.players_skipped && skip_check.viewmodel_skipped && skip_check.effects_skipped
+        assert skip_check.bytes_written == 0
+
+        let cfg2 = FetchConfig {
+            map_name: "de_beta",
+            out_dir: out_dir.clone(),
+            staging_root: stage_root.clone(),
+            read_only_dirs: [],
+            depot_bin: "",
+            expected_manifest: "",
+            clean_staging_after_verify: true,
+            allow_local_steam: true,
+            local_cs2_override: cs2_dir.clone(),
+            compact: true,
+        }
+        let r2 = run_fetch_map_with_hooks(cfg2, cancel, { _ => {} })?
+        assert r2.status == .PackedFromLocal
+        let p2 = deadeye.pack.Pack.open(r2.pack_path)?
+        defer p2.close()
+        assert is_compact_pack(p2.contents)
+    }
+}
+
+test "s2 cues-v2 pack roundtrip sorted wire format fallback and legacy v1" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-cues-")?
+        defer std.r#test.TempDir.close(move td)?
+
+        let bank = AudioCueBank {
+            samples: [
+                AudioSample { name: "draw_fire", pcm_i16_le: [0x10, 0x00, 0x20, 0x00] },
+                AudioSample { name: "bounce", pcm_i16_le: [0x01, 0x02] },
+            ],
+            tracks: [
+                AudioCueTrack {
+                    key: "reload_ak47",
+                    cues: [AudioCue { at: 0.35, name: "@weapons/ak47/clipout", level: 0.5 }],
+                },
+            ],
+        }
+        let encoded = bank.encode()
+        let path = std.path.join(td.path(), "cues-v2.pack")
+        publish_atomic_0600(path, encoded.view_of())?
+
+        let rt = open_cues_pack(path)?
+        assert rt.samples.len() == 2
+        // Sorted BTreeMap wire order: "bounce" before "draw_fire"
+        assert rt.samples[0].name == "bounce" && rt.samples[1].name == "draw_fire"
+        assert rt.tracks.len() == 1 && rt.tracks[0].key == "reload_ak47"
+        assert (rt.tracks[0].cues[0].at - 0.35).abs() < 1e-9 && (rt.tracks[0].cues[0].level - 0.5).abs() < 1e-6
+
+        // Fallback table
+        let .Some(inc_draw) = rt.find_sample("draw_inc") else { assert false; return }
+        assert inc_draw.len() == 4 && inc_draw[0] == 0x10
+        let .Some(he_bounce) = rt.find_sample("bounce_he") else { assert false; return }
+        assert he_bounce.len() == 2 && he_bounce[0] == 0x01
+        assert rt.find_sample("nonexistent_cue").is_none()
+
+        // Legacy cues-v1.pack (samples only, no timeline section)
+        let e = deadeye.pack.Encoder.new()
+        e.write_len(1)
+        e.write_str("draw")
+        e.write_bytes([0x05, 0x00])
+        let v1_bytes = e.into_vec()
+        let v1 = AudioCueBank.decode(v1_bytes.view_of())?
+        assert v1.samples.len() == 1 && v1.tracks.is_empty()
+        assert v1.find_sample("draw_flash").is_some()
+    }
+}

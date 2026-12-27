@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, std140) uniform GtaoParams {
+    vec4 dims;
+    vec4 proj;
+    vec4 radius;
+    uvec4 counts;
+} params;
+
+layout(set = 1, binding = 1) uniform texture2D u_src_ao;
+layout(set = 1, binding = 2) uniform texture2D u_src_normal;
+layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D u_dst_ao;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    int ao_w = int(params.dims.z), ao_h = int(params.dims.w);
+    if (id.x >= ao_w || id.y >= ao_h) return;
+    int scale = int(params.counts.z);
+    int full_w = int(params.dims.x), full_h = int(params.dims.y);
+    vec4 center = texelFetch(sampler2D(u_src_ao, u_samplers[3]), id, 0);
+    float center_z = center.g;
+    if (center_z > 1e5) {
+        imageStore(u_dst_ao, id, vec4(1.0, center_z, 0.0, 1.0));
+        return;
+    }
+    ivec2 full_c = clamp(id * scale + (scale >> 1), ivec2(0), ivec2(full_w - 1, full_h - 1));
+    vec3 n_c = texelFetch(sampler2D(u_src_normal, u_samplers[3]), full_c, 0).xyz;
+    float sum = 0.0, w_sum = 0.0;
+    float inv_z_sigma = 1.0 / max(center_z * 0.045, 0.02);
+    // 13-tap diamond cross-bilateral filter (matches Metal 3 1:1).
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            if (abs(dx) + abs(dy) > 2) continue;
+            ivec2 sp = clamp(id + ivec2(dx, dy), ivec2(0), ivec2(ao_w - 1, ao_h - 1));
+            vec4 s = texelFetch(sampler2D(u_src_ao, u_samplers[3]), sp, 0);
+            ivec2 fp = clamp(sp * scale + (scale >> 1), ivec2(0), ivec2(full_w - 1, full_h - 1));
+            vec3 n_s = texelFetch(sampler2D(u_src_normal, u_samplers[3]), fp, 0).xyz;
+            float w = exp(-float(dx * dx + dy * dy) * 0.22)
+                    * exp(-abs(s.g - center_z) * inv_z_sigma)
+                    * pow(max(dot(n_c, n_s), 0.0), 4.0);
+            sum += s.r * w;
+            w_sum += w;
+        }
+    }
+    float ao = (w_sum > 1e-5) ? (sum / w_sum) : center.r;
+    imageStore(u_dst_ao, id, vec4(clamp(ao, 0.0, 1.0), center_z, 0.0, 1.0));
+}

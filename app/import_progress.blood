@@ -1,0 +1,65 @@
+namespace deadeye
+
+fn Queue.summary(q: Queue) -> str {
+    let ready: u64 = 0
+    let duplicates: u64 = 0
+    let failed: u64 = 0
+    let canceled: u64 = 0
+    let remaining: u64 = 0
+    for row in q.rows {
+        match row.status {
+            .Ready => ready += 1
+            .Duplicate => duplicates += 1
+            .Failed => failed += 1
+            .Canceled => canceled += 1
+            .Waiting | .Importing => remaining += 1
+        }
+    }
+    let counts: Vec<str> = []
+    if q.scans > 0 { counts.push("Scanning for demos…") }
+    if remaining > 0 { counts.push("$remaining remaining") }
+    if ready > 0 { counts.push("$ready ready") }
+    if duplicates > 0 { counts.push(quantity(duplicates, "duplicate")) }
+    if failed > 0 { counts.push("$failed failed") }
+    if canceled > 0 { counts.push("$canceled canceled") }
+    std.text.join(counts, "    ·    ")
+}
+
+// Keep progress and cancellation visible while browsing earlier files.
+// The list stays put unless the user explicitly asks to see a particular job.
+fn App.current_job(s: App, mut v: ui.View<Msg>) {
+    let i = s.queue.cursor
+    let row = s.queue.rows[i]
+    v.row("current", ui.Box { h: px(52.0), gap: 14.0, pad: ui.Insets.xy(16.0, 0.0),
+        align: .Center, style: color_box(mut v, RAIL) }) { mut v =>
+        text(mut v, "item", "${i + 1} of ${s.queue.rows.len()}", 13.0, ACTION, ui.FACE_SEMIBOLD)
+        cell(mut v, "name", row.file, .Fill, 14.0, INK, ui.FACE_MEDIUM, .Left)
+        cell(mut v, "detail", row.details, px(198.0), 12.0, SUB, ui.FACE_MEDIUM, .Right)
+        v.stack("track", ui.Box { w: px(112.0), h: px(5.0), style: color_box(mut v, LINE) }) { mut v =>
+            v.rect("fill", ui.Box { w: px(1.12 * row.progress.to_f32()), h: .Fill, style: color_box(mut v, ACTION) })
+        }
+        cell(mut v, "pct", status_text(row), px(40.0), 13.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+        small(mut v, "show", "Show current", .Bare, .ShowJob(i))
+        small(mut v, "cancel", "Cancel file", .Button, .Request(.Cancel(row.id)))
+    }
+}
+
+fn App.show_job(mut s: App, i: u64) {
+    if i >= s.queue.rows.len() { return }
+    s.imports_offset = page_start(i)
+    s.import_jump = .Some(i)
+}
+
+fn App.scroll_job(mut s: App, mut w: ui.Scene<Msg>) {
+    let .Some(i) = s.import_jump else { return }
+    if s.page != .Imports || s.dialog != .None || !s.loading.is_empty() { return }
+    let first = s.imports_offset
+    if i < first || i >= first + BATCH_SIZE || i >= s.queue.rows.len() { s.import_jump = .None; return }
+    let list = ui.key("root").child("content").child("imports").child("jobs$first")
+    let .Some(bounds) = w.rect_of(list) else { return }
+    let .Some(row) = w.rect_of(list.child("job").index(s.queue.rows[i].id)) else { return }
+    s.import_jump = .None
+    if row.y >= bounds.y && row.y + row.h <= bounds.y + bounds.h { return }
+    let dy = row.y - bounds.y - (bounds.h - row.h) * 0.5
+    w.input(mut s, .Wheel { x: bounds.x + bounds.w * 0.5, y: bounds.y + bounds.h * 0.5, dy })
+}

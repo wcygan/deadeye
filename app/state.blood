@@ -1,0 +1,640 @@
+namespace deadeye
+
+@derive(Copy, Eq)
+enum Page { Library, Saved, Imports, Settings, Overview, Radar, World }
+
+@derive(Copy, Eq)
+enum Dialog { None, Note, Shortcuts, Storage, DeleteNote, Remove, Clear, Assets, Metrics, Economy, Log, Compare, Maps, Sort }
+
+@derive(Copy, Eq)
+enum Layer { Plain, Sight, Trades, Vision, Reach, Trails, Opening, Deaths, Duels, Smokes }
+
+@derive(Copy, Eq)
+enum Preference { Freeze, Names, Arcs, AutoFloor, Xray, Audio }
+
+@derive(Copy, Eq)
+enum Status { Waiting, Importing, Ready, Duplicate, Failed, Canceled }
+
+struct Row {
+    id: u64
+    path: str
+    file: str
+    auto_open: bool = false
+    rebuilding: str = ""
+    status: Status = .Waiting
+    key: str = ""
+    details: str = ""
+    progress: u64 = 0
+    retry_at: Option<u64> = .None
+}
+
+// Messages handled after native event dispatch. No I/O in layout or input probes.
+enum Request {
+    Browse
+    Manage(str)
+    Storage
+    Scan { paths: Vec<str> }
+    Open { key: str, page: Page, bookmark: i64 = 0 }
+    Favorite { key: str }
+    Save { note: deadeye.library.Note }
+    DeleteNote { id: i64 }
+    Cache { key: str, remove: bool, notes: u64 }
+    Rebuild { key: str, locate: bool }
+    Cancel(u64)
+    CancelAll
+    Reveal { path: str }
+    ChoosePath { spatial: bool, reset: bool = false }
+    ChoosePacks { reset: bool = false }
+    FetchPack { map: str }
+    Settings
+    Checkpoint
+    Compare { key: str }
+    Swap(u64)
+}
+
+enum Msg {
+    Request(Request)
+    Go(Page)
+    Back
+    Dismiss
+    Notice
+    Help
+    Quit
+    Fullscreen
+    Search(str)
+    FocusSearch
+    FilterMap(str)
+    Sort(deadeye.library.Sort)
+    Favorites
+    ResetFilters
+    Retry(u64)
+    ShowJob(u64)
+    MovePage(i32)
+    Dialog(Dialog)
+    EconomyJump(i32)
+    Preference(Preference)
+    Quality(u32)
+    Xray
+    Mute
+    AudioVolume(f32)
+    Mark
+    Confirm
+    EditNote(i64)
+    Delete(i64)
+    NoteText(str)
+    Round(u64)
+    ChangeRound(i32)
+    Player(u64)
+    StartRoute(u64)
+    Feed(Feed)
+    LogEffects(bool)
+    EventPage(i32)
+    Watch { round: u64, tick: i32, id: u64, exact: bool = false, cue: Cue = .Point }
+    SkipMark(i32)
+    Reference(bool)
+    Play
+    Speed(f64)
+    Step(bool)
+    Shift(i32)
+    Preview(Option<TrackPoint>)
+    Scrub(ui.DragEvent)
+    Drag { event: ui.DragEvent, player: u64 }
+    Zoom { factor: f32, x: f32 = 0.5, y: f32 = 0.5 }
+    Center
+    Follow
+    Floor
+    Camera(deadeye.perspective.Mode)
+    Travel { forward: f32 = 0.0, right: f32 = 0.0, up: f32 = 0.0 }
+    Tools
+    Layer(Layer)
+    ClearLayer
+    Limit(Scope)
+    Group(u64)
+    BeforeLoss(u64)
+    CompareRound(i32)
+    Names
+    SelectSlot(u64)
+}
+
+struct Preferences {
+    freeze: bool = false
+    names: bool = true
+    arcs: bool = true
+    auto_floor: bool = true
+    xray: bool = false
+    audio_muted: bool = false
+    audio_volume: f32 = 0.85
+    maps: str = ""
+    automatic_maps: bool = false
+    geometry: str = ""
+    packs: str = ""
+    discovered_packs: str = ""
+    quality: u32 = deadeye.render3d.QUALITY_HIGH
+}
+
+struct LibraryView {
+    query: str = ""
+    sort: deadeye.library.Sort = .Newest
+    map: str = ""
+    favorites: bool = false
+    rows: Vec<u64> = []
+    maps: Vec<str> = []
+    offset: u64 = 0
+    selected: str = ""
+    badges: Map<str, ui.ImageId> = Map.new()
+}
+
+struct Queue {
+    rows: Vec<Row> = []
+    cursor: u64 = 0
+    busy: bool = false
+    active: Vec<u64> = []
+    last_dispatch_ns: u64 = 0
+    scans: u64 = 0
+    cancel_scans: u64 = 0
+    cancel_active: bool = false
+    revision: u64 = 0
+    batch: bool = false
+    diagnostics: Vec<str> = []
+}
+
+fn Queue.pending(q: Queue) -> bool { q.scans > 0 || !q.active.is_empty() || q.cursor < q.rows.len() }
+
+// An event may target someone else, especially on the Bomb tab. Back
+// returns to the original list while explicitly opening Overview keeps
+// the player being inspected in the replay.
+struct OverviewPosition {
+    key: str
+    player: u64
+    feed: Feed
+    first: u64
+}
+
+struct App {
+    root: str
+    resources: str
+    logo: ui.ImageId = ui.ImageId.none()
+    banner: ui.ImageId = ui.ImageId.none()
+    page: Page = .Library
+    prior: Page = .Library
+    origin: Page = .Library
+    return_to: Page = .Overview
+    overview_position: Option<OverviewPosition> = .None
+    dialog: Dialog = .None
+    economy_jump: i32 = -1
+    prefs: Preferences = Preferences {}
+    catalog: deadeye.library.Catalog = deadeye.library.Catalog.empty()
+    library: LibraryView = LibraryView {}
+    cache: CacheSize = .Unavailable
+    usage: Option<Usage> = .None
+    measuring: bool = false
+    queue: Queue = Queue {}
+    tasks: Vec<Request> = []
+    confirming: bool = false
+    stale: str = ""
+    notice_since: u64 = 0
+    notice: str = ""
+    error: bool = false
+    dropping: bool = false
+    drop_supported: bool = true
+    loading: str = ""
+    order: u64 = 0
+    destination: Page = .Overview
+    target_note: i64 = 0
+    review: Review = Review {}
+    comparison: Review = Review {}
+    comparison_round: u64 = 0
+    radar: Radar = Radar {}
+    spatial: deadeye.spatial.Assets = deadeye.spatial.Assets.empty()
+    camera: Camera2D = Camera2D {}
+    world: deadeye.perspective.Camera = deadeye.perspective.Camera {}
+    drag_world: Option<deadeye.perspective.Camera> = .None
+    keys: CameraKeys = CameraKeys {}
+    world_loaded: bool = false
+    world_ok: bool = false
+    world_attempted: bool = false
+    world_w: u32 = 0
+    world_h: u32 = 0
+    cli_packs: str = ""
+    cli_quality: Option<u32> = .None
+    cli_xray: bool = false
+    pack_path: str = ""
+    shared_dir: str = ""
+    pack_job: str = ""
+    world3d: deadeye.render3d.World = deadeye.render3d.World.empty()
+    world3d_cache: deadeye.render3d.WorldCache = deadeye.render3d.WorldCache.empty()
+    world3d_attempted: bool = false
+    world3d_active: bool = false
+    world3d_dirty: bool = false
+    world3d_loading: bool = false
+    world3d_order: u64 = 0
+    world3d_quality: u32 = deadeye.render3d.QUALITY_HIGH
+    audio: deadeye.audio.Engine = deadeye.audio.Engine.empty()
+    tools: bool = false
+    log_effects: bool = false
+    preview: Option<TrackPoint> = .None
+    layer: Layer = .Plain
+    analysis: Analysis = Analysis {}
+    scope: Scope = .All
+    group: u64 = 0
+    note: str = ""
+    note_id: i64 = 0
+    note_tick: i32 = -1
+    note_key: str = ""
+    note_player: u64 = 0
+    note_player_name: str = ""
+    note_round: u64 = 0
+    saved_offset: u64 = 0
+    imports_offset: u64 = 0
+    import_jump: Option<u64> = .None
+    selection_dirty: bool = false
+    last_save_ns: u64 = 0
+}
+
+fn Page.playback(p: Page) -> bool { p == .Radar || p == .World }
+fn Page.match_view(p: Page) -> bool { p.playback() || p == .Overview }
+
+fn LibraryView.refresh(mut l: LibraryView, c: deadeye.library.Catalog) {
+    l.rows = c.search(l.query, l.map, l.favorites, l.sort)
+    if l.offset >= l.rows.len() { l.offset = 0 }
+}
+
+fn App.filters(mut s: App) {
+    s.library.offset = 0
+    s.library.refresh(s.catalog)
+}
+
+fn App.post(mut s: App, message: str, error: bool) {
+    s.notice = message.clone()
+    s.error = error
+    s.notice_since = std.perf.now_ns()
+}
+
+fn App.checkpoint(mut s: App) {
+    if s.review.mark_dirty { s.tasks.push(.Checkpoint) }
+}
+
+fn App.navigate(mut s: App, page: Page) {
+    if page.match_view() && !s.review.ready() { return }
+    if page != s.page {
+        if (page == .Settings || page == .Imports) && s.page != .Settings && s.page != .Imports { s.prior = s.page }
+        if s.page == .Library || s.page == .Saved { s.origin = s.page }
+        if page.playback() && !s.page.playback() && s.page != .Settings && s.page != .Imports {
+            s.return_to = s.page
+            s.overview_position = if s.page == .Overview {
+                .Some(OverviewPosition { key: s.review.key.clone(), player: s.review.selected,
+                    feed: s.review.feed, first: s.review.event_page })
+            } else { .None }
+        }
+        if !page.playback() {
+            s.review.pause()
+            s.checkpoint()
+        }
+        if page.playback() { s.review.changed = true }
+        if page == .World && !s.world_loaded { s.world_attempted = false }
+        if page == .World && !s.world3d.ready && !s.world3d_loading { s.world3d_attempted = false }
+        if page == .Settings { s.tasks.push(.Storage) }
+        s.page = page
+        s.keys = CameraKeys {}
+        s.drag_world = .None
+        s.preview = .None
+    }
+    s.dialog = .None
+}
+
+fn App.back(mut s: App) {
+    if s.dialog != .None { s.dialog = .None; return }
+    if !s.loading.is_empty() { s.loading = ""; s.order += 1; return }
+    if s.page == .Settings || s.page == .Imports {
+        let page = s.prior
+        s.navigate(if page.match_view() && !s.review.ready() { .Library } else { page })
+    } else if s.page.playback() {
+        if s.page == .Radar && s.tools { s.tools = false; return }
+        let dest = s.return_to
+        if dest == .Overview && s.overview_position is .Some(pos) && pos.key == s.review.key {
+            s.review.feed = pos.feed
+            s.review.select(pos.player)
+            if pos.first < s.review.events.len() { s.review.event_page = pos.first }
+            s.selection_dirty = true
+        }
+        s.navigate(dest)
+    } else if s.page == .Overview {
+        let origin = s.origin
+        s.navigate(origin)
+        // Returning to an import must not create a cycle back to this match.
+        if origin == .Imports { s.prior = .Library }
+    } else if s.page != .Library { s.navigate(.Library) }
+    else if !s.library.query.is_empty() { s.library.query = ""; s.filters() }
+    else { s.notice = "" }
+}
+
+fn App.mark(mut s: App) {
+    if !s.review.ready() { return }
+    s.review.pause()
+    s.checkpoint()
+    if s.note_id != 0 || s.note_key != s.review.key || s.note_tick != s.review.tick || s.note_player != s.review.selected {
+        s.note = ""
+    }
+    s.note_key = s.review.key.clone()
+    s.note_id = 0
+    s.note_tick = s.review.tick
+    s.note_player = s.review.selected
+    s.note_player_name = if s.review.selected == 0 { "" } else { s.review.name(s.review.selected) }
+    s.note_round = s.review.summary.rounds[s.review.round].number.to_u64()
+    s.dialog = .Note
+}
+
+fn App.use_note(mut s: App, id: i64, remove: bool) {
+    for n in s.catalog.notes {
+        if n.id == id {
+            s.note = n.text.clone()
+            s.note_id = id
+            s.note_key = n.key.clone()
+            s.note_tick = n.tick
+            s.note_player = n.player
+            s.note_player_name = s.bookmark_player(n)
+            s.note_round = n.round
+            s.dialog = if remove { .DeleteNote } else { .Note }
+            return
+        }
+    }
+}
+
+fn App.choose(mut s: App, id: u64) {
+    s.review.select(id)
+    s.selection_dirty = true
+    if s.page == .Overview { s.review.feed = .Deaths; s.review.rebuild_events() }
+}
+
+fn App.watch(mut s: App, round: u64, tick: i32, id: u64, exact: bool) {
+    s.dialog = .None
+    if !s.page.playback() { s.navigate(.Radar) }
+    s.review.watch(round, tick, id, exact)
+    s.selection_dirty = true
+}
+
+fn App.round(mut s: App, i: u64) {
+    s.dialog = .None
+    s.review.goto_round(i, s.prefs.freeze)
+    s.selection_dirty = true
+    if !s.page.playback() { s.navigate(.Radar) }
+}
+
+fn App.scrub(mut s: App, drag: ui.DragEvent) {
+    if !s.review.ready() { return }
+    if drag.kind == .Start {
+        s.review.scrub_moved = false
+        s.review.scrub_resume = s.review.running
+        s.review.pause()
+    }
+    if std.f32.abs(drag.dx) > 2.0 || std.f32.abs(drag.dy) > 2.0 { s.review.scrub_moved = true }
+    if drag.kind == .End && !s.review.scrub_moved {
+        let mark = s.find_mark(0, drag.x - drag.rect.x, drag.y - drag.rect.y, drag.rect.w)
+        if mark.tick >= 0 {
+            s.review.scrub_resume = false
+            s.jump_mark(mark)
+            return
+        }
+    }
+    let r = s.review.summary.rounds[s.review.round]
+    let start = r.start
+    let tick = start + std.f32.round((r.last - start).to_f32() * drag.ratio_x()).to_i32()
+    s.review.seek(s.review.round, tick)
+    if drag.kind == .End || drag.kind == .Cancel {
+        s.review.running = s.review.scrub_resume
+        s.review.scrub_resume = false
+    }
+}
+
+fn App.drag(mut s: App, d: ui.DragEvent, player: u64) {
+    let dx = d.x - d.start_x
+    let dy = d.y - d.start_y
+    if s.page == .World {
+        if d.kind == .Start { s.drag_world = .Some(s.world) }
+        let .Some(origin) = s.drag_world else { return }
+        if d.kind == .End || d.kind == .Cancel { s.drag_world = .None }
+        if s.world.mode != origin.mode { return }
+        s.world.yaw = origin.yaw
+        s.world.pitch = origin.pitch
+        s.world.turn(dx, dy)
+        s.review.changed = true
+        return
+    }
+    let view = s.radar.view
+    if view.crop.size == 0 || d.rect.w < 1.0 { return }
+    if d.kind == .Start {
+        s.camera.start_u = s.camera.u
+        s.camera.start_v = s.camera.v
+    }
+    let small = dx * dx + dy * dy < 16.0
+    if d.kind == .End && small {
+        let x = d.x - d.rect.x
+        let y = d.y - d.rect.y
+        if s.pick_group(x, y, d.rect.w) { return }
+        if player != 0 { s.choose(player); return }
+        let best: f32 = 484.0
+        let id: u64 = 0
+        for a in s.review.frame.players {
+            let p = a.sample
+            if !p.has_pos || view.transform.lower(p.z) != s.camera.lower { continue }
+            let pt = view.xy(p.x, p.y, d.rect.w)
+            let diff = (pt.x - x) * (pt.x - x) + (pt.y - y) * (pt.y - y)
+            if diff < best { best = diff; id = a.id }
+        }
+        if id != 0 { s.choose(id) }
+    } else if !small {
+        let scale = d.rect.w * view.width.to_f32() / view.crop.size.to_f32()
+        s.camera.fitted = false
+        s.camera.follow = false
+        s.camera.center(s.camera.start_u - dx / scale, s.camera.start_v - dy / scale)
+    }
+}
+
+fn shifted(index: u64, by: i32, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    std.num.clamp(index.to_i64() + by.to_i64(), 0, count.to_i64() - 1).to_u64()
+}
+
+fn App.change_pref(mut s: App, p: Preference) {
+    match p {
+        .Names => s.prefs.names = !s.prefs.names
+        .Freeze => s.prefs.freeze = !s.prefs.freeze
+        .Arcs => s.prefs.arcs = !s.prefs.arcs
+        .AutoFloor => {
+            s.prefs.auto_floor = !s.prefs.auto_floor
+            s.camera.manual_floor = !s.prefs.auto_floor
+            s.selection_dirty = true
+        }
+        .Xray => {
+            s.prefs.xray = !s.prefs.xray
+            s.review.changed = true
+        }
+        .Audio => {
+            s.prefs.audio_muted = !s.prefs.audio_muted
+        }
+    }
+    s.tasks.push(.Settings)
+}
+
+fn App.confirm(mut s: App) {
+    if s.confirming { return }
+    match s.dialog {
+        .Note => {
+            if s.note_tick < 0 || s.note_key.is_empty() { return }
+            let text = s.note.trim()
+            if text.len() > 2048 { s.post("Shorten this note to 2,048 bytes or less.", true); return }
+            let note = deadeye.library.Note { key: s.note_key.clone(), id: s.note_id, tick: s.note_tick,
+                round: s.note_round, player: s.note_player, player_name: s.note_player_name.clone(), text: move text }
+            s.tasks.push(.Save { note: move note })
+        }
+        .DeleteNote => if s.note_id > 0 { s.tasks.push(.DeleteNote { id: s.note_id }) } else { return }
+        .Clear | .Remove => {
+            let .Some(i) = s.catalog.find(s.library.selected) else { return }
+            s.tasks.push(.Cache { key: s.library.selected.clone(), remove: s.dialog == .Remove, notes: s.catalog.entries[i].notes })
+        }
+        _ => return
+    }
+    s.confirming = true
+}
+
+fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.confirming { return }
+    match msg {
+        .Confirm => s.confirm()
+        .Request(op) => s.tasks.push(op.clone())
+        .Go(p) => s.navigate(p)
+        .Back => { s.back(); cmds.focus(ui.Id.none()) }
+        .Dismiss => { s.dialog = .None; cmds.focus(ui.Id.none()) }
+        .Notice => s.notice = ""
+        .Help => { s.review.pause(); s.dialog = .Shortcuts }
+        .Quit => cmds.quit()
+        .Fullscreen => cmds.fullscreen()
+        .Search(q) => { s.library.query = q.clone(); s.filters() }
+        .FocusSearch => { s.navigate(.Library); cmds.focus(search_id()) }
+        .FilterMap(name) => { s.library.map = name.clone(); s.dialog = .None; s.filters() }
+        .Sort(order) => { s.library.sort = order; s.dialog = .None; s.filters() }
+        .Favorites => { s.library.favorites = !s.library.favorites; s.filters() }
+        .ResetFilters => { s.library.map = ""; s.library.favorites = false; s.library.query = ""; s.filters() }
+        .Retry(i) => if i < s.queue.rows.len() {
+            let status = s.queue.rows[i].status
+            if (status != .Failed && status != .Canceled) || s.queue.rows[i].retry_at.is_some() { return }
+            let path = s.queue.rows[i].path.clone()
+            let key = s.queue.rows[i].rebuilding.clone()
+            if !key.is_empty() && (s.catalog.find(key).is_none() || s.queue.rebuilding(key)) {
+                s.post("This match is unavailable or already queued for rebuilding.", true)
+                return
+            }
+            let next = s.queue.rows.len()
+            s.queue.rows[i].retry_at = .Some(next)
+            s.enqueue([path], false)
+            s.queue.rows[next].rebuilding = move key
+            s.show_job(next)
+        }
+        .ShowJob(i) => s.show_job(i)
+        .MovePage(by) => {
+            if s.page == .Saved { s.saved_offset = shifted(s.saved_offset, by, s.catalog.notes.len()) }
+            else if s.page == .Imports {
+                s.import_jump = .None
+                s.imports_offset = page_start(shifted(s.imports_offset, by, s.queue.rows.len()))
+            }
+            else { s.library.offset = shifted(s.library.offset, by, s.library.rows.len()) }
+        }
+        .Dialog(dialog) => {
+            s.review.pause()
+            if dialog == .Economy { s.economy_jump = -1 }
+            s.dialog = dialog
+        }
+        .EconomyJump(i) => s.economy_jump = i
+        .Preference(p) => s.change_pref(p)
+        .Quality(q) => {
+            let clamped = std.num.min(q, deadeye.render3d.QUALITY_ULTRA)
+            let prev_cap = deadeye.render3d.max_tex_dim_for_quality(s.prefs.quality)
+            let next_cap = deadeye.render3d.max_tex_dim_for_quality(clamped)
+            s.prefs.quality = clamped
+            if prev_cap != next_cap && (s.world3d.ready || s.world3d.host != 0 || s.world3d_loading) {
+                s.world3d_dirty = true
+                s.world3d_attempted = false
+                s.world3d_order += 1
+            }
+            s.review.changed = true
+            s.tasks.push(.Settings)
+        }
+        .Xray => s.change_pref(.Xray)
+        .Mute => s.change_pref(.Audio)
+        .AudioVolume(v) => {
+            s.prefs.audio_volume = std.f32.clamp(v, 0.0, 1.0)
+            if s.prefs.audio_volume > 0.0 { s.prefs.audio_muted = false }
+            s.tasks.push(.Settings)
+        }
+        .Mark => { s.mark(); cmds.focus(note_id()) }
+        .EditNote(id) => { s.use_note(id, false); cmds.focus(note_id()) }
+        .Delete(id) => s.use_note(id, true)
+        .NoteText(text) => s.note = text.clone()
+        .Round(i) => s.round(i)
+        .ChangeRound(by) => s.round(shifted(s.review.round, by, s.review.summary.rounds.len()))
+        .Player(id) => s.choose(id)
+        .StartRoute(id) => { let round = s.review.round; s.review.goto_round(round, false); s.choose(id) }
+        .LogEffects(show) => s.log_effects = show
+        .Feed(feed) => { s.review.feed = feed; s.review.rebuild_events() }
+        .EventPage(by) => s.review.event_page = shifted(s.review.event_page, by, s.review.events.len())
+        .Watch { round, tick, id, exact, cue } => {
+            s.watch(round, tick, id, exact)
+            if cue != .Point { s.review.cue = cue }
+        }
+        .SkipMark(by) => s.skip_mark(by)
+        .Reference(exact) => {
+            let target = if exact { s.review.reference } else { s.review.lead }
+            if s.review.summary.round_at(target) is .Some(i) {
+                s.review.running = false
+                s.review.seek(i, target)
+            }
+        }
+        .Play => { s.review.toggle(s.prefs.freeze); if !s.review.running { s.checkpoint() } }
+        .Speed(speed) => { s.review.speed = speed; s.review.last_ns = 0 }
+        .Step(forward) => s.review.step(forward)
+        .Shift(seconds) => s.review.shift(seconds)
+        .Preview(point) => s.preview = point
+        .Scrub(d) => { s.preview = .None; s.scrub(d) }
+        .Drag { event, player } => s.drag(event, player)
+        .Zoom { factor, x, y } => {
+            if s.page == .World { s.world.zoom(factor); s.review.changed = true }
+            else { s.camera.scale(factor, x, y) }
+        }
+        .Center => {
+            if s.page == .World {
+                s.drag_world = .None
+                let mode = s.world.mode
+                s.world.select(mode, s.review.frame, s.review.selected)
+            } else {
+                s.camera = Camera2D { lower: s.camera.lower, manual_floor: s.camera.manual_floor }
+            }
+            s.review.changed = true
+        }
+        .Follow => {
+            s.camera.fitted = false
+            s.camera.follow = !s.camera.follow
+            if s.camera.follow { s.camera.zoom = std.num.max(s.camera.zoom, 1.8); s.camera.manual_floor = false }
+        }
+        .Floor => { s.camera.lower = !s.camera.lower; s.camera.manual_floor = true; s.review.changed = true }
+        .Camera(mode) => {
+            s.keys = CameraKeys {}
+            s.drag_world = .None
+            s.world.select(mode, s.review.frame, s.review.selected)
+            s.review.changed = true
+        }
+        .Travel { forward, right, up } => { s.world.travel(forward * 24.0, right * 24.0, up * 24.0); s.review.changed = true }
+        .Tools => s.tools = !s.tools
+        .Layer(layer) => s.set_layer(layer)
+        .ClearLayer => { s.set_layer(.Plain); s.tools = false }
+        .Limit(filter) => { s.scope = filter; s.group = 0; s.review.changed = true }
+        .Group(index) => if index < s.analysis.groups.len() { s.group = index }
+        .BeforeLoss(i) => s.before_loss(i)
+        .CompareRound(by) => {
+            let n = if s.comparison.ready() { s.comparison.summary.rounds.len() } else { s.review.summary.rounds.len() }
+            s.comparison_round = shifted(s.comparison_round, by, n)
+            s.review.changed = true
+        }
+        .Names => s.change_pref(.Names)
+        .SelectSlot(i) => if i < s.review.summary.players.len() { s.choose(s.review.summary.players[i].id) }
+    }
+}

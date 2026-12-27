@@ -1,0 +1,249 @@
+namespace deadeye
+
+fn bordered(mut v: ui.View<Msg>, rect: ui.Rect, radius: f32, fill: ui.Color, weight: f32, edge: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: rect, radius, fill, border_w: weight, border_color: edge })
+}
+
+fn around(p: ui.canvas.Pt, radius: f32) -> ui.Rect {
+    ui.Rect { x: p.x - radius, y: p.y - radius, w: 2.0 * radius, h: 2.0 * radius }
+}
+
+fn overlaps(a: ui.Rect, b: ui.Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn MapView.visible(m: MapView, p: ui.canvas.Pt, side: f32, pad: f32) -> bool {
+    p.x >= -pad && p.x <= side + pad && p.y >= -pad && p.y <= m.height(side) + pad
+}
+
+fn App.pos(s: App, a: deadeye.playback.Actor, side: f32) -> Option<ui.canvas.Pt> {
+    let p = a.sample
+    if !p.has_pos || s.radar.view.transform.lower(p.z) != s.camera.lower { return .None }
+    let center = s.radar.view.xy(p.x, p.y, side)
+    if !s.radar.view.visible(center, side, 13.0) { return .None }
+    .Some(center)
+}
+
+// At spawn, five live positions can fit inside a few standard markers.
+// Scale down crowded tokens without moving their centers or hit targets.
+fn App.token_radius(s: App, id: u64, p: ui.canvas.Pt, side: f32, base: f32) -> f32 {
+    if id == s.review.selected { return base }
+    let best = base * base * 5.0
+    for other in s.review.frame.players {
+        if !other.alive || other.id == id { continue }
+        let .Some(q) = s.pos(other, side) else { continue }
+        let distance = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
+        if distance < best { best = distance }
+    }
+    std.num.clamp(std.f32.sqrt(best) * 0.47, 6.75, base)
+}
+
+fn App.direction(s: App, mut c: ui.canvas.Ctx, side: f32, base: f32) {
+    let r = s.review
+    for a in r.frame.players {
+        let .Some(p) = s.pos(a, side) else { continue }
+        if !a.alive || !std.f32.is_finite(a.sample.yaw) { continue }
+        let size = s.token_radius(a.id, p, side, base)
+        let (sn, cs) = std.f32.sin_cos(-a.sample.yaw * 0.017453293)
+        let active = a.id == r.selected
+        let color = if active { ACTION } else { slot_color(a.sample.side) }
+        let distance = size + if active { 15.0 } else { std.num.min(size, 10.0) }
+        let q = ui.canvas.Pt.new(p.x + cs * distance, p.y + sn * distance)
+        let loc = ui.canvas.Pt.new(p.x + cs * (size - 3.0), p.y + sn * (size - 3.0))
+        let wing = std.num.min(6.0, size * 0.65)
+        let left = ui.canvas.Pt.new(loc.x - sn * wing, loc.y + cs * wing)
+        let right = ui.canvas.Pt.new(loc.x + sn * wing, loc.y - cs * wing)
+        c.tri_solid(q, left, right, rgb(color), 0)
+    }
+}
+
+fn App.grenades(s: App, mut c: ui.canvas.Ctx, side: f32) {
+    let view = s.radar.view
+    for e in s.review.frame.utility {
+        if e.path.is_empty() { continue }
+        let ink = if e.kind == "flashbang" { INK } else if e.kind == "smokegrenade" { SUB }
+            else if e.kind == "hegrenade" { DANGER } else { T }
+        let step = 1 + e.path.len() / 30
+        let i = step
+        while i < e.path.len() + step && i >= step {
+            let a = e.path[i - step]
+            let b = e.path[std.num.min(i, e.path.len() - 1)]
+            if view.transform.lower(a[2]) == s.camera.lower && view.transform.lower(b[2]) == s.camera.lower {
+                let x = view.xy(a[0], a[1], side)
+                let y = view.xy(b[0], b[1], side)
+                c.line(x, y, ui.canvas.StrokeStyle { width: 1.8, ink: ui.Color.from_rgb(ink, 0.82) })
+            }
+            if i >= e.path.len() - 1 { break }
+            i += step
+        }
+    }
+}
+
+fn App.utility(s: App, mut v: ui.View<Msg>, side: f32, mut occupied: Vec<ui.Rect>) {
+    let view = s.radar.view
+    let r = s.review
+    v.col("utility", ui.Box.fill()) { mut v =>
+        for e in r.frame.utility {
+            if view.transform.lower(e.z) != s.camera.lower { continue }
+            let p = view.xy(e.x, e.y, side)
+            if !e.path.is_empty() {
+                let color = if e.kind == "flashbang" { INK } else if e.kind == "hegrenade" { DANGER } else { T }
+                bordered(mut v, around(p, 4.0), 4.0, rgb(color), 1.4, rgb(SHADE))
+                continue
+            }
+            let smoke = e.kind == "smoke"
+            let radius = view.radius(if smoke { deadeye.spatial.SMOKE_RADIUS } else { deadeye.spatial.FIRE_RADIUS }, side)
+            if !view.visible(p, side, radius) { continue }
+            let color: u32 = if smoke { 0xC5D0D7 } else { 0xFF7237 }
+            bordered(mut v, around(p, radius), radius, ui.Color.from_rgb(color, if smoke { 0.54 } else { 0.43 }), 1.25, rgb(color))
+            let left = std.f64.ceil((e.end - r.tick).to_f64() / r.summary.rate).to_i32()
+            if left > 0 && radius >= 12.0 {
+                let timer = ui.Rect { x: p.x - 12.0, y: p.y - 8.0, w: 24.0, h: 16.0 }
+                occupied.push(timer)
+                mark_text(mut v, "${left}s", timer.x, timer.y, timer.w, timer.h, 11.0, if smoke { RAIL } else { INK })
+            }
+        }
+    }
+}
+
+fn MapView.label_rect(m: MapView, p: ui.canvas.Pt, radius: f32, width: f32, side: f32, occupied: [ui.Rect]) -> Option<ui.Rect> {
+    let gap = radius + 5.0
+    let left = std.num.clamp(p.x - width * 0.5, 1.0, side - width - 1.0)
+    for (x, y) in [(left, p.y + gap), (left, p.y - gap - 17.0),
+        (p.x + gap, p.y - 8.5), (p.x - width - gap, p.y - 8.5)] {
+        if x < 0.0 || y < 0.0 || x + width > side || y + 17.0 > m.height(side) { continue }
+        let rect = ui.Rect { x: std.f32.round(x), y: std.f32.round(y), w: width, h: 17.0 }
+        let ok = for other in occupied {
+            if overlaps(rect, other) { break false }
+        } else { true }
+        if ok { return .Some(rect) }
+    }
+    .None
+}
+
+@derive(Copy)
+struct PlayerLabel { rect: ui.Rect, id: u64 }
+
+fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
+    mut occupied: Vec<ui.Rect>, mut labels: Vec<PlayerLabel>) {
+    let r = s.review
+    for a in r.frame.players {
+        if s.pos(a, side) is .Some(pt) { occupied.push(around(pt, base + 3.0)) }
+    }
+    let bomb = r.frame.bomb
+    if bomb.has_pos && s.radar.view.transform.lower(bomb.z) == s.camera.lower
+        && (bomb.state == "planted" || bomb.state == "dropped" || bomb.state == "defused" || bomb.state == "exploded") {
+        let p = s.radar.view.xy(bomb.x, bomb.y, side)
+        let color = if bomb.state == "dropped" { T } else if bomb.state == "defused" { GOOD } else { DANGER }
+        let box = ui.Rect { x: p.x - 12.0, y: p.y - 9.0, w: 24.0, h: 18.0 }
+        for obstacle in occupied {
+            if overlaps(box, obstacle) {
+                if s.radar.view.label_rect(p, base, 25.0, side, occupied.view_of()) is .Some(label) {
+                    box = label
+                    let cx = box.x + box.w * 0.5
+                    let cy = box.y + box.h * 0.5
+                    mark_rect(mut v, std.num.min(p.x, cx), std.num.min(p.y, cy),
+                        std.num.max(1.5, std.f32.abs(p.x - cx)), std.num.max(1.5, std.f32.abs(p.y - cy)), 0.7, rgb(color))
+                }
+                break
+            }
+        }
+        occupied.push(box)
+        bordered(mut v, box, 4.0, rgb(color), 1.5, rgb(RAIL))
+        mark_text(mut v, "C4", box.x, box.y, box.w, box.h, 11.0, RAIL)
+    }
+    for active in [false, true] {
+        for a in r.frame.players {
+            if (a.id == r.selected) != active { continue }
+            let .Some(p) = s.pos(a, side) else { continue }
+            let circle = a.sample.side == 3
+            let player = slot_color(a.sample.side)
+            let radius = s.token_radius(a.id, p, side, base)
+            let corner = if circle { radius } else { std.num.min(radius * 0.39, 4.0) }
+            if active {
+                bordered(mut v, around(p, radius + 4.0), corner + 4.0, ui.Color.clear(), 2.5, rgb(ACTION))
+            }
+            if a.flash > 0.0 && a.alive {
+                bordered(mut v, around(p, radius + 6.0), corner + 6.0, ui.Color.clear(), 1.8, rgb(INK))
+            }
+            if a.alive {
+                bordered(mut v, around(p, radius), corner, rgb(player), 1.5, rgb(RAIL))
+                if r.summary.player_index(a.id) is .Some(i) {
+                    mark_text(mut v, "${i + 1}", p.x - radius, p.y - radius, radius * 2.0, radius * 2.0, std.num.min(11.5, radius * 1.32), RAIL)
+                }
+                if bomb.id == a.id && (bomb.state == "carried" || bomb.state == "planting") {
+                    let x = p.x + radius - 3.0
+                    let y = p.y - radius - 7.0
+                    let badge = ui.Rect { x, y, w: 19.0, h: 13.0 }
+                    occupied.push(badge)
+                    bordered(mut v, badge, 3.0, rgb(RAIL), 1.0, rgb(T))
+                    mark_text(mut v, "C4", x, y, 19.0, 13.0, 9.5, T)
+                }
+            } else {
+                bordered(mut v, around(p, 8.0), 8.0, ui.Color.from_rgb(RAIL, 0.84), 0.0, rgb(RAIL))
+                mark_text(mut v, "×", p.x - 9.0, p.y - 10.0, 18.0, 19.0, 17.0, player)
+            }
+        }
+    }
+    for active in [true, false] {
+        if !active && !s.prefs.names { break }
+        for a in r.frame.players {
+            if (a.id == r.selected) != active || (!a.alive && !active) { continue }
+            let .Some(p) = s.pos(a, side) else { continue }
+            let name = r.name(a.id)
+            let width = std.num.clamp(10.0 + v.measure_text(name, ui.Font.sized(11.0, ui.FACE_SEMIBOLD)), 24.0, 116.0)
+            let placement = s.radar.view.label_rect(p, base, width, side, occupied.view_of())
+            if !active && placement.is_none() { continue }
+            let rect = placement ?? ui.Rect { x: std.num.clamp(p.x - width * 0.5, 0.0, side - width),
+                y: std.num.clamp(p.y + base + 6.0, 0.0, s.radar.view.height(side) - 17.0), w: width, h: 17.0 }
+            occupied.push(rect)
+            labels.push(PlayerLabel { rect, id: a.id })
+            let color = if active { ACTION } else { INK }
+            bordered(mut v, rect, 3.5, ui.Color.from_rgb(SHADE, 0.88), 0.0, rgb(RAIL))
+            mark_text(mut v, name, rect.x, rect.y, rect.w, rect.h, 11.0, color)
+        }
+    }
+}
+
+fn stage_input(mut v: ui.View<Msg>, label: str, labels: [PlayerLabel]) {
+    v.rect("hit", ui.Box.fill())
+    v.on_drag { d =>
+        // The visible name can be farther from its player than a nearby
+        // marker. Use the exact painted rectangle instead of a larger radius.
+        let player = for hit in labels {
+            if hit.rect.contains(d.x - d.rect.x, d.y - d.rect.y) { break hit.id }
+        } else { 0u64 }
+        .Some(Msg.Drag { event: d, player })
+    }
+    v.describe(0, label)
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dx: _, dy, precise } => {
+                let step = if precise { dy * 0.006 } else { dy * 0.04 }
+                let factor = std.num.clamp(1.0 - step, 0.7, 1.35)
+                .Send(Msg.Zoom { factor, x: ev.x / std.num.max(1.0, ev.rect.w), y: ev.y / std.num.max(1.0, ev.rect.h) })
+            }
+            _ => .Pass
+        }
+    }
+}
+
+fn App.radar_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
+    let size = s.radar.view.dimensions(layout)
+    let side = size.w
+    let radius = std.num.clamp(layout.side * 0.017, 9.0, 13.0)
+    let style = v.style(ui.Style { clip_children: true, bg: .Some(rgb(SHADE)) })
+    v.stack("radar", ui.Box { w: px(side), h: px(size.h), style }) { mut v =>
+        v.image("art", size, s.radar.id)
+        if s.layer != .Plain { s.layer_view(mut v, side) }
+        if s.prefs.arcs { v.canvas("arcs", size) { mut c, _ => s.grenades(mut c, side) } }
+        let occupied: Vec<ui.Rect> = []
+        s.utility(mut v, side, mut occupied)
+        v.canvas("facing", size) { mut c, _ => s.direction(mut c, side, radius) }
+        let labels: Vec<PlayerLabel> = []
+        v.col("markers", ui.Box.fill()) { mut v => s.markers(mut v, side, radius, mut occupied, mut labels) }
+        if s.layer.aggregate() { s.group_pin(mut v, side) }
+        stage_input(mut v, "Radar. Select a marker or name, or drag to pan.", labels.view_of())
+    }
+}
+

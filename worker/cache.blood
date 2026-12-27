@@ -1,0 +1,137 @@
+namespace deadeye.ingest
+
+// Match identity is independent of the source's name, location, timestamp and
+// the parser version. These hashes detect copies, not malicious tampering.
+priv fn fingerprint(data: [u8]) -> str needs { std.tasks.Tasks } {
+    let (a, b) = all { std.hash.xxh64(data, 0), std.hash.wyhash(data, 0) }
+    "${std.text.fmt_hex_u64(data.len(), 16)}${std.text.fmt_hex_u64(a, 16)}${std.text.fmt_hex_u64(b, 16)}"
+}
+
+pub fn valid_key(key: str) -> bool {
+    key.len() == 48 && std.enc.is_lower_hex(key)
+}
+
+priv fn directory(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
+    info.kind == .Dir
+}
+
+priv fn provision(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    if !directory(dir) { fail std.sys.io(.NotDir, dir) }
+}
+
+/// Invalid keys never become filenames, even if a damaged index contains a path.
+pub fn cache_path(root: str, key: str) -> str {
+    if root.is_empty() || !valid_key(key) { return "" }
+    std.path.join(root, "cache/$key.bhc")
+}
+
+pub fn remove_cache(root: str, key: str) -> bool needs { std.sys.Fs } {
+    let path = cache_path(root, key)
+    if path.is_empty() { return false }
+    let dir = std.path.join(root, "cache")
+    if !directory(dir) { return !(std.sys.Fs.exists(dir) ?? true) }
+    if (try std.sys.Fs.lstat(path)) is .Ok(s) && s.kind != .File { return false }
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => true
+        .Err(e) => e.kind is .NotFound
+    }
+}
+
+// Both reports and cache data contain private information. Keep staging and
+// published files mode 0600 and replace the destination only after writing it.
+priv fn publish(path: str, bytes: [u8], durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 384)?
+    if (try f.write_all(bytes)) is .Err(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    }
+    if durable {
+        std.sys.AtomicFile.commit_durable(move f, .Ordered)?
+    } else {
+        std.sys.AtomicFile.commit(move f)?
+    }
+}
+
+priv const REVISION: str = "decbcf718b75e3dfe0e8890469e4c755e40cb3fa"
+priv const SCHEMA: u32 = 2
+priv const SAMPLE_TICKS: i32 = 4
+
+@derive(Copy, Eq)
+priv struct Clocks {
+    round_seconds: i32 = 0
+    bomb_seconds: i32 = 0
+}
+
+// The Bloodhound cache stays intact, with a small Deadeye trailer. A single
+// rename publishes both. Including the key detects cross-linked cache files.
+priv fn stamp(key: str) -> str {
+    "Deadeye/$SCHEMA/$REVISION/${bloodhound.datasets.DS_ALL}/$SAMPLE_TICKS/$key"
+}
+
+priv fn encode(m: bloodhound.datasets.MatchData, key: str, timers: Clocks) -> Vec<u8> {
+    let bytes = bloodhound.cache.encode_match(m)
+    bytes.push_str(stamp(key))
+    bytes.push_u32_le(timers.round_seconds.to_u32())
+    bytes.push_u32_le(timers.bomb_seconds.to_u32())
+    let checksum = std.hash.xxh64(bytes, 0)
+    bytes.push_u64_le(checksum)
+    bytes
+}
+
+priv fn checked(data: [u8], key: str) -> (u64, Clocks) fails { bloodhound.error.Error } {
+    let tag = stamp(key)
+    let n = data.len()
+    if n < tag.len() + 16 {
+        fail bloodhound.error.parse_err("Cache is incomplete. Rebuild it from the demo.")
+    }
+    let body = n - 16 - tag.len()
+    if !std.bytes.eq(data[body..n - 16], tag) {
+        fail bloodhound.error.parse_err("Cache is out of date. Rebuild it from the demo.")
+    }
+    // Check before asking the parser to interpret offsets or allocate columns.
+    if std.hash.xxh64(data[0..n - 8], 0) != std.bytes.load_u64_le(data, n - 8) {
+        fail bloodhound.error.parse_err("Cache is damaged. Rebuild it from the demo.")
+    }
+    let timers = Clocks {
+        round_seconds: std.bytes.load_u32_le(data, n - 16).to_i32()
+        bomb_seconds: std.bytes.load_u32_le(data, n - 12).to_i32()
+    }
+    (body, timers)
+}
+
+priv fn open_cache(root: str, key: str) -> std.ReadMap needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let path = cache_path(root, key)
+    if path.is_empty() || !directory(std.path.join(root, "cache")) {
+        fail bloodhound.error.parse_err("No matching cache. Rebuild it from the demo.")
+    }
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { .. } => fail bloodhound.error.Error.Io { detail: "Cache is missing or unreadable." }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.mmap_ro_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail bloodhound.error.Error.Io { detail: "Cannot read cache." }
+    }
+}
+
+priv fn unmap(move mapping: std.ReadMap) fails { bloodhound.error.Error } {
+    if (try std.ReadMap.close(move mapping)) is .Err(_) {
+        fail bloodhound.error.Error.Io { detail: "Could not release a file mapping." }
+    }
+}
+
+priv fn read_record(root: str, key: str) -> (bloodhound.datasets.MatchData, Clocks)
+    needs { std.sys.Fs } fails { bloodhound.error.Error }
+{
+    let mapping = open_cache(root, key)?
+    defer unmap(move mapping)?
+    let bytes = mapping.view_of()
+    let (body, timers) = checked(bytes, key)?
+    (bloodhound.cache.decode_match(bytes[0..body])?, timers)
+}
+
+pub fn load(root: str, key: str) -> bloodhound.datasets.MatchData needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let (m, _) = read_record(root, key)?
+    move m
+}

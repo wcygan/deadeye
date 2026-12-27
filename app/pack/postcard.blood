@@ -1,0 +1,681 @@
+namespace deadeye.pack
+
+/// Maximum bytes in a LEB128 varint for each unsigned integer width.
+priv const MAX_VARINT_U16: u64 = 3
+priv const MAX_VARINT_U32: u64 = 5
+priv const MAX_VARINT_U64: u64 = 10
+
+/// Zero-copy bounds-checked Postcard wire decoder over a borrowed byte slice.
+@derive(Copy)
+pub struct Decoder {
+    pub data: [u8]
+    pub pos: u64
+}
+
+pub fn Decoder.new(data: [u8]) -> Decoder {
+    Decoder { data: data, pos: 0 }
+}
+
+pub fn Decoder.remaining(d: Decoder) -> u64 {
+    if d.pos >= d.data.len() { 0 } else { d.data.len() - d.pos }
+}
+
+pub fn Decoder.is_empty(d: Decoder) -> bool {
+    d.pos >= d.data.len()
+}
+
+pub fn Decoder.read_u8(mut d: Decoder) -> u8 fails { Error } {
+    if d.pos >= d.data.len() { fail .Truncated }
+    let v = d.data[d.pos]
+    d.pos += 1
+    v
+}
+
+priv fn dec_read_i8(mut d: Decoder) -> i8 fails { Error } {
+    d.read_u8()?.to_i8()
+}
+
+pub fn Decoder.read_bool(mut d: Decoder) -> bool fails { Error } {
+    let v = d.read_u8()?
+    if v == 0 { false }
+    else if v == 1 { true }
+    else { fail .BadBool { value: v } }
+}
+
+pub fn Decoder.read_u16(mut d: Decoder) -> u16 fails { Error } {
+    let b0 = d.read_u8()?
+    if (b0 & 0x80) == 0 { return b0.to_u16() }
+    let out: u32 = (b0 & 0x7F).to_u32()
+    let shift: u32 = 7
+    for i in 1..MAX_VARINT_U16 {
+        let b = d.read_u8()?
+        if i == MAX_VARINT_U16 - 1 && (b & 0xFC) != 0 {
+            fail .VarintOverflow
+        }
+        out |= (b & 0x7F).to_u32() << shift
+        if (b & 0x80) == 0 {
+            return out.to_u16()
+        }
+        shift += 7
+    }
+    fail .VarintOverflow
+}
+
+pub fn Decoder.read_u32(mut d: Decoder) -> u32 fails { Error } {
+    let b0 = d.read_u8()?
+    if (b0 & 0x80) == 0 { return b0.to_u32() }
+    let out: u32 = (b0 & 0x7F).to_u32()
+    let shift: u32 = 7
+    for i in 1..MAX_VARINT_U32 {
+        let b = d.read_u8()?
+        if i == MAX_VARINT_U32 - 1 && (b & 0xF0) != 0 {
+            fail .VarintOverflow
+        }
+        out |= (b & 0x7F).to_u32() << shift
+        if (b & 0x80) == 0 {
+            return out
+        }
+        shift += 7
+    }
+    fail .VarintOverflow
+}
+
+pub fn Decoder.read_u64(mut d: Decoder) -> u64 fails { Error } {
+    let b0 = d.read_u8()?
+    if (b0 & 0x80) == 0 { return b0.to_u64() }
+    let out: u64 = (b0 & 0x7F).to_u64()
+    let shift: u64 = 7
+    for i in 1..MAX_VARINT_U64 {
+        let b = d.read_u8()?
+        if i == MAX_VARINT_U64 - 1 && (b & 0xFE) != 0 {
+            fail .VarintOverflow
+        }
+        out |= (b & 0x7F).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return out
+        }
+        shift += 7
+    }
+    fail .VarintOverflow
+}
+
+priv fn dec_read_i16(mut d: Decoder) -> i16 fails { Error } {
+    let u = d.read_u16()?.to_u64()
+    let neg = 0u64.wrapping_sub(u & 1)
+    ((u >> 1) ^ neg).to_i16()
+}
+
+pub fn Decoder.read_i32(mut d: Decoder) -> i32 fails { Error } {
+    let u = d.read_u32()?.to_u64()
+    let neg = 0u64.wrapping_sub(u & 1)
+    ((u >> 1) ^ neg).to_i32()
+}
+
+priv fn dec_read_i64(mut d: Decoder) -> i64 fails { Error } {
+    let u = d.read_u64()?
+    let neg = 0u64.wrapping_sub(u & 1)
+    ((u >> 1) ^ neg).to_i64()
+}
+
+pub fn Decoder.read_f32(mut d: Decoder) -> f32 fails { Error } {
+    if d.remaining() < 4 { fail .Truncated }
+    let bits = std.bytes.load_u32_le(d.data, d.pos)
+    d.pos += 4
+    std.f32.from_bits(bits)
+}
+
+priv fn dec_read_f64(mut d: Decoder) -> f64 fails { Error } {
+    if d.remaining() < 8 { fail .Truncated }
+    let bits = std.bytes.load_u64_le(d.data, d.pos)
+    d.pos += 8
+    std.f64.from_bits(bits)
+}
+
+pub fn Decoder.read_option_tag(mut d: Decoder) -> bool fails { Error } {
+    let tag = d.read_u8()?
+    if tag == 0 { false }
+    else if tag == 1 { true }
+    else { fail .BadOption { tag: tag } }
+}
+
+pub fn Decoder.read_variant(mut d: Decoder) -> u32 fails { Error } {
+    d.read_u32()?
+}
+
+pub fn Decoder.read_len(mut d: Decoder) -> u64 fails { Error } {
+    d.read_u64()?
+}
+
+pub fn Decoder.read_raw_slice(mut d: Decoder, n: u64) -> [u8] fails { Error } {
+    if n > d.remaining() { fail .Truncated }
+    let start = d.pos
+    d.pos += n
+    d.data[start..d.pos]
+}
+
+pub fn Decoder.read_bytes_slice(mut d: Decoder) -> [u8] fails { Error } {
+    let n = d.read_len()?
+    d.read_raw_slice(n)?
+}
+
+pub fn Decoder.read_bytes_vec(mut d: Decoder) -> Vec<u8> fails { Error } {
+    let slice = d.read_bytes_slice()?
+    let b = std.bytes.Bytes.with_capacity(slice.len())
+    b.push_bytes(slice)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Decoder.read_str(mut d: Decoder) -> str fails { Error } {
+    let slice = d.read_bytes_slice()?
+    try { std.text.from_utf8_slice(slice)? } catch {
+        std.Malformed { .. } => fail .BadUtf8
+    }
+}
+
+pub fn Decoder.read_f32_2(mut d: Decoder) -> [f32; 2] fails { Error } {
+    if d.remaining() < 8 { fail .Truncated }
+    let p = d.pos
+    d.pos += 8
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 4)),
+    ]
+}
+
+pub fn Decoder.read_f32_3(mut d: Decoder) -> [f32; 3] fails { Error } {
+    if d.remaining() < 12 { fail .Truncated }
+    let p = d.pos
+    d.pos += 12
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 8)),
+    ]
+}
+
+pub fn Decoder.read_f32_4(mut d: Decoder) -> [f32; 4] fails { Error } {
+    if d.remaining() < 16 { fail .Truncated }
+    let p = d.pos
+    d.pos += 16
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 12)),
+    ]
+}
+
+pub fn Decoder.read_f32_6(mut d: Decoder) -> [f32; 6] fails { Error } {
+    if d.remaining() < 24 { fail .Truncated }
+    let p = d.pos
+    d.pos += 24
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 12)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 16)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 20)),
+    ]
+}
+
+pub fn Decoder.read_f32_7(mut d: Decoder) -> [f32; 7] fails { Error } {
+    if d.remaining() < 28 { fail .Truncated }
+    let p = d.pos
+    d.pos += 28
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 12)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 16)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 20)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 24)),
+    ]
+}
+
+pub fn Decoder.read_f32_16(mut d: Decoder) -> [f32; 16] fails { Error } {
+    if d.remaining() < 64 { fail .Truncated }
+    let p = d.pos
+    d.pos += 64
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 12)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 16)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 20)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 24)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 28)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 32)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 36)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 40)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 44)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 48)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 52)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 56)),
+        std.f32.from_bits(std.bytes.load_u32_le(d.data, p + 60)),
+    ]
+}
+
+pub fn Decoder.read_color_matrix(mut d: Decoder) -> [[f32; 4]; 3] fails { Error } {
+    [d.read_f32_4()?, d.read_f32_4()?, d.read_f32_4()?]
+}
+
+pub fn Decoder.read_u16_4(mut d: Decoder) -> [u16; 4] fails { Error } {
+    [d.read_u16()?, d.read_u16()?, d.read_u16()?, d.read_u16()?]
+}
+
+pub fn Decoder.read_u64_2(mut d: Decoder) -> [u64; 2] fails { Error } {
+    [d.read_u64()?, d.read_u64()?]
+}
+
+pub fn Decoder.read_u32_8(mut d: Decoder) -> [u32; 8] fails { Error } {
+    [
+        d.read_u32()?, d.read_u32()?, d.read_u32()?, d.read_u32()?,
+        d.read_u32()?, d.read_u32()?, d.read_u32()?, d.read_u32()?,
+    ]
+}
+
+pub fn Decoder.read_opt_u8(mut d: Decoder) -> Option<u8> fails { Error } {
+    if d.read_option_tag()? { .Some(d.read_u8()?) } else { .None }
+}
+
+pub fn Decoder.read_opt_u16(mut d: Decoder) -> Option<u16> fails { Error } {
+    if d.read_option_tag()? { .Some(d.read_u16()?) } else { .None }
+}
+
+pub fn Decoder.read_opt_u32(mut d: Decoder) -> Option<u32> fails { Error } {
+    if d.read_option_tag()? { .Some(d.read_u32()?) } else { .None }
+}
+
+pub fn Decoder.read_opt_f32_4(mut d: Decoder) -> Option<[f32; 4]> fails { Error } {
+    if d.read_option_tag()? { .Some(d.read_f32_4()?) } else { .None }
+}
+
+/// Reads a Postcard sequence length and checks that `n` elements of at least `min_elem_bytes`
+/// each can fit in the remaining input, preventing unbounded preallocation on corrupt data.
+pub fn Decoder.read_count(mut d: Decoder, min_elem_bytes: u64) -> u64 fails { Error } {
+    let n = d.read_len()?
+    if min_elem_bytes == 0 { return n }
+    if n > d.remaining() / min_elem_bytes { fail .Truncated }
+    n
+}
+
+pub fn Decoder.read_vec_f32_2(mut d: Decoder) -> Vec<[f32; 2]> fails { Error } {
+    let n = d.read_count(8)?
+    let out = Vec.with_capacity<[f32; 2]>(n)
+    for _ in 0..n { out.push(d.read_f32_2()?) }
+    out
+}
+
+pub fn Decoder.read_vec_f32_3(mut d: Decoder) -> Vec<[f32; 3]> fails { Error } {
+    let n = d.read_count(12)?
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    for _ in 0..n { out.push(d.read_f32_3()?) }
+    out
+}
+
+/// Zero-allocation forward skip helpers for lazy TOC scanning over large Postcard sections.
+pub fn Decoder.skip_raw(mut d: Decoder, n: u64) fails { Error } {
+    if n > d.remaining() { fail .Truncated }
+    d.pos += n
+}
+
+pub fn Decoder.skip_bytes(mut d: Decoder) fails { Error } {
+    let n = d.read_len()?
+    d.skip_raw(n)?
+}
+
+pub fn Decoder.skip_str(mut d: Decoder) fails { Error } {
+    d.skip_bytes()?
+}
+
+pub fn Decoder.skip_varint(mut d: Decoder, max_bytes: u64) fails { Error } {
+    let rem = d.remaining()
+    let lim = if max_bytes < rem { max_bytes } else { rem }
+    let p = d.pos
+    for i in 0..lim {
+        let b = d.data[p + i]
+        if (b & 0x80) == 0 {
+            d.pos = p + i + 1
+            return
+        }
+    }
+    if lim < max_bytes { fail .Truncated } else { fail .VarintOverflow }
+}
+
+pub fn Decoder.skip_opt_u16(mut d: Decoder) fails { Error } {
+    if d.read_option_tag()? {
+        d.skip_varint(MAX_VARINT_U16)?
+    }
+}
+
+pub fn Decoder.skip_vec_fixed(mut d: Decoder, elem_bytes: u64) fails { Error } {
+    let n = d.read_count(elem_bytes)?
+    d.skip_raw(n * elem_bytes)?
+}
+
+pub fn Decoder.skip_vec_u16_4(mut d: Decoder) fails { Error } {
+    let n = d.read_count(4)?
+    let total = n * 4
+    let p = d.pos
+    let len = d.data.len()
+    for _ in 0..total {
+        if p >= len { fail .Truncated }
+        let b0 = d.data[p]; p += 1
+        if (b0 & 0x80) == 0 { continue }
+        if p >= len { fail .Truncated }
+        let b1 = d.data[p]; p += 1
+        if (b1 & 0x80) == 0 { continue }
+        if p >= len { fail .Truncated }
+        let b2 = d.data[p]; p += 1
+        if (b2 & 0x80) != 0 { fail .VarintOverflow }
+    }
+    d.pos = p
+}
+
+pub fn Decoder.skip_vec_u32(mut d: Decoder) fails { Error } {
+    let n = d.read_count(1)?
+    let p = d.pos
+    let len = d.data.len()
+    for _ in 0..n {
+        if p >= len { fail .Truncated }
+        let b = d.data[p]; p += 1
+        if (b & 0x80) == 0 { continue }
+        let done = for _ in 1..MAX_VARINT_U32 {
+            if p >= len { fail .Truncated }
+            let nb = d.data[p]; p += 1
+            if (nb & 0x80) == 0 { break true }
+        } else { false }
+        if !done { fail .VarintOverflow }
+    }
+    d.pos = p
+}
+
+pub fn Decoder.read_vec_f32_4(mut d: Decoder) -> Vec<[f32; 4]> fails { Error } {
+    let n = d.read_count(16)?
+    let out = Vec.with_capacity<[f32; 4]>(n)
+    for _ in 0..n { out.push(d.read_f32_4()?) }
+    out
+}
+
+pub fn Decoder.read_vec_f32_7(mut d: Decoder) -> Vec<[f32; 7]> fails { Error } {
+    let n = d.read_count(28)?
+    let out = Vec.with_capacity<[f32; 7]>(n)
+    for _ in 0..n { out.push(d.read_f32_7()?) }
+    out
+}
+
+pub fn Decoder.read_vec_u16_4(mut d: Decoder) -> Vec<[u16; 4]> fails { Error } {
+    let n = d.read_count(4)?
+    let out = Vec.with_capacity<[u16; 4]>(n)
+    for _ in 0..n { out.push(d.read_u16_4()?) }
+    out
+}
+
+pub fn Decoder.read_vec_u32(mut d: Decoder) -> Vec<u32> fails { Error } {
+    let n = d.read_count(1)?
+    let out = Vec.with_capacity<u32>(n)
+    for _ in 0..n { out.push(d.read_u32()?) }
+    out
+}
+
+pub fn Decoder.read_vec_str(mut d: Decoder) -> Vec<str> fails { Error } {
+    let n = d.read_count(1)?
+    let out = Vec.with_capacity<str>(n)
+    for _ in 0..n { out.push(d.read_str()?) }
+    out
+}
+
+pub fn Decoder.read_vec_opt_u16(mut d: Decoder) -> Vec<Option<u16>> fails { Error } {
+    let n = d.read_count(1)?
+    let out = Vec.with_capacity<Option<u16>>(n)
+    for _ in 0..n { out.push(d.read_opt_u16()?) }
+    out
+}
+
+priv fn dec_read_btree_str_str(mut d: Decoder) -> Vec<(str, str)> fails { Error } {
+    let n = d.read_count(2)?
+    let out = Vec.with_capacity<(str, str)>(n)
+    for _ in 0..n {
+        let k = d.read_str()?
+        let v = d.read_str()?
+        out.push((move k, move v))
+    }
+    out
+}
+
+/// Postcard wire encoder writing into an owned `std.bytes.Bytes` buffer.
+pub struct Encoder {
+    pub out: std.bytes.Bytes
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder { out: std.bytes.Bytes.new() }
+}
+
+pub fn Encoder.with_capacity(cap: u64) -> Encoder {
+    Encoder { out: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn Encoder.len(e: Encoder) -> u64 {
+    e.out.len()
+}
+
+priv fn enc_view_of(e: Encoder) -> [u8] {
+    e.out.view_of()
+}
+
+pub fn Encoder.into_bytes(move e: Encoder) -> std.bytes.Bytes {
+    e.out
+}
+
+pub fn Encoder.into_vec(move e: Encoder) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move e.out)
+}
+
+pub fn Encoder.write_u8(mut e: Encoder, v: u8) {
+    e.out.push_byte(v)
+}
+
+priv fn enc_write_i8(mut e: Encoder, v: i8) {
+    e.out.push_byte(v.to_u8())
+}
+
+pub fn Encoder.write_bool(mut e: Encoder, v: bool) {
+    e.out.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn enc_write_u16(mut e: Encoder, v: u16) {
+    e.write_u64(v.to_u64())
+}
+
+pub fn Encoder.write_u32(mut e: Encoder, v: u32) {
+    e.write_u64(v.to_u64())
+}
+
+pub fn Encoder.write_u64(mut e: Encoder, v: u64) {
+    let cur = v
+    while cur >= 0x80 {
+        e.out.push_byte(((cur & 0x7F) | 0x80).to_u8())
+        cur = cur >> 7
+    }
+    e.out.push_byte(cur.to_u8())
+}
+
+priv fn enc_write_i16(mut e: Encoder, v: i16) {
+    let z = if v >= 0 {
+        v.to_u16() << 1
+    } else {
+        ((v.to_u16() ^ 0xFFFF) << 1) | 1
+    }
+    enc_write_u16(mut e, z)
+}
+
+pub fn Encoder.write_i32(mut e: Encoder, v: i32) {
+    let z = if v >= 0 {
+        v.to_u32() << 1
+    } else {
+        ((v.to_u32() ^ 0xFFFF_FFFF) << 1) | 1
+    }
+    e.write_u32(z)
+}
+
+priv fn enc_write_i64(mut e: Encoder, v: i64) {
+    let z = if v >= 0 {
+        v.to_u64() << 1
+    } else {
+        ((v.to_u64() ^ 0xFFFF_FFFF_FFFF_FFFF) << 1) | 1
+    }
+    e.write_u64(z)
+}
+
+pub fn Encoder.write_f32(mut e: Encoder, v: f32) {
+    e.out.push_u32_le(v.to_bits())
+}
+
+priv fn enc_write_f64(mut e: Encoder, v: f64) {
+    e.out.push_u64_le(v.to_bits())
+}
+
+pub fn Encoder.write_option_tag(mut e: Encoder, some: bool) {
+    e.out.push_byte(if some { 1 } else { 0 })
+}
+
+pub fn Encoder.write_variant(mut e: Encoder, tag: u32) {
+    e.write_u32(tag)
+}
+
+pub fn Encoder.write_len(mut e: Encoder, n: u64) {
+    e.write_u64(n)
+}
+
+pub fn Encoder.write_bytes(mut e: Encoder, xs: [u8]) {
+    e.write_len(xs.len())
+    e.out.push_bytes(xs)
+}
+
+pub fn Encoder.write_str(mut e: Encoder, s: str) {
+    e.write_len(s.len())
+    e.out.push_str(s)
+}
+
+pub fn Encoder.write_f32_2(mut e: Encoder, v: [f32; 2]) {
+    e.write_f32(v[0])
+    e.write_f32(v[1])
+}
+
+pub fn Encoder.write_f32_3(mut e: Encoder, v: [f32; 3]) {
+    e.write_f32(v[0])
+    e.write_f32(v[1])
+    e.write_f32(v[2])
+}
+
+pub fn Encoder.write_f32_4(mut e: Encoder, v: [f32; 4]) {
+    for i in 0..4 { e.write_f32(v[i]) }
+}
+
+pub fn Encoder.write_f32_6(mut e: Encoder, v: [f32; 6]) {
+    for i in 0..6 { e.write_f32(v[i]) }
+}
+
+priv fn enc_write_f32_7(mut e: Encoder, v: [f32; 7]) {
+    for i in 0..7 { e.write_f32(v[i]) }
+}
+
+pub fn Encoder.write_f32_16(mut e: Encoder, v: [f32; 16]) {
+    for i in 0..16 { e.write_f32(v[i]) }
+}
+
+pub fn Encoder.write_color_matrix(mut e: Encoder, m: [[f32; 4]; 3]) {
+    for i in 0..3 { e.write_f32_4(m[i]) }
+}
+
+priv fn enc_write_u16_4(mut e: Encoder, v: [u16; 4]) {
+    for i in 0..4 { enc_write_u16(mut e, v[i]) }
+}
+
+pub fn Encoder.write_u64_2(mut e: Encoder, v: [u64; 2]) {
+    e.write_u64(v[0])
+    e.write_u64(v[1])
+}
+
+pub fn Encoder.write_u32_8(mut e: Encoder, v: [u32; 8]) {
+    for i in 0..8 { e.write_u32(v[i]) }
+}
+
+pub fn Encoder.write_opt_u8(mut e: Encoder, v: Option<u8>) {
+    if v is .Some(x) { e.write_option_tag(true); e.write_u8(x) }
+    else { e.write_option_tag(false) }
+}
+
+priv fn enc_write_opt_u16(mut e: Encoder, v: Option<u16>) {
+    if v is .Some(x) { e.write_option_tag(true); enc_write_u16(mut e, x) }
+    else { e.write_option_tag(false) }
+}
+
+pub fn Encoder.write_opt_u32(mut e: Encoder, v: Option<u32>) {
+    if v is .Some(x) { e.write_option_tag(true); e.write_u32(x) }
+    else { e.write_option_tag(false) }
+}
+
+pub fn Encoder.write_opt_f32_4(mut e: Encoder, v: Option<[f32; 4]>) {
+    if v is .Some(x) { e.write_option_tag(true); e.write_f32_4(x) }
+    else { e.write_option_tag(false) }
+}
+
+priv fn enc_write_vec_f32_2(mut e: Encoder, xs: Vec<[f32; 2]>) {
+    e.write_len(xs.len())
+    for x in xs { e.write_f32_2(x) }
+}
+
+priv fn enc_write_vec_f32_3(mut e: Encoder, xs: Vec<[f32; 3]>) {
+    e.write_len(xs.len())
+    for x in xs { e.write_f32_3(x) }
+}
+
+priv fn enc_write_vec_f32_4(mut e: Encoder, xs: Vec<[f32; 4]>) {
+    e.write_len(xs.len())
+    for x in xs { e.write_f32_4(x) }
+}
+
+priv fn enc_write_vec_f32_7(mut e: Encoder, xs: Vec<[f32; 7]>) {
+    e.write_len(xs.len())
+    for x in xs { enc_write_f32_7(mut e, x) }
+}
+
+priv fn enc_write_vec_u16_4(mut e: Encoder, xs: Vec<[u16; 4]>) {
+    e.write_len(xs.len())
+    for x in xs { enc_write_u16_4(mut e, x) }
+}
+
+priv fn enc_write_vec_u32(mut e: Encoder, xs: Vec<u32>) {
+    e.write_len(xs.len())
+    for x in xs { e.write_u32(x) }
+}
+
+priv fn enc_write_vec_str(mut e: Encoder, xs: Vec<str>) {
+    e.write_len(xs.len())
+    for x in xs { e.write_str(x) }
+}
+
+priv fn enc_write_vec_opt_u16(mut e: Encoder, xs: Vec<Option<u16>>) {
+    e.write_len(xs.len())
+    for x in xs { enc_write_opt_u16(mut e, x) }
+}
+
+/// Encodes `(key, value)` pairs in Postcard's `BTreeMap` wire format (sorted by ascending key).
+priv fn enc_write_btree_str_str(mut e: Encoder, pairs: Vec<(str, str)>) {
+    let sorted = [(k.clone(), v.clone()) for (k, v) in pairs]
+    sorted.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else { .Equal }
+    }
+    e.write_len(sorted.len())
+    for (k, v) in sorted {
+        e.write_str(k)
+        e.write_str(v)
+    }
+}

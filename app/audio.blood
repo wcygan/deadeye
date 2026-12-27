@@ -1,0 +1,620 @@
+namespace deadeye.audio
+
+// 3D spatialized CS2 replay audio engine backed by `native/audio.m` (CoreAudio/AudioToolbox)
+// and `shared/cues-v2.pack` (via `deadeye.source2.open_cues_pack`).
+// Lazily initialized on interactive playback only — NEVER opened in headless capture/benchmark.
+
+pub extern service Audio {
+    fn init() -> u64 = "deye_audio_init"
+    fn load_cue(cue_id: u32, pcm16_le: [u8]) -> u64 = "deye_audio_load_cue"
+    fn play(cue_id: u32, gain: f32, pan: f32) = "deye_audio_play"
+    fn stop_all() = "deye_audio_stop_all"
+    fn set_muted(muted: u32) = "deye_audio_set_muted"
+    fn set_volume(volume: f32) = "deye_audio_set_volume"
+    fn release() = "deye_audio_release"
+}
+
+const MAX_LOADED_CUES: u32 = 500
+const RAD: f32 = std.f32.PI / 180.0
+
+@derive(Copy)
+pub struct Listener {
+    pub pos: [f32; 3]
+    pub right: [f32; 3]
+    pub focus_id: u64
+    pub eyes: bool
+}
+
+/// Computes distance-attenuated gain and stereo pan [-1, +1] for a sound source in Source HU.
+pub fn spatialize(
+    listener: Listener,
+    source: [f32; 3],
+    base_gain: f32,
+    ref_dist: f32,
+    max_dist: f32,
+    is_self: bool,
+) -> (f32, f32) {
+    if is_self && listener.eyes {
+        return (std.f32.clamp(base_gain, 0.0, 1.5), 0.0)
+    }
+    let dx = source[0] - listener.pos[0]
+    let dy = source[1] - listener.pos[1]
+    let dz = source[2] - listener.pos[2]
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if !std.f32.is_finite(dist) || dist >= max_dist { return (0.0, 0.0) }
+    let att = ref_dist / (ref_dist + dist)
+    let edge = 1.0 - std.f32.smoothstep(max_dist * 0.72, max_dist, dist)
+    let gain = std.f32.clamp(base_gain * att * edge, 0.0, 1.5)
+    let pan: f32 = if dist > 12.0 {
+        let inv = 1.0 / dist
+        let dot = (dx * listener.right[0] + dy * listener.right[1] + dz * listener.right[2]) * inv
+        std.f32.clamp(dot, -1.0, 1.0)
+    } else { 0.0 }
+    (gain, pan)
+}
+
+priv fn weapon_cue_name(weapon: str) -> str {
+    let w = if weapon.starts_with("weapon_") { weapon[7..weapon.len()].clone() } else { weapon.clone() }
+    if w.starts_with("knife") || w == "bayonet" { return "knife" }
+    match w {
+        "m4a1_silencer_off" => "m4a1_silencer"
+        "usp_silencer_off" => "usp_silencer"
+        "sg553" => "sg556"
+        "" => "ak47"
+        _ => move w
+    }
+}
+
+priv fn grenade_throw_cue(kind: str) -> str {
+    match kind {
+        "flashbang" => "throw_flash"
+        "he" | "hegrenade" => "throw_he"
+        "molotov" => "throw_fire"
+        "incendiary" | "incgrenade" => "throw_inc"
+        "decoy" => "throw_decoy"
+        _ => "throw"
+    }
+}
+
+@derive(Copy)
+priv struct AudioThrow {
+    tick: i32
+    kind: u8 // 0=smoke, 1=flash, 2=he, 3=molotov, 4=inc, 5=decoy
+    x: f32
+    y: f32
+    z: f32
+    thrower: u64
+}
+
+@derive(Copy)
+priv struct AudioHeDet {
+    tick: i32
+    x: f32
+    y: f32
+    z: f32
+}
+
+priv fn grenade_kind_tag(kind: str) -> u8 {
+    match kind {
+        "flashbang" => 1
+        "he" | "hegrenade" => 2
+        "molotov" => 3
+        "incendiary" | "incgrenade" => 4
+        "decoy" => 5
+        _ => 0
+    }
+}
+
+priv fn throw_cue_for_tag(tag: u8) -> str {
+    match tag {
+        1 => "throw_flash"
+        2 => "throw_he"
+        3 => "throw_fire"
+        4 => "throw_inc"
+        5 => "throw_decoy"
+        _ => "throw"
+    }
+}
+
+@overflow(wrap)
+priv fn mix_audio_sig(h: u64, v: u64) -> u64 {
+    (h ^ v) * 1099511628211u64
+}
+
+priv fn grenades_signature(grenades: [bloodhound.datasets.Grenade]) -> u64 {
+    let n = grenades.len()
+    if n == 0 { return 0 }
+    let g0 = grenades[0]
+    let gn = grenades[n - 1]
+    mix_audio_sig(mix_audio_sig(n, g0.tick.to_u64()), mix_audio_sig(gn.tick.to_u64(), gn.entity_serial.to_u64()))
+}
+
+priv fn build_audio_grenades(grenades: [bloodhound.datasets.Grenade]) -> (Vec<AudioThrow>, Vec<AudioHeDet>) {
+    let throws: Vec<AudioThrow> = []
+    let he_dets: Vec<AudioHeDet> = []
+    let thrown_seen = Set.new<(i32, u32, i32)>()
+    let he_last = Map.new<(i32, u32, i32), u64>()
+    for i in 0..grenades.len() {
+        let g = grenades[i]
+        let key = (g.entity_id, g.entity_serial, g.start_tick)
+        if thrown_seen.insert(key) {
+            throws.push(AudioThrow {
+                tick: g.start_tick,
+                kind: grenade_kind_tag(g.grenade_type),
+                x: g.x, y: g.y, z: g.z,
+                thrower: g.thrower_steamid ?? 0,
+            })
+        }
+        if g.grenade_type == "he" || g.grenade_type == "hegrenade" {
+            he_last.insert(key, i)
+        }
+    }
+    for key in he_last.keys_view() {
+        let .Some(idx) = he_last.lookup(key) else { continue }
+        let g = grenades[idx]
+        let det_tick = if g.end_tick > g.tick { g.end_tick } else { g.tick }
+        he_dets.push(AudioHeDet { tick: det_tick, x: g.x, y: g.y, z: g.z })
+    }
+    throws.sort_by { a, b => a.tick.cmp(b.tick) }
+    he_dets.sort_by { a, b => a.tick.cmp(b.tick) }
+    (move throws, move he_dets)
+}
+
+priv fn shots_lower_bound(shots: [bloodhound.datasets.Shot], min_tick: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = shots.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if shots[mid].tick < min_tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn throws_lower_bound(throws: [AudioThrow], min_tick: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = throws.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if throws[mid].tick < min_tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn he_dets_lower_bound(dets: [AudioHeDet], min_tick: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = dets.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if dets[mid].tick < min_tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn blinds_lower_bound(blinds: [bloodhound.datasets.Blind], min_tick: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = blinds.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if blinds[mid].tick < min_tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn bomb_lower_bound(bomb: [bloodhound.datasets.BombEvent], min_tick: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = bomb.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if bomb[mid].tick < min_tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub struct Engine {
+    pub attempted: bool = false
+    pub ready: bool = false
+    pub muted: bool = false
+    pub volume: f32 = 0.85
+    pub loaded_path: str = ""
+    pub cue_count: u32 = 0
+    priv cue_ids: Map<str, u32> = Map.new()
+    priv last_tick: i32 = -1
+    priv last_round: u64 = 0
+    priv last_beep_bucket: i32 = -1
+    priv step_dist: Map<u64, f32> = Map.new()
+    priv step_pos: Map<u64, [f32; 3]> = Map.new()
+    priv step_cycle: u32 = 0
+    priv cached_grenades_len: u64 = 0
+    priv cached_grenades_sig: u64 = 0
+    priv cached_throws: Vec<AudioThrow> = []
+    priv cached_he_dets: Vec<AudioHeDet> = []
+}
+
+pub fn Engine.empty() -> Engine { Engine {} }
+
+priv fn find_cues_file(shared_dir: str, fallback_shared_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !shared_dir.is_empty() {
+        for fname in ["cues-v2.pack", "cues-v1.pack"] {
+            let p = std.path.join(shared_dir, fname)
+            if std.sys.Fs.exists(p) ?? false { return .Some(move p) }
+        }
+    }
+    if !fallback_shared_dir.is_empty() && fallback_shared_dir != shared_dir {
+        for fname in ["cues-v2.pack", "cues-v1.pack"] {
+            let p = std.path.join(fallback_shared_dir, fname)
+            if std.sys.Fs.exists(p) ?? false { return .Some(move p) }
+        }
+    }
+    .None
+}
+
+/// Lazily initializes CoreAudio and uploads PCM cues from `shared/cues-v2.pack`.
+pub fn Engine.ensure_loaded(
+    mut eng: Engine,
+    shared_dir: str,
+    fallback_shared_dir: str,
+) -> bool needs { std.sys.Fs, Audio } {
+    let .Some(path) = find_cues_file(shared_dir, fallback_shared_dir) else { return false }
+    if eng.ready && eng.loaded_path == path { return true }
+    if eng.attempted && eng.loaded_path == path { return eng.ready }
+    eng.attempted = true
+    eng.loaded_path = path.clone()
+    let .Ok(bank) = (try deadeye.source2.open_cues_pack(path)) else { return false }
+    if bank.samples.is_empty() { return false }
+    if Audio.init() == 0 { return false }
+    Audio.set_muted(if eng.muted { 1 } else { 0 })
+    Audio.set_volume(eng.volume)
+
+    eng.cue_ids = Map.new()
+    let next_id: u32 = 0
+    for s in bank.samples {
+        if next_id >= MAX_LOADED_CUES { break }
+        if s.pcm_i16_le.len() < 2 { continue }
+        if Audio.load_cue(next_id, s.pcm_i16_le.view_of()) != 0 {
+            eng.cue_ids.insert(s.name.clone(), next_id)
+            next_id += 1
+        }
+    }
+    // Register fallback grenade cue aliases via `AudioCueBank.find_sample` so callers can query canonical names directly.
+    for alias in ["draw_inc", "throw_inc", "pin_inc", "impact_inc", "draw_decoy", "draw_flash", "draw_he", "throw_decoy", "throw_flash", "throw_he", "pin_decoy", "pin_he", "bounce_he"] {
+        if eng.cue_ids.contains(alias) || next_id >= MAX_LOADED_CUES { continue }
+        if bank.find_sample(alias) is .Some(pcm) && pcm.len() >= 2 {
+            if Audio.load_cue(next_id, pcm) != 0 {
+                eng.cue_ids.insert(alias.clone(), next_id)
+                next_id += 1
+            }
+        }
+    }
+    eng.cue_count = next_id
+    eng.ready = next_id > 0
+    eng.ready
+}
+
+pub fn Engine.apply_controls(mut eng: Engine, muted: bool, volume: f32) needs { Audio } {
+    let v = std.f32.clamp(volume, 0.0, 1.0)
+    let mute_changed = eng.muted != muted
+    eng.muted = muted
+    eng.volume = v
+    if eng.ready {
+        Audio.set_muted(if muted { 1 } else { 0 })
+        Audio.set_volume(v)
+        if mute_changed && muted { Audio.stop_all() }
+    }
+}
+
+pub fn Engine.silence(mut eng: Engine) needs { Audio } {
+    eng.last_tick = -1
+    eng.last_beep_bucket = -1
+    eng.step_dist.clear()
+    eng.step_pos.clear()
+    if eng.ready { Audio.stop_all() }
+}
+
+pub fn Engine.shutdown(mut eng: Engine) needs { Audio } {
+    if eng.ready {
+        Audio.stop_all()
+        Audio.release()
+    }
+    eng.ready = false
+    eng.attempted = false
+    eng.cue_count = 0
+    eng.cue_ids = Map.new()
+    eng.last_tick = -1
+    eng.step_dist.clear()
+    eng.step_pos.clear()
+}
+
+priv fn Engine.emit(eng: Engine, name: str, listener: Listener, pos: [f32; 3], base_gain: f32, ref_dist: f32, max_dist: f32, is_self: bool) needs { Audio } {
+    let id_opt = eng.cue_ids.lookup(name)
+    let id_opt2 = if id_opt.is_some() { id_opt } else { eng.cue_ids.lookup("ak47") }
+    let .Some(cid) = (if id_opt.is_some() { id_opt } else if name.starts_with("throw") { eng.cue_ids.lookup("throw") } else { id_opt2 }) else { return }
+    let (gain, pan) = spatialize(listener, pos, base_gain, ref_dist, max_dist, is_self)
+    if gain > 0.008 { Audio.play(cid, gain, pan) }
+}
+
+priv fn Engine.emit_exact(eng: Engine, name: str, listener: Listener, pos: [f32; 3], base_gain: f32, ref_dist: f32, max_dist: f32, is_self: bool) needs { Audio } {
+    let .Some(cid) = eng.cue_ids.lookup(name) else { return }
+    let (gain, pan) = spatialize(listener, pos, base_gain, ref_dist, max_dist, is_self)
+    if gain > 0.008 { Audio.play(cid, gain, pan) }
+}
+
+pub fn listener_from_view(
+    mode: deadeye.perspective.Mode,
+    cam: deadeye.perspective.Camera,
+    frame: deadeye.playback.Frame,
+    selected: u64,
+    is_3d: bool,
+) -> Option<Listener> {
+    if is_3d && mode == .Free && cam.seeded {
+        let (s, c) = std.f32.sin_cos(cam.yaw * RAD)
+        return .Some(Listener { pos: cam.position, right: [s, -c, 0.0], focus_id: 0, eyes: false })
+    }
+    let .Some(idx) = deadeye.playback.find(frame.players.view_of(), selected) else { return .None }
+    let a = frame.players[idx]
+    if !a.sample.has_pos { return .None }
+    let eye = deadeye.spatial.eye(deadeye.spatial.observer(a.sample))
+    let yaw = if is_3d && mode == .Follow { a.sample.yaw + cam.yaw } else { a.sample.yaw }
+    let (s, c) = std.f32.sin_cos(yaw * RAD)
+    .Some(Listener { pos: eye, right: [s, -c, 0.0], focus_id: selected, eyes: is_3d && mode == .Eyes && a.alive })
+}
+
+/// Steps spatialized replay audio across `(prev_tick, tick]` during active playback.
+/// Automatically silences on pause, seek, round switch, extreme speed, or mute.
+pub fn Engine.step(
+    mut eng: Engine,
+    running: bool,
+    speed: f64,
+    round: u64,
+    tick: i32,
+    rate: f64,
+    data: bloodhound.datasets.MatchData,
+    frame: deadeye.playback.Frame,
+    listener_opt: Option<Listener>,
+    shared_dir: str,
+    fallback_shared_dir: str,
+) needs { std.sys.Fs, Audio } {
+    if !running || eng.muted || speed < 0.2 || speed > 2.5 {
+        if eng.last_tick >= 0 { eng.silence() }
+        return
+    }
+    if !eng.ensure_loaded(shared_dir, fallback_shared_dir) { return }
+    let .Some(listener) = listener_opt else { return }
+
+    // Detect seek, rewind, round jump, or first tick after play.
+    let prev = eng.last_tick
+    if prev < 0 || round != eng.last_round || tick < prev || (tick - prev) > 32 {
+        if prev >= 0 { Audio.stop_all() }
+        eng.last_tick = tick
+        eng.last_round = round
+        eng.last_beep_bucket = -1
+        eng.step_dist.clear()
+        eng.step_pos.clear()
+        for a in frame.players {
+            if a.alive && a.sample.has_pos {
+                eng.step_pos.insert(a.id, [a.sample.x, a.sample.y, a.sample.z])
+            }
+        }
+        return
+    }
+    if tick == prev { return }
+    eng.last_tick = tick
+    eng.last_round = round
+
+    let hz = if rate > 0.0 && std.f64.is_finite(rate) { rate.to_f32() } else { 64.0 }
+
+    // 1. Gunshots in (prev, tick] via O(log N) binary search.
+    let shot_budget: u64 = 0
+    let si = shots_lower_bound(data.shots.view_of(), prev + 1)
+    while si < data.shots.len() {
+        let s = data.shots[si]
+        si += 1
+        if s.tick > tick || shot_budget >= 6 { break }
+        let sid = s.steamid ?? 0
+        let pos: [f32; 3] = if s.x is .Some(x) && s.y is .Some(y) && s.z is .Some(z) {
+            [x, y, z + 56.0]
+        } else if deadeye.playback.find(frame.players.view_of(), sid) is .Some(pi) && frame.players[pi].sample.has_pos {
+            let p = frame.players[pi].sample
+            [p.x, p.y, p.z + 56.0]
+        } else { continue }
+        let cue = weapon_cue_name(s.weapon)
+        eng.emit(cue, listener, pos, 0.50, 260.0, 3000.0, sid == listener.focus_id)
+        shot_budget += 1
+    }
+
+    // 2. Grenade throws & HE detonations in (prev, tick] via cached sorted index (zero Set alloc per tick).
+    let g_len = data.grenades.len()
+    let g_sig = grenades_signature(data.grenades.view_of())
+    if g_len != eng.cached_grenades_len || g_sig != eng.cached_grenades_sig {
+        let (th, hd) = build_audio_grenades(data.grenades.view_of())
+        eng.cached_throws = move th
+        eng.cached_he_dets = move hd
+        eng.cached_grenades_len = g_len
+        eng.cached_grenades_sig = g_sig
+    }
+    let ti = throws_lower_bound(eng.cached_throws.view_of(), prev + 1)
+    while ti < eng.cached_throws.len() {
+        let th = eng.cached_throws[ti]
+        ti += 1
+        if th.tick > tick { break }
+        let cue = throw_cue_for_tag(th.kind)
+        eng.emit_exact(cue, listener, [th.x, th.y, th.z], 0.34, 180.0, 1400.0, th.thrower == listener.focus_id)
+    }
+    let hi = he_dets_lower_bound(eng.cached_he_dets.view_of(), prev + 1)
+    while hi < eng.cached_he_dets.len() {
+        let hd = eng.cached_he_dets[hi]
+        hi += 1
+        if hd.tick > tick { break }
+        eng.emit_exact("he", listener, [hd.x, hd.y, hd.z], 0.65, 360.0, 3400.0, false)
+    }
+
+    // 3. Smoke bloom, fire ignition, and flashbang pop in (prev, tick].
+    for sm in data.smokes {
+        if sm.start_tick > prev && sm.start_tick <= tick {
+            eng.emit_exact("smoke", listener, [sm.x, sm.y, sm.z], 0.56, 300.0, 2600.0, false)
+        }
+    }
+    for fr in data.fires {
+        if fr.start_tick > prev && fr.start_tick <= tick {
+            eng.emit_exact("fire", listener, [fr.x, fr.y, fr.z], 0.52, 260.0, 2400.0, false)
+        }
+    }
+    let last_flash_tick: i32 = -1
+    let bi = blinds_lower_bound(data.blinds.view_of(), prev + 1)
+    while bi < data.blinds.len() {
+        let bl = data.blinds[bi]
+        bi += 1
+        if bl.tick > tick { break }
+        if bl.tick != last_flash_tick {
+            last_flash_tick = bl.tick
+            let vid = bl.victim_steamid ?? 0
+            if deadeye.playback.find(frame.players.view_of(), vid) is .Some(pi) && frame.players[pi].sample.has_pos {
+                let p = frame.players[pi].sample
+                eng.emit_exact("flash", listener, [p.x, p.y, p.z + 56.0], 0.56, 320.0, 2600.0, false)
+            }
+        }
+    }
+
+    // 4. Bomb events and planted C4 pulse beeps.
+    let bmi = bomb_lower_bound(data.bomb.view_of(), prev + 1)
+    while bmi < data.bomb.len() {
+        let b = data.bomb[bmi]
+        bmi += 1
+        if b.tick > tick { break }
+        let cue = match b.event {
+            "start_plant" => "objective_start"
+            "finish_plant" => "objective_set"
+            "start_defuse" => "objective_interact"
+            "defuse" => "objective_done"
+            "explode" => "objective_end"
+            _ => ""
+        }
+        if cue.is_empty() { continue }
+        let pos: [f32; 3] = if b.x is .Some(x) && b.y is .Some(y) && b.z is .Some(z) {
+            [x, y, z]
+        } else if frame.bomb.has_pos {
+            [frame.bomb.x, frame.bomb.y, frame.bomb.z]
+        } else { listener.pos }
+        eng.emit_exact(cue, listener, pos, 0.44, 280.0, 2800.0, false)
+    }
+    if frame.bomb.state == "planted" && frame.bomb.has_pos && frame.bomb.plant is .Some(pt) {
+        let elapsed_s = std.f32.max(0.0, (tick - pt).to_f32() / hz)
+        let interval = std.f32.clamp(0.95 - (elapsed_s / 40.0) * 0.72, 0.18, 0.95)
+        let bucket = std.f32.floor(elapsed_s / interval).to_i32()
+        if bucket != eng.last_beep_bucket && bucket >= 0 {
+            eng.last_beep_bucket = bucket
+            let beep = if elapsed_s > 30.0 { "pulse_a_late" } else { "pulse_a" }
+            eng.emit_exact(beep, listener, [frame.bomb.x, frame.bomb.y, frame.bomb.z], 0.34, 240.0, 2400.0, false)
+        }
+    }
+
+    // 5. Footsteps for running grounded players (~95 HU stride).
+    for a in frame.players {
+        if !a.alive || !a.sample.has_pos {
+            let _ = eng.step_pos.remove(a.id)
+            continue
+        }
+        let p = a.sample
+        let cur: [f32; 3] = [p.x, p.y, p.z]
+        let prev_p_opt = eng.step_pos.lookup(a.id)
+        eng.step_pos.insert(a.id, cur)
+        let .Some(pp) = prev_p_opt else { continue }
+        let walking = (p.status_bits & (1 << 4)) != 0
+        let crouched = (p.status_bits & (1 << 3)) != 0
+        let jumping = (p.status_bits & (1 << 5)) != 0
+        if walking || crouched || jumping { continue }
+        let step_d = std.f32.hypot(cur[0] - pp[0], cur[1] - pp[1])
+        if step_d < 1.0 || step_d > 96.0 { continue }
+        let acc = (eng.step_dist.lookup(a.id) ?? 0.0) + step_d
+        if acc >= 94.0 {
+            eng.step_dist.insert(a.id, acc - 94.0)
+            let cue = match eng.step_cycle % 3 {
+                0 => "step1"
+                1 => "step2"
+                _ => "step3"
+            }
+            eng.step_cycle += 1
+            eng.emit_exact(cue, listener, cur, 0.24, 140.0, 1150.0, a.id == listener.focus_id)
+        } else {
+            eng.step_dist.insert(a.id, acc)
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "audio spatialization pans right/left/center and attenuates with distance" {
+    let listener = Listener { pos: [0.0, 0.0, 64.0], right: [0.0, -1.0, 0.0], focus_id: 101, eyes: true }
+    let (g_self, p_self) = spatialize(listener, [0.0, 0.0, 64.0], 0.5, 220.0, 2000.0, true)
+    assert std.f32.abs(g_self - 0.5) < 1e-4 && p_self == 0.0
+
+    let (g_right, p_right) = spatialize(listener, [0.0, -220.0, 64.0], 0.5, 220.0, 2000.0, false)
+    assert g_right > 0.20 && g_right < 0.30 && p_right > 0.95
+
+    let (g_left, p_left) = spatialize(listener, [0.0, 220.0, 64.0], 0.5, 220.0, 2000.0, false)
+    assert std.f32.abs(g_left - g_right) < 1e-4 && p_left < -0.95
+
+    let (g_far, _) = spatialize(listener, [3000.0, 0.0, 64.0], 0.5, 220.0, 2000.0, false)
+    assert g_far == 0.0
+}
+
+test "audio cues-v2 bank decode/encode round-trip and native Audio engine safety" {
+    let pcm: Vec<u8> = [0, 0, 100, 0, 200, 0, 100, 0]
+    let bank = deadeye.source2.AudioCueBank {
+        samples: [
+            deadeye.source2.AudioSample { name: "ak47", pcm_i16_le: pcm.clone() },
+            deadeye.source2.AudioSample { name: "throw", pcm_i16_le: pcm.clone() },
+        ],
+        tracks: [],
+    }
+    let encoded = bank.encode()
+    let decoded = try { deadeye.source2.AudioCueBank.decode(encoded.view_of())? } catch { _ => { assert false; return } }
+    assert decoded.samples.len() == 2
+    assert decoded.find_sample("throw_he").is_some()
+    assert decoded.find_sample("ak47").is_some()
+
+    provide { std.sys.Host, Audio } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-audio-test")?
+        defer std.r#test.TempDir.close(move dir)?
+        let shared = std.path.join(dir.path(), "shared")
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.Fs.write(std.path.join(shared, "cues-v2.pack"), encoded)?
+        let eng = Engine.empty()
+        eng.apply_controls(true, 0.5)
+        let ok = eng.ensure_loaded(shared, "")
+        // On macOS with audio device ok=true; on headless host ok=false gracefully without crashing.
+        if ok {
+            assert eng.cue_count >= 2
+            eng.silence()
+            eng.shutdown()
+            assert !eng.ready
+        }
+    }
+}
+
+test "audio indexed grenade extraction handles slot reuse and binary search bounds" {
+    let gs: Vec<bloodhound.datasets.Grenade> = [
+        bloodhound.datasets.Grenade {
+            tick: 100, thrower_name: .None, thrower_steamid: .Some(1), thrower_side: .Some("ct"),
+            grenade_type: "hegrenade", entity_id: 5, entity_serial: 1,
+            x: 0.0, y: 0.0, z: 0.0, start_tick: 100, end_tick: 160,
+        },
+        bloodhound.datasets.Grenade {
+            tick: 160, thrower_name: .None, thrower_steamid: .Some(1), thrower_side: .Some("ct"),
+            grenade_type: "hegrenade", entity_id: 5, entity_serial: 1,
+            x: 10.0, y: 20.0, z: 30.0, start_tick: 100, end_tick: 160,
+        },
+        bloodhound.datasets.Grenade {
+            tick: 200, thrower_name: .None, thrower_steamid: .Some(2), thrower_side: .Some("t"),
+            grenade_type: "flashbang", entity_id: 5, entity_serial: 2,
+            x: 50.0, y: 60.0, z: 70.0, start_tick: 200, end_tick: 250,
+        },
+    ]
+    let (throws, dets) = build_audio_grenades(gs.view_of())
+    assert throws.len() == 2 && throws[0].tick == 100 && throws[1].tick == 200 && throws[1].kind == 1
+    assert dets.len() == 1 && dets[0].tick == 160 && dets[0].x == 10.0
+    assert throws_lower_bound(throws.view_of(), 101) == 1
+    assert he_dets_lower_bound(dets.view_of(), 160) == 0
+    assert he_dets_lower_bound(dets.view_of(), 161) == 1
+}

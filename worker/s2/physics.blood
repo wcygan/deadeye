@@ -1,0 +1,843 @@
+namespace deadeye.source2
+
+priv const SOURCE2_MURMUR2_SEED: u32 = 0x3141_5926
+priv const MURMUR2_M: u32 = 0x5BD1_E995
+priv const RADIAL_SLICES: u64 = 16
+priv const HEMI_RINGS: u64 = 8
+
+/// Vertex clustering cell size in Hammer units (matches awpy-data).
+pub const COLLIDER_GRID: f32 = 8.0
+
+/// Valve Source 2 `CUtlStringToken` MurmurHash2 (`seed = 0x31415926`, lowercase ASCII).
+@overflow(wrap)
+pub fn murmurhash2_source2(name: str) -> u32 {
+    let lower = ascii_lower(name)
+    let len = lower.len()
+    let h: u32 = SOURCE2_MURMUR2_SEED ^ len.to_u32()
+    let pos: u64 = 0
+    while pos + 4 <= len {
+        let k: u32 = lower.byte(pos).to_u32()
+            | (lower.byte(pos + 1).to_u32() << 8)
+            | (lower.byte(pos + 2).to_u32() << 16)
+            | (lower.byte(pos + 3).to_u32() << 24)
+        k = k * MURMUR2_M
+        k ^= k >> 24
+        k = k * MURMUR2_M
+        h = h * MURMUR2_M
+        h ^= k
+        pos += 4
+    }
+    let rem = len - pos
+    if rem == 3 {
+        h ^= lower.byte(pos + 2).to_u32() << 16
+        h ^= lower.byte(pos + 1).to_u32() << 8
+        h ^= lower.byte(pos).to_u32()
+        h = h * MURMUR2_M
+    } else if rem == 2 {
+        h ^= lower.byte(pos + 1).to_u32() << 8
+        h ^= lower.byte(pos).to_u32()
+        h = h * MURMUR2_M
+    } else if rem == 1 {
+        h ^= lower.byte(pos).to_u32()
+        h = h * MURMUR2_M
+    }
+    h ^= h >> 13
+    h = h * MURMUR2_M
+    h ^= h >> 15
+    h
+}
+
+/// Built-in CS2 surface property token -> name table covering all drop/default surface names.
+pub fn default_surface_property_names() -> Map<u32, str> {
+    let names: [str; 14] = [
+        "default",
+        "glass",
+        "glassbottle",
+        "glassfloor",
+        "glass_window",
+        "glass_breakable",
+        "glass_unbreakable",
+        "bulletproofglass",
+        "window",
+        "sky",
+        "playerclip",
+        "grenadeclip",
+        "csgo_grenadeclip",
+        "passbullets",
+    ]
+    let m = Map.new<u32, str>()
+    for n in names { m.insert(murmurhash2_source2(n), n.clone()) }
+    m
+}
+
+/// Reads `surfaceproperties/surfaceproperties.vsurf_c` from `pak01_dir.vpk` merged with built-in names.
+pub fn load_surface_property_names(pak: Vpk) -> Map<u32, str> needs { std.sys.Fs } {
+    let m = default_surface_property_names()
+    let entry = "surfaceproperties/surfaceproperties.vsurf_c"
+    if !pak.has_local_entry(entry) { return m }
+    let .Ok(bytes) = try pak.read_checked(entry) else { return m }
+    let .Ok(res) = try Resource.parse(bytes.view_of()) else { return m }
+    let .Ok(data) = try res.decode_data(bytes.view_of()) else { return m }
+    if data.root().get_ci("SurfacePropertiesList") is .Some(list_v) {
+        if list_v.as_array() is .Some(items) {
+            for i in 0..items.len() {
+                if items[i].get_ci("surfacePropertyName") is .Some(nv) {
+                    if nv.as_str() is .Some(name) && !name.is_empty() {
+                        m.insert(murmurhash2_source2(name), move name)
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Returns `true` when `name` is an occluding surface for line-of-sight (`Collider`).
+pub fn is_occluder(name: str) -> bool {
+    if name.is_empty() { return true }
+    let l = ascii_lower(name)
+    let drops: [str; 6] = ["playerclip", "grenadeclip", "sky", "passbullets", "glass", "window"]
+    for d in drops {
+        if l.contains(d) { return false }
+    }
+    true
+}
+
+/// Returns `true` when `name` stops thrown grenades (`GrenadeCollider`).
+pub fn stops_grenades(name: str) -> bool {
+    if name.is_empty() { return true }
+    let l = ascii_lower(name)
+    if l.contains("grenadeclip") { return true }
+    let drops: [str; 5] = ["playerclip", "sky", "passbullets", "glass", "window"]
+    for d in drops {
+        if l.contains(d) { return false }
+    }
+    true
+}
+
+/// Compiled Hammer-unit collision mesh (`AWMH` v1).
+pub struct PhysicsCollider {
+    pub vertices: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub exported: u64
+    pub dropped: u64
+    pub welded: u64
+}
+
+/// Encodes `PhysicsCollider` into the `AWMH` v1 binary format readable by `deadeye.pack.Pack.collider_mesh`.
+pub fn PhysicsCollider.to_awmh(p: PhysicsCollider) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + p.vertices.len() * 12 + p.triangles.len() * 12)
+    out.push_str("AWMH")
+    out.push_u32_le(1)
+    out.push_u32_le(p.vertices.len().to_u32())
+    out.push_u32_le(p.triangles.len().to_u32())
+    for v in p.vertices {
+        out.push_u32_le(v[0].to_bits())
+        out.push_u32_le(v[1].to_bits())
+        out.push_u32_le(v[2].to_bits())
+    }
+    for t in p.triangles {
+        out.push_u32_le(t[0])
+        out.push_u32_le(t[1])
+        out.push_u32_le(t[2])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Vec3BitsKey {
+    x: u32
+    y: u32
+    z: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CellKey {
+    x: i64
+    y: i64
+    z: i64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TriKey {
+    a: u32
+    b: u32
+    c: u32
+}
+
+priv struct ColliderBuilder {
+    exported: u64
+    dropped: u64
+    welded: Map<Vec3BitsKey, u32>
+    positions: Vec<[f32; 3]>
+    corners: Vec<u32>
+}
+
+priv fn ColliderBuilder.new() -> ColliderBuilder {
+    ColliderBuilder {
+        exported: 0,
+        dropped: 0,
+        welded: Map.new<Vec3BitsKey, u32>(),
+        positions: [],
+        corners: [],
+    }
+}
+
+priv fn ColliderBuilder.push_tri(mut b: ColliderBuilder, keep: bool, p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) {
+    b.exported += 1
+    if !keep {
+        b.dropped += 1
+        return
+    }
+    let verts: [[f32; 3]; 3] = [p0, p1, p2]
+    for k in 0..3 {
+        let v = verts[k]
+        let key = Vec3BitsKey { x: v[0].to_bits(), y: v[1].to_bits(), z: v[2].to_bits() }
+        let idx: u32 = if b.welded.lookup(key) is .Some(existing) {
+            existing
+        } else {
+            let next = b.positions.len().to_u32()
+            b.positions.push(v)
+            b.welded.insert(key, next)
+            next
+        }
+        b.corners.push(idx)
+    }
+}
+
+priv fn sort_tri3(a: u32, b: u32, c: u32) -> TriKey {
+    let x = a; let y = b; let z = c
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    TriKey { a: x, b: y, c: z }
+}
+
+priv fn ColliderBuilder.finish(move b: ColliderBuilder, grid: Option<f32>) -> PhysicsCollider {
+    let welded_tris = b.corners.len() / 3
+    if grid is .Some(g) {
+        let inv = 1.0 / g.to_f64()
+        let cells = Map.new<CellKey, u32>()
+        let out_verts: Vec<[f32; 3]> = []
+        let remap = Vec.with_capacity<u32>(b.positions.len())
+        for v in b.positions {
+            let ck = CellKey {
+                x: (v[0].to_f64() * inv).floor().to_i64(),
+                y: (v[1].to_f64() * inv).floor().to_i64(),
+                z: (v[2].to_f64() * inv).floor().to_i64(),
+            }
+            let id: u32 = if cells.lookup(ck) is .Some(e) {
+                e
+            } else {
+                let next = out_verts.len().to_u32()
+                out_verts.push(v)
+                cells.insert(ck, next)
+                next
+            }
+            remap.push(id)
+        }
+        let seen = Set.new<TriKey>()
+        let out_tris: Vec<[u32; 3]> = []
+        for i in 0..welded_tris {
+            let a = remap[b.corners[i * 3].to_u64()]
+            let bb = remap[b.corners[i * 3 + 1].to_u64()]
+            let c = remap[b.corners[i * 3 + 2].to_u64()]
+            if a == bb || bb == c || a == c { continue }
+            if seen.insert(sort_tri3(a, bb, c)) {
+                out_tris.push([a, bb, c])
+            }
+        }
+        PhysicsCollider {
+            vertices: move out_verts,
+            triangles: move out_tris,
+            exported: b.exported,
+            dropped: b.dropped,
+            welded: welded_tris,
+        }
+    } else {
+        let out_tris = Vec.with_capacity<[u32; 3]>(welded_tris)
+        for i in 0..welded_tris {
+            let a = b.corners[i * 3]
+            let bb = b.corners[i * 3 + 1]
+            let c = b.corners[i * 3 + 2]
+            if a != bb && bb != c && a != c {
+                out_tris.push([a, bb, c])
+            }
+        }
+        PhysicsCollider {
+            vertices: move b.positions,
+            triangles: move out_tris,
+            exported: b.exported,
+            dropped: b.dropped,
+            welded: welded_tris,
+        }
+    }
+}
+
+priv struct CollisionAttr {
+    interact_as: Vec<str>
+    excludes_thrown_grenade: bool
+}
+
+@derive(Copy)
+priv struct BindPose {
+    m: [f32; 12]
+}
+
+priv fn BindPose.is_identity(m: [f32; 12]) -> bool {
+    let id: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..12 {
+        if (m[i] - id[i]).abs() > 1e-6 { return false }
+    }
+    true
+}
+
+priv fn BindPose.transform(p: BindPose, v: [f32; 3]) -> [f32; 3] {
+    let m = p.m
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3],
+        m[4] * v[0] + m[5] * v[1] + m[6] * v[2] + m[7],
+        m[8] * v[0] + m[9] * v[1] + m[10] * v[2] + m[11],
+    ]
+}
+
+priv fn apply_bind_pose(pose: Option<BindPose>, v: [f32; 3]) -> [f32; 3] {
+    if pose is .Some(p) { p.transform(v) } else { v }
+}
+
+priv fn group_mesh_name(interact_as: Vec<str>, surf_name: Option<str>) -> str {
+    let tags = if interact_as.is_empty() { "group" } else { std.text.join(interact_as, "_") }
+    if surf_name is .Some(s) && !s.is_empty() && !eq_ascii_ci(s, "default") {
+        "physics_${tags}_${s}"
+    } else {
+        "physics_${tags}"
+    }
+}
+
+priv fn parse_vec3_kv3(v: Kv3Value) -> [f32; 3] fails { Error } {
+    let .Some(arr) = v.as_array() else { fail .Corrupt { message: "expected vec3 array in PHYS" } }
+    if arr.len() < 3 { fail .Corrupt { message: "short vec3 array in PHYS" } }
+    let x = arr[0].as_f32() ?? std.f32.NAN
+    let y = arr[1].as_f32() ?? std.f32.NAN
+    let z = arr[2].as_f32() ?? std.f32.NAN
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        fail .Corrupt { message: "non-finite vec3 in PHYS" }
+    }
+    [x, y, z]
+}
+
+priv fn parse_vec3_list_kv3(v: Kv3Value, field: str) -> Vec<[f32; 3]> fails { Error } {
+    if v.as_bytes() is .Some(bytes) {
+        if (bytes.len() % 12) != 0 { fail .Corrupt { message: "$field blob len not multiple of 12" } }
+        let n = bytes.len() / 12
+        let out = Vec.with_capacity<[f32; 3]>(n)
+        for i in 0..n {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 12))
+            let y = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 12 + 4))
+            let z = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 12 + 8))
+            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                fail .Corrupt { message: "non-finite vertex in $field" }
+            }
+            out.push([x, y, z])
+        }
+        return out
+    }
+    if v.as_array() is .Some(arr) {
+        let out = Vec.with_capacity<[f32; 3]>(arr.len())
+        for i in 0..arr.len() { out.push(parse_vec3_kv3(arr[i])?) }
+        return out
+    }
+    fail .Corrupt { message: "$field is neither blob nor array" }
+}
+
+priv fn parse_u32_triples_kv3(v: Kv3Value, field: str) -> Vec<[u32; 3]> fails { Error } {
+    if v.as_bytes() is .Some(bytes) {
+        if (bytes.len() % 12) != 0 { fail .Corrupt { message: "$field blob len not multiple of 12" } }
+        let n = bytes.len() / 12
+        let out = Vec.with_capacity<[u32; 3]>(n)
+        for i in 0..n {
+            out.push([
+                std.bytes.load_u32_le(bytes, i * 12),
+                std.bytes.load_u32_le(bytes, i * 12 + 4),
+                std.bytes.load_u32_le(bytes, i * 12 + 8),
+            ])
+        }
+        return out
+    }
+    if v.as_array() is .Some(arr) {
+        let out = Vec.with_capacity<[u32; 3]>(arr.len())
+        for i in 0..arr.len() {
+            let tr_opt: Option<[Kv3Value]> = if arr[i].get("m_nIndex") is .Some(x) {
+                x.as_array()
+            } else {
+                arr[i].as_array()
+            }
+            let .Some(tr) = tr_opt else { fail .Corrupt { message: "invalid triangle in $field" } }
+            if tr.len() != 3 { fail .Corrupt { message: "triangle in $field has ${tr.len()} indices" } }
+            let a = tr[0].as_u32_lossy() ?? 0
+            let b = tr[1].as_u32_lossy() ?? 0
+            let c = tr[2].as_u32_lossy() ?? 0
+            out.push([a, b, c])
+        }
+        return out
+    }
+    fail .Corrupt { message: "$field is neither blob nor array" }
+}
+
+priv fn parse_hull_edges_kv3(v: Kv3Value) -> Vec<[u8; 4]> fails { Error } {
+    if v.as_bytes() is .Some(bytes) {
+        if (bytes.len() % 4) != 0 { fail .Corrupt { message: "m_Edges blob not multiple of 4" } }
+        let n = bytes.len() / 4
+        let out = Vec.with_capacity<[u8; 4]>(n)
+        for i in 0..n {
+            out.push([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])
+        }
+        return out
+    }
+    if v.as_array() is .Some(arr) {
+        let out = Vec.with_capacity<[u8; 4]>(arr.len())
+        for i in 0..arr.len() {
+            let item = arr[i]
+            let next = (item.get_u64("m_nNext") ?? 0).to_u8()
+            let twin = (item.get_u64("m_nTwin") ?? 0).to_u8()
+            let origin = (item.get_u64("m_nOrigin") ?? 0).to_u8()
+            let face = (item.get_u64("m_nFace") ?? 0).to_u8()
+            out.push([next, twin, origin, face])
+        }
+        return out
+    }
+    fail .Corrupt { message: "m_Edges is neither blob nor array" }
+}
+
+priv fn parse_hull_faces_kv3(v: Kv3Value) -> Vec<u8> fails { Error } {
+    if v.as_bytes() is .Some(bytes) {
+        let b = std.bytes.Bytes.with_capacity(bytes.len())
+        b.push_bytes(bytes)
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if v.as_array() is .Some(arr) {
+        let out = Vec.with_capacity<u8>(arr.len())
+        for i in 0..arr.len() {
+            let val: u64 = if arr[i].get("m_nEdge") is .Some(x) {
+                x.as_u64() ?? 0
+            } else {
+                arr[i].as_u64() ?? 0
+            }
+            out.push(val.to_u8())
+        }
+        return out
+    }
+    fail .Corrupt { message: "m_Faces is neither blob nor array" }
+}
+
+priv fn emit_pair(
+    mut sight: ColliderBuilder,
+    mut flight: ColliderBuilder,
+    keep_sight: bool,
+    keep_flight: bool,
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) {
+    sight.push_tri(keep_sight, a, b, c)
+    flight.push_tri(keep_flight, a, b, c)
+}
+
+priv fn emit_uv_sphere(
+    center: [f32; 3],
+    radius: f32,
+    pose: Option<BindPose>,
+    mut sight: ColliderBuilder,
+    mut flight: ColliderBuilder,
+    keep_sight: bool,
+    keep_flight: bool,
+) {
+    let stacks = 2 * HEMI_RINGS
+    let rings: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(stacks + 1)
+    for r in 0..=stacks {
+        let theta = r.to_f32() * (std.f32.PI / stacks.to_f32())
+        let (sin_t, cos_t) = theta.sin_cos()
+        let ring = Vec.with_capacity<[f32; 3]>(RADIAL_SLICES)
+        for s in 0..RADIAL_SLICES {
+            let phi = s.to_f32() * (std.f32.TAU / RADIAL_SLICES.to_f32())
+            let (sin_p, cos_p) = phi.sin_cos()
+            let p: [f32; 3] = [
+                center[0] + sin_t * sin_p * radius,
+                center[1] + sin_t * cos_p * radius,
+                center[2] + cos_t * radius,
+            ]
+            ring.push(apply_bind_pose(pose, p))
+        }
+        rings.push(move ring)
+    }
+    for s in 0..RADIAL_SLICES {
+        let next = (s + 1) % RADIAL_SLICES
+        emit_pair(mut sight, mut flight, keep_sight, keep_flight, rings[0][s], rings[1][next], rings[1][s])
+    }
+    for r in 1..(stacks - 1) {
+        for s in 0..RADIAL_SLICES {
+            let next = (s + 1) % RADIAL_SLICES
+            emit_pair(mut sight, mut flight, keep_sight, keep_flight, rings[r][s], rings[r][next], rings[r + 1][next])
+            emit_pair(mut sight, mut flight, keep_sight, keep_flight, rings[r][s], rings[r + 1][next], rings[r + 1][s])
+        }
+    }
+    for s in 0..RADIAL_SLICES {
+        let next = (s + 1) % RADIAL_SLICES
+        emit_pair(mut sight, mut flight, keep_sight, keep_flight, rings[stacks - 1][s], rings[stacks - 1][next], rings[stacks][s])
+    }
+}
+
+priv fn emit_capsule_shape(
+    shape: Kv3Value,
+    pose: Option<BindPose>,
+    mut sight: ColliderBuilder,
+    mut flight: ColliderBuilder,
+    keep_sight: bool,
+    keep_flight: bool,
+) fails { Error } {
+    let .Some(cap) = shape.get("m_Capsule") else { fail .Corrupt { message: "capsule missing m_Capsule" } }
+    let .Some(centers) = cap.get_array("m_vCenter") else { fail .Corrupt { message: "capsule missing m_vCenter" } }
+    if centers.len() != 2 { fail .Corrupt { message: "capsule must have 2 centers" } }
+    let c0 = parse_vec3_kv3(centers[0])?
+    let c1 = parse_vec3_kv3(centers[1])?
+    let radius = cap.get_f32("m_flRadius") ?? -1.0
+    if !(radius.is_finite() && radius >= 0.0) { fail .Corrupt { message: "invalid capsule radius" } }
+    if radius == 0.0 { return }
+
+    let axis: [f32; 3] = [c0[0] - c1[0], c0[1] - c1[1], c0[2] - c1[2]]
+    let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt()
+    if len <= 1e-6 {
+        emit_uv_sphere(c0, radius, pose, mut sight, mut flight, keep_sight, keep_flight)
+        return
+    }
+    let up: [f32; 3] = [axis[0] / len, axis[1] / len, axis[2] / len]
+    let ref_v: [f32; 3] = if up[2].abs() < 0.999 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }
+    let right = vec3_normalize(vec3_cross(ref_v, up), [1.0, 0.0, 0.0])
+    let forward = vec3_normalize(vec3_cross(up, right), [0.0, 1.0, 0.0])
+    let dz = up[2] - 1.0
+    let is_z = (up[0] * up[0] + up[1] * up[1] + dz * dz).sqrt() < 1e-5
+    let bx: [f32; 3] = if is_z { [1.0, 0.0, 0.0] } else { right }
+    let by: [f32; 3] = if is_z { [0.0, 1.0, 0.0] } else { forward }
+
+    let rings: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(2 * HEMI_RINGS + 2)
+    for r in 0..=HEMI_RINGS {
+        let theta = r.to_f32() * (std.f32.HALF_PI / HEMI_RINGS.to_f32())
+        let (sin_t, cos_t) = theta.sin_cos()
+        let ring = Vec.with_capacity<[f32; 3]>(RADIAL_SLICES)
+        for s in 0..RADIAL_SLICES {
+            let phi = s.to_f32() * (std.f32.TAU / RADIAL_SLICES.to_f32())
+            let (sin_p, cos_p) = phi.sin_cos()
+            let dx = bx[0] * (sin_t * sin_p) + by[0] * (sin_t * cos_p) + up[0] * cos_t
+            let dy = bx[1] * (sin_t * sin_p) + by[1] * (sin_t * cos_p) + up[1] * cos_t
+            let dz2 = bx[2] * (sin_t * sin_p) + by[2] * (sin_t * cos_p) + up[2] * cos_t
+            ring.push(apply_bind_pose(pose, [c0[0] + dx * radius, c0[1] + dy * radius, c0[2] + dz2 * radius]))
+        }
+        rings.push(move ring)
+    }
+    for r in 0..=HEMI_RINGS {
+        let theta = std.f32.HALF_PI + r.to_f32() * (std.f32.HALF_PI / HEMI_RINGS.to_f32())
+        let (sin_t, cos_t) = theta.sin_cos()
+        let ring = Vec.with_capacity<[f32; 3]>(RADIAL_SLICES)
+        for s in 0..RADIAL_SLICES {
+            let phi = s.to_f32() * (std.f32.TAU / RADIAL_SLICES.to_f32())
+            let (sin_p, cos_p) = phi.sin_cos()
+            let dx = bx[0] * (sin_t * sin_p) + by[0] * (sin_t * cos_p) + up[0] * cos_t
+            let dy = bx[1] * (sin_t * sin_p) + by[1] * (sin_t * cos_p) + up[1] * cos_t
+            let dz2 = bx[2] * (sin_t * sin_p) + by[2] * (sin_t * cos_p) + up[2] * cos_t
+            ring.push(apply_bind_pose(pose, [c1[0] + dx * radius, c1[1] + dy * radius, c1[2] + dz2 * radius]))
+        }
+        rings.push(move ring)
+    }
+
+    let last = rings.len() - 1
+    for s in 0..RADIAL_SLICES {
+        let next = (s + 1) % RADIAL_SLICES
+        emit_pair(mut sight, mut flight, keep_sight, keep_flight, rings[0][s], rings[1][next], rings[1][s])
+    }
+    for r in 1..(last - 1) {
+        for s in 0..RADIAL_SLICES {
+            let next = (s + 1) % RADIAL_SLICES
+            emit_pair(mut sight, mut flight, keep_sight, keep_flight, rings[r][s], rings[r][next], rings[r + 1][next])
+            emit_pair(mut sight, mut flight, keep_sight, keep_flight, rings[r][s], rings[r + 1][next], rings[r + 1][s])
+        }
+    }
+    for s in 0..RADIAL_SLICES {
+        let next = (s + 1) % RADIAL_SLICES
+        emit_pair(mut sight, mut flight, keep_sight, keep_flight, rings[last - 1][s], rings[last - 1][next], rings[last][s])
+    }
+}
+
+priv fn emit_hull_shape(
+    shape: Kv3Value,
+    pose: Option<BindPose>,
+    mut sight: ColliderBuilder,
+    mut flight: ColliderBuilder,
+    keep_sight: bool,
+    keep_flight: bool,
+) fails { Error } {
+    let .Some(hull) = shape.get("m_Hull") else { fail .Corrupt { message: "hull missing m_Hull" } }
+    let vval = if hull.get("m_VertexPositions") is .Some(x) {
+        x
+    } else if hull.get("m_Vertices") is .Some(x) {
+        x
+    } else {
+        fail .Corrupt { message: "m_Hull missing vertex positions" }
+    }
+    let verts = parse_vec3_list_kv3(vval, "m_VertexPositions")?
+    if pose is .Some(p) {
+        for v in mut verts { v = p.transform(v) }
+    }
+    let .Some(eval) = hull.get("m_Edges") else { fail .Corrupt { message: "m_Hull missing m_Edges" } }
+    let .Some(fval) = hull.get("m_Faces") else { fail .Corrupt { message: "m_Hull missing m_Faces" } }
+    let edges = parse_hull_edges_kv3(eval)?
+    let faces = parse_hull_faces_kv3(fval)?
+
+    let poly: Vec<[f32; 3]> = []
+    for first in faces {
+        poly.clear()
+        let edge = first
+        while true {
+            if poly.len() >= edges.len() {
+                fail .Corrupt { message: "broken circular half-edge loop in m_Hull" }
+            }
+            let eidx = edge.to_u64()
+            if eidx >= edges.len() { fail .Corrupt { message: "hull edge out of bounds" } }
+            let e = edges[eidx]
+            let vidx = e[2].to_u64()
+            if vidx >= verts.len() { fail .Corrupt { message: "hull vertex out of bounds" } }
+            poly.push(verts[vidx])
+            edge = e[0]
+            if edge == first { break }
+        }
+        if poly.len() >= 3 {
+            let v0 = poly[0]
+            for i in 1..(poly.len() - 1) {
+                emit_pair(mut sight, mut flight, keep_sight, keep_flight, v0, poly[i], poly[i + 1])
+            }
+        }
+    }
+}
+
+priv fn emit_mesh_shape(
+    shape: Kv3Value,
+    pose: Option<BindPose>,
+    mut sight: ColliderBuilder,
+    mut flight: ColliderBuilder,
+    keep_sight: bool,
+    keep_flight: bool,
+) fails { Error } {
+    let .Some(mesh) = shape.get("m_Mesh") else { fail .Corrupt { message: "mesh missing m_Mesh" } }
+    let .Some(vval) = mesh.get("m_Vertices") else { fail .Corrupt { message: "m_Mesh missing m_Vertices" } }
+    let .Some(tval) = mesh.get("m_Triangles") else { fail .Corrupt { message: "m_Mesh missing m_Triangles" } }
+    let verts = parse_vec3_list_kv3(vval, "m_Vertices")?
+    if pose is .Some(p) {
+        for v in mut verts { v = p.transform(v) }
+    }
+    let tris = parse_u32_triples_kv3(tval, "m_Triangles")?
+    for tri in tris {
+        let a = tri[0].to_u64()
+        let b = tri[1].to_u64()
+        let c = tri[2].to_u64()
+        if a >= verts.len() || b >= verts.len() || c >= verts.len() {
+            fail .Corrupt { message: "physics mesh triangle index out of bounds" }
+        }
+        emit_pair(mut sight, mut flight, keep_sight, keep_flight, verts[a], verts[b], verts[c])
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ShapeRef {
+    attr_idx: u64
+    surf_idx: u64
+    kind: u8 // 0=sphere, 1=capsule, 2=hull, 3=mesh
+    part_idx: u64
+    shape_idx: u64
+}
+
+/// Compiles both `(sight, flight)` colliders directly from a decoded `VPhysXAggregateData_t` KV3 root.
+pub fn colliders_from_kv3(
+    root: Kv3Value,
+    surface_names: Map<u32, str>,
+) -> (PhysicsCollider, PhysicsCollider) fails { Error } {
+    let .Some(attr_list) = root.get_array("m_collisionAttributes") else {
+        fail .Corrupt { message: "PHYS missing m_collisionAttributes" }
+    }
+    let attrs = Vec.with_capacity<CollisionAttr>(attr_list.len())
+    for i in 0..attr_list.len() {
+        let entry = attr_list[i]
+        let interact: Vec<str> = []
+        if entry.get_array("m_InteractAsStrings") is .Some(arr) {
+            for j in 0..arr.len() {
+                if arr[j].as_str() is .Some(s) { interact.push(move s) }
+            }
+        }
+        let excl = false
+        if entry.get_array("m_InteractExcludeStrings") is .Some(arr) {
+            for j in 0..arr.len() {
+                if arr[j].as_str() is .Some(s) && eq_ascii_ci(s, "csgo_thrown_grenade") {
+                    excl = true
+                }
+            }
+        }
+        attrs.push(CollisionAttr { interact_as: move interact, excludes_thrown_grenade: excl })
+    }
+
+    let surf_hashes: Vec<u32> = []
+    if root.get("m_surfacePropertyHashes") is .Some(sh_val) {
+        if sh_val.as_array() is .Some(arr) {
+            for i in 0..arr.len() { surf_hashes.push(arr[i].as_u32_lossy() ?? 0) }
+        } else if sh_val.as_bytes() is .Some(bytes) && (bytes.len() % 4) == 0 {
+            for i in 0..(bytes.len() / 4) { surf_hashes.push(std.bytes.load_u32_le(bytes, i * 4)) }
+        }
+    }
+
+    let bind_poses: Vec<Option<BindPose>> = []
+    if root.get_array("m_bindPose") is .Some(arr) {
+        for i in 0..arr.len() {
+            let item = arr[i]
+            let vals: [f32; 12] = [0.0; 12]
+            let ok = false
+            if item.as_array() is .Some(nums) && nums.len() >= 12 {
+                for k in 0..12 { vals[k] = nums[k].as_f32() ?? 0.0 }
+                ok = true
+            } else if item.as_bytes() is .Some(bytes) && bytes.len() >= 48 {
+                for k in 0..12 { vals[k] = std.f32.from_bits(std.bytes.load_u32_le(bytes, k * 4)) }
+                ok = true
+            }
+            if ok && !BindPose.is_identity(vals) {
+                bind_poses.push(.Some(BindPose { m: vals }))
+            } else {
+                bind_poses.push(.None)
+            }
+        }
+    }
+
+    let .Some(parts) = root.get_array("m_parts") else {
+        fail .Corrupt { message: "PHYS missing m_parts" }
+    }
+    let refs: Vec<ShapeRef> = []
+    for p_idx in 0..parts.len() {
+        let .Some(rn) = parts[p_idx].get("m_rnShape") else { continue }
+        let kind_names: [str; 4] = ["m_spheres", "m_capsules", "m_hulls", "m_meshes"]
+        for k in 0..4u64 {
+            if rn.get_array(kind_names[k]) is .Some(shapes) {
+                for s_idx in 0..shapes.len() {
+                    let .Some(ca) = shapes[s_idx].get_u64("m_nCollisionAttributeIndex") else {
+                        fail .Corrupt { message: "PHYS shape missing m_nCollisionAttributeIndex" }
+                    }
+                    if ca >= attrs.len() {
+                        fail .Corrupt { message: "PHYS m_nCollisionAttributeIndex $ca out of bounds" }
+                    }
+                    let sp = shapes[s_idx].get_u64("m_nSurfacePropertyIndex") ?? 0
+                    refs.push(ShapeRef {
+                        attr_idx: ca,
+                        surf_idx: sp,
+                        kind: k.to_u8(),
+                        part_idx: p_idx,
+                        shape_idx: s_idx,
+                    })
+                }
+            }
+        }
+    }
+
+    // Group in ascending `(attr_idx, surf_idx, kind, part_idx, shape_idx)` order.
+    refs.sort_by { a, b =>
+        if a.attr_idx < b.attr_idx { .Less }
+        else if a.attr_idx > b.attr_idx { .Greater }
+        else if a.surf_idx < b.surf_idx { .Less }
+        else if a.surf_idx > b.surf_idx { .Greater }
+        else if a.kind < b.kind { .Less }
+        else if a.kind > b.kind { .Greater }
+        else if a.part_idx < b.part_idx { .Less }
+        else if a.part_idx > b.part_idx { .Greater }
+        else if a.shape_idx < b.shape_idx { .Less }
+        else if a.shape_idx > b.shape_idx { .Greater }
+        else { .Equal }
+    }
+
+    let sight = ColliderBuilder.new()
+    let flight = ColliderBuilder.new()
+
+    for r in refs {
+        let attr = attrs[r.attr_idx]
+        let surf_opt: Option<str> = if r.surf_idx < surf_hashes.len() {
+            surface_names.lookup(surf_hashes[r.surf_idx])
+        } else {
+            .None
+        }
+        let name = group_mesh_name(attr.interact_as, surf_opt)
+        let keep_sight = is_occluder(name)
+        let keep_flight = stops_grenades(name) && !attr.excludes_thrown_grenade
+        let pose: Option<BindPose> = if r.part_idx < bind_poses.len() { bind_poses[r.part_idx] } else { .None }
+
+        let .Some(rn) = parts[r.part_idx].get("m_rnShape") else { continue }
+        let kind_name = match r.kind {
+            0 => "m_spheres"
+            1 => "m_capsules"
+            2 => "m_hulls"
+            _ => "m_meshes"
+        }
+        let .Some(arr) = rn.get_array(kind_name) else { continue }
+        let shape = arr[r.shape_idx]
+        if r.kind == 0 {
+            let .Some(sp) = shape.get("m_Sphere") else { fail .Corrupt { message: "sphere missing m_Sphere" } }
+            let .Some(cv) = sp.get("m_vCenter") else { fail .Corrupt { message: "sphere missing m_vCenter" } }
+            let center = parse_vec3_kv3(cv)?
+            let radius = sp.get_f32("m_flRadius") ?? -1.0
+            if !(radius.is_finite() && radius >= 0.0) { fail .Corrupt { message: "invalid sphere radius" } }
+            if radius > 0.0 {
+                emit_uv_sphere(center, radius, pose, mut sight, mut flight, keep_sight, keep_flight)
+            }
+        } else if r.kind == 1 {
+            emit_capsule_shape(shape, pose, mut sight, mut flight, keep_sight, keep_flight)?
+        } else if r.kind == 2 {
+            emit_hull_shape(shape, pose, mut sight, mut flight, keep_sight, keep_flight)?
+        } else {
+            emit_mesh_shape(shape, pose, mut sight, mut flight, keep_sight, keep_flight)?
+        }
+    }
+
+    (sight.finish(.Some(COLLIDER_GRID)), flight.finish(.None))
+}
+
+/// Compiles `(sight, flight)` colliders from raw `world_physics.vmdl_c` or `.vphys_c` bytes.
+pub fn colliders_from_vmdl_bytes(
+    bytes: [u8],
+    surface_names: Map<u32, str>,
+) -> (PhysicsCollider, PhysicsCollider) fails { Error } {
+    let res = Resource.parse(bytes)?
+    if res.block(make_tag4("PHYS")) is .Some(pblock) {
+        let doc = res.decode_kv3_block(bytes, pblock)?
+        return colliders_from_kv3(doc.root, surface_names)?
+    }
+    if res.block(make_tag4("DATA")).is_some() {
+        let data = res.decode_data(bytes)?
+        return colliders_from_kv3(data.root(), surface_names)?
+    }
+    fail .Missing { path: "PHYS or DATA block in physics resource" }
+}
+
+/// Compiles `(sight, flight)` colliders directly from a map VPK.
+pub fn colliders_from_vpk(
+    map_vpk: Vpk,
+    map_name: str,
+    pak: Option<view Vpk>,
+) -> (PhysicsCollider, PhysicsCollider) needs { std.sys.Fs } fails { Error } {
+    let vmdl = "maps/$map_name/world_physics.vmdl_c"
+    let vphys = "maps/$map_name/world_physics.vphys_c"
+    let entry = if map_vpk.has_entry(vmdl) {
+        vmdl
+    } else if map_vpk.has_entry(vphys) {
+        vphys
+    } else {
+        fail .Missing { path: vmdl }
+    }
+    let bytes = map_vpk.read_checked(entry)?
+    let surface_names = if pak is .Some(p) {
+        load_surface_property_names(p)
+    } else {
+        default_surface_property_names()
+    }
+    colliders_from_vmdl_bytes(bytes.view_of(), surface_names)?
+}

@@ -1,0 +1,678 @@
+namespace deadeye.source2
+
+pub const CS2_APP_ID: str = "730"
+pub const CS2_DEPOT_ID: str = "2347770"
+pub const FETCH_JOURNAL: str = ".deadeye-fetching"
+priv const CS2_PAK_INDEX: str = "game/csgo/pak01_dir.vpk"
+priv const CS2_GAMEINFO: str = "game/csgo/gameinfo.gi"
+priv const CORE_GAMEINFO: str = "game/core/gameinfo.gi"
+priv const CORE_PAK_INDEX: str = "game/core/pak01_dir.vpk"
+priv const MAX_RERL_HOPS: u64 = 12
+
+// ============================================================================
+// 1. Read-Only Local Steam CS2 Discovery
+// ============================================================================
+
+/// Returns candidate Steam installation roots for macOS, Linux/Flatpak, and Windows.
+pub fn steam_roots(home_dir: str, program_files_x86: str) -> Vec<str> {
+    let roots: Vec<str> = []
+    if !home_dir.is_empty() {
+        roots.push(std.path.join(home_dir, "Library/Application Support/Steam"))
+        roots.push(std.path.join(home_dir, ".local/share/Steam"))
+        roots.push(std.path.join(home_dir, ".steam/steam"))
+        roots.push(std.path.join(home_dir, ".var/app/com.valvesoftware.Steam/.local/share/Steam"))
+    }
+    if !program_files_x86.is_empty() {
+        roots.push(std.path.join(program_files_x86, "Steam"))
+    }
+    roots
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn is_absolute_path_str(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p.starts_with("/") { return true }
+    // Windows drive letter (`C:/...` or `C:\...`)
+    if p.len() >= 3 && p.byte(1) == 58 {
+        let c0 = p.byte(0)
+        let is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+        let c2 = p.byte(2)
+        return is_alpha && (c2 == 47 || c2 == 92)
+    }
+    false
+}
+
+/// Parses `steamapps/libraryfolders.vdf` returning every absolute Steam library path.
+pub fn parse_library_folders_vdf(vdf: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = vdf.lines()
+    for line in lines {
+        let t = line.trim()
+        if !t.starts_with("\"") { continue }
+        let parts = t.split("\"")
+        // `"key"  "value"` splits into `["", "key", "  ", "value", ...]`
+        if parts.len() < 4 { continue }
+        let key = parts[1]
+        if !eq_ascii_ci(key, "path") && !is_ascii_digits(key) { continue }
+        if !parts[2].trim().is_empty() { continue }
+        let raw_path = parts[3].replace("\\\\", "\\")
+        if is_absolute_path_str(raw_path) && !out.contains(raw_path) {
+            out.push(move raw_path)
+        }
+    }
+    out
+}
+
+/// Returns `true` when `dir` is a readable CS2 installation containing `game/csgo/pak01_dir.vpk`.
+pub fn is_cs2_game_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let pak = std.path.join(dir, CS2_PAK_INDEX)
+    let .Ok(st) = try std.sys.Fs.lstat(pak) else { return false }
+    st.kind == .File
+}
+
+/// Searches `roots` (and every library listed in their `steamapps/libraryfolders.vdf`) strictly read-only.
+pub fn find_steam_cs2(roots: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for root in roots {
+        let libs: Vec<str> = [root.clone()]
+        let vdf_path = std.path.join(root, "steamapps/libraryfolders.vdf")
+        let vdf_opt: Option<str> = try std.sys.Fs.read_text(vdf_path)
+        if vdf_opt is .Some(vdf) {
+            for p in parse_library_folders_vdf(vdf) {
+                if !libs.contains(p) { libs.push(p.clone()) }
+            }
+        }
+        for lib in libs {
+            let game = std.path.join(lib, "steamapps/common/Counter-Strike Global Offensive")
+            if is_cs2_game_dir(game) {
+                return .Some(move game)
+            }
+        }
+    }
+    .None
+}
+
+/// Discovers a local Steam CS2 installation read-only from host environment variables.
+pub fn discover_local_cs2() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    let pf86 = std.sys.Env.var("ProgramFiles(x86)") ?? ""
+    find_steam_cs2(steam_roots(home, pf86))
+}
+
+/// Returns `<game_dir>/game/csgo/maps/<map>.vpk` when it exists as a regular file.
+pub fn local_cs2_map_vpk(game_dir: str, map_name: str) -> Option<str> needs { std.sys.Fs } {
+    if !validate_map_id(map_name) || game_dir.is_empty() { return .None }
+    let p = std.path.join(game_dir, "game/csgo/maps/$map_name.vpk")
+    let .Ok(st) = try std.sys.Fs.lstat(p) else { return .None }
+    if st.kind == .File { .Some(move p) } else { .None }
+}
+
+// ============================================================================
+// 2. Strictly Idempotent Anonymous DepotDownloader Pipeline
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum FetchStatus {
+    AlreadyInstalled
+    PackedFromLocal
+    FetchedAndPacked
+}
+
+pub struct FetchConfig {
+    pub map_name: str
+    /// Destination directory where `<map>.pack` will be published.
+    pub out_dir: str
+    /// Staging root under Deadeye's data dir (e.g. `<data_dir>/staging`).
+    pub staging_root: str
+    /// External read-only pack directories checked before any download.
+    pub read_only_dirs: Vec<str>
+    /// Absolute path to the `DepotDownloader` executable.
+    pub depot_bin: str
+    /// Optional pinned manifest ID (empty = discover latest and pin once fetched).
+    pub expected_manifest: str
+    /// Purge temporary staging VPKs after the published `.pack` passes `Pack.open` + `Scene.validate`.
+    pub clean_staging_after_verify: bool
+    /// Allow read-only local Steam CS2 fast-path before falling back to `DepotDownloader`.
+    pub allow_local_steam: bool
+    /// Optional explicit local CS2 root override (empty = auto-discover when `allow_local_steam` is true).
+    pub local_cs2_override: str
+    /// Compact VPK-linked mode when packing from a local CS2 installation.
+    pub compact: bool
+}
+
+pub struct FetchOutcome {
+    pub status: FetchStatus
+    pub pack_path: str
+    pub manifest: str
+    pub depot_invocations: u64
+    pub files_fetched: Vec<str>
+    pub bytes_written: u64
+}
+
+/// Discovers the newest numeric manifest ID under `<stage_dir>/.DepotDownloader/2347770_<id>.manifest`.
+pub fn discover_manifest_id(stage_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let dd_dir = std.path.join(stage_dir, ".DepotDownloader")
+    let .Ok(entries) = try std.sys.Fs.list(dd_dir) else { return .None }
+    let prefix = "${CS2_DEPOT_ID}_"
+    let suffix = ".manifest"
+    let found: Vec<str> = []
+    for e in entries {
+        let name = e.name
+        if name.starts_with(prefix) && name.ends_with(suffix) && name.len() > prefix.len() + suffix.len() {
+            let id = name[prefix.len()..name.len() - suffix.len()].clone()
+            if is_ascii_digits(id) { found.push(move id) }
+        }
+    }
+    if found.is_empty() { return .None }
+    found.sort()
+    .Some(found[found.len() - 1].clone())
+}
+
+/// Computes the manifest-keyed staging directory `<staging_root>/730-2347770-<manifest_or_latest>`.
+pub fn staging_dir_for(staging_root: str, manifest: str) -> str {
+    let key = if !manifest.is_empty() && is_ascii_digits(manifest) { manifest.clone() } else { "latest" }
+    std.path.join(staging_root, "${CS2_APP_ID}-${CS2_DEPOT_ID}-$key")
+}
+
+/// Validates a depot relative file path so untrusted VPK/RERL strings can never inject arguments or traverse dirs.
+pub fn is_valid_depot_file(path: str) -> bool {
+    if !path.starts_with("game/") || path.contains("..") || path.len() > 512 { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 47 || b == 45 || b == 95 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+/// Reads in-flight lines from `<stage_dir>/.deadeye-fetching`, or empty when absent.
+pub fn read_fetch_journal(stage_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let jpath = std.path.join(stage_dir, FETCH_JOURNAL)
+    let text_opt: Option<str> = try std.sys.Fs.read_text(jpath)
+    let .Some(text) = text_opt else { return [] }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !out.contains(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn file_exists_nonempty(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
+    st.kind == .File && st.len > 0
+}
+
+priv fn file_exists_any(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
+    st.kind == .File
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return 0 }
+    if st.kind == .File { st.len } else { 0 }
+}
+
+/// Resumable, journal-backed `DepotDownloader` runner for one staging directory.
+pub struct DepotFetcher {
+    pub depot_bin: str
+    pub stage_dir: str
+    pub manifest: str
+    pub invocations: u64
+    pub fetched: Vec<str>
+}
+
+pub fn DepotFetcher.new(depot_bin: str, stage_dir: str, manifest: str) -> DepotFetcher {
+    DepotFetcher {
+        depot_bin: depot_bin.clone(),
+        stage_dir: stage_dir.clone(),
+        manifest: manifest.clone(),
+        invocations: 0,
+        fetched: [],
+    }
+}
+
+/// Fetches any missing or interrupted files in `requested` via `DepotDownloader`,
+/// maintaining `.deadeye-fetching`, passing `-validate` ONLY when resuming an interrupted journal
+/// or re-fetching an existing file, and NEVER invoking `DepotDownloader` with an empty `-filelist`.
+pub fn DepotFetcher.fetch(
+    mut df: DepotFetcher,
+    label: str,
+    requested: Vec<str>,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    check_cancelled(cancel)?
+
+    let unfinished = read_fetch_journal(df.stage_dir)
+    let to_fetch: Vec<str> = []
+    for u in unfinished {
+        if !is_valid_depot_file(u) {
+            fail .Depot { message: "invalid path in fetch journal: $u" }
+        }
+        if !to_fetch.contains(u) { to_fetch.push(u.clone()) }
+    }
+    for f in requested {
+        if !is_valid_depot_file(f) {
+            fail .Depot { message: "refusing invalid depot path: $f" }
+        }
+        let full = std.path.join(df.stage_dir, f)
+        if !file_exists_nonempty(full) && !to_fetch.contains(f) {
+            to_fetch.push(f.clone())
+        }
+    }
+
+    // CRITICAL: NEVER invoke DepotDownloader with an empty -filelist (which downloads the entire 35+ GiB depot!).
+    if to_fetch.is_empty() { return }
+
+    if df.depot_bin.is_empty() {
+        fail .Depot { message: "DepotDownloader binary path not configured" }
+    }
+
+    let need_validate = !unfinished.is_empty()
+    if !need_validate {
+        for f in to_fetch {
+            if file_exists_any(std.path.join(df.stage_dir, f)) {
+                need_validate = true
+                break
+            }
+        }
+    }
+
+    try { std.sys.Fs.make_dir_all(df.stage_dir)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot create staging dir ${df.stage_dir}" }
+    }
+
+    let list_body = "${std.text.join(to_fetch, "\n")}\n"
+    let journal_path = std.path.join(df.stage_dir, FETCH_JOURNAL)
+    try { std.sys.Fs.write_atomic(journal_path, std.bytes.of_str(list_body).view_of())? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot write fetch journal $journal_path" }
+    }
+
+    let filelist_path = std.path.join(df.stage_dir, "deadeye-filelist.txt")
+    try { std.sys.Fs.write_atomic(filelist_path, std.bytes.of_str(list_body).view_of())? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot write filelist $filelist_path" }
+    }
+
+    let abs_dir = try { std.sys.Fs.resolve(df.stage_dir)? } catch {
+        std.sys.IoError { .. } => df.stage_dir.clone()
+    }
+    let abs_list = try { std.sys.Fs.resolve(filelist_path)? } catch {
+        std.sys.IoError { .. } => filelist_path.clone()
+    }
+
+    let args: Vec<str> = [
+        "-app", CS2_APP_ID,
+        "-depot", CS2_DEPOT_ID,
+        "-max-downloads", "8",
+    ]
+    if df.manifest.is_empty() {
+        if discover_manifest_id(df.stage_dir) is .Some(m) { df.manifest = move m }
+    }
+    if !df.manifest.is_empty() {
+        args.push("-manifest")
+        args.push(df.manifest.clone())
+    }
+    if need_validate {
+        args.push("-validate")
+    }
+    args.push("-filelist")
+    args.push(move abs_list)
+    args.push("-dir")
+    args.push(move abs_dir)
+
+    on_progress("$label (${to_fetch.len()} files)")
+    df.invocations += 1
+    let cmd = std.sys.Command {
+        program: df.depot_bin.clone(),
+        args: move args,
+        cwd: df.stage_dir.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let _out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail .Depot { message: "failed launching DepotDownloader at ${df.depot_bin}" }
+        std.sys.Nonzero { .. } => fail .Depot { message: "DepotDownloader exited with non-zero status" }
+    }
+
+    // Clear journal only after successful completion.
+    try { std.sys.Fs.remove(journal_path)? } catch {
+        std.sys.IoError { .. } => on_progress("Warning: could not remove fetch journal")
+    }
+    if df.manifest.is_empty() {
+        if discover_manifest_id(df.stage_dir) is .Some(m) { df.manifest = move m }
+    }
+    for f in to_fetch {
+        let full = std.path.join(df.stage_dir, f)
+        if !file_exists_nonempty(full) {
+            fail .Depot { message: "DepotDownloader did not produce $f" }
+        }
+        df.fetched.push(f.clone())
+    }
+}
+
+/// Returns `true` if `path` has a Source 2 resource extension walked during depot discovery.
+priv fn is_walked_rerl_ext(path: str) -> bool {
+    path.ends_with(".vmdl") || path.ends_with(".vmesh") || path.ends_with(".vmat")
+        || path.ends_with(".vtex") || path.ends_with(".vpost") || path.ends_with(".vskel")
+        || path.ends_with(".vphys") || path.ends_with(".vagrp")
+}
+
+priv fn is_traversable_compiled_ext(path: str) -> bool {
+    path.ends_with(".vmdl_c") || path.ends_with(".vmesh_c") || path.ends_with(".vmat_c")
+        || path.ends_with(".vpost_c") || path.ends_with(".vagrp_c")
+}
+
+/// Extracts `RERL` external references from a compiled resource into `wanted` (never failing on non-resources).
+pub fn collect_rerl_references(bytes: [u8], mut wanted: Set<str>) {
+    let .Ok(res) = try Resource.parse(bytes) else { return }
+    let .Ok(refs) = try res.external_references(bytes) else { return }
+    for r in refs {
+        if is_walked_rerl_ext(r.path) {
+            let _ = wanted.insert(compiled_asset_path(r.path))
+        }
+    }
+}
+
+/// Runs the 12-hop `RERL` dependency walker inside `df.stage_dir` to fetch only the exact `pak01_NNN.vpk`
+/// chunks required by `map_name` (and its 3D skybox prefab).
+pub fn fetch_map_dependencies(
+    mut df: DepotFetcher,
+    map_name: str,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |str| -> (),
+) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if !validate_map_id(map_name) {
+        fail .Corrupt { message: "invalid map id '$map_name'" }
+    }
+    let map_rel = "game/csgo/maps/$map_name.vpk"
+    df.fetch(
+        "Fetching index and map VPK",
+        [CS2_PAK_INDEX, CS2_GAMEINFO, CORE_GAMEINFO, CORE_PAK_INDEX, map_rel.clone()],
+        cancel,
+        on_progress,
+    )?
+
+    // Fetch core archives referenced by `game/core/pak01_dir.vpk`.
+    let core_path = std.path.join(df.stage_dir, CORE_PAK_INDEX)
+    if file_exists_nonempty(core_path) {
+        let core = Vpk.open(core_path)?
+        defer Vpk.close(move core)
+        let core_parts = Set.new<u16>()
+        for e in core.directory.entries {
+            if e.archive != VPK_IN_DIRECTORY && e.length > 0 {
+                let _ = core_parts.insert(e.archive)
+            }
+        }
+        let core_files: Vec<str> = []
+        for p in core_parts.items_view() {
+            core_files.push("game/core/pak01_${format_archive_index(p)}.vpk")
+        }
+        core_files.sort()
+        df.fetch("Fetching engine core archives", core_files, cancel, on_progress)?
+    }
+
+    let pak_path = std.path.join(df.stage_dir, CS2_PAK_INDEX)
+    let pak = Vpk.open(pak_path)?
+    defer Vpk.close(move pak)
+
+    let levels: Vec<str> = [map_rel.clone()]
+    let wanted = Set.new<str>()
+
+    // Inspect map entities for skybox prefab, sky/fog materials, and post-processing volumes.
+    let map_vpk_path = std.path.join(df.stage_dir, map_rel)
+    let map_vpk = Vpk.open(map_vpk_path)?
+    let map_ents: Vec<Entity> = []
+    let vents_entry = "maps/$map_name/entities/default_ents.vents_c"
+    if map_vpk.has_entry(vents_entry) {
+        if (try map_vpk.read_checked(vents_entry)) is .Ok(vb) {
+            if (try decode_vents_bytes(vb.view_of())) is .Ok(ents) {
+                map_ents = move ents
+            }
+        }
+    }
+    Vpk.close(move map_vpk)
+
+    let prefab_ents: Vec<Entity> = []
+    if extract_skybox_ref(map_ents) is .Some(sbref) {
+        let sb_rel = "game/csgo/maps/${sbref.prefab}.vpk"
+        df.fetch("Fetching 3D skybox prefab", [sb_rel.clone()], cancel, on_progress)?
+        let sb_full = std.path.join(df.stage_dir, sb_rel)
+        if file_exists_nonempty(sb_full) {
+            levels.push(move sb_rel)
+            let sb_vpk = Vpk.open(sb_full)?
+            let sb_vents = "maps/${sbref.prefab}/entities/default_ents.vents_c"
+            if sb_vpk.has_entry(sb_vents) {
+                if (try sb_vpk.read_checked(sb_vents)) is .Ok(vb) {
+                    if (try decode_vents_bytes(vb.view_of())) is .Ok(ents) {
+                        prefab_ents = move ents
+                    }
+                }
+            }
+            Vpk.close(move sb_vpk)
+        }
+    }
+
+    if extract_sky_meta(prefab_ents, map_ents) is .Some(sm) {
+        let _ = wanted.insert(compiled_asset_path(sm.material))
+    }
+    let (_, fog_sky_opt) = extract_cubemap_fog(map_ents, 0.0)
+    if fog_sky_opt is .Some(fsm) {
+        let _ = wanted.insert(compiled_asset_path(fsm))
+    }
+    for e in map_ents {
+        if e.classname() == "post_processing_volume" {
+            if e.get("postprocessing") is .Some(vp) && vp.ends_with(".vpost") {
+                let _ = wanted.insert(compiled_asset_path(vp))
+            }
+        }
+    }
+
+    // Seed `wanted` with RERL references from every non-`.vtex_c` entry of the map & skybox VPKs.
+    for lvl in levels {
+        let arch = Vpk.open(std.path.join(df.stage_dir, lvl))?
+        defer Vpk.close(move arch)
+        for i in 0..arch.directory.entries.len() {
+            if !arch.directory.entries[i].path.ends_with(".vtex_c") {
+                if (try arch.read_entry_by_index(i)) is .Ok(raw) {
+                    collect_rerl_references(raw.view_of(), mut wanted)
+                }
+            }
+        }
+    }
+
+    // 12-hop transitive RERL traversal through `pak01_dir.vpk`.
+    let seen = Set.new<str>()
+    for hop in 0..MAX_RERL_HOPS {
+        check_cancelled(cancel)?
+        let batch_paths: Vec<str> = []
+        for p in wanted.items_view() {
+            if seen.insert(p.clone()) && pak.has_entry(p) {
+                batch_paths.push(p.clone())
+            }
+        }
+        wanted = Set.new<str>()
+        if batch_paths.is_empty() {
+            return
+        }
+
+        let missing_archives = Set.new<u16>()
+        for p in batch_paths {
+            if pak.directory.find_index(p) is .Some(idx) {
+                let e = pak.directory.entries[idx]
+                if e.archive != VPK_IN_DIRECTORY && e.length > 0 {
+                    if !file_exists_nonempty(pak.archive_path(e.archive)) {
+                        let _ = missing_archives.insert(e.archive)
+                    }
+                }
+            }
+        }
+        let arch_files: Vec<str> = []
+        for a in missing_archives.items_view() {
+            arch_files.push("game/csgo/pak01_${format_archive_index(a)}.vpk")
+        }
+        arch_files.sort()
+        df.fetch("Fetching shared assets (hop ${hop + 1})", arch_files, cancel, on_progress)?
+
+        for p in batch_paths {
+            if is_traversable_compiled_ext(p) {
+                let bytes = pak.read_checked(p)?
+                collect_rerl_references(bytes.view_of(), mut wanted)
+            }
+        }
+    }
+
+    if !wanted.items_view().is_empty() {
+        fail .Depot { message: "exceeded $MAX_RERL_HOPS RERL dependency hops for $map_name" }
+    }
+}
+
+/// End-to-end strictly idempotent map fetch & pack pipeline for CLI `--fetch-map` and `app/jobs.blood`.
+///
+/// 1. Short-circuits immediately (0 network calls) if a valid `<map>.pack` already exists in `out_dir`
+///    or in any `read_only_dirs` (passes `Pack.open` + `Scene.validate` + optional manifest check).
+/// 2. Optionally packs read-only from a local Steam CS2 installation when `allow_local_steam` is enabled.
+/// 3. Otherwise runs manifest-keyed resumable `DepotDownloader` staging + 12-hop RERL walker,
+///    atomically publishes `0600` `<out_dir>/<map>.pack`, verifies it, and cleans staging only after verification.
+pub fn run_fetch_map_with_hooks(
+    cfg: FetchConfig,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |str| -> (),
+) -> FetchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !validate_map_id(cfg.map_name) {
+        fail .Corrupt { message: "invalid map id '${cfg.map_name}'" }
+    }
+    check_cancelled(cancel)?
+
+    // 1a. Pack-level short-circuit in `out_dir` (ZERO network/subprocess calls).
+    let target_pack = deadeye.pack.map_pack_path(cfg.out_dir, cfg.map_name)
+    if (try verify_pack_file(target_pack, cfg.map_name, cfg.expected_manifest)) is .Ok(contents) {
+        let pack_bytes = file_len(target_pack)
+        return FetchOutcome {
+            status: .AlreadyInstalled,
+            pack_path: move target_pack,
+            manifest: contents.source.game_build.clone(),
+            depot_invocations: 0,
+            files_fetched: [],
+            bytes_written: pack_bytes,
+        }
+    }
+
+    // 1b. Pack-level short-circuit across configured external read-only pack directories.
+    for ro_dir in cfg.read_only_dirs {
+        if ro_dir.is_empty() { continue }
+        let ro_pack = deadeye.pack.map_pack_path(ro_dir, cfg.map_name)
+        if (try verify_pack_file(ro_pack, cfg.map_name, cfg.expected_manifest)) is .Ok(contents) {
+            let pack_bytes = file_len(ro_pack)
+            return FetchOutcome {
+                status: .AlreadyInstalled,
+                pack_path: move ro_pack,
+                manifest: contents.source.game_build.clone(),
+                depot_invocations: 0,
+                files_fetched: [],
+                bytes_written: pack_bytes,
+            }
+        }
+    }
+
+    // 2. Read-only local Steam CS2 fast-path (ZERO network/subprocess calls).
+    if cfg.allow_local_steam {
+        let local_game: Option<str> = if !cfg.local_cs2_override.is_empty() && is_cs2_game_dir(cfg.local_cs2_override) {
+            .Some(cfg.local_cs2_override.clone())
+        } else {
+            discover_local_cs2()
+        }
+        if local_game is .Some(gdir) && local_cs2_map_vpk(gdir, cfg.map_name).is_some() {
+            on_progress("Packing from local CS2 installation")
+            let pcfg = PackConfig {
+                map_name: cfg.map_name.clone(),
+                vpk_dir: gdir.clone(),
+                out_dir: cfg.out_dir.clone(),
+                game_build: "local-steam",
+                unpacked_dir: "",
+                compact: cfg.compact,
+            }
+            let outcome = run_pack_map_with_hooks(pcfg, cancel, on_progress)?
+            let _shared = try_pack_missing_shared(gdir, cfg.out_dir, "local-steam", on_progress)
+            return FetchOutcome {
+                status: .PackedFromLocal,
+                pack_path: move outcome.pack_path,
+                manifest: move outcome.game_build,
+                depot_invocations: 0,
+                files_fetched: [],
+                bytes_written: outcome.bytes_written,
+            }
+        }
+    }
+
+    // 3. Manifest-keyed resumable DepotDownloader staging.
+    let stage_dir = staging_dir_for(cfg.staging_root, cfg.expected_manifest)
+    let fetcher = DepotFetcher.new(cfg.depot_bin, stage_dir, cfg.expected_manifest)
+    fetch_map_dependencies(mut fetcher, cfg.map_name, cancel, on_progress)?
+
+    let build_stamp = if !fetcher.manifest.is_empty() {
+        "${CS2_DEPOT_ID}_${fetcher.manifest}"
+    } else {
+        "depot"
+    }
+    let pcfg = PackConfig {
+        map_name: cfg.map_name.clone(),
+        vpk_dir: stage_dir.clone(),
+        out_dir: cfg.out_dir.clone(),
+        game_build: build_stamp.clone(),
+        unpacked_dir: "",
+        compact: false,
+    }
+    let outcome = run_pack_map_with_hooks(pcfg, cancel, on_progress)?
+    let _shared = try_pack_missing_shared(stage_dir, cfg.out_dir, build_stamp, on_progress)
+
+    // Post-verify staging cleanup: only reached after `run_pack_map_with_hooks` verified the published pack!
+    if cfg.clean_staging_after_verify {
+        try { std.sys.Fs.remove_tree(stage_dir)? } catch {
+            std.sys.IoError { .. } => on_progress("Warning: could not purge staging directory")
+        }
+    }
+
+    FetchOutcome {
+        status: .FetchedAndPacked,
+        pack_path: move outcome.pack_path,
+        manifest: move build_stamp,
+        depot_invocations: fetcher.invocations,
+        files_fetched: move fetcher.fetched,
+        bytes_written: outcome.bytes_written,
+    }
+}
+
+/// Clean entrypoint for CLI `--fetch-map` and `app/jobs.blood`.
+pub fn run_fetch_map(
+    map_name: str,
+    out_dir: str,
+    staging_root: str,
+    read_only_dirs: Vec<str>,
+    depot_bin: str,
+) -> FetchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let cfg = FetchConfig {
+        map_name: map_name.clone(),
+        out_dir: out_dir.clone(),
+        staging_root: staging_root.clone(),
+        read_only_dirs: [d.clone() for d in read_only_dirs],
+        depot_bin: depot_bin.clone(),
+        expected_manifest: "",
+        clean_staging_after_verify: true,
+        allow_local_steam: true,
+        local_cs2_override: "",
+        compact: false,
+    }
+    let no_cancel = std.sync.Atomic.new(0u64)
+    run_fetch_map_with_hooks(cfg, no_cancel, { _ => {} })?
+}

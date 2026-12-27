@@ -1,0 +1,47 @@
+namespace deadeye
+
+test "successive imports share a reachable page including a partial last page" {
+    let s = App { root: "", resources: "" }
+    for i in 0..(BATCH_SIZE + 4) {
+        s.enqueue(["Recording $i.dem"], false)
+        assert s.imports_offset == page_start(i)
+        s.queue.cursor += 1
+    }
+    let cmds = ui.Cmds.new<Msg>()
+    s.navigate(.Imports)
+    s.handle(.MovePage(-BATCH_SIZE.to_i32()), mut cmds)
+    assert s.imports_offset == 0
+    s.handle(.MovePage((BATCH_SIZE + 3).to_i32()), mut cmds)
+    assert s.imports_offset == BATCH_SIZE
+}
+
+// Match the actual keyboard path. Sending just Input.Key bypasses the second
+// route pass that can consume the pending redraw before our main loop sees it.
+test "a complete native shortcut batch reaches the presented frame while idle" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(1080.0, 700.0, "shortcut", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let s = App { root: "", resources: "" }
+        let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        let initial = w.step_host(s, mut sh)
+        let display = DisplayLoop {}
+        display.submit(mut sh, mut w, initial, false)
+        assert !sh.has_pending_submit()
+        for (ch, page) in [(50i32, Page.Saved), (51i32, Page.Imports), (49i32, Page.Library)] {
+            assert sh.post_event(ui.engine.EV_KEY, 1, ch, 0)
+            assert sh.post_event(ui.engine.EV_KEY_UP, 1, ch, 0)
+            assert sh.post_event(ui.engine.EV_MODS, 0, 0, 0)
+            let into = std.buf.slice_mut(mut events, 0, 32)
+            assert sh.poll_inputs(0, mut into, mut w, mut s, ui.OutlineText {})
+            assert s.page == page
+            let update = w.step_host(s, mut sh)
+            assert sh.has_pending_submit()
+            display.submit(mut sh, mut w, update, false)
+            assert !sh.has_pending_submit()
+        }
+    }
+}

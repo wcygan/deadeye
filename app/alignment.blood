@@ -1,0 +1,67 @@
+namespace deadeye
+
+// Bounds alone can accept a different map with a similar scale. For cut-out
+// artwork the alpha channel also distinguishes the playable footprint from
+// empty space. Opaque and uniformly translucent styles only use the bounds.
+priv fn masked_radar(pic: image.Image) -> bool {
+    let width = pic.w.to_u64()
+    if width == 0 || pic.w != pic.h { return false }
+    let solid: u64 = 0
+    let clear: u64 = 0
+    for i in 0..1024 {
+        let x = (i % 32 * 2 + 1) * width / 64
+        let y = (i / 32 * 2 + 1) * width / 64
+        let alpha = pic.pixels[(y * width + x) * 4 + 3]
+        if alpha < 8 { clear += 1 }
+        if alpha > 246 { solid += 1 }
+    }
+    solid > 32 && clear > 32
+}
+
+fn MapPixels.aligned(art: MapPixels, data: bloodhound.datasets.MatchData) -> bool {
+    let t = art.transform
+    let width = art.upper.w.to_u64()
+    if width == 0 { return true }
+    if !t.valid() || art.upper.w != art.upper.h { return false }
+    let mask = masked_radar(art.upper)
+    let mask_lower = masked_radar(art.lower)
+    let rows = data.snapshots.view_of()
+    let n = rows.tick.len()
+    let bins = std.num.min(512u64, n)
+    let tested: u64 = 0
+    let hits: u64 = 0
+    for i in 0..bins {
+        let first = i * n / bins
+        let span = (i + 1) * n / bins - first
+        let k = first + i * 17 % span
+        if !rows.has_pos[k] || rows.health[k] <= 0 || (rows.side[k] != 2 && rows.side[k] != 3) { continue }
+        let (u, v) = t.uv(rows.x[k], rows.y[k])
+        if !std.f32.is_finite(u) || !std.f32.is_finite(v) || !std.f32.is_finite(rows.z[k]) { continue }
+        let lower = t.lower(rows.z[k])
+        if lower && (art.lower.w != art.upper.w || art.lower.h != art.upper.h) { continue }
+        tested += 1
+        if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 { continue }
+        let x = std.num.min(width - 1, (u * width.to_f32()).to_u64())
+        let y = std.num.min(width - 1, (v * width.to_f32()).to_u64())
+        let index = (y * width + x) * 4 + 3
+        if lower {
+            if mask_lower && art.lower.pixels[index] < 128 { continue }
+        } else if mask && art.upper.pixels[index] < 128 { continue }
+        hits += 1
+    }
+    // Sparse evidence is inconclusive. Never move the transform to fit a demo.
+    tested < 64 || hits * 3 >= tested * 2
+}
+
+fn MapPixels.validate(mut art: MapPixels, data: bloodhound.datasets.MatchData) {
+    if !art.aligned(data) {
+        art.upper = empty_image()
+        art.lower = empty_image()
+        art.transform = Transform {}
+        art.rejected = true
+    } else if art.upper.w > 0 {
+        art.field.artwork(art.upper)
+        art.field.artwork(art.lower)
+        art.field.players(art.transform, data)
+    }
+}

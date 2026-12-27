@@ -1,0 +1,178 @@
+namespace deadeye
+
+fn mark_rect(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill, radius })
+}
+
+fn mark_text(mut v: ui.View<Msg>, label: str, x: f32, y: f32, w: f32, h: f32, size: f32, color: u32) {
+    let _ = v.paint_text(label, ui.PaintText { at: ui.Rect { x, y, w, h },
+        font: ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center), color: rgb(color), trim_cap: true })
+}
+
+fn track_x(tick: i32, rnd: deadeye.game.Round, width: f32) -> f32 {
+    let span = std.num.max(1, rnd.last - rnd.start)
+    width * (std.num.clamp(tick, rnd.start, rnd.last) - rnd.start).to_f32() / span.to_f32()
+}
+
+fn in_round(tick: i32, rnd: deadeye.game.Round) -> bool { tick >= rnd.start && tick <= rnd.last }
+
+fn App.track_marks(s: App, mut v: ui.View<Msg>, w: f32) {
+    let r = s.review
+    let rnd = r.summary.rounds[r.round]
+    let head = track_x(r.tick, rnd, w)
+    let live = track_x(rnd.live, rnd, w)
+    let end = track_x(rnd.end, rnd, w)
+    mark_rect(mut v, 0.0, 16.0, w, 6.0, 3.0, rgb(STROKE))
+    mark_rect(mut v, live, 16.0, end - live, 6.0, 0.0, rgb(0x606570))
+    mark_rect(mut v, 0.0, 16.0, head, 6.0, 3.0, rgb(ACTION))
+    mark_rect(mut v, live - 1.0, 12.0, 2.0, 14.0, 1.0, rgb(SUB))
+    if live >= 76.0 {
+        mark_text(mut v, "Freeze", 2.0, 1.0, 42.0, 14.0, 10.0, DIM)
+        mark_text(mut v, "0:00", live - 33.0, 1.0, 30.0, 14.0, 10.0, SUB)
+    }
+    if in_round(r.reference, rnd) {
+        let lead = track_x(r.lead, rnd, w)
+        let event = track_x(r.reference, rnd, w)
+        mark_rect(mut v, lead, 5.0, event - lead, 28.0, 3.0, ui.Color.from_rgb(ACTION, 0.25))
+        mark_rect(mut v, event - 1.0, 3.0, 2.0, 32.0, 1.0, rgb(ACTION))
+    }
+    for k in r.data.kills {
+        if k.tick < rnd.live || k.tick > rnd.last { continue }
+        let x = track_x(k.tick, rnd, w)
+        mark_rect(mut v, x - 2.0, 6.0, 4.0, 10.0, 1.5, rgb(event_color(k.attacker_side)))
+    }
+    for b in r.data.bomb {
+        if !in_round(b.tick, rnd) || b.event.contains("pickup") || b.event.contains("drop") { continue }
+        let x = track_x(b.tick, rnd, w)
+        mark_rect(mut v, x - 3.0, 22.0, 6.0, 8.0, 1.0, rgb(DANGER))
+    }
+    for e in r.data.smokes {
+        if in_round(e.start_tick, rnd) {
+            mark_rect(mut v, track_x(e.start_tick, rnd, w) - 2.0, 25.0, 4.0, 4.0, 2.0, rgb(DIM))
+        }
+    }
+    for e in r.data.fires {
+        if in_round(e.start_tick, rnd) {
+            mark_rect(mut v, track_x(e.start_tick, rnd, w) - 2.0, 25.0, 4.0, 4.0, 2.0, rgb(0xFFA567))
+        }
+    }
+    for e in r.data.blinds {
+        if e.duration > 0.0 && in_round(e.tick, rnd) {
+            mark_rect(mut v, track_x(e.tick, rnd, w) - 1.5, 31.0, 3.0, 4.0, 1.5, rgb(INK))
+        }
+    }
+    for note in s.catalog.notes {
+        if note.key == r.key && in_round(note.tick, rnd) {
+            mark_rect(mut v, track_x(note.tick, rnd, w) - 3.0, 2.0, 6.0, 11.0, 1.0, rgb(GOOD))
+        }
+    }
+    mark_rect(mut v, head - 1.5, 4.0, 3.0, 30.0, 1.5, rgb(INK))
+    mark_rect(mut v, head - 5.0, 14.0, 10.0, 10.0, 5.0, rgb(INK))
+}
+
+fn App.timeline(s: App, mut v: ui.View<Msg>, layout: Stage) {
+    let r = s.review
+    let rnd = r.summary.rounds[r.round]
+    let w = layout.width - 164.0
+    v.row("timeline", ui.Box { h: px(TRACK_H), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0),
+        style: color_box(mut v, SURFACE) }) { mut v =>
+        cell(mut v, "now", elapsed(r, r.round, r.tick), px(58.0), 13.0, ACTION, ui.FACE_TABULAR_MONO, .Center)
+        v.col("scrub", ui.Box { w: px(w), h: .Fill }) { mut v =>
+            v.on_drag { d => .Some(Msg.Scrub(d)) }
+            v.describe(0, "Round timeline, tick ${r.tick}")
+            s.track_marks(mut v, w)
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Move => .Send(Msg.Preview(.Some(TrackPoint { x: e.x, y: e.y, width: e.rect.w })))
+                .Leave | .Cancel => .Send(Msg.Preview(.None))
+                _ => .Pass
+            }
+        }
+        cell(mut v, "end", elapsed(r, r.round, rnd.last), px(58.0), 13.0, SUB, ui.FACE_TABULAR_MONO, .Center)
+    }
+}
+
+fn speed_option(mut v: ui.View<Msg>, current: f64, speed: f64, label: str) {
+    small(mut v, label, label, if current == speed { .Selected } else { .Bare }, .Speed(speed))
+}
+
+fn App.transport(s: App, mut v: ui.View<Msg>, layout: Stage) {
+    let r = s.review
+    let compact = layout.width < 1260.0
+    v.row("transport", ui.Box { h: px(BUTTONS_H), gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), align: .Center,
+        style: color_box(mut v, SURFACE) }) { mut v =>
+        v.row("context", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            text(mut v, "tick", "Tick ${r.tick}", 12.0, SUB, ui.FACE_TABULAR_MONO)
+            if r.reference >= 0 {
+                divider(mut v, "rule", 18.0)
+                small(mut v, "lead", "Lead-in", if r.tick == r.lead { .Selected } else { .Button }, .Reference(false))
+                small(mut v, "event", "Event", if r.tick == r.reference { .Selected } else { .Button }, .Reference(true))
+                text(mut v, "offset", r.offset(), 12.0, ACTION, ui.FACE_TABULAR_MONO)
+            } else {
+                caption(mut v, "rate", "·   ${rounded(r.summary.rate.to_f32())} Hz")
+                if !compact {
+                    divider(mut v, "rule", 18.0)
+                    small(mut v, "events", "Round events", .Bare, .Dialog(.Log))
+                }
+            }
+        }
+        v.row("control", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            icon_button(mut v, "start", "backward.end.fill", "Restart round", .Bare, .Round(r.round))
+            action(mut v, "back", "−5 s", .Bare, .Shift(-5))
+            icon_button(mut v, "prev", "backward.frame.fill", "Previous sample", .Bare, .Step(false))
+            icon_button(mut v, "play", if r.running { "pause.fill" } else { "play.fill" },
+                if r.running { "Pause" } else { "Play" }, .Primary, .Play)
+            icon_button(mut v, "next", "forward.frame.fill", "Next sample", .Bare, .Step(true))
+            action(mut v, "forward", "+5 s", .Bare, .Shift(5))
+            icon_button(mut v, "end", "forward.end.fill", "Next round", .Bare, .ChangeRound(1))
+        }
+        v.row("speeds", ui.Box { gap: 3.0, align: .Center, justify: .End }) { mut v =>
+            if !compact { caption(mut v, "label", "Speed") }
+            speed_option(mut v, r.speed, 0.25, "0.25×")
+            speed_option(mut v, r.speed, 0.5, "0.5×")
+            speed_option(mut v, r.speed, 1.0, "1×")
+            speed_option(mut v, r.speed, 2.0, "2×")
+            speed_option(mut v, r.speed, 4.0, "4×")
+            icon_button(mut v, "mute", if s.prefs.audio_muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },
+                if s.prefs.audio_muted { "Unmute audio (M)" } else { "Mute audio (M)" },
+                if s.prefs.audio_muted { .Quiet } else { .Bare }, .Mute)
+            icon_button(mut v, "help", "questionmark.circle", "Timeline key and shortcuts", .Bare, .Help)
+        }
+    }
+}
+
+ 
+@derive(Copy)
+struct TrackPoint { x: f32, y: f32, width: f32 }
+
+fn App.track_target(s: App, point: TrackPoint) -> Mark {
+    if point.width <= 0.0 || !s.review.ready() { return Mark {} }
+    let marked = s.find_mark(0, point.x, point.y, point.width)
+    if marked.tick >= 0 { return marked }
+    let rnd = s.review.summary.rounds[s.review.round]
+    let ratio = std.num.clamp(point.x / point.width, 0.0, 1.0)
+    Mark { tick: rnd.start + std.f32.round((rnd.last - rnd.start).to_f32() * ratio).to_i32() }
+}
+
+// Resolve the same hit target as a click. Use a separate passive layer to
+// keep both the pointer and the lane clear, even at either end of the track.
+fn App.hover_track(s: App, mut v: ui.View<Msg>) {
+    let .Some(point) = s.preview else { return }
+    let mark = s.track_target(point)
+    if mark.tick < 0 { return }
+    let r = s.review
+    let at = elapsed(r, r.round, mark.tick)
+    let event = mark.cue != .Point
+    let width: f32 = if event { 274.0 } else { 166.0 }
+    let x = std.num.clamp(82.0 + point.x - width * 0.5, 10.0, v.width() - width - 10.0)
+    let bottom = BUTTONS_H + TRACK_H + 3.0
+    v.col("preview", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: x, bottom } }) { mut v =>
+        v.col("details", ui.Box { w: px(width), style: panel(mut v, RAISED, STROKE, 6.0), gap: 2.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+            let (kind, label) = s.describe_cue(mark, false)
+            let title = if event { "$kind    $at    ·    Tick ${mark.tick}" } else { "$at   ·   Tick ${mark.tick}" }
+            cell(mut v, "title", title, .Fill, 12.0, if event { ACTION } else { INK }, ui.FACE_TABULAR_MONO, .Center)
+            if event { cell(mut v, "detail", label, .Fill, 13.0, INK, ui.FACE_MEDIUM, .Center) }
+        }
+    }
+}

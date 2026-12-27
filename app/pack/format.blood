@@ -1,0 +1,1129 @@
+namespace deadeye.pack
+
+/// Magic prefix of every `NADESPK` container file (`"NADESPK\0"`).
+pub const MAGIC: [u8; 8] = [0x4E, 0x41, 0x44, 0x45, 0x53, 0x50, 0x4B, 0x00]
+/// Supported `NADESPK` container format version.
+pub const VERSION: u32 = 5
+/// Every section starts on a 16 KiB boundary (Apple Silicon page size).
+pub const ALIGN: u64 = 16 * 1024
+/// Fixed header size in bytes: magic (8) + version (4) + table_len (4).
+pub const HEADER_SIZE: u64 = 16
+
+/// Supported `ViewModels` section schema version.
+pub const VIEWMODEL_VERSION: u32 = 1
+/// Smoke 3D noise texture dimension (128^3 bytes).
+pub const NOISE_SIZE: u64 = 128
+
+/// Geometry stream strides and alignments matching `nades_pack::scene`.
+pub const POSITION_STRIDE: u64 = 8
+pub const UV_STRIDE: u64 = 8
+pub const UV_UNORM16_STRIDE: u64 = 4
+pub const LIGHTMAP_UV_STRIDE: u64 = 4
+pub const FRAME_STRIDE: u64 = 8
+pub const COLOR_STRIDE: u64 = 4
+pub const PAINT_STRIDE: u64 = 4
+pub const QUANTIZED_UV_MAX_SPAN: f32 = 16.0
+pub const INSTANCE_STRIDE: u64 = 64
+pub const SPAN_ALIGN: u64 = 256
+pub const ROW_ALIGN: u32 = 256
+pub const CHUNK_ALIGN: u64 = ALIGN
+pub const MAX_LAYERS: u64 = 3
+
+pub const UV_IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+pub const COLOR_IDENTITY: [[f32; 4]; 3] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+]
+
+/// Typed errors returned by `deadeye.pack` decoders, validators, and container readers.
+pub enum Error {
+    Io { message: str }
+    Magic
+    Version { found: u32 }
+    Truncated
+    VarintOverflow
+    BadBool { value: u8 }
+    BadOption { tag: u8 }
+    BadVariant { tag: u32 }
+    BadUtf8
+    Invalid { message: str }
+    MissingSection { kind: SectionKind }
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Io { message } => "pack i/o: $message"
+        .Magic => "not a pack (wrong magic)"
+        .Version { found } => "unsupported pack format $found (expected $VERSION)"
+        .Truncated => "pack is truncated or has out-of-bounds table/sections"
+        .VarintOverflow => "varint overflow in postcard stream"
+        .BadBool { value } => "invalid bool byte $value"
+        .BadOption { tag } => "invalid option tag $tag"
+        .BadVariant { tag } => "unknown enum variant $tag"
+        .BadUtf8 => "invalid UTF-8 string in pack"
+        .Invalid { message } => "invalid pack data: $message"
+        .MissingSection { kind } => "pack is missing section ${kind.name()}"
+    }
+}
+
+/// Discriminants match `nades_pack::SectionKind` exactly (0..=7).
+@derive(Copy, Eq)
+pub enum SectionKind {
+    Scene
+    Geometry
+    Textures
+    Collider
+    Effects
+    GrenadeCollider
+    ViewModels
+    SharedTextures
+}
+
+pub fn SectionKind.tag(k: SectionKind) -> u32 {
+    match k {
+        .Scene => 0
+        .Geometry => 1
+        .Textures => 2
+        .Collider => 3
+        .Effects => 4
+        .GrenadeCollider => 5
+        .ViewModels => 6
+        .SharedTextures => 7
+    }
+}
+
+pub fn SectionKind.from_tag(tag: u32) -> SectionKind fails { Error } {
+    match tag {
+        0 => .Scene
+        1 => .Geometry
+        2 => .Textures
+        3 => .Collider
+        4 => .Effects
+        5 => .GrenadeCollider
+        6 => .ViewModels
+        7 => .SharedTextures
+        _ => fail .BadVariant { tag: tag }
+    }
+}
+
+pub fn SectionKind.name(k: SectionKind) -> str {
+    match k {
+        .Scene => "Scene"
+        .Geometry => "Geometry"
+        .Textures => "Textures"
+        .Collider => "Collider"
+        .Effects => "Effects"
+        .GrenadeCollider => "GrenadeCollider"
+        .ViewModels => "ViewModels"
+        .SharedTextures => "SharedTextures"
+    }
+}
+
+@derive(Eq)
+pub struct Source {
+    pub map: str
+    pub game_build: str
+    pub export_hash: str
+}
+
+@derive(Copy, Eq)
+pub struct Section {
+    pub kind: SectionKind
+    pub offset: u64
+    pub len: u64
+}
+
+@derive(Eq)
+pub struct Contents {
+    pub source: Source
+    pub sections: Vec<Section>
+}
+
+/// A byte range inside a binary section (`Geometry` or `Textures`).
+@derive(Copy, Eq)
+pub struct Span {
+    pub offset: u64
+    pub len: u64
+}
+
+pub fn Span.end(s: Span) -> u64 { s.offset + s.len }
+
+@derive(Copy, Eq)
+pub enum IndexFormat {
+    U16
+    U32
+}
+
+pub fn IndexFormat.bytes(f: IndexFormat) -> u64 {
+    match f {
+        .U16 => 2
+        .U32 => 4
+    }
+}
+
+@derive(Copy, Eq)
+pub enum UvSet {
+    Texcoord1
+    Texcoord2
+}
+
+@derive(Copy)
+pub enum UvEncoding {
+    Unorm16 { offset: [f32; 2], scale: [f32; 2] }
+    Float32
+}
+
+pub fn UvEncoding.stride(e: UvEncoding) -> u64 {
+    match e {
+        .Unorm16 { .. } => UV_UNORM16_STRIDE
+        .Float32 => UV_STRIDE
+    }
+}
+
+@derive(Copy)
+pub struct UvSpan {
+    pub span: Span
+    pub encoding: UvEncoding
+}
+
+@derive(Copy, Eq)
+pub struct LightmapUv {
+    pub uv: Span
+    pub from: UvSet
+}
+
+@derive(Copy, Eq)
+pub struct Instances {
+    pub count: u32
+    pub transforms: Span
+}
+
+@derive(Copy)
+pub struct Bounds {
+    pub min: [f32; 3]
+    pub max: [f32; 3]
+}
+
+pub struct Draw {
+    pub name: str
+    pub model: [f32; 16]
+    pub vertex_count: u32
+    pub positions: Span
+    pub uv0: UvSpan
+    pub uv1: Option<UvSpan>
+    pub lightmap: Option<LightmapUv>
+    pub frames: Span
+    pub colors: Option<Span>
+    pub paint: Option<Span>
+    pub indices: Span
+    pub index_format: IndexFormat
+    pub index_count: u32
+    pub instances: Option<Instances>
+    pub material: u32
+    pub bounds: Bounds
+}
+
+pub fn Draw.instance_count(d: Draw) -> u32 {
+    if d.instances is .Some(inst) { inst.count } else { 1 }
+}
+
+pub fn Draw.triangles(d: Draw) -> u64 {
+    (d.index_count / 3).to_u64() * d.instance_count().to_u64()
+}
+
+@derive(Copy)
+pub enum AlphaMode {
+    Opaque
+    Mask { cutoff: f32 }
+    Blend
+}
+
+@derive(Copy)
+pub struct Facing {
+    pub direction: [f32; 3]
+    pub min: f32
+    pub max: f32
+}
+
+@derive(Copy)
+pub struct Wetness {
+    pub puddle_height: f32
+    pub puddle_roughness: f32
+    pub puddle_softness: f32
+    pub puddle_strength: f32
+    pub wetness_strength: f32
+    pub edge_strength: f32
+    pub edge_spread: f32
+    pub edge_softness: f32
+    pub darkening: [f32; 3]
+    pub sediment_color: [f32; 3]
+    pub sediment_opacity: f32
+    pub vertical_puddles: bool
+}
+
+pub struct Layer {
+    pub color: Option<u32>
+    pub normal: Option<u32>
+    pub height: Option<u32>
+    pub uv_set: u8
+    pub uv: [f32; 6]
+    pub adjust: [[f32; 4]; 3]
+    pub tint_adjust: [[f32; 4]; 3]
+    pub model_tint: bool
+    pub tint_mask: [f32; 2]
+    pub height_scale: f32
+    pub height_zero: f32
+    pub softness: f32
+    pub underlying: f32
+    pub mask_with_height: f32
+    pub normal_contrast: f32
+    pub roughness: [f32; 2]
+    pub metalness: bool
+    pub vertex_color: u8
+    pub facing: Option<Facing>
+}
+
+pub struct Environment {
+    pub layers: Vec<Layer>
+    pub new_blending: bool
+    pub tint: [f32; 3]
+    pub tint_amount: f32
+    pub wetness: bool
+    pub wetness_params: Option<Wetness>
+}
+
+@derive(Copy)
+pub struct Layered {
+    pub color2: Option<u32>
+    pub modulation: Option<u32>
+    pub tint1: [f32; 3]
+    pub tint2: [f32; 3]
+    pub fancy: u8
+    pub softness: f32
+    pub uv2_scale: [f32; 2]
+}
+
+/// Shading parameters for `csgo_effects` material cards (`Shading.Effects`).
+pub struct EffectsShading {
+    pub additive: bool
+    pub masks: [Option<[f32; 4]>; 3]
+    pub mask_textures: [Option<u32>; 3]
+    pub color_boost: f32
+    pub opacity: f32
+    pub fade: [f32; 4]
+    pub fresnel: [f32; 4]
+    pub feather: [f32; 2]
+}
+
+@derive(Copy)
+pub enum Metalness {
+    Constant { value: f32 }
+    BaseColorAlpha
+    TextureGreen { texture: u32 }
+}
+
+@derive(Copy)
+pub struct TintMask {
+    pub texture: Option<u32>
+    pub constant: f32
+    pub uv2: bool
+}
+
+@derive(Copy)
+pub struct SelfIllum {
+    pub mask: Option<u32>
+    pub mono: bool
+    pub color: [f32; 3]
+    pub albedo_factor: f32
+    pub scroll_speed: [f32; 2]
+    pub uv2: bool
+}
+
+@derive(Copy, Eq)
+pub enum DetailMode {
+    Mod2x
+    Overlay
+    Normal
+    OverlayNormal
+}
+
+pub struct Detail {
+    pub mode: DetailMode
+    pub color: Option<u32>
+    pub color_mono: bool
+    pub mask: Option<u32>
+    pub normal: Option<u32>
+    pub uv: [f32; 6]
+    pub blend_factor: f32
+    pub blend_to_full: f32
+    pub normal_strength: f32
+    pub uv2_color: bool
+    pub uv2_mask: bool
+    pub srgb_overlay: bool
+}
+
+pub struct Complex {
+    pub metalness: Metalness
+    pub roughness_scale: f32
+    pub roughness_bias: f32
+    pub ao_scale: f32
+    pub specular_direct: bool
+    pub specular_indirect: bool
+    pub tint_mask: Option<TintMask>
+    pub self_illum: Option<SelfIllum>
+    pub detail: Option<Detail>
+}
+
+pub struct Parallax {
+    pub color0: Option<u32>
+    pub layer0_mask: Option<u32>
+    pub layer1_color: Option<u32>
+    pub layer2_color: Option<u32>
+    pub layer2_cubemap: Option<u32>
+    pub tint_mask: Option<TintMask>
+    pub transmissive_mask: Option<u32>
+    pub metalness_from_color_alpha: bool
+    pub metalness: f32
+    pub layer_offsets: [f32; 2]
+    pub refraction: [f32; 2]
+    pub layer1_blur: [f32; 2]
+    pub layer2_blur: [f32; 2]
+    pub layer1_emissive: [f32; 3]
+    pub layer2_emissive: [f32; 3]
+    pub layer2_emissive_fresnel: f32
+}
+
+pub enum Shading {
+    Generic
+    Environment { params: Environment }
+    Layered { params: Layered }
+    Effects { params: EffectsShading }
+    Unlit { additive: bool }
+    Black
+    Complex { params: Complex }
+    Parallax { params: Parallax }
+}
+
+pub struct Material {
+    pub name: str
+    pub shader: str
+    pub shading: Shading
+    pub base_color: Option<u32>
+    pub base_color_factor: [f32; 4]
+    pub normal: Option<u32>
+    pub occlusion: Option<u32>
+    pub alpha: AlphaMode
+    pub double_sided: bool
+}
+
+pub fn Material.is_effect(m: Material) -> bool {
+    m.shading is .Effects { .. }
+}
+
+pub fn Material.textures(m: Material) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if m.base_color is .Some(t) { out.push(t) }
+    if m.normal is .Some(t) { out.push(t) }
+    if m.occlusion is .Some(t) { out.push(t) }
+    match m.shading {
+        .Environment { params } => {
+            for l in params.layers {
+                if l.color is .Some(t) { out.push(t) }
+                if l.normal is .Some(t) { out.push(t) }
+                if l.height is .Some(t) { out.push(t) }
+            }
+        }
+        .Layered { params } => {
+            if params.color2 is .Some(t) { out.push(t) }
+            if params.modulation is .Some(t) { out.push(t) }
+        }
+        .Effects { params } => {
+            for i in 0..3 {
+                if params.mask_textures[i] is .Some(t) { out.push(t) }
+            }
+        }
+        .Complex { params } => {
+            if params.metalness is .TextureGreen { texture } { out.push(texture) }
+            if params.tint_mask is .Some(tm) {
+                if tm.texture is .Some(t) { out.push(t) }
+            }
+            if params.self_illum is .Some(si) {
+                if si.mask is .Some(t) { out.push(t) }
+            }
+            if params.detail is .Some(d) {
+                if d.color is .Some(t) { out.push(t) }
+                if d.mask is .Some(t) { out.push(t) }
+                if d.normal is .Some(t) { out.push(t) }
+            }
+        }
+        .Parallax { params } => {
+            if params.color0 is .Some(t) { out.push(t) }
+            if params.layer0_mask is .Some(t) { out.push(t) }
+            if params.layer1_color is .Some(t) { out.push(t) }
+            if params.layer2_color is .Some(t) { out.push(t) }
+            if params.layer2_cubemap is .Some(t) { out.push(t) }
+            if params.tint_mask is .Some(tm) {
+                if tm.texture is .Some(t) { out.push(t) }
+            }
+            if params.transmissive_mask is .Some(t) { out.push(t) }
+        }
+        .Generic | .Unlit { .. } | .Black => {}
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum TextureFormat {
+    Bc1
+    Bc3
+    Bc4
+    Bc5
+    Bc6h
+    Bc7
+    Rgba8
+}
+
+pub fn TextureFormat.tag(f: TextureFormat) -> u8 {
+    match f {
+        .Bc1 => 0
+        .Bc3 => 1
+        .Bc4 => 2
+        .Bc5 => 3
+        .Bc6h => 4
+        .Bc7 => 5
+        .Rgba8 => 6
+    }
+}
+
+pub fn TextureFormat.block_dim(f: TextureFormat) -> u32 {
+    if f == .Rgba8 { 1 } else { 4 }
+}
+
+pub fn TextureFormat.block_bytes(f: TextureFormat) -> u32 {
+    match f {
+        .Bc1 | .Bc4 => 8
+        .Rgba8 => 4
+        .Bc3 | .Bc5 | .Bc6h | .Bc7 => 16
+    }
+}
+
+pub fn TextureFormat.has_srgb(f: TextureFormat) -> bool {
+    match f {
+        .Bc1 | .Bc3 | .Bc7 | .Rgba8 => true
+        .Bc4 | .Bc5 | .Bc6h => false
+    }
+}
+
+pub fn shadow_channels(f: TextureFormat) -> Option<u8> {
+    match f {
+        .Bc4 => .Some(1)
+        .Bc5 => .Some(2)
+        .Bc1 => .Some(3)
+        .Bc3 | .Bc7 => .Some(4)
+        .Bc6h | .Rgba8 => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Mip {
+    pub width: u32
+    pub height: u32
+    pub offset: u64
+    pub bytes_per_row: u32
+    pub rows: u32
+    pub layers: u32
+}
+
+pub fn Mip.len(m: Mip) -> u64 {
+    m.bytes_per_row.to_u64() * m.rows.to_u64() * m.layers.to_u64()
+}
+
+pub fn Mip.copy_size(m: Mip, format: TextureFormat) -> (u32, u32) {
+    let block = format.block_dim()
+    (div_ceil_u32(m.width, block) * block, div_ceil_u32(m.height, block) * block)
+}
+
+@derive(Eq)
+pub enum TextureSource {
+    ByName { file: str, first_mip: u32 }
+    ByTextureParams { param: str, file: str, first_mip: u32 }
+    ExportImage { image: u32 }
+    MapVpk { vpk: str, entry: str }
+}
+
+@derive(Copy, Eq)
+pub enum Semantic {
+    Color
+    Data
+    NormalHemiOct
+    NormalRgb
+    Irradiance
+    IrradianceDirection
+    Shadows
+    Sky
+    EnvMap
+    ProbeIrradiance
+    ProbeShadows
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TextureKey {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub fn TextureKey.from_array(k: [u64; 2]) -> TextureKey {
+    TextureKey { lo: k[0], hi: k[1] }
+}
+
+pub fn TextureKey.to_array(k: TextureKey) -> [u64; 2] {
+    [k.lo, k.hi]
+}
+
+@derive(Copy, Eq)
+pub enum TextureStorage {
+    Local { chunk: u32 }
+    Shared { key: [u64; 2] }
+}
+
+pub struct Texture {
+    pub name: str
+    pub format: TextureFormat
+    pub srgb: bool
+    pub semantic: Semantic
+    pub width: u32
+    pub height: u32
+    pub layers: u32
+    pub volume: bool
+    pub storage: TextureStorage
+    pub mips: Vec<Mip>
+    pub source: TextureSource
+}
+
+pub fn Texture.total_bytes(t: Texture) -> u64 {
+    let total: u64 = 0
+    for m in t.mips { total += m.len() }
+    total
+}
+
+pub fn Texture.is_cube(t: Texture) -> bool {
+    t.layers == 6 && !t.volume
+}
+
+pub fn Texture.is_cube_array(t: Texture) -> bool {
+    !t.volume && t.layers >= 6 && (t.layers % 6) == 0 && t.width == t.height
+}
+
+pub fn Texture.cube_count(t: Texture) -> u32 {
+    if t.is_cube_array() { t.layers / 6 } else { 0 }
+}
+
+pub fn Texture.local_chunk(t: Texture) -> Option<u32> {
+    match t.storage {
+        .Local { chunk } => .Some(chunk)
+        .Shared { .. } => .None
+    }
+}
+
+pub fn Texture.shared_key(t: Texture) -> Option<[u64; 2]> {
+    match t.storage {
+        .Shared { key } => .Some(key)
+        .Local { .. } => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Chunk {
+    pub offset: u64
+    pub len: u64
+}
+
+pub fn Chunk.span(c: Chunk) -> Span {
+    Span { offset: c.offset, len: c.len }
+}
+
+@derive(Copy, Eq)
+pub struct Lightmaps {
+    pub irradiance: u32
+    pub directional: Option<u32>
+    pub shadows: Option<u32>
+    pub sun_channel: Option<u8>
+}
+
+pub struct ProbeVolume {
+    pub to_local: [f32; 16]
+    pub atlas_scale: [f32; 3]
+    pub atlas_offset: [f32; 3]
+    pub border_min: [f32; 3]
+    pub border_max: [f32; 3]
+    pub inverse_edge: [f32; 3]
+    pub bounds_extend: [f32; 3]
+    pub priority: i32
+    pub bounds: Bounds
+}
+
+pub struct Probes {
+    pub irradiance: u32
+    pub shadows: Option<u32>
+    pub volumes: Vec<ProbeVolume>
+}
+
+pub struct EnvMapVolume {
+    pub to_local: [f32; 16]
+    pub box_mins: [f32; 3]
+    pub box_maxs: [f32; 3]
+    pub proj_mins: [f32; 3]
+    pub proj_maxs: [f32; 3]
+    pub inv_edge: [f32; 3]
+    pub array_index: u32
+    pub projection: u8
+    pub priority: i32
+    pub normalization_sh: Option<[f32; 4]>
+    pub bounds: Bounds
+}
+
+pub struct EnvMaps {
+    pub texture: u32
+    pub volumes: Vec<EnvMapVolume>
+}
+
+@derive(Copy)
+pub enum LightKind {
+    Omni {
+        inner_cos: f32
+        outer_cos: f32
+        shape: u8
+        luminaire_size: f32
+        size_params: [f32; 2]
+    }
+    Barn {
+        half_size: [f32; 2]
+        inv_near: f32
+        softness: [f32; 2]
+        skirt_near: f32
+        shape: f32
+        shear: [f32; 2]
+        luminaire_size: f32
+        luminaire_shape: u8
+    }
+    Rect {
+        half_size: [f32; 2]
+        shape: u8
+    }
+}
+
+pub struct Light {
+    pub kind: LightKind
+    pub position: [f32; 3]
+    pub direction: [f32; 3]
+    pub right: [f32; 3]
+    pub up: [f32; 3]
+    pub color: [f32; 3]
+    pub range: f32
+    pub skirt: f32
+    pub min_roughness: f32
+    pub render_diffuse: bool
+    pub render_specular: bool
+    pub shadow_channel: Option<u8>
+    pub bounds: Bounds
+}
+
+@derive(Copy)
+pub struct Sun {
+    pub direction: [f32; 3]
+    pub color: [f32; 3]
+}
+
+@derive(Copy)
+pub struct Sky {
+    pub texture: u32
+    pub yaw: f32
+    pub tint: [f32; 3]
+}
+
+@derive(Copy)
+pub struct GradientFog {
+    pub start: f32
+    pub end: f32
+    pub falloff: f32
+    pub height: bool
+    pub height_start: f32
+    pub height_end: f32
+    pub vertical_exponent: f32
+    pub color: [f32; 3]
+    pub max_opacity: f32
+}
+
+@derive(Copy)
+pub struct CubemapFog {
+    pub start: f32
+    pub end: f32
+    pub falloff: f32
+    pub height: bool
+    pub height_start: f32
+    pub height_end: f32
+    pub height_exponent: f32
+    pub max_opacity: f32
+    pub lod_bias: f32
+    pub sky_scale: f32
+}
+
+@derive(Copy)
+pub struct Tonemap {
+    pub exposure_bias: f32
+    pub shoulder_strength: f32
+    pub linear_strength: f32
+    pub linear_angle: f32
+    pub toe_strength: f32
+    pub toe_num: f32
+    pub toe_denom: f32
+    pub white_point: f32
+}
+
+pub fn Tonemap.default() -> Tonemap {
+    Tonemap {
+        exposure_bias: 0.0,
+        shoulder_strength: 0.15,
+        linear_strength: 0.5,
+        linear_angle: 0.1,
+        toe_strength: 0.2,
+        toe_num: 0.02,
+        toe_denom: 0.3,
+        white_point: 4.0,
+    }
+}
+
+@derive(Copy)
+pub struct Exposure {
+    pub enabled: bool
+    pub min: f32
+    pub max: f32
+    pub compensation: f32
+}
+
+@derive(Copy, Eq)
+pub enum BloomMode {
+    Add
+    Screen
+    Blur
+}
+
+@derive(Copy)
+pub struct Bloom {
+    pub mode: BloomMode
+    pub strength: f32
+    pub screen: f32
+    pub blur: f32
+    pub threshold: f32
+    pub threshold_width: f32
+    pub opacity: f32
+}
+
+pub struct Lut {
+    pub dim: u32
+    pub weight: f32
+    pub rgba: Vec<u8>
+}
+
+pub struct Post {
+    pub tonemap: Option<Tonemap>
+    pub exposure: Option<Exposure>
+    pub bloom: Option<Bloom>
+    pub lut: Option<Lut>
+    pub fog: Option<CubemapFog>
+    pub gradient_fog: Option<GradientFog>
+}
+
+priv fn Post.empty() -> Post {
+    Post {
+        tonemap: .None,
+        exposure: .None,
+        bloom: .None,
+        lut: .None,
+        fog: .None,
+        gradient_fog: .None,
+    }
+}
+
+pub struct Skybox {
+    pub draws: Vec<Draw>
+    pub lightmaps: Option<Lightmaps>
+    pub scale: f32
+    pub origin: [f32; 3]
+    pub reference: [f32; 3]
+    pub gradient_fog: Option<GradientFog>
+}
+
+@derive(Eq)
+pub struct Skipped {
+    pub reason: str
+    pub count: u32
+}
+
+pub struct Stats {
+    pub images: u32
+    pub base_color_images: u32
+    pub by_name: u32
+    pub by_texture_params: u32
+    pub by_fallback: u32
+    pub material_textures_game: u32
+    pub material_textures_export: u32
+    pub material_textures_missing: u32
+    pub draws: u32
+    pub skybox_draws: u32
+    pub instanced_draws: u32
+    pub instances: u32
+    pub lightmapped_texcoord2: u32
+    pub lightmapped_texcoord1: u32
+    pub unlit: u32
+    pub lightmap_rule_differs_from_web: u32
+    pub probe_lit_by_game: u32
+    pub lightmapped_unknown: u32
+    pub mirrored: u32
+    pub triangles: u64
+    pub vertices: u64
+    pub shading: [u32; 8]
+    pub skipped: Vec<Skipped>
+}
+
+pub fn Stats.empty() -> Stats {
+    Stats {
+        images: 0,
+        base_color_images: 0,
+        by_name: 0,
+        by_texture_params: 0,
+        by_fallback: 0,
+        material_textures_game: 0,
+        material_textures_export: 0,
+        material_textures_missing: 0,
+        draws: 0,
+        skybox_draws: 0,
+        instanced_draws: 0,
+        instances: 0,
+        lightmapped_texcoord2: 0,
+        lightmapped_texcoord1: 0,
+        unlit: 0,
+        lightmap_rule_differs_from_web: 0,
+        probe_lit_by_game: 0,
+        lightmapped_unknown: 0,
+        mirrored: 0,
+        triangles: 0,
+        vertices: 0,
+        shading: [0, 0, 0, 0, 0, 0, 0, 0],
+        skipped: [],
+    }
+}
+
+pub struct Scene {
+    pub draws: Vec<Draw>
+    pub materials: Vec<Material>
+    pub textures: Vec<Texture>
+    pub chunks: Vec<Chunk>
+    pub lightmaps: Option<Lightmaps>
+    pub probes: Option<Probes>
+    pub env_maps: Option<EnvMaps>
+    pub lights: Vec<Light>
+    pub sun: Option<Sun>
+    pub sky: Option<Sky>
+    pub skybox: Option<Skybox>
+    pub post: Post
+    pub stats: Stats
+}
+
+pub fn Scene.empty() -> Scene {
+    Scene {
+        draws: [],
+        materials: [],
+        textures: [],
+        chunks: [],
+        lightmaps: .None,
+        probes: .None,
+        env_maps: .None,
+        lights: [],
+        sun: .None,
+        sky: .None,
+        skybox: .None,
+        post: Post.empty(),
+        stats: Stats.empty(),
+    }
+}
+
+/// Shared texture index entry (`shared/textures.pack`).
+pub struct SharedEntry {
+    pub key: [u64; 2]
+    pub texture: Texture
+}
+
+pub struct SharedTextures {
+    pub entries: Vec<SharedEntry>
+    pub chunks: Vec<Chunk>
+}
+
+pub fn SharedTextures.empty() -> SharedTextures {
+    SharedTextures { entries: [], chunks: [] }
+}
+
+/// Joint of a skinned mesh (used by `viewmodel.pack` and `players-v1.pack`).
+pub struct Joint {
+    pub name: str
+    pub parent: Option<u16>
+    pub inverse_bind: [f32; 16]
+}
+
+/// One mesh part of a skinned model in bind pose, with its RGBA8 sRGB texture.
+pub struct Part {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub bones: Vec<[u16; 4]>
+    pub weights: Vec<[f32; 4]>
+    pub indices: Vec<u32>
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub struct Skinned {
+    pub joints: Vec<Joint>
+    pub parts: Vec<Part>
+}
+
+/// Animation clip: `frames * bones.len()` rows of `(tx, ty, tz, qx, qy, qz, qw)`.
+pub struct Clip {
+    pub name: str
+    pub fps: f32
+    pub bones: Vec<str>
+    pub parents: Vec<Option<u16>>
+    pub locals: Vec<[f32; 7]>
+}
+
+pub fn Clip.frames(c: Clip) -> u64 {
+    if c.bones.is_empty() { 0 } else { c.locals.len() / c.bones.len() }
+}
+
+pub fn Clip.seconds(c: Clip) -> f32 {
+    let f = c.frames()
+    if f <= 1 { 0.0 } else { (f - 1).to_f32() / c.fps }
+}
+
+pub struct GloveModel {
+    pub name: str
+    pub model: Skinned
+}
+
+pub struct ViewModelItem {
+    pub name: str
+    pub model: Skinned
+    pub clips: Vec<Clip>
+}
+
+pub struct ViewModels {
+    pub version: u32
+    pub arms: Skinned
+    pub gloves: Vec<GloveModel>
+    pub items: Vec<ViewModelItem>
+}
+
+/// Raw-postcard `shared/players-v1.pack`: `([Skinned; 2], Vec<Clip>)` for `ctm_sas` and `tm_phoenix`.
+pub struct PlayersPack {
+    pub ct: Skinned
+    pub t: Skinned
+    pub clips: Vec<Clip>
+}
+
+@derive(Copy, Eq)
+pub struct FlipbookSequence {
+    pub first: u32
+    pub count: u32
+}
+
+pub struct Flipbook {
+    pub name: str
+    pub cell: u32
+    pub columns: u32
+    pub rows: u32
+    pub sequences: Vec<FlipbookSequence>
+    pub rgba: Vec<u8>
+}
+
+pub struct GrenadePart {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub indices: Vec<u32>
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub struct GrenadeModel {
+    pub name: str
+    pub parts: Vec<GrenadePart>
+}
+
+pub struct Effects {
+    pub noise: Vec<u8>
+    pub flipbooks: Vec<Flipbook>
+    pub grenades: Vec<GrenadeModel>
+}
+
+/// Byte origin of a resolved texture mip.
+@derive(Copy, Eq)
+pub enum TextureOrigin {
+    Local
+    Shared
+}
+
+/// Zero-copy location of a texture mip inside either the map's or shared pack's `Textures` section.
+@derive(Copy, Eq)
+pub struct ResolvedMip {
+    pub origin: TextureOrigin
+    pub offset: u64
+    pub len: u64
+    pub mip: Mip
+}
+
+/// Section payload passed to `encode_pack` / `write_pack`.
+pub struct SectionData {
+    pub kind: SectionKind
+    pub bytes: Vec<u8>
+}
+
+/// Rounds `x` up to a multiple of `to` (`to > 0`).
+pub fn align_up(x: u64, to: u64) -> u64 {
+    if to == 0 { return x }
+    let rem = x % to
+    if rem == 0 { x } else { x + (to - rem) }
+}
+
+pub fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    if b == 0 { 0 } else { (a + b - 1) / b }
+}
+
+/// Computes the packed mip layout for a texture with 256-byte aligned rows and mip offsets.
+pub fn mip_chain(format: TextureFormat, width: u32, height: u32, levels: u32, layers: u32) -> (Vec<Mip>, u64) {
+    let block = format.block_dim()
+    let offset: u64 = 0
+    let mips = Vec.with_capacity<Mip>(levels.to_u64())
+    for level in 0..levels {
+        let w_raw = width >> level
+        let h_raw = height >> level
+        let w = if w_raw == 0 { 1 } else { w_raw }
+        let h = if h_raw == 0 { 1 } else { h_raw }
+        let row_bytes = div_ceil_u32(w, block).to_u64() * format.block_bytes().to_u64()
+        let bytes_per_row = align_up(row_bytes, ROW_ALIGN.to_u64()).to_u32()
+        let rows = div_ceil_u32(h, block)
+        let mip = Mip {
+            width: w,
+            height: h,
+            offset: offset,
+            bytes_per_row: bytes_per_row,
+            rows: rows,
+            layers: layers,
+        }
+        offset = align_up(offset + mip.len(), ROW_ALIGN.to_u64())
+        mips.push(mip)
+    }
+    (move mips, offset)
+}

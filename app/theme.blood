@@ -1,0 +1,29 @@
+namespace deadeye
+
+const RAIL: u32 = 0x101114
+const CANVAS: u32 = 0x151619
+const SURFACE: u32 = 0x1C1E22
+const RAISED: u32 = 0x26292F
+const LINE: u32 = 0x30333A
+const STROKE: u32 = 0x42464F
+const ACTION: u32 = 0xFF824C
+const SOFT: u32 = 0x39261F
+const INK: u32 = 0xF4F4F5
+const SUB: u32 = 0xC4C7CE
+const DIM: u32 = 0x9DA3AF
+const CT: u32 = 0x7BC4FF
+const T: u32 = 0xFFD17A
+const GOOD: u32 = 0x66D5A0
+const DANGER: u32 = 0xFF818A
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn px(n: f32) -> ui.Sizing { ui.Sizing.fixed(n) }
+
+fn color_box<Msg>(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(color)) })
+}
+
+fn type_style<Msg>(mut v: ui.View<Msg>, size: f32, color: u32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
+}
+

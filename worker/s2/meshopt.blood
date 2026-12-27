@@ -1,0 +1,1283 @@
+namespace deadeye.source2
+
+// ============================================================================
+// Pure-Blood `meshoptimizer` Wire Decoders (v0 & v1)
+// Exact port of meshoptimizer vertexcodec.cpp + indexcodec.cpp scalar decoders.
+// ============================================================================
+
+priv const MESHOPT_VERTEX_HEADER: u8 = 0xA0
+priv const MESHOPT_INDEX_HEADER: u8 = 0xE0
+priv const MESHOPT_SEQ_HEADER: u8 = 0xD0
+priv const MESHOPT_MAX_VERSION: u8 = 1
+
+priv const VERTEX_BLOCK_SIZE_BYTES: u64 = 8192
+priv const VERTEX_BLOCK_MAX_SIZE: u64 = 256
+priv const BYTE_GROUP_SIZE: u64 = 16
+priv const BYTE_GROUP_DECODE_LIMIT: u64 = 24
+priv const TAIL_MIN_SIZE_V0: u64 = 32
+priv const TAIL_MIN_SIZE_V1: u64 = 24
+
+priv fn meshopt_vertex_block_size(vertex_size: u64) -> u64 {
+    let result = (VERTEX_BLOCK_SIZE_BYTES / vertex_size) & ((BYTE_GROUP_SIZE - 1) ^ std.u64.MAX)
+    if result < VERTEX_BLOCK_MAX_SIZE { result } else { VERTEX_BLOCK_MAX_SIZE }
+}
+
+@overflow(wrap)
+priv fn unzigzag_u8(v: u8) -> u8 {
+    (0u8 - (v & 1)) ^ (v >> 1)
+}
+
+@overflow(wrap)
+priv fn unzigzag_u16(v: u16) -> u16 {
+    (0u16 - (v & 1)) ^ (v >> 1)
+}
+
+@overflow(wrap)
+priv fn rotl_u32(v: u32, r: u32) -> u32 {
+    if r == 0 { v } else { (v << r) | (v >> ((32 - r) & 31)) }
+}
+
+@overflow(wrap)
+priv fn bitrev_u8(b: u8) -> u8 {
+    let x = b.to_u64()
+    ((((x * 0x8020_0802u64) & 0x0884_4221_10u64) * 0x0101_0101_01u64) >> 32).to_u8()
+}
+
+priv fn decode_bytes_group(
+    src: [u8],
+    pos: u64,
+    bits: u32,
+    mut buf: Vec<u8>,
+    buf_off: u64,
+) -> u64 fails { Error } {
+    if bits == 0 {
+        for i in 0..16 { buf[buf_off + i] = 0 }
+        return pos
+    }
+    if bits == 8 {
+        if pos + 16 > src.len() { fail .Truncated { context: "meshopt vertex 8-bit group" } }
+        for i in 0..16 { buf[buf_off + i] = src[pos + i] }
+        return pos + 16
+    }
+    if bits == 1 {
+        if pos + 2 > src.len() { fail .Truncated { context: "meshopt vertex 1-bit group" } }
+        let var_pos = pos + 2
+        for g in 0..2 {
+            let byte = bitrev_u8(src[pos + g])
+            for k in 0..8 {
+                let enc = byte >> 7
+                byte = byte << 1
+                let val: u8 = if enc == 1 {
+                    if var_pos >= src.len() { fail .Truncated { context: "meshopt vertex 1-bit escape" } }
+                    let v = src[var_pos]
+                    var_pos += 1
+                    v
+                } else {
+                    0
+                }
+                buf[buf_off + g * 8 + k] = val
+            }
+        }
+        return var_pos
+    }
+    if bits == 2 {
+        if pos + 4 > src.len() { fail .Truncated { context: "meshopt vertex 2-bit group" } }
+        let var_pos = pos + 4
+        for g in 0..4 {
+            let byte = src[pos + g]
+            for k in 0..4 {
+                let enc = byte >> 6
+                byte = byte << 2
+                let val: u8 = if enc == 3 {
+                    if var_pos >= src.len() { fail .Truncated { context: "meshopt vertex 2-bit escape" } }
+                    let v = src[var_pos]
+                    var_pos += 1
+                    v
+                } else {
+                    enc
+                }
+                buf[buf_off + g * 4 + k] = val
+            }
+        }
+        return var_pos
+    }
+    if bits == 4 {
+        if pos + 8 > src.len() { fail .Truncated { context: "meshopt vertex 4-bit group" } }
+        let var_pos = pos + 8
+        for g in 0..8 {
+            let byte = src[pos + g]
+            for k in 0..2 {
+                let enc = byte >> 4
+                byte = byte << 4
+                let val: u8 = if enc == 15 {
+                    if var_pos >= src.len() { fail .Truncated { context: "meshopt vertex 4-bit escape" } }
+                    let v = src[var_pos]
+                    var_pos += 1
+                    v
+                } else {
+                    enc
+                }
+                buf[buf_off + g * 2 + k] = val
+            }
+        }
+        return var_pos
+    }
+    fail .Corrupt { message: "unexpected meshopt bit width $bits" }
+}
+
+priv fn bits_for_header(version: u8, ctrl: u8, bitsk: u8) -> u32 {
+    if version == 0 {
+        match bitsk {
+            0 => 0
+            1 => 2
+            2 => 4
+            _ => 8
+        }
+    } else {
+        // kBitsV1 = [0, 1, 2, 4, 8]; index is ctrl + bitsk
+        let idx = ctrl + bitsk
+        match idx {
+            0 => 0
+            1 => 1
+            2 => 2
+            3 => 4
+            _ => 8
+        }
+    }
+}
+
+priv fn decode_bytes_stream(
+    src: [u8],
+    start_pos: u64,
+    data_end: u64,
+    aligned_count: u64,
+    version: u8,
+    ctrl: u8,
+    mut buf: Vec<u8>,
+    buf_off: u64,
+) -> u64 fails { Error } {
+    let header_size = (aligned_count / BYTE_GROUP_SIZE + 3) / 4
+    if data_end - start_pos < header_size {
+        fail .Truncated { context: "meshopt byte stream headers" }
+    }
+    let header_off = start_pos
+    let pos = start_pos + header_size
+    let i: u64 = 0
+    while i < aligned_count {
+        if data_end - pos < BYTE_GROUP_DECODE_LIMIT {
+            fail .Truncated { context: "meshopt byte group" }
+        }
+        let grp = i / BYTE_GROUP_SIZE
+        let hbyte = src[header_off + grp / 4]
+        let shift = ((grp % 4) * 2).to_u32()
+        let bitsk = ((hbyte.to_u32() >> shift) & 3).to_u8()
+        let bits = bits_for_header(version, ctrl, bitsk)
+        pos = decode_bytes_group(src, pos, bits, mut buf, buf_off + i)?
+        i += BYTE_GROUP_SIZE
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn decode_deltas_u8(
+    buf: Vec<u8>,
+    buf_stride: u64,
+    mut dst: Vec<u8>,
+    dst_base: u64,
+    k_off: u64,
+    vertex_count: u64,
+    vertex_size: u64,
+    last_vertex: Vec<u8>,
+) {
+    for c in 0..4 {
+        let p = last_vertex[k_off + c]
+        let voff = dst_base + k_off + c
+        let boff = c * buf_stride
+        for i in 0..vertex_count {
+            let v = unzigzag_u8(buf[boff + i]) + p
+            dst[voff] = v
+            p = v
+            voff += vertex_size
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn decode_deltas_u16(
+    buf: Vec<u8>,
+    buf_stride: u64,
+    mut dst: Vec<u8>,
+    dst_base: u64,
+    k_off: u64,
+    vertex_count: u64,
+    vertex_size: u64,
+    last_vertex: Vec<u8>,
+) {
+    for half in 0..2 {
+        let c = half * 2
+        let p: u16 = last_vertex[k_off + c].to_u16() | (last_vertex[k_off + c + 1].to_u16() << 8)
+        let voff = dst_base + k_off + c
+        let b0 = c * buf_stride
+        let b1 = (c + 1) * buf_stride
+        for i in 0..vertex_count {
+            let raw: u16 = buf[b0 + i].to_u16() | (buf[b1 + i].to_u16() << 8)
+            let v = unzigzag_u16(raw) + p
+            dst[voff] = (v & 0xFF).to_u8()
+            dst[voff + 1] = (v >> 8).to_u8()
+            p = v
+            voff += vertex_size
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn decode_deltas_xor_u32(
+    buf: Vec<u8>,
+    buf_stride: u64,
+    mut dst: Vec<u8>,
+    dst_base: u64,
+    k_off: u64,
+    vertex_count: u64,
+    vertex_size: u64,
+    last_vertex: Vec<u8>,
+    rot: u32,
+) {
+    let p: u32 = last_vertex[k_off].to_u32()
+        | (last_vertex[k_off + 1].to_u32() << 8)
+        | (last_vertex[k_off + 2].to_u32() << 16)
+        | (last_vertex[k_off + 3].to_u32() << 24)
+    let voff = dst_base + k_off
+    let b0: u64 = 0
+    let b1 = buf_stride
+    let b2 = 2 * buf_stride
+    let b3 = 3 * buf_stride
+    for i in 0..vertex_count {
+        let raw: u32 = buf[b0 + i].to_u32()
+            | (buf[b1 + i].to_u32() << 8)
+            | (buf[b2 + i].to_u32() << 16)
+            | (buf[b3 + i].to_u32() << 24)
+        let v = rotl_u32(raw, rot) ^ p
+        dst[voff] = (v & 0xFF).to_u8()
+        dst[voff + 1] = ((v >> 8) & 0xFF).to_u8()
+        dst[voff + 2] = ((v >> 16) & 0xFF).to_u8()
+        dst[voff + 3] = ((v >> 24) & 0xFF).to_u8()
+        p = v
+        voff += vertex_size
+    }
+}
+
+/// Decodes a `meshoptimizer` compressed vertex buffer (v0 or v1) into `vertex_count * vertex_size` bytes.
+pub fn meshopt_decode_vertex_buffer(
+    encoded: [u8],
+    vertex_count: u64,
+    vertex_size: u64,
+) -> Vec<u8> fails { Error } {
+    if vertex_size == 0 || vertex_size > 256 || (vertex_size % 4) != 0 {
+        fail .Corrupt { message: "invalid meshopt vertex size $vertex_size" }
+    }
+    let total = checked_mul_u64(vertex_count, vertex_size, "meshopt vertex total")?
+    if encoded.len() < 1 { fail .Truncated { context: "meshopt vertex header" } }
+    let header = encoded[0]
+    if (header & 0xF0) != MESHOPT_VERTEX_HEADER {
+        fail .InvalidMagic { context: "meshopt vertex buffer" }
+    }
+    let version = header & 0x0F
+    if version > MESHOPT_MAX_VERSION {
+        fail .UnsupportedVersion { context: "meshopt vertex buffer", found: version.to_u32() }
+    }
+    let tail_size = vertex_size + (if version == 0 { 0 } else { vertex_size / 4 })
+    let tail_min = if version == 0 { TAIL_MIN_SIZE_V0 } else { TAIL_MIN_SIZE_V1 }
+    let tail_pad = if tail_size < tail_min { tail_min } else { tail_size }
+    if encoded.len() - 1 < tail_pad {
+        fail .Truncated { context: "meshopt vertex tail" }
+    }
+
+    let tail_start = encoded.len() - tail_size
+    let last_vertex = Vec.with_capacity<u8>(vertex_size)
+    for i in 0..vertex_size { last_vertex.push(encoded[tail_start + i]) }
+
+    let out = Vec.with_capacity<u8>(total)
+    for _ in 0..total { out.push(0) }
+
+    let scratch = Vec.with_capacity<u8>(VERTEX_BLOCK_MAX_SIZE * 4)
+    for _ in 0..(VERTEX_BLOCK_MAX_SIZE * 4) { scratch.push(0) }
+
+    let block_max = meshopt_vertex_block_size(vertex_size)
+    let pos: u64 = 1
+    let data_end = encoded.len()
+    let vertex_offset: u64 = 0
+
+    while vertex_offset < vertex_count {
+        let rem = vertex_count - vertex_offset
+        let block_size = if rem < block_max { rem } else { block_max }
+        let aligned = (block_size + BYTE_GROUP_SIZE - 1) & ((BYTE_GROUP_SIZE - 1) ^ std.u64.MAX)
+
+        let control_size: u64 = if version == 0 { 0 } else { vertex_size / 4 }
+        if data_end - pos < control_size {
+            fail .Truncated { context: "meshopt vertex block control" }
+        }
+        let control_off = pos
+        pos += control_size
+
+        let k: u64 = 0
+        while k < vertex_size {
+            let ctrl_byte: u8 = if version == 0 { 0 } else { encoded[control_off + k / 4] }
+            for j in 0..4 {
+                let ctrl = ((ctrl_byte.to_u32() >> (j.to_u32() * 2)) & 3).to_u8()
+                let lane_off = j * aligned
+                if ctrl == 3 {
+                    if data_end - pos < block_size {
+                        fail .Truncated { context: "meshopt vertex literal lane" }
+                    }
+                    for i in 0..block_size { scratch[lane_off + i] = encoded[pos + i] }
+                    pos += block_size
+                } else if ctrl == 2 {
+                    for i in 0..aligned { scratch[lane_off + i] = 0 }
+                } else {
+                    pos = decode_bytes_stream(encoded, pos, data_end, aligned, version, ctrl, mut scratch, lane_off)?
+                }
+            }
+
+            let channel: u8 = if version == 0 { 0 } else { encoded[tail_start + vertex_size + k / 4] }
+            let dst_base = vertex_offset * vertex_size
+            let ch_kind = channel & 3
+            if ch_kind == 0 {
+                decode_deltas_u8(scratch, aligned, mut out, dst_base, k, block_size, vertex_size, last_vertex)
+            } else if ch_kind == 1 {
+                decode_deltas_u16(scratch, aligned, mut out, dst_base, k, block_size, vertex_size, last_vertex)
+            } else if ch_kind == 2 {
+                let rot = (32u32 - (channel >> 4).to_u32()) & 31
+                decode_deltas_xor_u32(scratch, aligned, mut out, dst_base, k, block_size, vertex_size, last_vertex, rot)
+            } else {
+                fail .Corrupt { message: "invalid meshopt channel kind $ch_kind" }
+            }
+            k += 4
+        }
+
+        let last_src = (vertex_offset + block_size - 1) * vertex_size
+        for i in 0..vertex_size { last_vertex[i] = out[last_src + i] }
+        vertex_offset += block_size
+    }
+
+    if data_end - pos != tail_pad {
+        fail .Corrupt { message: "meshopt vertex stream trailing bytes mismatch" }
+    }
+    out
+}
+
+priv fn decode_vbyte_meshopt(src: [u8], pos: u64) -> (u32, u64) fails { Error } {
+    if pos >= src.len() { fail .Truncated { context: "meshopt vbyte" } }
+    let lead = src[pos]
+    let cur = pos + 1
+    if lead < 128 { return (lead.to_u32(), cur) }
+    let result: u32 = (lead & 127).to_u32()
+    let shift: u32 = 7
+    for _ in 0..4 {
+        if cur >= src.len() { fail .Truncated { context: "meshopt vbyte continuation" } }
+        let grp = src[cur]
+        cur += 1
+        result |= (grp & 127).to_u32() << shift
+        shift += 7
+        if grp < 128 { break }
+    }
+    (result, cur)
+}
+
+@overflow(wrap)
+priv fn decode_index_delta(src: [u8], pos: u64, last: u32) -> (u32, u64) fails { Error } {
+    let (v, next_pos) = decode_vbyte_meshopt(src, pos)?
+    let d: u32 = (v >> 1) ^ (0u32 - (v & 1))
+    (last + d, next_pos)
+}
+
+priv fn write_index_elem(mut out: std.bytes.Bytes, index_size: u64, v: u32) {
+    if index_size == 2 {
+        out.push_u16_le((v & 0xFFFF).to_u16())
+    } else {
+        out.push_u32_le(v)
+    }
+}
+
+/// Decodes a `meshoptimizer` compressed triangle index buffer (v0 or v1) into `index_count * index_size` bytes.
+@overflow(wrap)
+pub fn meshopt_decode_index_buffer(
+    encoded: [u8],
+    index_count: u64,
+    index_size: u64,
+) -> Vec<u8> fails { Error } {
+    if (index_count % 3) != 0 || (index_size != 2 && index_size != 4) {
+        fail .Corrupt { message: "invalid meshopt index buffer params ($index_count x $index_size)" }
+    }
+    let tri_count = index_count / 3
+    if encoded.len() < 1 + tri_count + 16 {
+        fail .Truncated { context: "meshopt index buffer" }
+    }
+    let header = encoded[0]
+    if (header & 0xF0) != MESHOPT_INDEX_HEADER {
+        fail .InvalidMagic { context: "meshopt index buffer" }
+    }
+    let version = header & 0x0F
+    if version > MESHOPT_MAX_VERSION {
+        fail .UnsupportedVersion { context: "meshopt index buffer", found: version.to_u32() }
+    }
+
+    let edge_a: [u32; 16] = [0xFFFF_FFFF; 16]
+    let edge_b: [u32; 16] = [0xFFFF_FFFF; 16]
+    let vfifo: [u32; 16] = [0xFFFF_FFFF; 16]
+    let edge_off: u64 = 0
+    let vert_off: u64 = 0
+    let next_v: u32 = 0
+    let last_v: u32 = 0
+    let fecmax: u8 = if version >= 1 { 13 } else { 15 }
+
+    let code_pos: u64 = 1
+    let code_end: u64 = 1 + tri_count
+    let data_pos: u64 = code_end
+    let data_safe_end: u64 = encoded.len() - 16
+    let table_off: u64 = data_safe_end
+
+    let out = std.bytes.Bytes.with_capacity(index_count * index_size)
+
+    while code_pos < code_end {
+        let codetri = encoded[code_pos]
+        code_pos += 1
+
+        if codetri < 0xF0 {
+            let fe = (codetri >> 4).to_u64()
+            let ei = (edge_off - 1 - fe) & 15
+            let a = edge_a[ei]
+            let b = edge_b[ei]
+            let fec = codetri & 15
+            let c: u32 = 0
+
+            if fec < fecmax {
+                let vi = (vert_off - 1 - fec.to_u64()) & 15
+                let cf = vfifo[vi]
+                if fec == 0 {
+                    c = next_v
+                    next_v += 1
+                    vfifo[vert_off] = c
+                    vert_off = (vert_off + 1) & 15
+                } else {
+                    c = cf
+                    vfifo[vert_off] = c
+                }
+            } else {
+                if data_pos > data_safe_end {
+                    fail .Truncated { context: "meshopt triangle free index" }
+                }
+                if fec != 15 {
+                    let delta = (fec.to_i32() * 2 - 27).to_u32()
+                    c = last_v + delta
+                    last_v = c
+                } else {
+                    let (dec, np) = decode_index_delta(encoded, data_pos, last_v)?
+                    data_pos = np
+                    c = dec
+                    last_v = c
+                }
+                vfifo[vert_off] = c
+                vert_off = (vert_off + 1) & 15
+            }
+
+            edge_a[edge_off] = c; edge_b[edge_off] = b; edge_off = (edge_off + 1) & 15
+            edge_a[edge_off] = a; edge_b[edge_off] = c; edge_off = (edge_off + 1) & 15
+
+            write_index_elem(mut out, index_size, a)
+            write_index_elem(mut out, index_size, b)
+            write_index_elem(mut out, index_size, c)
+        } else if codetri < 0xFE {
+            let codeaux = encoded[table_off + (codetri & 15).to_u64()]
+            let feb = codeaux >> 4
+            let fec = codeaux & 15
+
+            let a = next_v
+            next_v += 1
+
+            let b: u32 = if feb == 0 {
+                let v = next_v
+                next_v += 1
+                v
+            } else {
+                vfifo[(vert_off - feb.to_u64()) & 15]
+            }
+
+            let c: u32 = if fec == 0 {
+                let v = next_v
+                next_v += 1
+                v
+            } else {
+                vfifo[(vert_off - fec.to_u64()) & 15]
+            }
+
+            write_index_elem(mut out, index_size, a)
+            write_index_elem(mut out, index_size, b)
+            write_index_elem(mut out, index_size, c)
+
+            vfifo[vert_off] = a; vert_off = (vert_off + 1) & 15
+            vfifo[vert_off] = b; if feb == 0 { vert_off = (vert_off + 1) & 15 }
+            vfifo[vert_off] = c; if fec == 0 { vert_off = (vert_off + 1) & 15 }
+
+            edge_a[edge_off] = b; edge_b[edge_off] = a; edge_off = (edge_off + 1) & 15
+            edge_a[edge_off] = c; edge_b[edge_off] = b; edge_off = (edge_off + 1) & 15
+            edge_a[edge_off] = a; edge_b[edge_off] = c; edge_off = (edge_off + 1) & 15
+        } else {
+            if data_pos > data_safe_end {
+                fail .Truncated { context: "meshopt triangle slow codeaux" }
+            }
+            let codeaux = encoded[data_pos]
+            data_pos += 1
+            let fea: u8 = if codetri == 0xFE { 0 } else { 15 }
+            let feb = codeaux >> 4
+            let fec = codeaux & 15
+
+            if codeaux == 0 { next_v = 0 }
+
+            let a: u32 = if fea == 0 { let v = next_v; next_v += 1; v } else { 0 }
+            let b: u32 = if feb == 0 {
+                let v = next_v; next_v += 1; v
+            } else {
+                vfifo[(vert_off - feb.to_u64()) & 15]
+            }
+            let c: u32 = if fec == 0 {
+                let v = next_v; next_v += 1; v
+            } else {
+                vfifo[(vert_off - fec.to_u64()) & 15]
+            }
+
+            if fea == 15 {
+                let (dec, np) = decode_index_delta(encoded, data_pos, last_v)?
+                data_pos = np; a = dec; last_v = dec
+            }
+            if feb == 15 {
+                let (dec, np) = decode_index_delta(encoded, data_pos, last_v)?
+                data_pos = np; b = dec; last_v = dec
+            }
+            if fec == 15 {
+                let (dec, np) = decode_index_delta(encoded, data_pos, last_v)?
+                data_pos = np; c = dec; last_v = dec
+            }
+
+            write_index_elem(mut out, index_size, a)
+            write_index_elem(mut out, index_size, b)
+            write_index_elem(mut out, index_size, c)
+
+            vfifo[vert_off] = a; vert_off = (vert_off + 1) & 15
+            vfifo[vert_off] = b; if feb == 0 || feb == 15 { vert_off = (vert_off + 1) & 15 }
+            vfifo[vert_off] = c; if fec == 0 || fec == 15 { vert_off = (vert_off + 1) & 15 }
+
+            edge_a[edge_off] = b; edge_b[edge_off] = a; edge_off = (edge_off + 1) & 15
+            edge_a[edge_off] = c; edge_b[edge_off] = b; edge_off = (edge_off + 1) & 15
+            edge_a[edge_off] = a; edge_b[edge_off] = c; edge_off = (edge_off + 1) & 15
+        }
+    }
+
+    if data_pos != data_safe_end {
+        fail .Corrupt { message: "meshopt index stream trailing bytes mismatch" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a `meshoptimizer` compressed index sequence (`0xd0`/`0xd1`) into `index_count * index_size` bytes.
+@overflow(wrap)
+pub fn meshopt_decode_index_sequence(
+    encoded: [u8],
+    index_count: u64,
+    index_size: u64,
+) -> Vec<u8> fails { Error } {
+    if index_size != 2 && index_size != 4 {
+        fail .Corrupt { message: "invalid meshopt index sequence size $index_size" }
+    }
+    if encoded.len() < 1 + index_count + 4 {
+        fail .Truncated { context: "meshopt index sequence" }
+    }
+    let header = encoded[0]
+    if (header & 0xF0) != MESHOPT_SEQ_HEADER {
+        fail .InvalidMagic { context: "meshopt index sequence" }
+    }
+    let version = header & 0x0F
+    if version > MESHOPT_MAX_VERSION {
+        fail .UnsupportedVersion { context: "meshopt index sequence", found: version.to_u32() }
+    }
+
+    let data_pos: u64 = 1
+    let data_safe_end: u64 = encoded.len() - 4
+    let last: [u32; 2] = [0, 0]
+    let out = std.bytes.Bytes.with_capacity(index_count * index_size)
+
+    for _ in 0..index_count {
+        if data_pos >= data_safe_end {
+            fail .Truncated { context: "meshopt index sequence item" }
+        }
+        let (v0, np) = decode_vbyte_meshopt(encoded, data_pos)?
+        data_pos = np
+        let current = (v0 & 1).to_u64()
+        let v = v0 >> 1
+        let d: u32 = (v >> 1) ^ (0u32 - (v & 1))
+        let index = last[current] + d
+        last[current] = index
+        write_index_elem(mut out, index_size, index)
+    }
+
+    if data_pos != data_safe_end {
+        fail .Corrupt { message: "meshopt index sequence trailing bytes mismatch" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// Source 2 VBIB / MBUF / CTRL+MVTX+MIDX + DXGI Attribute Unpacking
+// ============================================================================
+
+priv const MAX_BUFFER_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_VB_ATTRS: u64 = 64
+priv const MAX_VB_COUNT: u64 = 256
+
+pub struct InputField {
+    pub semantic_name: str
+    pub semantic_index: u32
+    pub format: u32
+    pub offset: u64
+    pub slot: u32
+}
+
+pub struct VertexBuffer {
+    pub element_count: u64
+    pub stride: u64
+    pub fields: Vec<InputField>
+    pub data: Vec<u8>
+}
+
+pub fn VertexBuffer.find_field(vb: VertexBuffer, semantic: str, index: u32) -> Option<InputField> {
+    for f in vb.fields {
+        if f.semantic_index == index && eq_ascii_ci(f.semantic_name, semantic) {
+            return .Some(InputField {
+                semantic_name: f.semantic_name.clone(),
+                semantic_index: f.semantic_index,
+                format: f.format,
+                offset: f.offset,
+                slot: f.slot,
+            })
+        }
+    }
+    .None
+}
+
+pub fn VertexBuffer.read_f32x4(vb: VertexBuffer, f: InputField, vertex_index: u64) -> Option<[f32; 4]> {
+    if vertex_index >= vb.element_count { return .None }
+    let start = vertex_index * vb.stride
+    if start + vb.stride > vb.data.len() || f.offset >= vb.stride { return .None }
+    let row = vb.data.view_of()[start + f.offset..start + vb.stride]
+    decode_dxgi_f32x4(row, f.format)
+}
+
+pub fn VertexBuffer.read_raw4(vb: VertexBuffer, f: InputField, vertex_index: u64) -> Option<[u8; 4]> {
+    if vertex_index >= vb.element_count { return .None }
+    let base = vertex_index * vb.stride + f.offset
+    if base + 4 > vb.data.len() { return .None }
+    let d = vb.data.view_of()
+    .Some([d[base], d[base + 1], d[base + 2], d[base + 3]])
+}
+
+pub struct IndexBuffer {
+    pub element_count: u64
+    pub element_size: u64
+    pub data: Vec<u8>
+}
+
+pub fn IndexBuffer.slice_u32(ib: IndexBuffer, start: u64, count: u64) -> Vec<u32> fails { Error } {
+    let end = checked_add_u64(start, count, "index slice")?
+    if end > ib.element_count { fail .Truncated { context: "index buffer range" } }
+    let out = Vec.with_capacity<u32>(count)
+    let d = ib.data.view_of()
+    if ib.element_size == 2 {
+        let byte_end = checked_mul_u64(end, 2, "u16 index bytes")?
+        if byte_end > d.len() { fail .Truncated { context: "u16 index slice" } }
+        for i in start..end {
+            out.push(std.bytes.load_u16_le(d, i * 2).to_u32())
+        }
+    } else if ib.element_size == 4 {
+        let byte_end = checked_mul_u64(end, 4, "u32 index bytes")?
+        if byte_end > d.len() { fail .Truncated { context: "u32 index slice" } }
+        for i in start..end {
+            out.push(std.bytes.load_u32_le(d, i * 4))
+        }
+    } else {
+        fail .Corrupt { message: "unsupported index element size ${ib.element_size}" }
+    }
+    out
+}
+
+pub struct MeshBuffers {
+    pub name: str
+    pub mesh_index: u64
+    pub mdat_block: Option<u64>
+    pub vertex_buffers: Vec<VertexBuffer>
+    pub index_buffers: Vec<IndexBuffer>
+}
+
+priv fn is_zstd_magic(raw: [u8]) -> bool {
+    raw.len() >= 4 && raw[0] == 0x28 && raw[1] == 0xB5 && raw[2] == 0x2F && raw[3] == 0xFD
+}
+
+priv fn decode_zstd_buf(raw: [u8]) -> Vec<u8> fails { Error } {
+    try { std.compress.zstd.decompress(raw, MAX_BUFFER_BYTES)? } catch {
+        e => fail .Decompress { message: "Zstd buffer: ${std.text.show(e)}" }
+    }
+}
+
+priv fn decode_vertex_bytes(raw: [u8], count: u64, stride: u64, meshopt: bool, zstd: bool) -> Vec<u8> fails { Error } {
+    let total = checked_mul_u64(count, stride, "vertex buffer total")?
+    if total > MAX_BUFFER_BYTES { fail .Corrupt { message: "vertex buffer exceeds limit" } }
+    if total == 0 { return [] }
+    let src_owned: Vec<u8> = if zstd { decode_zstd_buf(raw)? } else { [] }
+    let src: [u8] = if zstd { src_owned.view_of() } else { raw }
+    if !meshopt {
+        if src.len() < total { fail .Truncated { context: "uncompressed vertex buffer" } }
+        let b = std.bytes.Bytes.with_capacity(total)
+        b.push_bytes(src[0..total])
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    meshopt_decode_vertex_buffer(src, count, stride)?
+}
+
+priv fn decode_index_bytes(
+    raw: [u8],
+    count: u64,
+    elem_size: u64,
+    meshopt: bool,
+    index_seq: bool,
+    zstd: bool,
+) -> Vec<u8> fails { Error } {
+    if elem_size != 2 && elem_size != 4 {
+        fail .Corrupt { message: "unsupported index element size $elem_size" }
+    }
+    let total = checked_mul_u64(count, elem_size, "index buffer total")?
+    if total > MAX_BUFFER_BYTES { fail .Corrupt { message: "index buffer exceeds limit" } }
+    if total == 0 { return [] }
+    let src_owned: Vec<u8> = if zstd { decode_zstd_buf(raw)? } else { [] }
+    let src: [u8] = if zstd { src_owned.view_of() } else { raw }
+    if !meshopt {
+        if src.len() < total { fail .Truncated { context: "uncompressed index buffer" } }
+        let b = std.bytes.Bytes.with_capacity(total)
+        b.push_bytes(src[0..total])
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if index_seq {
+        meshopt_decode_index_sequence(src, count, elem_size)?
+    } else {
+        meshopt_decode_index_buffer(src, count, elem_size)?
+    }
+}
+
+/// Parses a standalone binary `VBIB` or `MBUF` block into decoded vertex and index buffers.
+pub fn parse_vbib_block(bytes: [u8]) -> (Vec<VertexBuffer>, Vec<IndexBuffer>) fails { Error } {
+    if bytes.len() < 16 { fail .Truncated { context: "VBIB header" } }
+    let vb_offset = read_u32_at(bytes, 0, "VBIB vb_offset")?.to_u64()
+    let vb_count = read_u32_at(bytes, 4, "VBIB vb_count")?.to_u64()
+    let ib_offset = checked_add_u64(8, read_u32_at(bytes, 8, "VBIB ib_offset")?.to_u64(), "VBIB ib_offset")?
+    let ib_count = read_u32_at(bytes, 12, "VBIB ib_count")?.to_u64()
+    if vb_count > MAX_VB_COUNT || ib_count > MAX_VB_COUNT {
+        fail .Corrupt { message: "VBIB buffer count exceeds limit" }
+    }
+
+    let vbs = Vec.with_capacity<VertexBuffer>(vb_count)
+    for i in 0..vb_count {
+        let base = checked_add_u64(vb_offset, i * 24, "VBIB vb header")?
+        if checked_add_u64(base, 24, "VBIB vb header")? > bytes.len() {
+            fail .Truncated { context: "VBIB vb header" }
+        }
+        let count = read_u32_at(bytes, base, "VBIB count")?.to_u64()
+        let raw_stride = read_u32_at(bytes, base + 4, "VBIB stride")?
+        let stride = (raw_stride & 0x3FFF_FFFF).to_u64()
+        let attrs_off = checked_add_u64(base + 8, read_u32_at(bytes, base + 8, "VBIB attrs")?.to_u64(), "VBIB attrs")?
+        let attrs_count = read_u32_at(bytes, base + 12, "VBIB attrs count")?.to_u64()
+        let data_off = checked_add_u64(base + 16, read_u32_at(bytes, base + 16, "VBIB data")?.to_u64(), "VBIB data")?
+        let data_size = read_u32_at(bytes, base + 20, "VBIB data size")?.to_u64()
+        if attrs_count > MAX_VB_ATTRS { fail .Corrupt { message: "VBIB attrs count exceeds limit" } }
+
+        let fields = Vec.with_capacity<InputField>(attrs_count)
+        for a in 0..attrs_count {
+            let ab = checked_add_u64(attrs_off, a * 56, "VBIB attr")?
+            if checked_add_u64(ab, 56, "VBIB attr")? > bytes.len() {
+                fail .Truncated { context: "VBIB attr" }
+            }
+            let nul: u64 = 0
+            while nul < 32 && bytes[ab + nul] != 0 { nul += 1 }
+            let sname = try { std.text.from_utf8_slice(bytes[ab..ab + nul])? } catch {
+                std.Malformed { .. } => fail .Corrupt { message: "VBIB attr utf8" }
+            }
+            let sidx = read_u32_at(bytes, ab + 32, "VBIB sidx")?
+            let fmt = read_u32_at(bytes, ab + 36, "VBIB fmt")?
+            let off = read_u32_at(bytes, ab + 40, "VBIB off")?.to_u64()
+            let slot = read_u32_at(bytes, ab + 44, "VBIB slot")?
+            fields.push(InputField {
+                semantic_name: move sname,
+                semantic_index: sidx,
+                format: fmt,
+                offset: off,
+                slot: slot,
+            })
+        }
+
+        let data_end = checked_add_u64(data_off, data_size, "VBIB data end")?
+        if data_end > bytes.len() { fail .Truncated { context: "VBIB vertex data" } }
+        let raw = bytes[data_off..data_end]
+        let expected = checked_mul_u64(count, stride, "VBIB expected")?
+        let zstd = is_zstd_magic(raw)
+        let payload_owned: Vec<u8> = if zstd { decode_zstd_buf(raw)? } else { [] }
+        let payload: [u8] = if zstd { payload_owned.view_of() } else { raw }
+        let compressed = (raw_stride & 0x8000_0000) != 0 || (payload.len() != expected && expected > 0)
+        let data = decode_vertex_bytes(payload, count, stride, compressed, false)?
+        vbs.push(VertexBuffer { element_count: count, stride: stride, fields: move fields, data: move data })
+    }
+
+    let ibs = Vec.with_capacity<IndexBuffer>(ib_count)
+    for i in 0..ib_count {
+        let base = checked_add_u64(ib_offset, i * 24, "VBIB ib header")?
+        if checked_add_u64(base, 24, "VBIB ib header")? > bytes.len() {
+            fail .Truncated { context: "VBIB ib header" }
+        }
+        let count = read_u32_at(bytes, base, "VBIB ib count")?.to_u64()
+        let raw_size = read_u32_at(bytes, base + 4, "VBIB ib size")?
+        let size = (raw_size & 0x3FFF_FFFF).to_u64()
+        let data_off = checked_add_u64(base + 16, read_u32_at(bytes, base + 16, "VBIB ib data")?.to_u64(), "VBIB ib data")?
+        let data_size = read_u32_at(bytes, base + 20, "VBIB ib data size")?.to_u64()
+        let data_end = checked_add_u64(data_off, data_size, "VBIB ib end")?
+        if data_end > bytes.len() { fail .Truncated { context: "VBIB index data" } }
+        let raw = bytes[data_off..data_end]
+        let expected = checked_mul_u64(count, size, "VBIB ib expected")?
+        let zstd = is_zstd_magic(raw)
+        let payload_owned: Vec<u8> = if zstd { decode_zstd_buf(raw)? } else { [] }
+        let payload: [u8] = if zstd { payload_owned.view_of() } else { raw }
+        let compressed = (raw_size & 0x8000_0000) != 0 || (payload.len() != expected && expected > 0)
+        let data: Vec<u8> = if compressed {
+            match (try decode_index_bytes(payload, count, size, true, false, false)) {
+                .Ok(d) => move d
+                .Err(_) => decode_index_bytes(payload, count, size, true, true, false)?
+            }
+        } else {
+            decode_index_bytes(payload, count, size, false, false, false)?
+        }
+        ibs.push(IndexBuffer { element_count: count, element_size: size, data: move data })
+    }
+
+    (move vbs, move ibs)
+}
+
+/// Decodes all embedded meshes from a `.vmdl_c` `CTRL` block (`MVTX`/`MIDX`/`MDAT`) or a `.vmesh_c` `VBIB`/`MBUF`.
+pub fn decode_resource_meshes(res: Resource, bytes: [u8]) -> Vec<MeshBuffers> fails { Error } {
+    if res.block(make_tag4("CTRL")) is .Some(ctrl_block) {
+        let ctrl = res.decode_kv3_block(bytes, ctrl_block)?
+        if ctrl.root.get_array("embedded_meshes") is .Some(embedded) {
+            let out = Vec.with_capacity<MeshBuffers>(embedded.len())
+            for idx in 0..embedded.len() {
+                out.push(decode_ctrl_mesh(res, bytes, embedded[idx], idx)?)
+            }
+            return out
+        }
+    }
+    let vbib_opt = res.block_bytes(bytes, make_tag4("VBIB"))
+    let raw_opt = if vbib_opt.is_some() { vbib_opt } else { res.block_bytes(bytes, make_tag4("MBUF")) }
+    if raw_opt is .Some(vbib_bytes) {
+        let (vbs, ibs) = parse_vbib_block(vbib_bytes)?
+        let mdat_block: Option<u64> = .None
+        for i in 0..res.blocks.len() {
+            let t = res.blocks[i].tag
+            if tag4_eq(t, make_tag4("MDAT")) || tag4_eq(t, make_tag4("DATA")) {
+                mdat_block = .Some(i)
+                break
+            }
+        }
+        return [MeshBuffers {
+            name: "",
+            mesh_index: 0,
+            mdat_block: mdat_block,
+            vertex_buffers: move vbs,
+            index_buffers: move ibs,
+        }]
+    }
+    []
+}
+
+priv fn decode_ctrl_mesh(res: Resource, bytes: [u8], mesh: Kv3Value, fallback_idx: u64) -> MeshBuffers fails { Error } {
+    let name = mesh.get_str("m_Name") ?? (mesh.get_str("name") ?? "")
+    let mesh_index = mesh.get_u64("m_nMeshIndex") ?? (mesh.get_u64("mesh_index") ?? fallback_idx)
+    let mdat_i64 = mesh.get_i64("m_nDataBlock")
+    let mdat_val = if mdat_i64.is_some() { mdat_i64 } else { mesh.get_i64("data_block") }
+    let mdat_block: Option<u64> = if mdat_val is .Some(v) && v >= 0 { .Some(v.to_u64()) } else { .None }
+
+    let vbs: Vec<VertexBuffer> = []
+    if mesh.get_array("m_vertexBuffers") is .Some(arr) {
+        if arr.len() > MAX_VB_COUNT { fail .Corrupt { message: "too many CTRL vertex buffers" } }
+        for i in 0..arr.len() {
+            vbs.push(decode_ctrl_vb(res, bytes, arr[i])?)
+        }
+    }
+
+    let ibs: Vec<IndexBuffer> = []
+    if mesh.get_array("m_indexBuffers") is .Some(arr) {
+        if arr.len() > MAX_VB_COUNT { fail .Corrupt { message: "too many CTRL index buffers" } }
+        for i in 0..arr.len() {
+            ibs.push(decode_ctrl_ib(res, bytes, arr[i])?)
+        }
+    }
+
+    if vbs.is_empty() && ibs.is_empty() {
+        let vb_i64 = mesh.get_i64("vbib_block")
+        let vb_v = if vb_i64.is_some() { vb_i64 } else { mesh.get_i64("m_nVBIBBlock") }
+        if vb_v is .Some(bi) && bi >= 0 && bi.to_u64() < res.blocks.len() {
+            let (pvbs, pibs) = parse_vbib_block(res.slice(bytes, res.blocks[bi.to_u64()]))?
+            vbs = move pvbs
+            ibs = move pibs
+        }
+    }
+
+    MeshBuffers {
+        name: move name,
+        mesh_index: mesh_index,
+        mdat_block: mdat_block,
+        vertex_buffers: move vbs,
+        index_buffers: move ibs,
+    }
+}
+
+priv fn decode_ctrl_vb(res: Resource, bytes: [u8], vb: Kv3Value) -> VertexBuffer fails { Error } {
+    let .Some(bidx_i) = vb.get_i64("m_nBlockIndex") else {
+        fail .Corrupt { message: "CTRL vertex buffer missing m_nBlockIndex" }
+    }
+    if bidx_i < 0 || bidx_i.to_u64() >= res.blocks.len() {
+        fail .Corrupt { message: "CTRL vertex block index $bidx_i out of range" }
+    }
+    let raw = res.slice(bytes, res.blocks[bidx_i.to_u64()])
+    let count = vb.get_u64("m_nElementCount") ?? 0
+    let stride = vb.get_u64("m_nElementSizeInBytes") ?? 0
+    let meshopt = vb.get_bool("m_bMeshoptCompressed") ?? false
+    let zstd = vb.get_bool("m_bCompressedZSTD") ?? false
+
+    let fields: Vec<InputField> = []
+    if vb.get_array("m_inputLayoutFields") is .Some(layout) {
+        if layout.len() > MAX_VB_ATTRS { fail .Corrupt { message: "too many input layout fields" } }
+        for i in 0..layout.len() {
+            let f = layout[i]
+            fields.push(InputField {
+                semantic_name: f.get_str("m_pSemanticName") ?? "",
+                semantic_index: (f.get_u64("m_nSemanticIndex") ?? 0).to_u32(),
+                format: (f.get_u64("m_Format") ?? 0).to_u32(),
+                offset: f.get_u64("m_nOffset") ?? 0,
+                slot: (f.get_u64("m_nSlot") ?? 0).to_u32(),
+            })
+        }
+    }
+    let data = decode_vertex_bytes(raw, count, stride, meshopt, zstd)?
+    VertexBuffer { element_count: count, stride: stride, fields: move fields, data: move data }
+}
+
+priv fn decode_ctrl_ib(res: Resource, bytes: [u8], ib: Kv3Value) -> IndexBuffer fails { Error } {
+    let .Some(bidx_i) = ib.get_i64("m_nBlockIndex") else {
+        fail .Corrupt { message: "CTRL index buffer missing m_nBlockIndex" }
+    }
+    if bidx_i < 0 || bidx_i.to_u64() >= res.blocks.len() {
+        fail .Corrupt { message: "CTRL index block index $bidx_i out of range" }
+    }
+    let raw = res.slice(bytes, res.blocks[bidx_i.to_u64()])
+    let count = ib.get_u64("m_nElementCount") ?? 0
+    let elem_size = ib.get_u64("m_nElementSizeInBytes") ?? 2
+    let meshopt = ib.get_bool("m_bMeshoptCompressed") ?? false
+    let index_seq = ib.get_bool("m_bMeshoptIndexSequence") ?? false
+    let zstd = ib.get_bool("m_bCompressedZSTD") ?? false
+    let data = decode_index_bytes(raw, count, elem_size, meshopt, index_seq, zstd)?
+    IndexBuffer { element_count: count, element_size: elem_size, data: move data }
+}
+
+/// Converts an IEEE-754 binary16 (`f16`) bit pattern to `f32`.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = (bits & 0x8000).to_u32() << 16
+    let exp = ((bits >> 10) & 0x1F).to_u32()
+    let frac = (bits & 0x03FF).to_u32()
+    let out_bits: u32 = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let e: u32 = 127 - 14
+            let m = frac
+            while (m & 0x0400) == 0 {
+                m = m << 1
+                e -= 1
+            }
+            m = m & 0x03FF
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    }
+    std.f32.from_bits(out_bits)
+}
+
+/// Decodes a DXGI_FORMAT vertex attribute slice into `[f32; 4]`.
+pub fn decode_dxgi_f32x4(slice: [u8], format: u32) -> Option<[f32; 4]> {
+    match format {
+        // R32G32B32A32_FLOAT
+        2 => {
+            if slice.len() < 16 { return .None }
+            .Some([
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 0)),
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 4)),
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 8)),
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 12)),
+            ])
+        }
+        // R32G32B32_FLOAT
+        6 => {
+            if slice.len() < 12 { return .None }
+            .Some([
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 0)),
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 4)),
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 8)),
+                1.0,
+            ])
+        }
+        // R16G16B16A16_FLOAT
+        10 => {
+            if slice.len() < 8 { return .None }
+            .Some([
+                f16_to_f32(std.bytes.load_u16_le(slice, 0)),
+                f16_to_f32(std.bytes.load_u16_le(slice, 2)),
+                f16_to_f32(std.bytes.load_u16_le(slice, 4)),
+                f16_to_f32(std.bytes.load_u16_le(slice, 6)),
+            ])
+        }
+        // R16G16B16A16_UNORM
+        11 => {
+            if slice.len() < 8 { return .None }
+            .Some([
+                std.bytes.load_u16_le(slice, 0).to_f32() / 65535.0,
+                std.bytes.load_u16_le(slice, 2).to_f32() / 65535.0,
+                std.bytes.load_u16_le(slice, 4).to_f32() / 65535.0,
+                std.bytes.load_u16_le(slice, 6).to_f32() / 65535.0,
+            ])
+        }
+        // R16G16B16A16_UINT
+        12 => {
+            if slice.len() < 8 { return .None }
+            .Some([
+                std.bytes.load_u16_le(slice, 0).to_f32(),
+                std.bytes.load_u16_le(slice, 2).to_f32(),
+                std.bytes.load_u16_le(slice, 4).to_f32(),
+                std.bytes.load_u16_le(slice, 6).to_f32(),
+            ])
+        }
+        // R16G16B16A16_SNORM
+        13 => {
+            if slice.len() < 8 { return .None }
+            .Some([
+                (std.bytes.load_i16_le(slice, 0).to_f32() / 32767.0).max(-1.0),
+                (std.bytes.load_i16_le(slice, 2).to_f32() / 32767.0).max(-1.0),
+                (std.bytes.load_i16_le(slice, 4).to_f32() / 32767.0).max(-1.0),
+                (std.bytes.load_i16_le(slice, 6).to_f32() / 32767.0).max(-1.0),
+            ])
+        }
+        // R16G16B16A16_SINT
+        14 => {
+            if slice.len() < 8 { return .None }
+            .Some([
+                std.bytes.load_i16_le(slice, 0).to_f32(),
+                std.bytes.load_i16_le(slice, 2).to_f32(),
+                std.bytes.load_i16_le(slice, 4).to_f32(),
+                std.bytes.load_i16_le(slice, 6).to_f32(),
+            ])
+        }
+        // R32G32_FLOAT
+        16 => {
+            if slice.len() < 8 { return .None }
+            .Some([
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 0)),
+                std.f32.from_bits(std.bytes.load_u32_le(slice, 4)),
+                0.0,
+                1.0,
+            ])
+        }
+        // R10G10B10A2_UNORM
+        24 => {
+            if slice.len() < 4 { return .None }
+            let v = std.bytes.load_u32_le(slice, 0)
+            .Some([
+                (v & 0x3FF).to_f32() / 1023.0,
+                ((v >> 10) & 0x3FF).to_f32() / 1023.0,
+                ((v >> 20) & 0x3FF).to_f32() / 1023.0,
+                ((v >> 30) & 0x3).to_f32() / 3.0,
+            ])
+        }
+        // R8G8B8A8_UNORM
+        28 => {
+            if slice.len() < 4 { return .None }
+            .Some([
+                slice[0].to_f32() / 255.0,
+                slice[1].to_f32() / 255.0,
+                slice[2].to_f32() / 255.0,
+                slice[3].to_f32() / 255.0,
+            ])
+        }
+        // R8G8B8A8_UINT
+        30 => {
+            if slice.len() < 4 { return .None }
+            .Some([slice[0].to_f32(), slice[1].to_f32(), slice[2].to_f32(), slice[3].to_f32()])
+        }
+        // R8G8B8A8_SNORM
+        31 => {
+            if slice.len() < 4 { return .None }
+            .Some([
+                (slice[0].to_i8().to_f32() / 127.0).max(-1.0),
+                (slice[1].to_i8().to_f32() / 127.0).max(-1.0),
+                (slice[2].to_i8().to_f32() / 127.0).max(-1.0),
+                (slice[3].to_i8().to_f32() / 127.0).max(-1.0),
+            ])
+        }
+        // R16G16_FLOAT
+        34 => {
+            if slice.len() < 4 { return .None }
+            .Some([f16_to_f32(std.bytes.load_u16_le(slice, 0)), f16_to_f32(std.bytes.load_u16_le(slice, 2)), 0.0, 1.0])
+        }
+        // R16G16_UNORM
+        35 => {
+            if slice.len() < 4 { return .None }
+            .Some([
+                std.bytes.load_u16_le(slice, 0).to_f32() / 65535.0,
+                std.bytes.load_u16_le(slice, 2).to_f32() / 65535.0,
+                0.0,
+                1.0,
+            ])
+        }
+        // R16G16_UINT
+        36 => {
+            if slice.len() < 4 { return .None }
+            .Some([std.bytes.load_u16_le(slice, 0).to_f32(), std.bytes.load_u16_le(slice, 2).to_f32(), 0.0, 1.0])
+        }
+        // R16G16_SNORM
+        37 => {
+            if slice.len() < 4 { return .None }
+            .Some([
+                (std.bytes.load_i16_le(slice, 0).to_f32() / 32767.0).max(-1.0),
+                (std.bytes.load_i16_le(slice, 2).to_f32() / 32767.0).max(-1.0),
+                0.0,
+                1.0,
+            ])
+        }
+        // R16G16_SINT
+        38 => {
+            if slice.len() < 4 { return .None }
+            .Some([std.bytes.load_i16_le(slice, 0).to_f32(), std.bytes.load_i16_le(slice, 2).to_f32(), 0.0, 1.0])
+        }
+        // R32_FLOAT
+        41 => {
+            if slice.len() < 4 { return .None }
+            .Some([std.f32.from_bits(std.bytes.load_u32_le(slice, 0)), 0.0, 0.0, 1.0])
+        }
+        // R32_UINT
+        42 => {
+            if slice.len() < 4 { return .None }
+            .Some([std.bytes.load_u32_le(slice, 0).to_f32(), 0.0, 0.0, 1.0])
+        }
+        // R8G8_UNORM
+        49 => {
+            if slice.len() < 2 { return .None }
+            .Some([slice[0].to_f32() / 255.0, slice[1].to_f32() / 255.0, 0.0, 1.0])
+        }
+        // R16_UINT
+        56 => {
+            if slice.len() < 2 { return .None }
+            .Some([std.bytes.load_u16_le(slice, 0).to_f32(), 0.0, 0.0, 1.0])
+        }
+        // R8_UNORM
+        61 => {
+            if slice.is_empty() { return .None }
+            .Some([slice[0].to_f32() / 255.0, 0.0, 0.0, 1.0])
+        }
+        // R8_UINT
+        62 => {
+            if slice.is_empty() { return .None }
+            .Some([slice[0].to_f32(), 0.0, 0.0, 1.0])
+        }
+        _ => .None
+    }
+}
+
+priv fn decompress_vec3_pair(bx: u8, by: u8) -> [f32; 3] {
+    let x = bx.to_f32() - 128.0
+    let y = by.to_f32() - 128.0
+    let z_sign_bit: f32 = if x < 0.0 { 1.0 } else { 0.0 }
+    let t_sign_bit: f32 = if y < 0.0 { 1.0 } else { 0.0 }
+    let z_sign = -(2.0 * z_sign_bit - 1.0)
+    let ax = x.abs() - z_sign_bit
+    let ay = y.abs() - t_sign_bit
+    let x_sign_bit: f32 = if ax >= 64.0 { 1.0 } else { 0.0 }
+    let y_sign_bit: f32 = if ay >= 64.0 { 1.0 } else { 0.0 }
+    let x_sign = -(2.0 * x_sign_bit - 1.0)
+    let y_sign = -(2.0 * y_sign_bit - 1.0)
+    let nx = (ax - 64.0 * x_sign_bit) * x_sign / 63.0
+    let ny = (ay - 64.0 * y_sign_bit) * y_sign / 63.0
+    let nz = z_sign * (1.0 - nx * nx - ny * ny).max(0.0).sqrt()
+    vec3_normalize([nx, ny, nz], [0.0, 0.0, 1.0])
+}
+
+priv fn decompress_tangent_pair(bz: u8, bw: u8) -> ([f32; 3], f32) {
+    let x = bz.to_f32() - 128.0
+    let y = bw.to_f32() - 128.0
+    let z_sign_bit: f32 = if x < 0.0 { 1.0 } else { 0.0 }
+    let t_sign_bit: f32 = if y < 0.0 { 1.0 } else { 0.0 }
+    let z_sign = -(2.0 * z_sign_bit - 1.0)
+    let t_sign = -(2.0 * t_sign_bit - 1.0)
+    let ax = x.abs() - z_sign_bit
+    let ay = y.abs() - t_sign_bit
+    let x_sign_bit: f32 = if ax >= 64.0 { 1.0 } else { 0.0 }
+    let y_sign_bit: f32 = if ay >= 64.0 { 1.0 } else { 0.0 }
+    let x_sign = -(2.0 * x_sign_bit - 1.0)
+    let y_sign = -(2.0 * y_sign_bit - 1.0)
+    let tx = (ax - 64.0 * x_sign_bit) * x_sign / 63.0
+    let ty = (ay - 64.0 * y_sign_bit) * y_sign / 63.0
+    let tz = z_sign * (1.0 - tx * tx - ty * ty).max(0.0).sqrt()
+    (vec3_normalize([tx, ty, tz], [1.0, 0.0, 0.0]), t_sign)
+}
+
+/// Decompresses legacy `R8G8B8A8_UNORM` packed normal + tangent frame.
+pub fn decompress_normal_tangent_rgba8(raw: [u8; 4]) -> ([f32; 3], [f32; 4]) {
+    let n = decompress_vec3_pair(raw[0], raw[1])
+    let (txyz, sign) = decompress_tangent_pair(raw[2], raw[3])
+    (n, [txyz[0], txyz[1], txyz[2], sign])
+}
+
+/// Decompresses CS2 `R32_UINT` (`m_Format == 42`) octahedral normal + tangent frame.
+pub fn decompress_normal_tangent_r32_uint(packed: u32) -> ([f32; 3], [f32; 4]) {
+    let oct_x = (((packed >> 12) & 0x3FF).to_f32() / 1023.0) * 2.0 - 1.0
+    let oct_y = (((packed >> 22) & 0x3FF).to_f32() / 1023.0) * 2.0 - 1.0
+    let nz = 1.0 - oct_x.abs() - oct_y.abs()
+    let (nx, ny): (f32, f32) = if nz < 0.0 {
+        let sx: f32 = if oct_x >= 0.0 { 1.0 } else { -1.0 }
+        let sy: f32 = if oct_y >= 0.0 { 1.0 } else { -1.0 }
+        ((1.0 - oct_y.abs()) * sx, (1.0 - oct_x.abs()) * sy)
+    } else {
+        (oct_x, oct_y)
+    }
+    let normal = vec3_normalize([nx, ny, nz], [0.0, 0.0, 1.0])
+
+    let sign: f32 = if normal[2] >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (sign + normal[2])
+    let b = normal[0] * normal[1] * a
+    let b1: [f32; 3] = [1.0 + sign * normal[0] * normal[0] * a, sign * b, -sign * normal[0]]
+    let b2: [f32; 3] = [b, sign + normal[1] * normal[1] * a, -normal[1]]
+
+    let angle = (((packed >> 1) & 0x7FF).to_f32() / 2047.0) * std.f32.TAU
+    let (sin_a, cos_a) = angle.sin_cos()
+    let txyz = vec3_normalize(
+        [
+            b1[0] * cos_a + b2[0] * sin_a,
+            b1[1] * cos_a + b2[1] * sin_a,
+            b1[2] * cos_a + b2[2] * sin_a,
+        ],
+        b1,
+    )
+    let handedness: f32 = if (packed & 1) != 0 { 1.0 } else { -1.0 }
+    (normal, [txyz[0], txyz[1], txyz[2], handedness])
+}

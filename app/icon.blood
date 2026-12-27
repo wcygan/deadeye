@@ -1,0 +1,44 @@
+namespace deadeye
+
+// The supplied wordmark is 2172 × 724. Its left-hand eye, before the
+// lettering, is centered at x=308. Keep the original RGB and alpha.
+fn icon_pixels(logo: image.Image) -> image.Image {
+    if logo.w != 2172 || logo.h != 724 { return empty_image() }
+    let pixels: Vec<u8> = Vec.filled(1024 * 1024 * 4, 0)
+    for y in 92..932 {
+        for x in 92..932 {
+            let dx = std.num.max(0.0, std.f32.abs(x.to_f32() - 511.5) - 226.0)
+            let dy = std.num.max(0.0, std.f32.abs(y.to_f32() - 511.5) - 226.0)
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d >= 194.5 { continue }
+            let p = (y * 1024 + x) * 4
+            let rim: f32 = if d > 191.0 { 18.0 } else { 0.0 }
+            let gray = (16.0 + (932 - y).to_f32() / 44.0 + rim).to_u8()
+            pixels[p] = gray
+            pixels[p + 1] = gray + 2
+            pixels[p + 2] = gray + 6
+            pixels[p + 3] = (std.num.min(1.0f32, 194.5 - d) * 255.0).to_u8()
+            if y < 148 || y >= 872 || x < 204 || x >= 758 { continue }
+            let src = ((y - 148) * 2172 + (x - 204)) * 4
+            let alpha = logo.pixels[src + 3].to_u32()
+            if alpha == 0 { continue }
+            for c in 0..3 {
+                let value = logo.pixels[src + c].to_u32() * alpha + pixels[p + c].to_u32() * (255 - alpha)
+                pixels[p + c] = (value / 255).to_u8()
+            }
+        }
+    }
+    image.Image { w: 1024, h: 1024, pixels: move pixels }
+}
+
+fn app_icon(path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Desktop } {
+    let icon = icon_pixels(read_image("${resource_dir()}/deadeye.png"))
+    if icon.w == 0 || !path.ends_with(".png") {
+        std.sys.Stdio.eprintln("Expected the original Deadeye logo and a new .png destination.")
+        return 2
+    }
+    let .Ok(png) = try image.png.encode(icon) else { return 3 }
+    if (try write_new_png(path, png.view_of())).is_err() { return 4 }
+    0
+}
+

@@ -1,0 +1,992 @@
+namespace deadeye.pack
+
+priv fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for b in bytes {
+        h = (h ^ b.to_u64()).wrapping_mul(0x0100_0000_01B3)
+    }
+    h
+}
+
+priv fn identity_mat4() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+priv fn translation_mat4(x: f32, y: f32, z: f32) -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        x, y, z, 1.0,
+    ]
+}
+
+priv fn put_span(mut geometry: std.bytes.Bytes, data: [u8]) -> Span {
+    let aligned = align_up(geometry.len(), SPAN_ALIGN)
+    if aligned > geometry.len() {
+        geometry.resize(aligned, 0)
+    }
+    let off = geometry.len()
+    geometry.push_bytes(data)
+    Span { offset: off, len: data.len() }
+}
+
+priv fn make_sample_layer(color: Option<u32>, uv_set: u8) -> Layer {
+    Layer {
+        color: color,
+        normal: .None,
+        height: .Some(2),
+        uv_set: uv_set,
+        uv: UV_IDENTITY,
+        adjust: COLOR_IDENTITY,
+        tint_adjust: COLOR_IDENTITY,
+        model_tint: true,
+        tint_mask: [1.0, 1.0],
+        height_scale: 1.0,
+        height_zero: 0.5,
+        softness: 0.1,
+        underlying: 1.0,
+        mask_with_height: 0.0,
+        normal_contrast: 1.0,
+        roughness: [1.0, 1.0],
+        metalness: false,
+        vertex_color: 0,
+        facing: .None,
+    }
+}
+
+priv fn shift_mips(mips: Vec<Mip>, by: u64) -> Vec<Mip> {
+    [
+        Mip {
+            width: m.width,
+            height: m.height,
+            offset: m.offset + by,
+            bytes_per_row: m.bytes_per_row,
+            rows: m.rows,
+            layers: m.layers,
+        }
+        for m in mips
+    ]
+}
+
+/// Exact replica of `nades_pack::scene::tests::sample()` used to prove 100% bit-for-bit
+/// Postcard compatibility against NADESPK format 5 hash (`2382` bytes, FNV-1a `13426880571426281430`).
+priv fn build_format5_sample() -> (Scene, Vec<u8>, Vec<u8>) {
+    let geom = std.bytes.Bytes.new()
+
+    let pos_b = std.bytes.Bytes.new()
+    for p in [[0i16, 0, 0, 32767], [32767, 0, 0, 32767], [0, 32767, 0, 32767]] {
+        for c in p { pos_b.push_u16_le(c.to_u16()) }
+    }
+    let uv_b = std.bytes.Bytes.new()
+    for c in [0u16, 0, 65535, 0, 0, 65535] { uv_b.push_u16_le(c) }
+    let frame_b = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        for c in [0u8, 127, 0, 0, 127, 0, 0, 127] { frame_b.push_byte(c) }
+    }
+    let col_b = Vec.filled<u8>(12, 255)
+    let paint_b = Vec.filled<u8>(12, 0)
+    let idx_b = std.bytes.Bytes.new()
+    for c in [0u16, 1, 2] { idx_b.push_u16_le(c) }
+    let inst_b = std.bytes.Bytes.new()
+    for m in [translation_mat4(10.0, 0.0, 0.0), translation_mat4(0.0, 0.0, -5.0)] {
+        for c in m { inst_b.push_u32_le(c.to_bits()) }
+    }
+
+    let p = put_span(mut geom, pos_b.view_of())
+    let u = put_span(mut geom, uv_b.view_of())
+    let l = put_span(mut geom, uv_b.view_of())
+    let f = put_span(mut geom, frame_b.view_of())
+    let c = put_span(mut geom, col_b.view_of())
+    let pa = put_span(mut geom, paint_b.view_of())
+    let i = put_span(mut geom, idx_b.view_of())
+    let t = put_span(mut geom, inst_b.view_of())
+
+    let bounds = Bounds { min: [0.0, 0.0, 0.0], max: [1.0, 1.0, 0.0] }
+    let uv_unit = UvEncoding.Unorm16 { offset: [0.0, 0.0], scale: [1.0, 1.0] }
+    let draw = Draw {
+        name: "triangle",
+        model: translation_mat4(1.0, 2.0, 3.0),
+        vertex_count: 3,
+        positions: p,
+        uv0: UvSpan { span: u, encoding: uv_unit },
+        uv1: .Some(UvSpan { span: l, encoding: uv_unit }),
+        lightmap: .Some(LightmapUv { uv: l, from: .Texcoord2 }),
+        frames: f,
+        colors: .Some(c),
+        paint: .Some(pa),
+        indices: i,
+        index_format: .U16,
+        index_count: 3,
+        instances: .None,
+        material: 0,
+        bounds: bounds,
+    }
+    let instanced = Draw {
+        name: "instanced",
+        model: translation_mat4(1.0, 2.0, 3.0),
+        vertex_count: 3,
+        positions: p,
+        uv0: UvSpan { span: u, encoding: uv_unit },
+        uv1: .None,
+        lightmap: .None,
+        frames: f,
+        colors: .None,
+        paint: .None,
+        indices: i,
+        index_format: .U16,
+        index_count: 3,
+        instances: .Some(Instances { count: 2, transforms: t }),
+        material: 1,
+        bounds: bounds,
+    }
+    let skybox_draw = Draw {
+        name: "sky island",
+        model: translation_mat4(1.0, 2.0, 3.0),
+        vertex_count: 3,
+        positions: p,
+        uv0: UvSpan { span: u, encoding: uv_unit },
+        uv1: .Some(UvSpan { span: l, encoding: uv_unit }),
+        lightmap: .Some(LightmapUv { uv: l, from: .Texcoord2 }),
+        frames: f,
+        colors: .Some(c),
+        paint: .Some(pa),
+        indices: i,
+        index_format: .U16,
+        index_count: 3,
+        instances: .None,
+        material: 2,
+        bounds: bounds,
+    }
+
+    let (base_mips, base_len) = mip_chain(.Bc7, 16, 8, 3, 1)
+    let (light_mips, light_len) = mip_chain(.Bc6h, 8, 8, 2, 1)
+    let (height_mips, height_len) = mip_chain(.Bc4, 8, 8, 1, 1)
+    let (sky_mips, sky_len) = mip_chain(.Bc6h, 4, 4, 1, 6)
+    let (env_mips, env_len) = mip_chain(.Bc6h, 4, 4, 1, 12)
+    let second = align_up(light_len, ROW_ALIGN.to_u64())
+    let third = second + align_up(height_len, ROW_ALIGN.to_u64())
+    let fourth = third + align_up(sky_len, ROW_ALIGN.to_u64())
+    let chunk1_len = fourth + env_len
+    let chunks: Vec<Chunk> = [
+        Chunk { offset: 0, len: align_up(base_len, CHUNK_ALIGN) },
+        Chunk { offset: CHUNK_ALIGN, len: align_up(chunk1_len, CHUNK_ALIGN) },
+    ]
+    let tex_total = chunks[1].offset + chunks[1].len
+    let tex_bytes = Vec.with_capacity<u8>(tex_total)
+    for k in 0..tex_total {
+        tex_bytes.push((k % 253).to_u8())
+    }
+
+    let env_mat = Environment {
+        layers: [make_sample_layer(.Some(0), 1), make_sample_layer(.Some(0), 2)],
+        new_blending: true,
+        tint: [1.0, 0.5, 0.25],
+        tint_amount: 1.0,
+        wetness: true,
+        wetness_params: .Some(Wetness {
+            puddle_height: 0.5,
+            puddle_roughness: 0.02,
+            puddle_softness: 0.08,
+            puddle_strength: 1.0,
+            wetness_strength: 1.0,
+            edge_strength: 0.5,
+            edge_spread: 0.2,
+            edge_softness: 0.2,
+            darkening: [1.0, 1.0, 1.0],
+            sediment_color: [0.34, 0.27, 0.21],
+            sediment_opacity: 0.25,
+            vertical_puddles: false,
+        }),
+    }
+    let fx_mat = EffectsShading {
+        additive: true,
+        masks: [.Some([1.0, 1.0, 0.1, 0.0]), .None, .None],
+        mask_textures: [.Some(2), .None, .None],
+        color_boost: 2.0,
+        opacity: 1.0,
+        fade: [10.0, 1.0, 0.0, 1.0],
+        fresnel: [0.001, 1.0, 0.0, 1.0],
+        feather: [0.5, 1.0],
+    }
+    let complex_mat = Complex {
+        metalness: .TextureGreen { texture: 2 },
+        roughness_scale: 1.0,
+        roughness_bias: 0.0,
+        ao_scale: 0.0,
+        specular_direct: true,
+        specular_indirect: true,
+        tint_mask: .Some(TintMask { texture: .Some(2), constant: 1.0, uv2: false }),
+        self_illum: .Some(SelfIllum {
+            mask: .Some(2),
+            mono: true,
+            color: [4.0, 3.5, 3.0],
+            albedo_factor: 0.5,
+            scroll_speed: [0.0, 0.0],
+            uv2: false,
+        }),
+        detail: .Some(Detail {
+            mode: .Overlay,
+            color: .Some(0),
+            color_mono: false,
+            mask: .Some(2),
+            normal: .None,
+            uv: UV_IDENTITY,
+            blend_factor: 0.5,
+            blend_to_full: 0.0,
+            normal_strength: 1.0,
+            uv2_color: true,
+            uv2_mask: true,
+            srgb_overlay: false,
+        }),
+    }
+    let parallax_mat = Parallax {
+        color0: .Some(0),
+        layer0_mask: .Some(2),
+        layer1_color: .Some(0),
+        layer2_color: .Some(0),
+        layer2_cubemap: .Some(3),
+        tint_mask: .None,
+        transmissive_mask: .None,
+        metalness_from_color_alpha: true,
+        metalness: 0.0,
+        layer_offsets: [-32.0, -96.0],
+        refraction: [0.05, 0.1],
+        layer1_blur: [0.0, 1.0],
+        layer2_blur: [0.0, 2.0],
+        layer1_emissive: [1.0, 0.9, 0.8],
+        layer2_emissive: [0.5, 0.5, 0.5],
+        layer2_emissive_fresnel: 1.0,
+    }
+    let env_maps = EnvMaps {
+        texture: 4,
+        volumes: [EnvMapVolume {
+            to_local: identity_mat4(),
+            box_mins: [-100.1, -100.1, -100.1],
+            box_maxs: [100.1, 100.1, 100.1],
+            proj_mins: [-100.0, -100.0, -100.0],
+            proj_maxs: [100.0, 100.0, 100.0],
+            inv_edge: [1.0 / 32.0, 1.0 / 32.0, 1.0 / 32.0],
+            array_index: 1,
+            projection: 1,
+            priority: 1,
+            normalization_sh: .Some([0.0, 0.1, 0.0, 0.5]),
+            bounds: bounds,
+        }],
+    }
+    let lights: Vec<Light> = [Light {
+        kind: .Omni {
+            inner_cos: 1.0,
+            outer_cos: -1.0,
+            shape: 0,
+            luminaire_size: 0.1,
+            size_params: [0.0, 0.0],
+        },
+        position: [1.0, 2.0, 3.0],
+        direction: [0.0, -1.0, 0.0],
+        right: [1.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        color: [2.0, 1.8, 1.5],
+        range: 10.0,
+        skirt: 0.1,
+        min_roughness: 0.04,
+        render_diffuse: true,
+        render_specular: true,
+        shadow_channel: .Some(1),
+        bounds: bounds,
+    }]
+
+    let stats = Stats.empty()
+    stats.draws = 2
+    stats.by_name = 1
+
+    let scene = Scene {
+        draws: [move draw, move instanced],
+        materials: [
+            Material {
+                name: "wall",
+                shader: "csgo_environment_blend.vfx",
+                shading: .Environment { params: move env_mat },
+                base_color: .Some(0),
+                base_color_factor: [1.0, 1.0, 1.0, 1.0],
+                normal: .None,
+                occlusion: .None,
+                alpha: .Opaque,
+                double_sided: false,
+            },
+            Material {
+                name: "leaves",
+                shader: "csgo_foliage.vfx",
+                shading: .Generic,
+                base_color: .None,
+                base_color_factor: [0.5, 0.5, 0.5, 1.0],
+                normal: .None,
+                occlusion: .Some(2),
+                alpha: .Mask { cutoff: 0.5 },
+                double_sided: true,
+            },
+            Material {
+                name: "shaft",
+                shader: "csgo_effects.vfx",
+                shading: .Effects { params: move fx_mat },
+                base_color: .Some(0),
+                base_color_factor: [1.0, 1.0, 1.0, 1.0],
+                normal: .None,
+                occlusion: .None,
+                alpha: .Blend,
+                double_sided: true,
+            },
+            Material {
+                name: "lamp",
+                shader: "csgo_complex.vfx",
+                shading: .Complex { params: move complex_mat },
+                base_color: .Some(0),
+                base_color_factor: [1.0, 1.0, 1.0, 1.0],
+                normal: .None,
+                occlusion: .Some(2),
+                alpha: .Opaque,
+                double_sided: false,
+            },
+            Material {
+                name: "window",
+                shader: "csgo_simple_3layer_parallax.vfx",
+                shading: .Parallax { params: move parallax_mat },
+                base_color: .Some(0),
+                base_color_factor: [1.0, 1.0, 1.0, 1.0],
+                normal: .None,
+                occlusion: .Some(2),
+                alpha: .Opaque,
+                double_sided: false,
+            },
+        ],
+        textures: [
+            Texture {
+                name: "wall_color.vtex",
+                format: .Bc7,
+                srgb: true,
+                semantic: .Color,
+                width: 16,
+                height: 8,
+                layers: 1,
+                volume: false,
+                storage: .Local { chunk: 0 },
+                mips: move base_mips,
+                source: .ByName { file: "materials/wall_color.vtex_c", first_mip: 1 },
+            },
+            Texture {
+                name: "irradiance",
+                format: .Bc6h,
+                srgb: false,
+                semantic: .Irradiance,
+                width: 8,
+                height: 8,
+                layers: 1,
+                volume: false,
+                storage: .Local { chunk: 1 },
+                mips: move light_mips,
+                source: .MapVpk { vpk: "maps/de_test.vpk", entry: "maps/de_test/lightmaps/irradiance.vtex_c" },
+            },
+            Texture {
+                name: "wall_height.vtex",
+                format: .Bc4,
+                srgb: false,
+                semantic: .Data,
+                width: 8,
+                height: 8,
+                layers: 1,
+                volume: false,
+                storage: .Local { chunk: 1 },
+                mips: shift_mips(height_mips, second),
+                source: .ByTextureParams { param: "g_tHeight1", file: "materials/wall_height.vtex", first_mip: 0 },
+            },
+            Texture {
+                name: "sky",
+                format: .Bc6h,
+                srgb: false,
+                semantic: .Sky,
+                width: 4,
+                height: 4,
+                layers: 6,
+                volume: false,
+                storage: .Local { chunk: 1 },
+                mips: shift_mips(sky_mips, third),
+                source: .ByTextureParams { param: "g_tSkyTexture", file: "materials/sky.vtex", first_mip: 0 },
+            },
+            Texture {
+                name: "env_cubemap_array",
+                format: .Bc6h,
+                srgb: false,
+                semantic: .EnvMap,
+                width: 4,
+                height: 4,
+                layers: 12,
+                volume: false,
+                storage: .Local { chunk: 1 },
+                mips: shift_mips(env_mips, fourth),
+                source: .MapVpk { vpk: "maps/de_test.vpk", entry: "maps/de_test/cubemaps/env_cubemap_array.vtex_c" },
+            },
+        ],
+        chunks: move chunks,
+        lightmaps: .Some(Lightmaps { irradiance: 1, directional: .None, shadows: .None, sun_channel: .None }),
+        probes: .None,
+        env_maps: .Some(move env_maps),
+        lights: move lights,
+        sun: .Some(Sun { direction: [0.0, 1.0, 0.0], color: [1.9, 1.7, 1.4] }),
+        sky: .Some(Sky { texture: 3, yaw: 116.0, tint: [4.0, 4.0, 4.0] }),
+        skybox: .Some(Skybox {
+            draws: [move skybox_draw],
+            lightmaps: .None,
+            scale: 16.0,
+            origin: [0.0, 0.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            gradient_fog: .None,
+        }),
+        post: Post {
+            tonemap: .Some(Tonemap.default()),
+            exposure: .Some(Exposure { enabled: true, min: 1.0, max: 1.2, compensation: 0.0 }),
+            bloom: .Some(Bloom {
+                mode: .Screen,
+                strength: 0.0,
+                screen: 0.03,
+                blur: 0.0,
+                threshold: 4.0,
+                threshold_width: 10.0,
+                opacity: 1.0,
+            }),
+            lut: .Some(Lut { dim: 2, weight: 1.0, rgba: Vec.filled<u8>(32, 128) }),
+            fog: .None,
+            gradient_fog: .Some(GradientFog {
+                start: 25.4,
+                end: 635.0,
+                falloff: 1.5,
+                height: false,
+                height_start: 40.0,
+                height_end: 1000.0,
+                vertical_exponent: 1.5,
+                color: [0.4, 0.5, 0.6],
+                max_opacity: 1.0,
+            }),
+        },
+        stats: move stats,
+    }
+    (move scene, std.bytes.Bytes.into_vec(move geom), move tex_bytes)
+}
+
+priv fn build_awmh_wall() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("AWMH")
+    b.push_u32_le(1)
+    b.push_u32_le(4)
+    b.push_u32_le(2)
+    let verts: [[f32; 3]; 4] = [
+        [200.0, -500.0, 0.0],
+        [200.0, 500.0, 0.0],
+        [200.0, 500.0, 200.0],
+        [200.0, -500.0, 200.0],
+    ]
+    for v in verts {
+        for c in v { b.push_u32_le(c.to_bits()) }
+    }
+    for tri in [[0u32, 1, 2], [2u32, 3, 0]] {
+        for idx in tri { b.push_u32_le(idx) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "pack postcard codec round-trips all primitives, varints, zigzag, and btreemap" {
+    let e = Encoder.new()
+    e.write_u8(0)
+    e.write_u8(255)
+    enc_write_i8(mut e, -128)
+    enc_write_i8(mut e, 127)
+    e.write_bool(false)
+    e.write_bool(true)
+    for v in [0u16, 1, 127, 128, 16383, 16384, 65535] { enc_write_u16(mut e, v) }
+    for v in [0i16, -1, 1, -2, 64, -65, 32767, -32768] { enc_write_i16(mut e, v) }
+    for v in [0u32, 127, 128, 16384, 0xFFFF_FFFF] { e.write_u32(v) }
+    for v in [0i32, -1, 1, -2, 2147483647, -2147483648] { e.write_i32(v) }
+    for v in [0u64, 127, 128, 0x1234_5678_9ABC_DEF0, std.u64.MAX] { e.write_u64(v) }
+    for v in [0i64, -1, 1, -2, std.i64.MAX, std.i64.MIN] { enc_write_i64(mut e, v) }
+    e.write_f32(-3.25)
+    enc_write_f64(mut e, 123456.789)
+    e.write_opt_u32(.None)
+    e.write_opt_u32(.Some(999))
+    e.write_str("de_mirage · UTF-8 ✓")
+    e.write_bytes([10u8, 20, 30, 40])
+    enc_write_btree_str_str(mut e, [("z", "last"), ("a", "first"), ("m", "mid")])
+
+    let d = Decoder.new(enc_view_of(e))
+    assert d.read_u8()? == 0
+    assert d.read_u8()? == 255
+    assert dec_read_i8(mut d)? == -128
+    assert dec_read_i8(mut d)? == 127
+    assert !d.read_bool()?
+    assert d.read_bool()?
+    for v in [0u16, 1, 127, 128, 16383, 16384, 65535] { assert d.read_u16()? == v }
+    for v in [0i16, -1, 1, -2, 64, -65, 32767, -32768] { assert dec_read_i16(mut d)? == v }
+    for v in [0u32, 127, 128, 16384, 0xFFFF_FFFF] { assert d.read_u32()? == v }
+    for v in [0i32, -1, 1, -2, 2147483647, -2147483648] { assert d.read_i32()? == v }
+    for v in [0u64, 127, 128, 0x1234_5678_9ABC_DEF0, std.u64.MAX] { assert d.read_u64()? == v }
+    for v in [0i64, -1, 1, -2, std.i64.MAX, std.i64.MIN] { assert dec_read_i64(mut d)? == v }
+    assert d.read_f32()? == -3.25
+    assert dec_read_f64(mut d)? == 123456.789
+    assert d.read_opt_u32()? == .None
+    assert d.read_opt_u32()? == .Some(999)
+    assert d.read_str()? == "de_mirage · UTF-8 ✓"
+    let bs = d.read_bytes_vec()?
+    assert bs.len() == 4 && bs[0] == 10 && bs[3] == 40
+    let bm = dec_read_btree_str_str(mut d)?
+    assert bm.len() == 3
+    assert bm[0].0 == "a" && bm[0].1 == "first"
+    assert bm[1].0 == "m" && bm[1].1 == "mid"
+    assert bm[2].0 == "z" && bm[2].1 == "last"
+    assert d.is_empty()
+
+    // Exact Postcard wire bytes for ZigZag + LEB128
+    let z = Encoder.new()
+    z.write_i32(0)
+    z.write_i32(-1)
+    z.write_i32(1)
+    z.write_i32(-2)
+    z.write_u32(128)
+    let zb = enc_view_of(z)
+    assert zb.len() == 6
+    assert zb[0] == 0 && zb[1] == 1 && zb[2] == 2 && zb[3] == 3
+    assert zb[4] == 0x80 && zb[5] == 0x01
+}
+
+test "pack postcard decoder rejects corrupt, truncated, and overflowing streams safely" {
+    let d0 = Decoder.new([])
+    assert try { let _ = d0.read_u8()?; false } catch { Error.Truncated => true, _ => ? }
+
+    let d1 = Decoder.new([2u8])
+    assert try { let _ = d1.read_bool()?; false } catch { Error.BadBool { value } => value == 2, _ => ? }
+
+    let d2 = Decoder.new([9u8])
+    assert try { let _ = d2.read_option_tag()?; false } catch { Error.BadOption { tag } => tag == 9, _ => ? }
+
+    // u16 overflow on 3rd byte (only 2 bits allowed)
+    let d3 = Decoder.new([0x80u8, 0x80, 0x04])
+    assert try { let _ = d3.read_u16()?; false } catch { Error.VarintOverflow => true, _ => ? }
+
+    // u64 overflow on 10th byte (only 1 bit allowed)
+    let d4 = Decoder.new([0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
+    assert try { let _ = d4.read_u64()?; false } catch { Error.VarintOverflow => true, _ => ? }
+
+    // Invalid UTF-8
+    let d5 = Decoder.new([2u8, 0xFF, 0xFE])
+    assert try { let _ = d5.read_str()?; false } catch { Error.BadUtf8 => true, _ => ? }
+
+    // Huge Vec length claim on tiny buffer must reject cleanly without OOM
+    let d6 = Decoder.new([0xFFu8, 0xFF, 0xFF, 0xFF, 0x0F])
+    assert try { let _ = d6.read_vec_u32()?; false } catch { Error.Truncated => true, _ => ? }
+}
+
+test "pack scene encoder matches NADESPK format 5 exact byte length and FNV-1a hash" {
+    let (scene, geometry, textures) = build_format5_sample()
+    let encoded = scene.encode()
+    assert encoded.len() == 2382
+    assert fnv1a_64(encoded.view_of()) == 13_426_880_571_426_281_430
+
+    let decoded = Scene.decode(encoded.view_of())?
+    decoded.validate(geometry.len(), textures.len())?
+    let reencoded = decoded.encode()
+    assert reencoded.len() == encoded.len()
+    assert fnv1a_64(reencoded.view_of()) == 13_426_880_571_426_281_430
+    assert scene_chunk_textures(decoded, 0) == (0, 1)
+    assert scene_chunk_textures(decoded, 1) == (1, 5)
+    assert scene_chunk_textures(decoded, 2) == (0, 0)
+    assert decoded.textures[4].cube_count() == 2
+}
+
+test "pack NADESPK v5 container round-trip, collider visibility, and refusal of corrupt inputs" {
+    let (scene, geometry, textures) = build_format5_sample()
+    let scene_bytes = std.bytes.Bytes.into_vec(scene.encode())
+    let awmh = build_awmh_wall()
+    let src = Source { map: "de_test", game_build: "1", export_hash: "abc" }
+    let packed = encode_pack(src, [
+        SectionData { kind: .Scene, bytes: move scene_bytes },
+        SectionData { kind: .Geometry, bytes: move geometry },
+        SectionData { kind: .Textures, bytes: move textures },
+        SectionData { kind: .Collider, bytes: move awmh },
+    ])?
+
+    // Round-trip through virtual filesystem (MemFs -> Pack.open)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/de_test.pack", packed.view_of())?
+        let p = Pack.open("/de_test.pack")?
+        defer p.close()
+        assert p.contents.source.map == "de_test"
+        assert p.contents.sections.len() == 4
+        for sec in p.contents.sections {
+            assert (sec.offset % ALIGN) == 0
+        }
+        let sc = p.scene()?
+        assert sc.draws.len() == 2
+        let idx_slice = pack_geometry_slice(p, sc.draws[0].indices)?
+        assert idx_slice.len() == 6 && idx_slice[0] == 0 && idx_slice[2] == 1 && idx_slice[4] == 2
+        let mip_sp = sc.local_mip_span(1, 1)?
+        let mip_bytes = pack_textures_slice(p, mip_sp)?
+        assert mip_bytes.len() == 256
+        let vis = pack_collider_visibility(p)?
+        assert vis.tri_count == 2
+        assert vis.is_occluded([0.0, 0.0, 100.0], [400.0, 0.0, 100.0])
+        assert !vis.is_occluded([0.0, 0.0, 100.0], [100.0, 0.0, 100.0])
+    }
+
+    // Wrong version -> Error.Version
+    let bad_ver = std.bytes.Bytes.new()
+    bad_ver.push_bytes(packed.view_of())
+    bad_ver.set(8, 9)
+    assert try {
+        let p = pack_from_bytes(move bad_ver)?
+        p.close()
+        false
+    } catch { Error.Version { found } => found == 9, _ => ? }
+
+    // Wrong magic -> Error.Magic
+    let bad_magic = std.bytes.Bytes.new()
+    bad_magic.push_bytes(packed.view_of())
+    bad_magic.set(0, 88)
+    assert try {
+        let p = pack_from_bytes(move bad_magic)?
+        p.close()
+        false
+    } catch { Error.Magic => true, _ => ? }
+
+    // Truncated by 1 byte -> Error.Truncated
+    let trunc = std.bytes.Bytes.new()
+    trunc.push_bytes(packed.view_of()[0..packed.len() - 1])
+    assert try {
+        let p = pack_from_bytes(move trunc)?
+        p.close()
+        false
+    } catch { Error.Truncated => true, _ => ? }
+
+    // Short header (< 16 bytes) -> Error.Truncated
+    let tiny = std.bytes.Bytes.new()
+    tiny.push_bytes(packed.view_of()[0..10])
+    assert try {
+        let p = pack_from_bytes(move tiny)?
+        p.close()
+        false
+    } catch { Error.Truncated => true, _ => ? }
+}
+
+test "pack scene validation refuses broken invariants" {
+    let (good, geom, tex) = build_format5_sample()
+    good.validate(geom.len(), tex.len())?
+
+    let b1 = Scene.decode(good.encode().view_of())?
+    b1.draws[0].material = 99
+    assert try { b1.validate(geom.len(), tex.len())?; false } catch { Error.Invalid { .. } => true, _ => ? }
+
+    let b2 = Scene.decode(good.encode().view_of())?
+    b2.draws[0].uv0.span.offset += 8
+    assert try { b2.validate(geom.len(), tex.len())?; false } catch { Error.Invalid { .. } => true, _ => ? }
+
+    let b3 = Scene.decode(good.encode().view_of())?
+    b3.textures[1].srgb = true
+    assert try { b3.validate(geom.len(), tex.len())?; false } catch { Error.Invalid { .. } => true, _ => ? }
+
+    let b4 = Scene.decode(good.encode().view_of())?
+    b4.chunks[1].offset = 100
+    assert try { b4.validate(geom.len(), tex.len())?; false } catch { Error.Invalid { .. } => true, _ => ? }
+
+    let b5 = Scene.decode(good.encode().view_of())?
+    b5.lights[0].range = 0.0
+    assert try { b5.validate(geom.len(), tex.len())?; false } catch { Error.Invalid { .. } => true, _ => ? }
+}
+
+test "pack shared packs round-trip (SharedTextures, ViewModels, Players, Effects v1/v2)" {
+    // SharedTextures + texture_key_in_section + resolve_mip
+    let (mips, total) = mip_chain(.Bc7, 8, 8, 2, 1)
+    let chunk_len = align_up(total, CHUNK_ALIGN)
+    let tex_sec = Vec.filled<u8>(chunk_len, 42)
+    let shared_tex = Texture {
+        name: "shared_crate",
+        format: .Bc7,
+        srgb: true,
+        semantic: .Color,
+        width: 8,
+        height: 8,
+        layers: 1,
+        volume: false,
+        storage: .Local { chunk: 0 },
+        mips: move mips,
+        source: .ByName { file: "materials/crate.vtex_c", first_mip: 0 },
+    }
+    let key = texture_key_in_section(shared_tex, tex_sec.view_of(), 0)?
+    let st = SharedTextures {
+        entries: [SharedEntry { key: key, texture: move shared_tex }],
+        chunks: [Chunk { offset: 0, len: chunk_len }],
+    }
+    let st_back = SharedTextures.decode(encode_shared_textures(st).view_of())?
+    st_back.validate(tex_sec.len())?
+    let idx = SharedTextureIndex.build(st_back)
+    assert idx.find(key) == .Some(0)
+
+    let (scene, _, _) = build_format5_sample()
+    scene.textures[0].storage = .Shared { key: key }
+    let resolved = resolve_mip(scene, st_back, idx, 0, 0)?
+    assert resolved.origin == .Shared && resolved.offset == 0 && resolved.len == 512
+
+    // Skinned + ViewModels + PlayersPack
+    let sk = Skinned {
+        joints: [Joint { name: "root", parent: .None, inverse_bind: identity_mat4() }],
+        parts: [Part {
+            positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            bones: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+            weights: [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+            indices: [0, 1, 2],
+            width: 1,
+            height: 1,
+            rgba: [255, 128, 64, 255],
+        }],
+    }
+    let clip = Clip {
+        name: "idle",
+        fps: 30.0,
+        bones: ["root"],
+        parents: [.None],
+        locals: [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]],
+    }
+    assert clip.frames() == 2
+    let sk_bytes = Encoder.new()
+    encode_skinned(mut sk_bytes, sk)
+    let d_sk1 = Decoder.new(enc_view_of(sk_bytes))
+    let sk_arms = decode_skinned(mut d_sk1)?
+    let d_sk2 = Decoder.new(enc_view_of(sk_bytes))
+    let sk_glove = decode_skinned(mut d_sk2)?
+    let d_sk3 = Decoder.new(enc_view_of(sk_bytes))
+    let sk_item = decode_skinned(mut d_sk3)?
+    let d_sk4 = Decoder.new(enc_view_of(sk_bytes))
+    let sk_ct = decode_skinned(mut d_sk4)?
+    let d_sk5 = Decoder.new(enc_view_of(sk_bytes))
+    let sk_t = decode_skinned(mut d_sk5)?
+    let clip_enc = Encoder.new()
+    encode_clip(mut clip_enc, clip)
+    let d_c1 = Decoder.new(enc_view_of(clip_enc))
+    let c1 = decode_clip(mut d_c1)?
+    let d_c2 = Decoder.new(enc_view_of(clip_enc))
+    let c2 = decode_clip(mut d_c2)?
+
+    let vm = ViewModels {
+        version: VIEWMODEL_VERSION,
+        arms: move sk_arms,
+        gloves: [GloveModel { name: "sporty_gloves", model: move sk_glove }],
+        items: [ViewModelItem { name: "ak47", model: move sk_item, clips: [move c1] }],
+    }
+    let vm_back = ViewModels.decode(encode_view_models(vm).view_of())?
+    assert vm_back.gloves.len() == 1 && vm_back.items.len() == 1 && vm_back.items[0].clips.len() == 1
+
+    let pp = PlayersPack { ct: move sk_ct, t: move sk_t, clips: [move c2] }
+    let pp_back = PlayersPack.decode(encode_players_pack(pp).view_of())?
+    assert pp_back.ct.joints.len() == 1 && pp_back.t.parts.len() == 1 && pp_back.clips.len() == 1
+
+    // Effects v2 (with grenades) and v1 (without grenades)
+    let fx = Effects {
+        noise: Vec.filled<u8>(8, 7),
+        flipbooks: [Flipbook {
+            name: "fire",
+            cell: 1,
+            columns: 1,
+            rows: 1,
+            sequences: [FlipbookSequence { first: 0, count: 1 }],
+            rgba: [1, 2, 3, 4],
+        }],
+        grenades: [GrenadeModel {
+            name: "smokegrenade",
+            parts: [GrenadePart {
+                positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+                uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                indices: [0, 1, 2],
+                width: 1,
+                height: 1,
+                rgba: [9, 9, 9, 255],
+            }],
+        }],
+    }
+    let fx_back = Effects.decode(encode_effects(fx).view_of())?
+    assert fx_back.noise.len() == 8 && fx_back.flipbooks.len() == 1 && fx_back.grenades.len() == 1
+
+    // Legacy v1 layout (no grenades trailing field)
+    let v1 = Encoder.new()
+    v1.write_bytes([7u8, 7, 7, 7, 7, 7, 7, 7])
+    v1.write_len(0)
+    let fx_v1 = Effects.decode(enc_view_of(v1))?
+    assert fx_v1.noise.len() == 8 && fx_v1.flipbooks.is_empty() && fx_v1.grenades.is_empty()
+}
+
+test "pack opt-in real packs verification (7 maps + 4 shared packs)" {
+    assert map_pack_path("/packs", "de_mirage") == "/packs/de_mirage.pack"
+    assert shared_pack_path("/packs", "textures.pack") == "/packs/shared/textures.pack"
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("DEADEYE_PACKS_DIR") else { return }
+        if dir.is_empty() { return }
+
+        // 1. shared/textures.pack
+        let st_pack = open_shared_textures_pack(dir)?
+        defer st_pack.close()
+        let st = st_pack.shared_textures()?
+        let st_idx = SharedTextureIndex.build(st)
+        assert st.entries.len() > 0 && st.chunks.len() > 0
+        // Verify deterministic texture_key_in_section matches real pack hashes on first 8 entries
+        let check_n = if st.entries.len() < 8 { st.entries.len() } else { 8 }
+        let st_tex_bytes = st_pack.textures()
+        for i in 0..check_n {
+            let e = st.entries[i]
+            let .Some(ci) = e.texture.local_chunk() else { assert false; continue }
+            let computed = texture_key_in_section(e.texture, st_tex_bytes, st.chunks[ci.to_u64()].offset)?
+            assert computed[0] == e.key[0] && computed[1] == e.key[1]
+        }
+        std.sys.Stdio.eprintln("shared/textures.pack: ${st.entries.len()} entries, ${st.chunks.len()} chunks, ${st_tex_bytes.len()}B textures")
+
+        // 2. shared/players-v1.pack
+        let players = open_players_from_dir(dir)?
+        assert players.ct.joints.len() > 15 && !players.ct.parts.is_empty()
+        assert players.t.joints.len() > 15 && !players.t.parts.is_empty()
+        assert !players.clips.is_empty()
+        std.sys.Stdio.eprintln("shared/players-v1.pack: ct=${players.ct.joints.len()} joints/${players.ct.parts.len()} parts, t=${players.t.joints.len()} joints/${players.t.parts.len()} parts, ${players.clips.len()} clips")
+
+        // 3. shared/viewmodel.pack
+        let vm_pack = open_viewmodel_pack(dir)?
+        defer vm_pack.close()
+        let vm = vm_pack.view_models()?
+        assert !vm.arms.joints.is_empty() && !vm.items.is_empty()
+        std.sys.Stdio.eprintln("shared/viewmodel.pack: arms=${vm.arms.joints.len()} joints, ${vm.gloves.len()} gloves, ${vm.items.len()} items")
+
+        // 4. shared/effects.pack
+        let fx_pack = open_effects_pack(dir)?
+        defer fx_pack.close()
+        let fx = fx_pack.effects()?
+        assert fx.noise.len() == NOISE_SIZE * NOISE_SIZE * NOISE_SIZE
+        assert !fx.flipbooks.is_empty()
+        std.sys.Stdio.eprintln("shared/effects.pack: noise=${fx.noise.len()}B, ${fx.flipbooks.len()} flipbooks, ${fx.grenades.len()} grenades")
+
+        // 5. All 7 real CS2 map packs
+        let maps = ["de_ancient", "de_anubis", "de_cache", "de_dust2", "de_inferno", "de_mirage", "de_nuke"]
+        for map in maps {
+            let p = open_map_pack(dir, map)?
+            defer p.close()
+            assert p.contents.source.map == map
+            let sc = p.scene()?
+            assert !sc.draws.is_empty() && !sc.materials.is_empty() && !sc.textures.is_empty()
+
+            // Verify every texture's mip 0 resolves cleanly to either Local or Shared bytes
+            let local_count: u64 = 0
+            let shared_count: u64 = 0
+            for ti in 0..sc.textures.len() {
+                let rm = resolve_mip(sc, st, st_idx, ti.to_u32(), 0)?
+                let sp = Span { offset: rm.offset, len: rm.len }
+                match rm.origin {
+                    .Local => {
+                        let sl = pack_textures_slice(p, sp)?
+                        assert sl.len() == rm.len
+                        local_count += 1
+                    }
+                    .Shared => {
+                        let sl = pack_textures_slice(st_pack, sp)?
+                        assert sl.len() == rm.len
+                        shared_count += 1
+                    }
+                }
+            }
+
+            // Verify Collider and GrenadeCollider AWMH v1 sections
+            let col = p.collider_mesh()?
+            let gcol = p.grenade_collider_mesh()?
+            assert !col.triangles.is_empty() && !gcol.triangles.is_empty()
+            if map == "de_mirage" {
+                let vis = pack_collider_visibility(p)?
+                assert vis.tri_count == col.triangles.len()
+            }
+            std.sys.Stdio.eprintln("$map.pack: ${sc.draws.len()} draws, ${sc.materials.len()} mats, ${sc.textures.len()} tex (local=$local_count, shared=$shared_count), collider=${col.triangles.len()} tris, grenade=${gcol.triangles.len()} tris")
+        }
+    }
+}
+
+priv fn mk_test_vm_skinned(tx: u8) -> Skinned {
+    Skinned {
+        joints: [Joint {
+            name: "root",
+            parent: .None,
+            inverse_bind: [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0],
+        }],
+        parts: [Part {
+            positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            bones: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+            weights: [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+            indices: [0, 1, 2],
+            width: 1,
+            height: 1,
+            rgba: [tx, 128, 64, 255],
+        }],
+    }
+}
+
+test "pack ViewModelIndex scans and decodes single weapons identically to ViewModels.decode" {
+    let clip = Clip {
+        name: "idle",
+        fps: 30.0,
+        bones: ["root"],
+        parents: [.None],
+        locals: [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0]],
+    }
+    let vm = ViewModels {
+        version: VIEWMODEL_VERSION,
+        arms: mk_test_vm_skinned(10),
+        gloves: [GloveModel { name: "g1", model: mk_test_vm_skinned(20) }],
+        items: [
+            ViewModelItem { name: "ak47", model: mk_test_vm_skinned(30), clips: [clip.clone()] },
+            ViewModelItem { name: "awp", model: mk_test_vm_skinned(40), clips: [clip] },
+        ],
+    }
+
+    let bytes = encode_view_models(vm)
+    let full = ViewModels.decode(bytes.view_of())?
+    let idx = ViewModelIndex.scan(bytes.view_of())?
+    assert idx.version == VIEWMODEL_VERSION && idx.items.len() == 2
+
+    let arms = decode_skinned_at(bytes.view_of(), idx.arms, "arms")?
+    assert arms.parts[0].rgba[0] == full.arms.parts[0].rgba[0]
+    assert arms.joints.len() == full.arms.joints.len()
+
+    let .Some(ak_span) = idx.items.lookup("ak47") else { assert false; return }
+    let ak_model = decode_skinned_at(bytes.view_of(), ak_span.model, "ak47")?
+    let ak_clips = decode_clips_at(bytes.view_of(), ak_span.clips, "ak47")?
+    assert ak_model.parts[0].rgba[0] == 30 && ak_clips.len() == 1 && ak_clips[0].name == "idle"
+
+    let .Some(awp_span) = idx.items.lookup("awp") else { assert false; return }
+    let awp_model = decode_skinned_at(bytes.view_of(), awp_span.model, "awp")?
+    assert awp_model.parts[0].rgba[0] == 40
+
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("DEADEYE_PACKS_DIR") else { return }
+        if dir.is_empty() { return }
+        let vm_pack = open_viewmodel_pack(dir)?
+        defer vm_pack.close()
+        let t0 = std.perf.now_ns()
+        let ridx = vm_pack.view_model_index()?
+        let scan_us = (std.perf.now_ns() - t0) / 1000
+        assert ridx.items.len() >= 50
+        let t1 = std.perf.now_ns()
+        let sec = vm_pack.section(.ViewModels)?
+        let .Some(sp) = ridx.items.lookup("ak47") else { assert false; return }
+        let m = decode_skinned_at(sec, sp.model, "ak47")?
+        let cl = decode_clips_at(sec, sp.clips, "ak47")?
+        let one_us = (std.perf.now_ns() - t1) / 1000
+        assert !m.parts.is_empty() && !cl.is_empty()
+        std.sys.Stdio.eprintln("ViewModelIndex real scan=${scan_us}us items=${ridx.items.len()} decode_ak47=${one_us}us")
+    }
+}

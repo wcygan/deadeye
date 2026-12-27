@@ -1,0 +1,479 @@
+namespace deadeye.spatial
+
+// Standalone tests can resolve HOME. The application passes it to the worker.
+pub fn find_root(map: str, override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !valid_map(map) { return "" }
+    if !override_dir.is_empty() { return override_dir.clone() }
+    find_at(map, std.sys.home_dir() ?? "")
+}
+
+pub fn load(map: str, override_dir: str) -> Assets needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    load_at(map, find_root(map, override_dir))
+}
+
+// Synthetic data keeps these regressions independent of Steam, AWPy and demos.
+priv fn panel() -> bloodhound.geometry.Mesh {
+    bloodhound.geometry.Mesh {
+        vertices: [
+            [200.0, -500.0, 0.0], [200.0, 500.0, 0.0],
+            [200.0, 500.0, 120.0], [200.0, -500.0, 120.0],
+        ],
+        triangles: [[0, 1, 2], [2, 3, 0]],
+    }
+}
+
+priv fn encoded_panel(mbtr: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let mesh = panel()
+    b.push_str(if mbtr { "MBTR" } else { "AWMH" })
+    b.push_u32_le(1)
+    b.push_u32_le(mesh.vertices.len().to_u32())
+    b.push_u32_le(mesh.triangles.len().to_u32())
+    for v in mesh.vertices {
+        for j in 0..3 { b.push_u32_le(v[j].to_bits()) }
+    }
+    for t in mesh.triangles {
+        for j in 0..3 { b.push_u32_le(t[j]) }
+    }
+    if mbtr {
+        b.push_byte(2)
+        b.push_byte(3)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn area(id: u32, x: f32, z: f32, move links: Vec<u32>) -> bloodhound.nav.NavArea {
+    bloodhound.nav.NavArea.new(id, 0, 0, [
+        [x - 50.0, -50.0, z], [x + 50.0, -50.0, z],
+        [x + 50.0, 50.0, z], [x - 50.0, 50.0, z],
+    ], move links, [], [])
+}
+
+priv fn corridor() -> Assets {
+    let a = Assets.empty()
+    a.nav = bloodhound.nav.Nav.from_areas([
+        area(11, 0.0, 0.0, [12]),
+        area(12, 500.0, 0.0, [13]),
+        area(13, 1000.0, 0.0, [12]),
+        area(14, 500.0, -300.0, []),
+    ])
+    a.mesh = panel()
+    a.visibility = bloodhound.geometry.VisibilityMesh.build(a.mesh)
+    a
+}
+
+priv fn player(x: f32, ct: bool) -> bloodhound.map_control.Observer {
+    bloodhound.map_control.Observer {
+        pos: [x, 0.0, 0.0],
+        team: if ct { .Ct } else { .T },
+        yaw: if ct { .Some(0.0) } else { .Some(180.0) },
+        crouched: false, blind: false,
+    }
+}
+
+test "spatial discovery selects one complete patch and rejects path fragments" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/test")
+        for p in 9..=11 {
+            std.sys.Fs.make_dir_all("/test/.awpy/$p/navs")?
+            std.sys.Fs.make_dir_all("/test/.awpy/$p/geometry")?
+            std.sys.write_text("/test/.awpy/$p/navs/de_test.nav", "nav")?
+        }
+        assert find_root("de_test", "") == "/test/.awpy/11"
+        std.sys.write_text("/test/.awpy/9/geometry/de_test.mesh", "mesh")?
+        assert find_root("de_test", "") == "/test/.awpy/9"
+        assert find_at("de_test", "/test") == "/test/.awpy/9"
+        assert find_at("de_test", "").is_empty()
+        assert find_at("../../outside", "/test").is_empty()
+        std.sys.write_text("/test/.awpy/10/geometry/de_test.mesh", "mesh")?
+        assert find_root("de_test", "") == "/test/.awpy/10"
+        std.sys.Fs.make_dir_all("/test/.awpy/9/radars")?
+        std.sys.write_text("/test/.awpy/9/radars/de_test.png", "radar")?
+        std.sys.write_text("/test/.awpy/9/map_data.json", "{}")?
+        assert find_root("de_test", "") == "/test/.awpy/9"
+        assert find_root("de_test", "/custom") == "/custom"
+        assert find_root("de_missing", "").is_empty()
+        assert find_root("../../outside", "/custom").is_empty()
+        assert !valid_map("de_test\\outside")
+        assert !valid_map("")
+        assert valid_map("de_map-02")
+    }
+}
+
+test "spatial load keeps working layers and reports missing or corrupt files" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/maps")?
+        let missing = load("de_test", "/maps")
+        assert !missing.has_mesh() && !missing.has_nav()
+        assert !missing.message.is_empty()
+        std.sys.write_text("/maps/de_test.nav", "corrupt")?
+        std.sys.Fs.write("/maps/de_test.mesh", encoded_panel(false))?
+        let usable = load("de_test", "/maps")
+        assert usable.has_mesh() && !usable.has_nav()
+        assert !load_at("../maps/de_test", "/maps").has_mesh()
+        assert usable.visibility.tri_count == 2
+        assert usable.message.contains("de_test.nav")
+        std.sys.write_text("/maps/de_test.mesh", "truncated")?
+        let bad = load("de_test", "/maps")
+        assert !bad.has_mesh() && bad.message.contains("geometry")
+    }
+}
+
+test "spatial MBTR import excludes surfaces without a vision flag" {
+    let data = encoded_panel(true)
+    let mesh = collision(data.view_of())?
+    assert mesh.triangles.len() == 1
+    assert mesh.triangles[0][0] == 2
+    let incomplete = try collision(data.view_of()[0..data.len() - 1])
+    assert incomplete.is_err()
+}
+
+priv fn positions(n: u64, x: f32) -> bloodhound.datasets.MatchData {
+    let m = bloodhound.datasets.MatchData.empty()
+    for i in 0..n {
+        m.snapshots.push(bloodhound.datasets.PlayerTick {
+            tick: i.to_i32(), steamid: 1, has_steamid: true, side: 3, has_pos: true,
+            x, y: 5.0, z: 1.0, has_vel: false, vx: 0.0, vy: 0.0, vz: 0.0, velocity: 0.0,
+            pitch: 0.0, yaw: 0.0, health: 100, armor: 0, equipment_value: 0,
+            equipment_value_round_start: 0, money: 0, active_weapon: 0, primary_weapon: 0,
+            secondary_weapon: 0, he_grenades: 0, flashbangs: 0, smoke_grenades: 0,
+            fire_grenades: 0, decoy_grenades: 0, status_bits: 1, flash_duration: 0.0,
+            name_idx: 0, inventory_mask: 0,
+        })
+    }
+    m
+}
+
+test "spatial alignment disables only mismatched layers after enough evidence" {
+    let a = corridor()
+    a.message = ""
+    a.check_positions(positions(0, 700.0))
+    a.check_positions(positions(63, 700.0))
+    assert a.has_mesh() && a.has_nav()
+    // The player is on the navigation surface. The wall has no walkable floor.
+    a.check_positions(positions(64, 0.0))
+    assert !a.has_mesh() && a.has_nav() && a.mesh.triangles.is_empty()
+    assert a.message.contains("Geometry disabled") && a.message.contains("0 of 64")
+    a.message = ""
+    a.mesh = bloodhound.geometry.Mesh {
+        vertices: [[-200.0, -200.0, 0.0], [200.0, -200.0, 0.0], [0.0, 200.0, 0.0]],
+        triangles: [[0, 1, 2]],
+    }
+    a.visibility = bloodhound.geometry.VisibilityMesh.build(a.mesh)
+    assert a.aligned(positions(64, 0.0))
+    a.check_positions(positions(64, 0.0))
+    assert a.has_mesh() && a.has_nav() && a.message.is_empty()
+    assert !a.aligned(positions(1025, 80.0))
+    a.check_positions(positions(1025, 80.0))
+    assert a.has_mesh() && !a.has_nav()
+    assert a.message.contains("Navigation disabled") && a.message.contains("0 of 512")
+    assert a.aligned(positions(64, 80.0)) && !a.aligned(positions(64, 700.0))
+    a.check_positions(positions(64, 700.0))
+    assert !a.has_mesh() && !a.has_nav()
+    assert a.message.contains("Navigation disabled") && a.message.contains("Geometry disabled")
+}
+
+test "spatial comparison checks loaded layers without altering the active replay" {
+    let a = corridor()
+    a.message = "Current replay"
+    assert a.aligned(positions(0, 700.0)) && a.aligned(positions(63, 700.0))
+    assert !a.aligned(positions(64, 0.0)) // The wall has no floor.
+    assert a.has_mesh() && a.has_nav() && a.message == "Current replay"
+    assert sample_sight(a, player(500.0, false)).clear == .Some(false)
+
+    a.check_positions(positions(64, 0.0))
+    assert a.has_nav() && !a.has_mesh()
+    let other = positions(66, 700.0)
+    for i in 0..22 { other.snapshots.x[i] = 0.0 }
+    assert a.aligned(other) // Exactly one third fits.
+    other.snapshots.x[21] = 700.0
+    assert !a.aligned(other)
+    assert a.has_nav() && !a.message.contains("Navigation disabled")
+    other.snapshots.has_pos[0] = false
+    other.snapshots.health[1] = 0
+    other.snapshots.side[2] = 1
+    assert a.aligned(other) // Only 63 usable samples remain.
+    assert Assets.empty().aligned(positions(64, 700.0))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sample_sight(a: Assets, target: bloodhound.map_control.Observer) -> Sight {
+    let clouds: [bloodhound.map_control.Occluder; 1] = [smoke([400.0, 0.0, 0.0])]
+    sight(a, player(0.0, true), target, clouds)
+}
+
+test "spatial static walls aim and active smokes remain separate evidence" {
+    let a = corridor()
+    let ct = player(0.0, true)
+    let t = player(500.0, false)
+    let hit = sample_sight(a, t)
+    assert hit.clear == .Some(false)
+    assert hit.distance == 500.0 && hit.smoked && hit.in_fov
+    let near = sample_sight(a, player(50.0, false))
+    assert near.clear == .Some(true) && !near.smoked
+    let back = sample_sight(a, player(-500.0, false))
+    assert back.clear == .Some(true) && !back.in_fov
+    let missing = sample_sight(Assets.empty(), t)
+    assert missing.clear.is_none() && missing.smoked
+    ct.crouched = true
+    assert eye(ct)[2] == 46.0
+    ct.yaw = .None
+    let no_aim = sight(a, ct, t, [])
+    assert !no_aim.fov_known && no_aim.clear == .Some(false)
+}
+
+test "spatial horizontal field stops at the first wall or smoke" {
+    let a = corridor()
+    let ct = player(0.0, true)
+    let f = field(a, ct, [], 1024.0)
+    assert f.len() == 49
+    assert std.f32.abs(f[24][0] - 200.0) < 0.5
+    let clouds: [bloodhound.map_control.Occluder; 1] = [smoke([180.0, 0.0, 12.0])]
+    let smoky = field(a, ct, clouds, 1024.0)
+    assert std.f32.abs(smoky[24][0] - 36.0) < 0.5
+    // A narrower wall should leave rays on both sides unobstructed.
+    for i in 0..a.mesh.vertices.len() { a.mesh.vertices[i][1] *= 0.1 }
+    a.visibility = bloodhound.geometry.VisibilityMesh.build(a.mesh)
+    let edges = field(a, ct, [], 1024.0)
+    assert edges[0][0] > 720.0 && edges[48][0] > 720.0
+    assert std.f32.abs(edges[24][0] - 200.0) < 0.5
+    ct.blind = true
+    assert field(a, ct, [], 1024.0).is_empty()
+    assert field(Assets.empty(), player(0.0, true), [], 1024.0).is_empty()
+}
+
+test "spatial routes respect levels and directed links" {
+    let a = corridor()
+    let origin: [f32; 3] = [0.0, 0.0, 0.0]
+    let end: [f32; 3] = [1000.0, 0.0, 0.0]
+    let r = route(a, origin, end)
+    assert r.points.len() == 3 && r.areas[1] == 12
+    assert r.seconds == .Some(4.0)
+    assert route(a, end, origin).seconds.is_none()
+    assert route(a, origin, [500.0, 0.0, -300.0]).seconds.is_none()
+    assert route(a, origin, [2800.0, -800.0, 0.0]).points.is_empty()
+    assert route(a, origin, [25.0, 0.0, 0.0]).seconds == .Some(0.1)
+    assert route(a, origin, [std.f32.NAN, 0.0, 0.0]).seconds.is_none()
+}
+
+test "spatial control weights the nav areas and responds to fire or blindness" {
+    let a = corridor()
+    let obs: [bloodhound.map_control.Observer; 2] = [player(0.0, true), player(1000.0, false)]
+    let .Some(reach) = control(a, obs, [], [], true) else { assert false; return }
+    assert reach.ct_fraction == 0.25 && reach.t_fraction == 0.25
+    assert reach.areas[1].control == .Contested
+    assert reach.areas[3].control == .Neutral
+    let fires: [bloodhound.map_control.Occluder; 1] = [fire([500.0, 0.0, 0.0])]
+    let .Some(blocked) = control(a, obs, [], fires, true) else { assert false; return }
+    assert blocked.areas[1].control == .Neutral
+    let .Some(vision) = control(a, obs, [], [], false) else { assert false; return }
+    assert vision.areas[1].control == .T
+    obs[1].blind = true
+    let .Some(flashed) = control(a, obs, [], [], false) else { assert false; return }
+    assert flashed.areas[1].control == .Neutral
+    a.visibility = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    assert control(a, obs, [], [], false).is_none()
+    assert control(a, obs, [], [], true).is_some()
+    assert control(a, [], [], [], true).is_none()
+}
+
+test "spatial reachability rejects missing floors and fire-covered origins" {
+    let a = corridor()
+    let s = Scene { ids: [1, 2], observers: [player(0.0, true), player(1000.0, false)] }
+    assert s.find(2) == .Some(1)
+    assert s.find(9).is_none()
+    assert s.reach_count(a) == 2
+    s.observers[0].pos[2] = 300.0
+    assert s.reach_count(a) == 1
+    assert route(a, s.observers[0].pos, s.observers[1].pos).seconds.is_none()
+    s.fires.push(fire([1000.0, 0.0, 0.0]))
+    assert s.reach_count(a) == 0
+    assert control(a, s.observers, s.smokes, s.fires, true).is_none()
+}
+
+test "spatial scene excludes projectiles and considers only active smoke and fire" {
+    let f = deadeye.playback.Frame {}
+    for kind in ["smoke", "fire"] {
+        f.utility.push(deadeye.playback.Effect {
+            kind: kind.clone(), id: 1, start: 10, end: 80, x: 1.0, y: 2.0, z: 3.0,
+        })
+        f.utility.push(deadeye.playback.Effect {
+            kind: kind.clone(), id: 2, start: 50, end: 55, x: 4.0, y: 5.0, z: 6.0,
+            path: [[4.0, 5.0, 6.0]],
+        })
+    }
+    let s = scene(f)
+    assert s.smokes.len() == 1 && s.fires.len() == 1
+    assert s.smokes[0].center[2] == 55.0 && s.fires[0].center[2] == 3.0
+}
+
+test "spatial scene applies crouch blindness and deaths between samples" {
+    let m = positions(1, 20.0)
+    m.snapshots.status_bits[0] = (1 << 3) | (1 << 9)
+    let f = deadeye.playback.frame(m, deadeye.playback.index(m), 0, 0)
+    let s = scene(f)
+    assert s.find(1) == .Some(0)
+    assert s.observers[0].team == .Ct && s.observers[0].blind
+    assert eye(s.observers[0])[2] == 47.0
+    f.players[0].sample.status_bits = 0
+    f.players[0].flash = 0.25
+    let flashed = scene(f)
+    assert flashed.observers[0].blind && eye(flashed.observers[0])[2] == 65.0
+    f.players[0].alive = false
+    assert scene(f).observers.is_empty()
+    f.players[0].alive = true
+    f.players[0].sample.has_pos = false
+    assert scene(f).observers.is_empty()
+}
+
+priv struct Timings {
+    rays: Vec<u64> = []
+    fans: Vec<u64> = []
+    routes: Vec<u64> = []
+    vision: Vec<u64> = []
+    reach: Vec<u64> = []
+    positions: u64 = 0
+    sources: u64 = 0
+}
+
+priv fn report_times(label: str, mut samples: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if samples.is_empty() { return }
+    samples.sort()
+    let n = samples.len()
+    let p50 = samples[(n * 50 - 1) / 100]
+    let p95 = samples[(n * 95 - 1) / 100]
+    std.sys.Stdio.write_out("$label n=$n p50_ns=$p50 p95_ns=$p95\n")?
+}
+
+priv fn measure(mut stats: Timings, a: Assets, s: Scene) needs { std.r#test.Asserts } {
+    if s.observers.len() < 2 { return }
+    let viewer = s.observers[0]
+    let target = s.observers[1]
+    let sources = s.reach_count(a)
+    stats.positions += s.observers.len()
+    stats.sources += sources
+    let t0 = std.perf.now_ns()
+    let line = sight(a, viewer, target, s.smokes)
+    stats.rays.push(std.perf.now_ns() - t0)
+    assert line.clear.is_some() || line.distance == 0.0
+    if !viewer.blind && viewer.yaw.is_some() {
+        let t1 = std.perf.now_ns()
+        let fan = field(a, viewer, s.smokes, 1536.0)
+        stats.fans.push(std.perf.now_ns() - t1)
+        assert fan.len() == 49
+    }
+    let t2 = std.perf.now_ns()
+    let path = route(a, viewer.pos, target.pos)
+    let dt = std.perf.now_ns() - t2
+    if path.seconds.is_some() {
+        stats.routes.push(dt)
+        assert path.points.len() >= 2
+    }
+    let t3 = std.perf.now_ns()
+    let v = control(a, s.observers, s.smokes, s.fires, false)
+    stats.vision.push(std.perf.now_ns() - t3)
+    let .Some(vdata) = move v else { assert false; return }
+    assert vdata.areas.len() == a.nav.area_count()
+    if sources > 0 {
+        let t4 = std.perf.now_ns()
+        let c = control(a, s.observers, s.smokes, s.fires, true)
+        stats.reach.push(std.perf.now_ns() - t4)
+        let .Some(cdata) = move c else { assert false; return }
+        assert cdata.areas.len() == a.nav.area_count()
+    }
+}
+
+// Compare reconstructed directions with a recorded event and a deliberately
+// reversed yaw. This checks the coordinate convention, not player perception.
+priv fn contacts(m: bloodhound.datasets.MatchData, idx: deadeye.playback.Index, summary: deadeye.game.Summary, a: Assets)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let events: u64 = 0
+    let pairs: u64 = 0
+    let aimed: u64 = 0
+    let reversed: u64 = 0
+    let clear: u64 = 0
+    let smoked: u64 = 0
+    let flagged: u64 = 0
+    let both: u64 = 0
+    for k in m.kills {
+        if !k.headshot || k.penetrated > 0 || k.tick <= 0 { continue }
+        let .Some(ri) = summary.round_at(k.tick) else { continue }
+        let r = summary.rounds[ri]
+        if k.tick <= r.live || k.tick > r.end { continue }
+        let .Some(attacker) = k.attacker_steamid else { continue }
+        let .Some(victim) = k.victim_steamid else { continue }
+        if attacker == victim { continue }
+        events += 1
+        let s = scene(deadeye.playback.frame(m, idx, r.start, k.tick - 1))
+        let .Some(i) = s.find(attacker) else { continue }
+        let .Some(j) = s.find(victim) else { continue }
+        let v = s.observers[i]
+        let target = s.observers[j]
+        let hit = sight(a, v, target, s.smokes)
+        if !hit.fov_known || hit.clear.is_none() { continue }
+        pairs += 1
+        if hit.in_fov { aimed += 1 }
+        if hit.clear == .Some(true) { clear += 1 }
+        if hit.smoked { smoked += 1 }
+        if k.thrusmoke { flagged += 1 }
+        if k.thrusmoke && hit.smoked { both += 1 }
+        let backward = bloodhound.map_control.Observer { yaw: .Some((v.yaw ?? 0.0) + 180.0), ..v }
+        if sight(a, backward, target, s.smokes).in_fov { reversed += 1 }
+    }
+    std.sys.Stdio.write_out("headshots=$events measured=$pairs aimed=$aimed opposite=$reversed clear=$clear estimated_smoke=$smoked recorded_smoke=$flagged both=$both\n")?
+}
+
+// Select up to twelve moments per scored round, after freeze time.
+// Keep the parse, frame construction and result checks out of query timing.
+test "spatial benchmark on a local demo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stats = Timings {}
+        if std.sys.Env.var("DEADEYE_TEST_DEMO") is .Some(path) {
+            let root = std.sys.Env.var("DEADEYE_SPATIAL_ROOT") ?? ""
+            let dir = std.r#test.TempDir.with_prefix("deadeye-spatial")?
+            defer std.r#test.TempDir.close(move dir)?
+            assert deadeye.ingest.run(dir.path(), "probe", path) == 0
+            let report = deadeye.ingest.read_job(dir.path(), "probe") ?? deadeye.ingest.Report {}
+            assert report.success
+            let m = deadeye.ingest.load(dir.path(), report.key)?
+            let summary = deadeye.game.describe(m)
+            let idx = deadeye.playback.index(m)
+            let started = std.perf.now_ns()
+            let a = load(m.map_name, root)
+            let load_ns = std.perf.now_ns() - started
+            let checking = std.perf.now_ns()
+            a.check_positions(m)
+            let check_ns = std.perf.now_ns() - checking
+            std.sys.Stdio.write_out("${m.map_name} ${a.source} ${a.message} load_ns=$load_ns check_ns=$check_ns areas=${a.nav.area_count()} triangles=${a.visibility.tri_count}\n")?
+            if !a.has_mesh() || !a.has_nav() {
+                assert !a.message.is_empty()
+                if !a.has_mesh() { assert sample_sight(a, player(50.0, false)).clear.is_none() }
+                if !a.has_nav() { assert route(a, [0.0, 0.0, 0.0], [500.0, 0.0, 0.0]).seconds.is_none() }
+                std.sys.Stdio.write_out("Verified missing layers. No benchmark without both navigation and geometry.\n")?
+                return
+            }
+            for r in summary.rounds {
+                let live = r.live.to_i64()
+                let span = r.end.to_i64() - live
+                if span <= 0 { continue }
+                for j in 0..12 {
+                    let tick = (live + j.to_i64() * span / 12).to_i32()
+                    let s = scene(deadeye.playback.frame(m, idx, r.start, tick))
+                    measure(mut stats, a, s)
+                }
+            }
+            contacts(m, idx, summary, a)?
+        } else {
+            std.sys.Stdio.write_out("DEADEYE_TEST_DEMO unset. Testing a synthetic corridor.\n")?
+            let s = Scene { ids: [1, 2], observers: [player(0.0, true), player(1000.0, false)] }
+            measure(mut stats, corridor(), s)
+        }
+        assert !stats.rays.is_empty() && !stats.routes.is_empty()
+        std.sys.Stdio.write_out("positions=${stats.positions} reach_sources=${stats.sources}\n")?
+        report_times("sight", mut stats.rays)?
+        report_times("field", mut stats.fans)?
+        report_times("route", mut stats.routes)?
+        report_times("vision", mut stats.vision)?
+        report_times("reachability", mut stats.reach)?
+    }
+}

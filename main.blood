@@ -1,0 +1,765 @@
+namespace deadeye
+
+fn world_pixel_dims(sh: ui.Window, size: ui.Size) -> (u32, u32) needs { ui.WindowHost } {
+    let layout = stage(size.w, size.h)
+    let ps = sh.pixel_size()
+    let scale = if size.w > 0.0 && ps.w > 0 { ps.w.to_f32() / size.w } else { std.f32.max(1.0, sh.ui_scale()) }
+    let width = std.num.clamp(std.f32.round(layout.center * scale).to_u32(), 1u32, 4096u32)
+    let height = std.num.clamp(std.f32.round(layout.height * scale).to_u32(), 1u32, 4096u32)
+    (width, height)
+}
+
+fn App.world3d_overlay(s: App) -> deadeye.render3d.RenderOverlay {
+    let ov = deadeye.render3d.RenderOverlay {
+        xray: s.prefs.xray,
+        subtick: if s.review.running { s.review.fraction.to_f32() } else { 0.0 },
+    }
+    if s.layer == .Sight {
+        let scene = s.analysis.scene
+        if scene.find(s.review.selected) is .Some(si) {
+            let from = deadeye.spatial.eye(scene.observers[si])
+            for (other_id, seg) in s.analysis.segments {
+                if scene.find(other_id) is .Some(oi) {
+                    let to = deadeye.spatial.eye(scene.observers[oi])
+                    let clear = seg.clear == .Some(true)
+                    let col: [f32; 4] = if clear { [0.28, 0.92, 0.56, 0.86] } else { [0.95, 0.30, 0.25, 0.45] }
+                    ov.rays.push(deadeye.render3d.AnalysisRay { a: from, b: to, color: col, radius: if clear { 1.1 } else { 0.65 } })
+                }
+            }
+        }
+        for i in 1..s.analysis.route.len() {
+            let pa = s.analysis.route[i - 1]
+            let pb = s.analysis.route[i]
+            ov.rays.push(deadeye.render3d.AnalysisRay {
+                a: [pa[0], pa[1], pa[2] + 12.0],
+                b: [pb[0], pb[1], pb[2] + 12.0],
+                color: [1.0, 0.51, 0.30, 0.82],
+                radius: 1.0,
+            })
+        }
+    } else if s.layer == .Trades {
+        let scene = s.analysis.scene
+        if s.analysis.loss is .Some(li) && li < s.review.data.kills.len() {
+            let k = s.review.data.kills[li]
+            if scene.find(k.attacker_steamid ?? 0) is .Some(ki) {
+                let shooter = deadeye.spatial.eye(scene.observers[ki])
+                for (peer_id, seg) in s.analysis.segments {
+                    if scene.find(peer_id) is .Some(pi) {
+                        let peer = deadeye.spatial.eye(scene.observers[pi])
+                        let clear = seg.clear == .Some(true)
+                        let col: [f32; 4] = if clear { [0.35, 0.88, 1.0, 0.88] } else { [0.85, 0.52, 0.22, 0.42] }
+                        ov.rays.push(deadeye.render3d.AnalysisRay { a: peer, b: shooter, color: col, radius: if clear { 1.15 } else { 0.65 } })
+                    }
+                }
+            }
+        }
+    } else if s.layer == .Trails {
+        for p in s.analysis.paths {
+            let cur: Vec<[f32; 3]> = []
+            for pt in p.points {
+                if pt.start && !cur.is_empty() {
+                    if cur.len() >= 2 { ov.paths.push(deadeye.render3d.AnalysisPath { side: p.side, points: std.mem.take(mut cur) }) }
+                    else { cur.clear() }
+                }
+                cur.push([pt.x, pt.y, pt.z])
+            }
+            if cur.len() >= 2 { ov.paths.push(deadeye.render3d.AnalysisPath { side: p.side, points: move cur }) }
+        }
+    }
+    ov
+}
+
+priv fn App.ensure_world3d_ready_sync(mut s: App, mut sh: ui.Window) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, deadeye.render3d.Metal3 } {
+    if s.world3d_loading {
+        s.world3d_active = false
+        return false
+    }
+    if s.world3d_dirty {
+        if s.world3d.ready && s.world3d.host != 0 {
+            deadeye.render3d.stash_world(mut s.world3d, mut s.world3d_cache)
+        } else if s.world3d.host != 0 {
+            deadeye.render3d.close(mut sh, mut s.world3d)
+        }
+        s.world3d_dirty = false
+        s.world3d_active = false
+    }
+    if s.page != .World || !s.review.ready() || s.pack_path.is_empty() { return false }
+    s.world.seed_free(s.review.frame, s.review.selected)
+    if !s.world3d_attempted {
+        let cache_dir = if !s.root.is_empty() { std.path.join(s.root, "shaders") } else { "" }
+        let sidecar_dir = if !s.root.is_empty() { std.path.join(s.root, "cache") } else { "" }
+        let fallback_shared = if !s.root.is_empty() { std.path.join(std.path.join(s.root, "maps-v1"), "shared") } else { "" }
+        let game_dir = std.sys.Env.var("CS2_GAME_DIR") ?? std.sys.Env.var("DEADEYE_CS2_DIR") ?? ""
+        let home_dir = std.sys.home_dir() ?? ""
+        let src = deadeye.render3d.PackSources {
+            cache_dir,
+            sidecar_dir,
+            pack_path: s.pack_path.clone(),
+            shared_dir: s.shared_dir.clone(),
+            fallback_shared_dir: fallback_shared,
+            quality: s.prefs.quality,
+            game_dir,
+            home_dir,
+            progressive: false,
+        }
+        s.world3d = deadeye.render3d.prepare_cached(sh.host_handle(), src, mut s.world3d_cache)
+        s.world3d_attempted = true
+    }
+    if !s.world3d.ready {
+        s.world3d_active = false
+        return false
+    }
+    if s.review.changed && s.layer != .Plain { s.update_analysis() }
+    true
+}
+
+priv fn App.start_world3d_async(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
+    needs { std.sys.Env, ui.WindowHost, deadeye.render3d.Metal3 } {
+    if s.world3d_loading || !s.review.ready() || s.pack_path.is_empty() { return false }
+    let host = sh.host_handle()
+    if !s.world3d_dirty && s.world3d_cache.has_cached_map(host, s.pack_path, s.prefs.quality) {
+        return false
+    }
+    let cache_dir = if !s.root.is_empty() { std.path.join(s.root, "shaders") } else { "" }
+    let sidecar_dir = if !s.root.is_empty() { std.path.join(s.root, "cache") } else { "" }
+    let fallback_shared = if !s.root.is_empty() { std.path.join(std.path.join(s.root, "maps-v1"), "shared") } else { "" }
+    let game_dir = std.sys.Env.var("CS2_GAME_DIR") ?? std.sys.Env.var("DEADEYE_CS2_DIR") ?? ""
+    let home_dir = std.sys.home_dir() ?? ""
+    let src = deadeye.render3d.PackSources {
+        cache_dir,
+        sidecar_dir,
+        pack_path: s.pack_path.clone(),
+        shared_dir: s.shared_dir.clone(),
+        fallback_shared_dir: fallback_shared,
+        quality: s.prefs.quality,
+        game_dir,
+        home_dir,
+        progressive: false,
+    }
+    s.world3d_order += 1
+    let old_world = std.mem.replace(mut s.world3d, deadeye.render3d.World.empty())
+    let cache = std.mem.replace(mut s.world3d_cache, deadeye.render3d.WorldCache.empty())
+    s.world3d_dirty = false
+    let req = World3DRequest { order: s.world3d_order, host, src, old_world, cache }
+    if j.world3d_reqs.try_send(move req).is_ok() {
+        s.world3d_loading = true
+        s.world3d_attempted = true
+        s.world3d_active = false
+        s.world_ok = false
+        return true
+    }
+    false
+}
+
+priv fn App.ensure_world3d_ready(mut s: App, j: Lanes, mut sh: ui.Window, async_load: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, deadeye.render3d.Metal3 } {
+    if !async_load {
+        return s.ensure_world3d_ready_sync(mut sh)
+    }
+    if s.world3d_loading {
+        s.world3d_active = false
+        return false
+    }
+    if s.world3d_dirty {
+        if s.world3d.ready && s.world3d.host != 0 {
+            deadeye.render3d.stash_world(mut s.world3d, mut s.world3d_cache)
+        } else if s.world3d.host != 0 {
+            deadeye.render3d.close(mut sh, mut s.world3d)
+        }
+        s.world3d_dirty = false
+        s.world3d_active = false
+    }
+    if s.page != .World || !s.review.ready() || s.pack_path.is_empty() { return false }
+    s.world.seed_free(s.review.frame, s.review.selected)
+    if !s.world3d_attempted {
+        let host = sh.host_handle()
+        if s.world3d_cache.has_cached_map(host, s.pack_path, s.prefs.quality) {
+            return s.ensure_world3d_ready_sync(mut sh)
+        }
+        if s.start_world3d_async(j, mut sh) { return false }
+        return s.ensure_world3d_ready_sync(mut sh)
+    }
+    if !s.world3d.ready {
+        s.world3d_active = false
+        return false
+    }
+    if s.review.changed && s.layer != .Plain { s.update_analysis() }
+    true
+}
+
+priv fn App.begin_world3d(mut s: App, j: Lanes, mut sh: ui.Window, size: ui.Size, async_load: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, deadeye.render3d.Metal3 } {
+    if !s.ensure_world3d_ready(j, mut sh, async_load) { return false }
+    if s.world3d.has_pending_upgrades() {
+        if deadeye.render3d.step_streaming(sh.host_handle(), mut s.world3d, 4) {
+            s.review.changed = true
+        }
+    }
+    let (width, height) = world_pixel_dims(sh, size)
+    if s.review.changed || !s.world3d_active || s.world_w != width || s.world_h != height || s.world3d_quality != s.prefs.quality {
+        s.world_w = width
+        s.world_h = height
+        s.world3d_quality = s.prefs.quality
+        let ov = s.world3d_overlay()
+        return deadeye.render3d.begin_render(
+            sh, mut s.world3d, width, height, s.prefs.quality,
+            s.world, s.spatial, s.review.data, s.review.frame, s.review.selected, s.review.tick, s.review.summary.rate, ov,
+        )
+    }
+    false
+}
+
+fn App.finish_world3d(mut s: App, mut sh: ui.Window, mut w: ui.Scene<Msg>, in_flight: bool)
+    needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.render3d.Metal3 } {
+    if !in_flight { return }
+    let ok = deadeye.render3d.finish_render(mut sh)
+    s.world_ok = ok
+    s.world3d_active = ok
+    w.invalidate()
+}
+
+fn App.sync_world3d(mut s: App, mut sh: ui.Window, size: ui.Size)
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.render3d.Metal3 } {
+    if !s.ensure_world3d_ready_sync(mut sh) { return }
+    let (width, height) = world_pixel_dims(sh, size)
+    if s.review.changed || !s.world3d_active || s.world_w != width || s.world_h != height || s.world3d_quality != s.prefs.quality {
+        s.world_w = width
+        s.world_h = height
+        s.world3d_quality = s.prefs.quality
+        let ov = s.world3d_overlay()
+        s.world_ok = deadeye.render3d.render(
+            mut sh, mut s.world3d, width, height, s.prefs.quality,
+            s.world, s.spatial, s.review.data, s.review.frame, s.review.selected, s.review.tick, s.review.summary.rate, ov,
+        )
+        s.world3d_active = true
+    }
+}
+
+fn App.draw_frame(mut s: App, mut sh: ui.Window, size: ui.Size)
+    needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+    if !s.page.playback() || !s.review.ready() { return }
+    s.camera.frame(stage(size.w, size.h), s.radar.images.field)
+    s.camera.focus(s.radar.images.transform, s.review, s.selection_dirty)
+    s.selection_dirty = false
+    if s.page == .Radar {
+        let previous_floor = s.radar.view.crop.lower
+        s.radar.update(mut sh, s.camera)
+        if s.review.changed || previous_floor != s.camera.lower { s.update_analysis() }
+    } else if s.world3d.ready || s.world3d_loading || (!s.pack_path.is_empty() && !s.world3d_attempted) {
+        // Rendered via Metal 3 in App.begin_world3d / App.sync_world3d, or loading on the background lane.
+    } else if s.spatial.has_mesh() {
+        s.world.seed_free(s.review.frame, s.review.selected)
+        if !s.world_attempted {
+            s.world_loaded = deadeye.perspective.prepare(sh.host_handle(), s.spatial.mesh)
+            s.world_attempted = true
+        }
+        let (width, height) = world_pixel_dims(sh, size)
+        if s.world_loaded && (s.review.changed || s.world_w != width || s.world_h != height) {
+            s.world_w = width
+            s.world_h = height
+            s.world_ok = deadeye.perspective.render(mut sh, width, height, s.world, s.spatial, s.review.frame, s.review.selected, s.review.tick)
+            s.world3d_active = false
+        }
+    }
+    s.review.changed = false
+}
+
+fn App.prepare_scene(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window)
+    needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+    s.scroll_economy(mut w)
+    s.scroll_job(mut w)
+    if !s.page.playback() || !s.review.ready() { return }
+    let crop = s.radar.view.crop
+    let dirty = s.review.changed
+    s.draw_frame(mut sh, w.vp())
+    if dirty || crop != s.radar.view.crop { w.invalidate() }
+}
+
+fn App.drops(mut s: App, j: Lanes) -> bool needs { Desktop } {
+    let hover = Desktop.hovering() != 0
+    let changed = hover != s.dropping
+    s.dropping = hover
+    let paths: Vec<str> = []
+    loop {
+        let path = drop_path()
+        if path.is_empty() { break }
+        paths.push(move path)
+    }
+    if paths.is_empty() { return changed }
+    s.scan(j, move paths)
+    true
+}
+
+fn App.requested(mut s: App, j: Lanes, mut sh: ui.Window, closing: bool) -> bool
+    needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, deadeye.perspective.Metal } {
+    if s.tasks.is_empty() { return false }
+    let ops = std.mem.take(mut s.tasks)
+    for op in ops {
+        if closing && !op.persistent() { continue }
+        s.confirming = false
+        if (try s.do_request(j, op, mut sh)) is .Err(e) { s.post(e.message, true) }
+    }
+    true
+}
+
+// Key-up can commit a new scene while poll_inputs is routing the same batch.
+// The following step may be idle even though Metal and accessibility still
+// need that frame. Also disarm the display link when animation stops.
+@derive(Copy)
+struct DisplayLoop { active: bool = false }
+
+fn DisplayLoop.submit(mut display: DisplayLoop, mut sh: ui.Window, mut w: ui.Scene<Msg>, kind: ui.engine.FrameKind, active: bool) -> bool
+    needs { ui.WindowHost } {
+    let presented = false
+    if !(kind is .Idle) || sh.has_pending_submit() || (display.active && !active) {
+        presented = sh.present(mut w, kind, active) != 0
+    }
+    display.active = active
+    presented
+}
+
+fn App.run(mut s: App, j: Lanes, mut sh: ui.Window, opt: Start, start: u64) -> u8
+    needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, Desktop, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
+    s.queue.batch = opt.batch || (opt.offscreen() && !opt.page.match_view())
+    let headless = opt.offscreen()
+    let scripted = headless || opt.pace > 0
+    let w = ui.Scene.open<Msg>(1024, opt.w, opt.h)
+    defer w.close()
+    // Empty the host's whole event queue before the next AppKit poll.
+    let capacity: u64 = 256
+    let events = std.buf.filled<ui.engine.HostEvent>(capacity, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    if !headless {
+        if s.prefs.packs.is_empty() && s.prefs.discovered_packs.is_empty() {
+            deadeye.perspective.warmup()
+        }
+        deadeye.render3d.warmup(if !s.root.is_empty() { std.path.join(s.root, "shaders") } else { "" })
+        s.drop_supported = Desktop.setup(sh.host_handle()) != 0
+    }
+    if !opt.paths.is_empty() { s.scan(j, opt.paths.clone()) }
+    let pending = opt.page.match_view()
+    let loaded = false
+    let comparing = false
+    let display = DisplayLoop {}
+    let meter = Pace {}
+    if !pending { s.navigate(opt.page); s.dialog = opt.dialog }
+    let result: u8 = 0
+    loop {
+        let changed = if !headless { s.drops(j) } else { false }
+        if s.requested(j, mut sh, false) { changed = true }
+        if s.pump(j, mut sh) { changed = true }
+        if pending && !s.queue.pending() && s.loading.is_empty() {
+            if s.review.ready() && (opt.key.is_empty() || s.review.key == opt.key) {
+                if !opt.compare.is_empty() && opt.compare != s.review.key && !comparing {
+                    comparing = true
+                    s.start_open(j, opt.compare, .Radar, 0, true)
+                    continue
+                }
+                if comparing && !s.comparison.ready() && scripted {
+                    std.sys.Stdio.eprintln(s.notice)
+                    return 3
+                }
+                pending = false
+                let problem = s.apply_start(opt)
+                if !problem.is_empty() {
+                    if scripted { std.sys.Stdio.eprintln(problem); return 3 }
+                    s.post(problem, true)
+                }
+                if opt.pace > 0 {
+                    if !opt.during.is_empty() { s.scan(j, [opt.during.clone()]) }
+                    s.review.running = true
+                }
+            } else if !loaded && !s.catalog.entries.is_empty() && (opt.paths.is_empty() || !opt.key.is_empty()) {
+                s.open_initial(j, opt)
+                loaded = true
+            } else {
+                pending = false
+                if s.notice.is_empty() { s.post("Choose an imported recording first.", true) }
+                if scripted { std.sys.Stdio.eprintln(s.notice); return 3 }
+            }
+            changed = true
+        }
+        let now = std.perf.now_ns()
+        if !s.notice.is_empty() && (!s.error || s.dialog == .None) && now > s.notice_since && now - s.notice_since > (if s.error { 9_000_000_000u64 } else { 3_200_000_000u64 }) {
+            s.notice = ""; changed = true
+        }
+        if s.steer(now) { changed = true }
+        let (advanced, visual_changed) = s.review.advance_visual(now, s.prefs.freeze)
+        if advanced || visual_changed { changed = true }
+        if !headless && now - s.last_save_ns > 5_000_000_000 && s.review.mark_dirty && !s.review.running {
+            if (try s.persist()) is .Err(e) { s.post(e.message, true); changed = true }
+            s.last_save_ns = now
+        }
+        if changed { w.invalidate() }
+        if headless && (s.queue.pending() || s.measuring || !s.loading.is_empty() || pending) {
+            std.time.sleep(std.time.millis(4))
+            continue
+        }
+        if opt.batch {
+            for message in s.queue.diagnostics { std.sys.Stdio.eprintln(message); result = 2 }
+            for row in s.queue.rows {
+                let label = match row.status { .Ready => "ready", .Duplicate => "duplicate", _ => "failed" }
+                if row.status == .Failed { result = 2 }
+                std.sys.Stdio.eprintln("$label  ${row.key}  ${row.details}")
+            }
+            if s.queue.rows.is_empty() { std.sys.Stdio.eprintln("No demos were imported."); result = 2 }
+            break
+        }
+        if !headless {
+            if !scripted && !s.queue.pending() && s.review.ready() && !s.pack_path.is_empty()
+                && s.page != .World && !s.world3d.ready && !s.world3d_loading
+                && (!s.world3d_attempted || s.world3d_dirty) {
+                let _ = s.start_world3d_async(j, mut sh)
+            }
+            let staged3d = s.begin_world3d(j, mut sh, w.vp(), !scripted)
+            s.audio.apply_controls(s.prefs.audio_muted, s.prefs.audio_volume)
+            if s.page.playback() && s.review.ready() {
+                let fallback_shared = if !s.root.is_empty() { std.path.join(std.path.join(s.root, "maps-v1"), "shared") } else { "" }
+                let listener = deadeye.audio.listener_from_view(s.world.mode, s.world, s.review.frame, s.review.selected, s.page == .World)
+                s.audio.step(
+                    s.review.running, s.review.speed, s.review.round, s.review.tick, s.review.summary.rate,
+                    s.review.data, s.review.frame, listener, s.shared_dir, fallback_shared,
+                )
+            } else {
+                s.audio.silence()
+            }
+            s.prepare_scene(mut w, mut sh)
+            s.finish_world3d(mut sh, mut w, staged3d)
+            let kind = w.step_host(s, mut sh)
+            let active = s.review.running || s.keys.down != 0 || w.wants_frame() || s.world3d.has_pending_upgrades()
+            let presented = display.submit(mut sh, mut w, kind, active)
+            if opt.pace > 0 && !pending && s.review.ready() {
+                if !s.can_measure() { std.sys.Stdio.eprintln("Cannot measure playback without a usable view."); return 7 }
+                if presented { meter.presented += 1 }
+                if advanced {
+                    meter.record(now, s.queue.pending())
+                    if meter.intervals.len() >= opt.pace {
+                        meter.report()
+                        if meter.presented == 0 {
+                            std.sys.Stdio.eprintln("No frames were presented during playback measurement.")
+                            return 7
+                        }
+                        break
+                    }
+                }
+                if !s.review.running { std.sys.Stdio.eprintln("Playback measurement interrupted."); return 7 }
+            }
+            let into = std.buf.slice_mut(mut events, 0, capacity)
+            let delay: u64 = if active { 1 } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading { 8 } else { 80 }
+            if w.quit || !s.poll(mut sh, mut w, delay, mut into) { break }
+            continue
+        }
+        s.sync_world3d(mut sh, w.vp())
+        s.prepare_scene(mut w, mut sh)
+        let kind = w.step_host(s, mut sh)
+        let _ = sh.present_offscreen(mut w, kind, false)
+        if opt.benchmark > 0 {
+            if !s.measure(mut w, mut sh, opt.benchmark, start) { result = 7 }
+            break
+        }
+        if !capture(sh, opt.capture) { std.sys.Stdio.eprintln("Choose a new, writable .png path for the screenshot."); result = 6 }
+        else { std.sys.Stdio.eprintln("Captured in ${(std.perf.now_ns() - start) / 1000} µs at tick ${s.review.tick}") }
+        break
+    }
+    if s.world3d_loading {
+        if (try j.world3d_ready.recv()) is .Ok(res) {
+            s.world3d_cache = move res.cache
+            s.world3d = move res.world
+        }
+        s.world3d_loading = false
+    }
+    if !headless && opt.pace == 0 {
+        let _ = s.requested(j, mut sh, true)
+        if (try s.persist()) is .Err(e) { std.sys.Stdio.eprintln(e.message); result = 1 }
+        if (try s.save_filters()) is .Err(e) { std.sys.Stdio.eprintln(e.message); result = 1 }
+    }
+    result
+}
+
+fn window(root: str, opt: Start, j: Lanes, start: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host,
+        Desktop, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
+    deadeye.ingest.recover(root)
+    let s = App {
+        root: root.clone(),
+        resources: resource_dir(),
+        cli_packs: opt.packs.clone(),
+        cli_quality: if opt.quality_set { .Some(opt.quality) } else { .None },
+        cli_xray: opt.xray,
+    }
+    if (try s.refresh_catalog()) is .Err(e) { return opt.failed(e.message) }
+    s.read_config()
+    s.restore_filters()
+    if !opt.offscreen() { Desktop.documents() }
+    let mode: ui.SurfaceMode = if opt.offscreen() {
+        .Headless { scale: if opt.retina { .Retina2x } else { .Scale1x } }
+    } else { .Standard { min_w_pt: 1080.0, min_h_pt: 700.0 } }
+    let sh = ui.Window.open(opt.w, opt.h, "Deadeye", .Dark, mode)
+    if !sh.is_open() { return opt.failed("Deadeye could not open a Metal window.") }
+    defer sh.close()
+    if !opt.batch {
+        s.logo = artwork(mut sh, "${s.resources}/deadeye.png", 432)
+        s.load_badges(mut sh)
+    }
+    let code = s.run(j, mut sh, opt, start)
+    s.audio.shutdown()
+    s.world3d_cache.clear()
+    if s.world3d.ready || s.world3d.host != 0 { deadeye.render3d.close(mut sh, mut s.world3d) }
+    if s.world_loaded { deadeye.perspective.close(mut sh) }
+    code
+}
+
+fn cli_fetch_map(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
+    if args.len() < 2 || args[1].starts_with("--") {
+        std.sys.Stdio.eprintln("Usage: deadeye --fetch-map <map> [--out <dir>] [--depot-dir <dir>] [--compact]")
+        return 2
+    }
+    let map = args[1].clone()
+    let root = app_root()
+    let out_dir = if !root.is_empty() { std.path.join(root, "maps-v1") } else { current_dir() }
+    let depot_dir = if !root.is_empty() { std.path.join(root, "depot-staging") } else { std.path.join(current_dir(), "depot-staging") }
+    let compact = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--compact" { compact = true; continue }
+        if i >= args.len() { std.sys.Stdio.eprintln("Missing value after $a."); return 2 }
+        let v = args[i]; i += 1
+        match a {
+            "--out" => out_dir = path_from(current_dir(), v)
+            "--depot-dir" => depot_dir = path_from(current_dir(), v)
+            _ => { std.sys.Stdio.eprintln("Unknown --fetch-map option $a."); return 2 }
+        }
+    }
+    let ro_dirs: Vec<str> = []
+    if std.sys.Env.var("DEADEYE_PACKS_DIR") is .Some(p) && !p.is_empty() {
+        ro_dirs.push(move p)
+    } else {
+        for ext in discover_external_pack_dirs(std.sys.home_dir() ?? "") {
+            ro_dirs.push(ext.clone())
+        }
+    }
+    let res = if compact {
+        let cfg = deadeye.source2.FetchConfig {
+            map_name: map.clone(),
+            out_dir: out_dir.clone(),
+            staging_root: depot_dir.clone(),
+            read_only_dirs: ro_dirs,
+            depot_bin: "DepotDownloader",
+            expected_manifest: "",
+            clean_staging_after_verify: true,
+            allow_local_steam: true,
+            local_cs2_override: "",
+            compact: true,
+        }
+        let no_cancel = std.sync.Atomic.new(0u64)
+        try deadeye.source2.run_fetch_map_with_hooks(cfg, no_cancel, { _ => {} })
+    } else {
+        try deadeye.source2.run_fetch_map(map, out_dir, depot_dir, ro_dirs, "DepotDownloader")
+    }
+    match res {
+        .Ok(outcome) => {
+            std.sys.Stdio.eprintln("Packed ${outcome.pack_path} (${outcome.bytes_written} bytes, manifest=${outcome.manifest})")
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Failed to fetch/pack $map: ${e.describe()}")
+            1
+        }
+    }
+}
+
+fn cli_pack_map(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
+    if args.len() < 2 || args[1].starts_with("--") {
+        std.sys.Stdio.eprintln("Usage: deadeye --pack-map <map> --vpk-dir <dir> [--out <dir>] [--compact]")
+        return 2
+    }
+    let map = args[1].clone()
+    let root = app_root()
+    let out_dir = if !root.is_empty() { std.path.join(root, "maps-v1") } else { current_dir() }
+    let vpk_dir = ""
+    let compact = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--compact" { compact = true; continue }
+        if i >= args.len() { std.sys.Stdio.eprintln("Missing value after $a."); return 2 }
+        let v = args[i]; i += 1
+        match a {
+            "--vpk-dir" => vpk_dir = path_from(current_dir(), v)
+            "--out" => out_dir = path_from(current_dir(), v)
+            _ => { std.sys.Stdio.eprintln("Unknown --pack-map option $a."); return 2 }
+        }
+    }
+    if vpk_dir.is_empty() {
+        std.sys.Stdio.eprintln("Supply --vpk-dir <dir> with --pack-map.")
+        return 2
+    }
+    let res = if compact {
+        try deadeye.source2.run_pack_map_compact(map, vpk_dir, out_dir)
+    } else {
+        try deadeye.source2.run_pack_map(map, vpk_dir, out_dir)
+    }
+    match res {
+        .Ok(outcome) => {
+            std.sys.Stdio.eprintln("Packed ${outcome.pack_path} (${outcome.draws} draws, ${outcome.materials} mats, ${outcome.textures} tex, ${outcome.bytes_written} bytes)")
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Failed to pack $map: ${e.describe()}")
+            1
+        }
+    }
+}
+
+fn cli_pack_shared(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
+    let root = app_root()
+    let out_dir = if !root.is_empty() { std.path.join(root, "maps-v1") } else { current_dir() }
+    let vpk_dir = ""
+    let build_str = "local"
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if i >= args.len() { std.sys.Stdio.eprintln("Missing value after $a."); return 2 }
+        let v = args[i]; i += 1
+        match a {
+            "--vpk-dir" => vpk_dir = path_from(current_dir(), v)
+            "--out" => out_dir = path_from(current_dir(), v)
+            "--build" => build_str = v.clone()
+            _ => { std.sys.Stdio.eprintln("Unknown --pack-shared option $a."); return 2 }
+        }
+    }
+    if vpk_dir.is_empty() {
+        std.sys.Stdio.eprintln("Usage: deadeye --pack-shared --vpk-dir <dir> [--out <dir>] [--build <str>]")
+        return 2
+    }
+    match (try deadeye.source2.run_pack_shared(vpk_dir, out_dir, build_str)) {
+        .Ok(o) => {
+            // Upgrade legacy `shared/cues-v1.pack` -> `shared/cues-v2.pack` if present without v2.
+            let shared = std.path.join(out_dir, "shared")
+            let v1 = std.path.join(shared, "cues-v1.pack")
+            let v2 = std.path.join(shared, "cues-v2.pack")
+            if (std.sys.Fs.exists(v1) ?? false) && !(std.sys.Fs.exists(v2) ?? false) {
+                if (try deadeye.source2.open_cues_pack(v1)) is .Ok(bank) {
+                    let bytes = bank.encode()
+                    if (try std.sys.Fs.write_atomic(v2, bytes.view_of())) is .Err(_) {
+                        std.sys.Stdio.eprintln("Warning: could not upgrade $v2")
+                    }
+                }
+            }
+            std.sys.Stdio.eprintln("Shared packs ready in $out_dir (players=${o.players_built}, vm=${o.viewmodel_built}, fx=${o.effects_built}, bytes=${o.bytes_written})")
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Failed to pack shared assets: ${e.describe()}")
+            1
+        }
+    }
+}
+
+fn cli_dedup_textures(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
+    if args.len() < 2 || args[1].starts_with("--") {
+        std.sys.Stdio.eprintln("Usage: deadeye --dedup-textures <packs_dir> [--build <str>]")
+        return 2
+    }
+    let packs_dir = path_from(current_dir(), args[1])
+    let build_str = "local"
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if i >= args.len() { std.sys.Stdio.eprintln("Missing value after $a."); return 2 }
+        let v = args[i]; i += 1
+        match a {
+            "--build" => build_str = v.clone()
+            _ => { std.sys.Stdio.eprintln("Unknown --dedup-textures option $a."); return 2 }
+        }
+    }
+    match (try deadeye.source2.build_shared_textures_pack(packs_dir, build_str)) {
+        .Ok(r) => {
+            std.sys.Stdio.eprintln("Deduplicated ${r.shared_textures} textures across ${r.maps_scanned} maps (${r.maps_rewritten} rewritten, ${r.total_before_bytes} -> ${r.total_after_bytes} bytes)")
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Failed to deduplicate textures: ${e.describe()}")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, Desktop } {
+        let start = std.perf.now_ns()
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--icon" { return app_icon(args[1]) }
+        if args.len() == 4 && args[0] == "--ingest" { return deadeye.ingest.run(args[1], args[2], args[3]) }
+        if args.len() == 5 && args[0] == "--rebuild" {
+            return deadeye.ingest.run(args[1], args[2], args[3], .Rebuild(args[4].clone()))
+        }
+        if !args.is_empty() && args[0] == "--fetch-map" { return cli_fetch_map(args.view_of()) }
+        if !args.is_empty() && args[0] == "--pack-map" { return cli_pack_map(args.view_of()) }
+        if !args.is_empty() && args[0] == "--pack-shared" { return cli_pack_shared(args.view_of()) }
+        if !args.is_empty() && args[0] == "--dedup-textures" { return cli_dedup_textures(args.view_of()) }
+        let root = app_root()
+        let home = std.sys.home_dir() ?? ""
+        let opt = start_options(args.view_of())
+        if opt.help || !opt.problem.is_empty() {
+            if !opt.problem.is_empty() { std.sys.Stdio.eprintln(opt.problem) }
+            show_usage()
+            return if opt.problem.is_empty() { 0 } else { 2 }
+        }
+        if root.is_empty() || (try std.sys.Fs.make_dir_all(root)).is_err() {
+            return opt.failed("Could not create the Deadeye data directory. Check write permissions.")
+        }
+        let lock = ui.engine.shell_bytes("$root/lock")
+        let fd = Desktop.lock(lock.view_of())
+        if fd < 0 {
+            return opt.failed("This library is already open or unavailable. Close the other Deadeye window and try again.")
+        }
+        defer Desktop.unlock(fd)
+        let j = Lanes.new()
+        let scans = j.scans
+        let lists = j.lists
+        let imports = j.imports
+        let receipts = j.receipts
+        let cancel: view std.sync.Atomic<u64> = j.cancel
+        let c0: view std.sync.Atomic<u64> = j.cancel0
+        let c1: view std.sync.Atomic<u64> = j.cancel1
+        let c2: view std.sync.Atomic<u64> = j.cancel2
+        let c3: view std.sync.Atomic<u64> = j.cancel3
+        let opens = j.opens
+        let loaded = j.loaded
+        let pack_reqs = j.pack_reqs
+        let pack_updates = j.pack_updates
+        let w3d_reqs = j.world3d_reqs
+        let w3d_ready = j.world3d_ready
+        let pack_cancel: view std.sync.Atomic<u64> = j.pack_cancel
+        let stop: view std.sync.Atomic<u64> = j.stop
+        let code = provide { deadeye.render3d.Metal3 } { scope {
+            let scan = fork { scan_work(scans, lists, stop) }
+            let parse0 = fork { parse_work(root, imports, receipts, cancel, c0, c1, c2, c3) }
+            let parse1 = fork { parse_work(root, imports, receipts, cancel, c0, c1, c2, c3) }
+            let parse2 = fork { parse_work(root, imports, receipts, cancel, c0, c1, c2, c3) }
+            let parse3 = fork { parse_work(root, imports, receipts, cancel, c0, c1, c2, c3) }
+            let open = fork { open_work(root, home, opens, loaded) }
+            let pack = fork { pack_work(root, pack_reqs, pack_updates, pack_cancel) }
+            let w3d = fork { world3d_work(w3d_reqs, w3d_ready) }
+            let ret = provide { ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, deadeye.perspective.Metal, deadeye.audio.Audio } { window(root, opt, j, start) }
+            j.finish()
+            std.tasks.Task.join_ok(move scan)
+            std.tasks.Task.join_ok(move parse0)
+            std.tasks.Task.join_ok(move parse1)
+            std.tasks.Task.join_ok(move parse2)
+            std.tasks.Task.join_ok(move parse3)
+            std.tasks.Task.join_ok(move open)
+            std.tasks.Task.join_ok(move pack)
+            std.tasks.Task.join_ok(move w3d)
+            ret
+        } }
+        Lanes.release(move j)
+        code
+    }
+}
+

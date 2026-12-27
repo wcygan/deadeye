@@ -1,0 +1,288 @@
+namespace deadeye.ingest
+
+/// Wire format shared by the worker and the desktop. Progress identifies a
+/// completed stage, not a promise about remaining time. Zero means no timing
+/// setting was recorded, so the replay can disclose its chosen fallback.
+@derive(std.Json)
+pub struct Report {
+    pub path: str = ""
+    pub pid: i32 = 0
+    pub key: str = ""
+    pub success: bool = false
+    pub complete: bool = false
+    pub cached: bool = false
+    pub message: str = ""
+    pub progress: u64 = 0
+    pub size: u64 = 0
+    pub mtime: i64 = 0
+    pub round_seconds: i32 = 0
+    pub bomb_seconds: i32 = 0
+    pub build: i32 = 0
+    pub map: str = ""
+    pub left: str = ""
+    pub right: str = ""
+    pub score_left: i32 = 0
+    pub score_right: i32 = 0
+    pub players: str = ""
+    pub rounds: u64 = 0
+    pub partial: bool = false
+}
+
+priv fn report_path(root: str, job: str) -> str {
+    if root.is_empty() || job.is_empty() || job.len() > 128 { return "" }
+    for i in 0..job.len() {
+        let c = job.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return "" }
+    }
+    std.path.join(root, "jobs/$job.json")
+}
+
+pub fn read_job(root: str, job: str) -> Option<Report> needs { std.sys.Fs } {
+    let path = report_path(root, job)
+    if path.is_empty() || !directory(std.path.join(root, "jobs")) { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 65536) else { return .None }
+    let .Ok(raw) = try bytes.to_str() else { return .None }
+    let result: Result<Report, std.json.Bad> = try std.json.decode(raw)
+    let .Ok(r) = move result else { return .None }
+    if r.pid <= 0 || r.path.is_empty() || r.path.contains("\x00") || r.path.len() > 4096 { return .None }
+    if r.progress == 0 || r.progress > 100 || r.complete != (r.progress == 100) { return .None }
+    if !r.key.is_empty() && !valid_key(r.key) { return .None }
+    if r.success && (!r.complete || r.key.is_empty() || r.rounds == 0) { return .None }
+    .Some(move r)
+}
+
+priv fn stage(mut r: Report, out: str, progress: u64, message: str) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    r.progress = progress
+    r.message = message.clone()
+    if (try publish(out, std.json.encode(r), false)) is .Err(_) {
+        fail .Io { detail: "Cannot write import progress. Check free space and permissions." }
+    }
+}
+
+priv fn setting(vars: Map<str, str>, key: str, scale: f64) -> i32 {
+    let .Some(s) = vars.lookup(key) else { return 0 }
+    let seconds = (std.num.parse_f64(s) ?? 0.0) * scale
+    if !std.f64.is_finite(seconds) || seconds < 1.0 || seconds > 3600.0 { return 0 }
+    std.f64.round(seconds).to_i32()
+}
+
+// The sign-on packet records the rules in force at the start of the recording.
+// Asking Bloodhound for this prefix avoids a second pass over the whole file.
+priv fn clocks(data: [u8], map: str) -> Clocks {
+    let .Ok(vars) = try bloodhound.demo.read_convars(data) else { return Clocks {} }
+    let mode = if map.starts_with("cs_") { "mp_roundtime_hostage" } else { "mp_roundtime_defuse" }
+    let duration = setting(vars, mode, 60.0)
+    Clocks {
+        round_seconds: if duration > 0 { duration } else { setting(vars, "mp_roundtime", 60.0) }
+        bomb_seconds: setting(vars, "mp_c4timer", 1.0)
+    }
+}
+
+// A full packet can land exactly on a round transition. At the pinned
+// revision the parallel merge occasionally drops that boundary. Retry the
+// whole parse as one segment so economy, trades and snapshots stay aligned.
+priv fn continuous(rounds: [bloodhound.datasets.Round]) -> bool {
+    if rounds.is_empty() { return false }
+    for i in 0..rounds.len() {
+        let r = rounds[i]
+        if r.round_num != (i + 1).to_i32() { return false }
+        let .Some(start) = r.start_tick else { return false }
+        let .Some(live) = r.freeze_end_tick else { return false }
+        if start < 0 || start > live || live > r.end_tick || (r.official_end_tick ?? r.end_tick) < r.end_tick {
+            return false
+        }
+        if i > 0 && start <= rounds[i - 1].end_tick { return false }
+    }
+    true
+}
+
+priv fn extract(data: [u8], prep: bloodhound.demo.PreparedDemo) -> bloodhound.datasets.MatchData
+    needs { std.tasks.Tasks } fails { bloodhound.error.Error }
+{
+    let mask = bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL)
+    let m = bloodhound.demo.parse_match(data, prep, mask, .Some(SAMPLE_TICKS))?
+    if continuous(m.rounds) || std.tasks.Tasks.width() == 1 { return move m }
+    bloodhound.demo.parse_match_with_workers(data, prep, mask, .Some(SAMPLE_TICKS), Set.new(), 0, std.i32.MAX, 1)?
+}
+
+// Only pass compact, single-line metadata to the UI. The full names and raw
+// events stay available in the match. Truncate at a UTF-8 boundary.
+priv fn label(value: str, limit: u64) -> str {
+    let short = value[0..value.floor_char_boundary(limit)]
+    std.text.join(std.text.split_whitespace(short), " ").replace("\x00", "")
+}
+
+priv fn describe(mut r: Report, s: deadeye.game.Summary) fails { bloodhound.error.Error } {
+    if s.rounds.is_empty() {
+        fail bloodhound.error.parse_err("No playable rounds were recorded.")
+    }
+    if s.map.len() > 255 || s.map.contains("\x00") {
+        fail bloodhound.error.parse_err("Invalid map identifier.")
+    }
+    r.map = s.map.clone()
+    r.left = label(s.teams[0], 128)
+    r.right = label(s.teams[1], 128)
+    r.score_left = s.scores[0]
+    r.score_right = s.scores[1]
+    r.partial = s.partial
+    r.rounds = s.rounds.len()
+    let entries = ""
+    for player in s.players {
+        let name = label(player.name, 128)
+        if name.is_empty() { continue }
+        if entries.len() + name.len() + 1 > 4096 { break }
+        if !entries.is_empty() { entries.push(" ") }
+        entries.push(name)
+    }
+    r.players = move entries
+}
+
+// Restoring an orphaned cache or adding a relocated copy also needs a complete
+// library row. Reuse exactly the same scoreboard calculation on both paths.
+priv fn restore(root: str, mut r: Report) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let (m, timers) = read_record(root, r.key)?
+    describe(mut r, deadeye.game.describe(m))?
+    r.cached = true
+    r.round_seconds = timers.round_seconds
+    r.bomb_seconds = timers.bomb_seconds
+}
+
+priv fn parse(mut r: Report, out: str, data: [u8]) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error }
+{
+    stage(mut r, out, 30, "Indexing demo ticks")?
+    let prep = bloodhound.demo.prepare_demo_par(data)?
+    let timers = clocks(data[0..prep.signon_end_offset], prep.header.map_name)
+    r.round_seconds = timers.round_seconds
+    r.bomb_seconds = timers.bomb_seconds
+    stage(mut r, out, 45, "Reading rounds, events and player positions")?
+    let m = extract(data, prep)?
+    describe(mut r, deadeye.game.describe(m))?
+    stage(mut r, out, 80, "Building replay cache")?
+    encode(m, r.key, timers)
+}
+
+priv fn unchanged(r: Report, before: std.sys.Stat) needs { std.sys.Fs } fails { bloodhound.error.Error } {
+    let after = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(r.path))? } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "The recording moved during import. Select it again." }
+    }
+    if after != before {
+        fail .Io { detail: "The recording changed during import. Wait for the copy to finish, then retry." }
+    }
+}
+
+// Even an explicitly selected alias must never turn the input itself into
+// the destination of an atomic replacement.
+priv fn aliases(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let .Ok(dest) = try std.sys.Fs.lstat(b) else { return false }
+    let .Ok(source) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) else { return false }
+    source.file_id().is_some() && source.file_id() == dest.file_id()
+}
+
+pub enum Mode { Import, Rebuild(str) }
+
+priv fn process(root: str, out: str, mut r: Report, mode: Mode)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error }
+{
+    stage(mut r, out, 1, "Checking recording")?
+    // Opening a FIFO must not block the queue. All demo access is read-only.
+    let fd = try { std.sys.Fs.open(r.path, .ReadNonBlock)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .Io { detail: "Demo not found. Select its new location." }
+        std.sys.IoError { kind: .Denied, .. } => fail .Io { detail: "Permission denied. Choose a readable copy." }
+        std.sys.IoError { .. } => fail .Io { detail: "Cannot open this demo. Check its location and permissions." }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "Cannot inspect this file." }
+    }
+    if stat.kind != .File { fail .Io { detail: "Select an uncompressed .dem file." } }
+    r.size = stat.len
+    r.mtime = stat.modified.ns / 1_000_000_000
+    if stat.len < bloodhound.demo.HEADER_SIZE {
+        fail bloodhound.error.parse_err("The demo is too short. Choose a complete recording.")
+    }
+    let mapping = try { std.sys.Fs.mmap_ro_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "Cannot read the demo. Check access and try again." }
+    }
+    defer unmap(move mapping)?
+    let data = mapping.view_of()
+    bloodhound.demo.verify_magic(data)?
+    // Bloodhound can salvage a partial stream even without a footer. Do not
+    // silently publish a half-copied file as a complete match.
+    let .Ok(info) = try bloodhound.demo.read_file_info(data) else {
+        fail bloodhound.error.parse_err("Missing or invalid end of demo. Wait for the copy to finish and retry.")
+    }
+    if !info.has_ticks || !info.has_time || info.playback_ticks <= 0 ||
+        !std.f32.is_finite(info.playback_time) || info.playback_time <= 0.0 {
+        fail bloodhound.error.parse_err("The demo has no valid playback duration.")
+    }
+    // The pinned parallel scanner reserves 100,000 ticks past the reported
+    // count. Refuse metadata that cannot be represented in its i32 range.
+    let rate = info.playback_ticks.to_f32() / info.playback_time
+    if info.playback_ticks > std.i32.MAX - 100_000 || !std.f32.is_finite(rate) || rate < 1.0 || rate > 1024.0 {
+        fail bloodhound.error.parse_err("The demo has an unsupported tick count or tick rate.")
+    }
+    let header = bloodhound.demo.read_file_header(data)?
+    r.build = std.num.max(header.build_num, 0)
+    stage(mut r, out, 8, "Checking for a duplicate")?
+    r.key = fingerprint(data)
+    // A replacement must match the row the user chose. Reject a wrong
+    // location before either parsing or publishing a cache for another demo.
+    if mode is .Rebuild(expected) && expected != r.key {
+        fail .Io { detail: "This is a different recording. Locate the original demo or import this file separately." }
+    }
+    if aliases(r.path, cache_path(root, r.key)) {
+        fail .Io { detail: "Choose a recording outside the replay cache." }
+    }
+    if mode is .Import && (try restore(root, mut r)).is_ok() {
+        unchanged(r, stat)?
+        return
+    }
+    let bytes = parse(mut r, out, data)?
+    unchanged(r, stat)?
+    stage(mut r, out, 92, "Saving replay")?
+    try {
+        provision(std.path.join(root, "cache"))?
+        publish(cache_path(root, r.key), bytes, true)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "Cannot save the replay cache. Check free space and permissions." }
+    }
+}
+
+priv fn describe_error(e: bloodhound.error.Error) -> str {
+    match e {
+        .Io { detail } => detail.clone()
+        .InvalidMagic { .. } => "Expected an uncompressed Counter-Strike 2 demo."
+        .Overflow { .. } => "Demo data ends unexpectedly. Choose a complete recording."
+        .Decompress { .. } => "Damaged demo packet. Try a fresh copy."
+        .Parse { context } => "Could not import. ${label(context, 256)}"
+    }
+}
+
+/// Each import runs in an isolated child. Exit code 0 means the complete
+/// report and cache were published, 1 is an import problem and 2 a job error.
+pub fn run(root: str, job: str, path: str, mode: Mode = .Import)
+    -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let out = report_path(root, job)
+    if out.is_empty() || path.is_empty() || path.contains("\x00") || path.len() > 4096 || aliases(path, out) ||
+        (try provision(std.path.join(root, "jobs"))).is_err() {
+        std.sys.Stdio.eprintln("Deadeye could not prepare the import job.")
+        return 2
+    }
+    let r = Report { path: path.clone(), pid: std.os.current_pid().to_i32() }
+    let result = try process(root, out, mut r, mode)
+    r.complete = true
+    r.success = result.is_ok()
+    r.message = match move result {
+        .Ok(_) => if r.cached { "Replay already cached" } else { "Ready to review" }
+        .Err(e) => describe_error(e)
+    }
+    r.progress = 100
+    if (try publish(out, std.json.encode(r), false)).is_err() {
+        std.sys.Stdio.eprintln("Deadeye could not save the import result.")
+        return 2
+    }
+    if r.success { 0 } else { 1 }
+}

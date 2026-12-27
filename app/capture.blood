@@ -1,0 +1,30 @@
+namespace deadeye
+
+// Screenshots are explicit developer exports. Never truncate a source file,
+// replace an existing report or follow a link at the destination.
+fn write_new_png(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let wrote = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+}
+
+fn capture(sh: ui.Window, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if !std.text.lower(path).ends_with(".png") || (std.sys.Fs.exists(path) ?? true) { return false }
+    let size = sh.pixel_size()
+    let n = size.w.to_u64() * size.h.to_u64() * 4
+    if n == 0 || n > 155_000_000 { return false }
+    let pixels: Vec<u8> = Vec.filled(n, 0)
+    if sh.read_pixels(mut pixels.items.slice_mut(0, n)) != n { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = pixels[i]
+        pixels[i] = pixels[i + 2]
+        pixels[i + 2] = b
+        i += 4
+    }
+    let pic = image.Image { w: size.w, h: size.h, pixels: move pixels }
+    let .Ok(png) = try image.png.encode(pic) else { return false }
+    (try write_new_png(path, png.view_of())).is_ok()
+}
+

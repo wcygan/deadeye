@@ -1,0 +1,551 @@
+namespace deadeye
+
+const IMPORT_WORKERS: u64 = 4
+
+struct Import {
+    id: u64
+    path: str
+    job: str
+    rebuilding: str = ""
+}
+
+struct Receipt {
+    id: u64
+    complete: bool = false
+    canceled: bool = false
+    report: deadeye.ingest.Report
+}
+
+struct Discovered {
+    paths: Vec<str> = []
+    problems: Vec<str> = []
+}
+
+enum Scan { Demos { id: u64, paths: Vec<str> }, Storage(str) }
+enum ScanResult { Demos(Discovered), Storage(Usage) }
+
+// Never descend through an alias or symbolic link. The queue accepts an
+// explicitly selected symlink to a file, resolved read-only in the worker.
+fn discover(paths: [str], number: u64, stop: std.sync.Atomic<u64>) -> Discovered needs { std.sys.Fs } {
+    let found = Discovered {}
+    let folders: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for path in paths {
+        if number <= stop.load(.Acquire) { return Discovered {} }
+        if path.is_empty() || !seen.insert(path.clone()) { continue }
+        let stat = try std.sys.Fs.lstat(path)
+        if stat is .Ok(s) && s.kind == .Dir {
+            folders.push(path.clone())
+        } else if std.text.lower(path).ends_with(".dem") {
+            found.paths.push(path.clone())
+        } else {
+            found.problems.push("Choose a folder or an uncompressed .dem file.")
+        }
+    }
+    while !folders.is_empty() {
+        if number <= stop.load(.Acquire) { return Discovered {} }
+        let folder = folders.pop() ?? ""
+        let .Ok(files) = try std.sys.Fs.list(folder) else {
+            found.problems.push("Cannot read ${std.path.file_name(folder) ?? "folder"}. Check permissions.")
+            continue
+        }
+        for f in files {
+            if number <= stop.load(.Acquire) { return Discovered {} }
+            if f.name.starts_with(".") || f.hidden { continue }
+            let path = std.path.join(folder, f.name)
+            if !seen.insert(path.clone()) { continue }
+            if f.kind == .Dir { folders.push(move path) }
+            else if f.kind == .File && std.text.lower(f.name).ends_with(".dem") { found.paths.push(move path) }
+        }
+    }
+    if found.paths.is_empty() && found.problems.is_empty() {
+        found.problems.push("No uncompressed .dem files found in this folder.")
+    }
+    found.paths.sort()
+    found
+}
+
+fn failed_job(id: u64, message: str) -> Receipt {
+    Receipt { id, complete: true, report: deadeye.ingest.Report { complete: true, message: message.clone() } }
+}
+
+fn is_job_canceled(
+    id: u64,
+    cancel_all: std.sync.Atomic<u64>,
+    c0: std.sync.Atomic<u64>,
+    c1: std.sync.Atomic<u64>,
+    c2: std.sync.Atomic<u64>,
+    c3: std.sync.Atomic<u64>,
+) -> bool {
+    if cancel_all.load(.Acquire) >= id { return true }
+    let slot = id % IMPORT_WORKERS
+    let single = match slot {
+        0 => c0.load(.Acquire)
+        1 => c1.load(.Acquire)
+        2 => c2.load(.Acquire)
+        _ => c3.load(.Acquire)
+    }
+    single == id
+}
+
+fn import_one(
+    root: str,
+    request: Import,
+    cancel: std.sync.Atomic<u64>,
+    c0: std.sync.Atomic<u64>,
+    c1: std.sync.Atomic<u64>,
+    c2: std.sync.Atomic<u64>,
+    c3: std.sync.Atomic<u64>,
+    replies: std.sync.Channel<Receipt>,
+) -> Receipt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
+        return Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }
+    }
+    let .Ok(program) = try std.sys.Process.self_path() else { return failed_job(request.id, "Cannot locate Deadeye. Reopen the application.") }
+    let cmd = std.sys.command(program)
+    let rebuild = !request.rebuilding.is_empty()
+    cmd.args = [if rebuild { "--rebuild" } else { "--ingest" }, root.clone(), request.job.clone(), request.path.clone()]
+    if rebuild { cmd.args.push(request.rebuilding.clone()) }
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else { return failed_job(request.id, "Could not start the import worker.") }
+    defer deadeye.ingest.cleanup_job(root, request.job)
+    let progress: u64 = 0
+    loop {
+        if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
+            std.sys.IoChild.abort(move child)
+            return Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }
+        }
+        let .Ok(status) = try child.try_wait() else {
+            std.sys.IoChild.abort(move child)
+            return failed_job(request.id, "Could not get the import worker's status.")
+        }
+        if status.is_some() { break }
+        if deadeye.ingest.read_job(root, request.job) is .Some(report)
+            && report.progress > progress && !report.complete {
+            progress = report.progress
+            let _ = replies.try_send(Receipt { id: request.id, report: report.clone() })
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    let waited = try std.sys.IoChild.wait(move child)
+    let .Some(report) = deadeye.ingest.read_job(root, request.job) else {
+        return failed_job(request.id, "The parser stopped before finishing. Check the recording and available disk space.")
+    }
+    if !report.complete || (report.success && !(waited is .Ok(.Code { code: 0 }))) {
+        return failed_job(request.id, "Import interrupted. Choose the demo again to retry.")
+    }
+    Receipt { id: request.id, complete: true, report: move report }
+}
+
+struct OpenRequest {
+    order: u64
+    entry: deadeye.library.Entry
+    maps: str
+    spatial: str
+    packs: str = ""
+    resources: str = ""
+    discover_radar: bool = false
+    compare: bool = false
+}
+
+struct Loaded {
+    order: u64
+    key: str
+    error: str = ""
+    review: Review = Review {}
+    radar: MapPixels = MapPixels {}
+    spatial: deadeye.spatial.Assets = deadeye.spatial.Assets.empty()
+    pack_path: str = ""
+    shared_dir: str = ""
+    compare: bool = false
+}
+
+struct PackRequest {
+    map: str
+    out_dir: str
+}
+
+struct PackProgress {
+    map: str
+    done: bool = false
+    ok: bool = false
+    pack_path: str = ""
+    shared_dir: str = ""
+    message: str = ""
+}
+
+struct World3DRequest {
+    order: u64
+    host: u64
+    src: deadeye.render3d.PackSources
+    old_world: deadeye.render3d.World
+    cache: deadeye.render3d.WorldCache
+}
+
+struct World3DLoaded {
+    order: u64
+    world: deadeye.render3d.World
+    cache: deadeye.render3d.WorldCache
+}
+
+priv fn push_unique_dir(mut out: Vec<str>, move dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() || !(std.sys.Fs.exists(dir) ?? false) { return }
+    if !out.contains(dir) { out.push(move dir) }
+}
+
+// Read-only discovery of external local 3D pack directories (e.g. Striker).
+// Uses only home-relative standard paths with zero hardcoded usernames.
+fn discover_external_pack_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if home.is_empty() { return out }
+    let settings_files = [
+        std.path.join(home, "Library/Application Support/Striker/settings.json"),
+        std.path.join(home, ".config/striker/settings.json"),
+        std.path.join(home, ".local/share/striker/settings.json"),
+    ]
+    for path in settings_files {
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, 262144) else { continue }
+        let .Ok(dir) = (try { std.json.Cursor.new(bytes.view_of()).field("packs")?.as_str()? }) else { continue }
+        push_unique_dir(mut out, move dir)
+    }
+    for rel in [
+        "Library/Application Support/Striker/maps-v1",
+        "Library/Application Support/Striker/packs",
+        ".local/share/striker/maps-v1",
+        ".local/share/striker/packs",
+    ] {
+        push_unique_dir(mut out, std.path.join(home, rel))
+    }
+    out
+}
+
+fn discover_default_pack_dir(root: str, home: str, resources: str) -> str needs { std.sys.Fs } {
+    if !root.is_empty() {
+        let managed = std.path.join(root, "maps-v1")
+        if std.sys.Fs.exists(managed) ?? false { return move managed }
+    }
+    if !resources.is_empty() {
+        let bundled = std.path.join(resources, "maps-v1")
+        if std.sys.Fs.exists(bundled) ?? false { return move bundled }
+    }
+    for dir in discover_external_pack_dirs(home) {
+        return dir.clone()
+    }
+    ""
+}
+
+struct PackLookup {
+    map: str
+    packs_dir: str = ""
+    root: str = ""
+    home: str = ""
+    resources: str = ""
+}
+
+// Strictly read-only pack discovery:
+// - When `packs_dir` is explicitly configured (--packs / DEADEYE_PACKS_DIR / Settings "packs"),
+//   search only `packs_dir` and `<root>/maps-v1/` (preserving strict test isolation).
+// - Otherwise search `<root>/maps-v1/`, `<resources>/maps-v1/`, and standard local Striker paths.
+fn resolve_map_pack(q: PackLookup) -> (str, str) needs { std.sys.Fs } {
+    if !deadeye.spatial.valid_map(q.map) { return ("", "") }
+    let default_dir = if !q.root.is_empty() { std.path.join(q.root, "maps-v1") } else { "" }
+    let candidates: Vec<str> = []
+    if !q.packs_dir.is_empty() {
+        candidates.push(q.packs_dir.clone())
+        if !default_dir.is_empty() && default_dir != q.packs_dir { candidates.push(default_dir.clone()) }
+    } else {
+        if !default_dir.is_empty() { candidates.push(default_dir.clone()) }
+        if !q.resources.is_empty() {
+            let bundled = std.path.join(q.resources, "maps-v1")
+            if !candidates.contains(bundled) { candidates.push(move bundled) }
+        }
+        for ext in discover_external_pack_dirs(q.home) {
+            if !candidates.contains(ext) { candidates.push(ext.clone()) }
+        }
+    }
+    for dir in candidates {
+        let p = deadeye.pack.map_pack_path(dir, q.map)
+        if std.sys.Fs.exists(p) ?? false {
+            let shared = ""
+            let local_shared = std.path.join(dir, "shared")
+            if std.sys.Fs.exists(local_shared) ?? false {
+                shared = move local_shared
+            } else if !default_dir.is_empty() && (std.sys.Fs.exists(std.path.join(default_dir, "shared")) ?? false) {
+                shared = std.path.join(default_dir, "shared")
+            } else {
+                for c in candidates {
+                    let alt_shared = std.path.join(c, "shared")
+                    if std.sys.Fs.exists(alt_shared) ?? false {
+                        shared = move alt_shared
+                        break
+                    }
+                }
+            }
+            return (move p, move shared)
+        }
+    }
+    ("", "")
+}
+
+priv fn load_recording(root: str, req: OpenRequest) -> Loaded needs { std.sys.Fs } {
+    let e = req.entry
+    let result = Loaded { order: req.order, key: e.key.clone(), compare: req.compare }
+    let .Ok(data) = try deadeye.ingest.load(root, e.key) else {
+        result.error = "The replay cache is missing, damaged or out of date. Rebuild it from the original demo."
+        return result
+    }
+    let summary = deadeye.game.describe(data)
+    if summary.rounds.is_empty() || summary.map != e.map {
+        result.error = "No matching playable rounds. Rebuild the cache from the original demo."
+        return result
+    }
+    let index = deadeye.playback.index(data)
+    let r = Review { key: e.key.clone(), summary: move summary, data: move data, index: move index,
+        round_seconds: e.round_seconds, bomb_seconds: e.bomb_seconds }
+    r.selected = if r.summary.player_index(e.player).is_some() { e.player }
+        else if !r.summary.players.is_empty() { r.summary.players[0].id } else { 0 }
+    if e.reviewed > 0 && r.summary.round_at(e.tick) is .Some(i) { r.seek(i, e.tick) }
+    else { r.goto_round(0, false) }
+    r.rebuild_events()
+    result.review = move r
+    result
+}
+
+priv fn radar_files(req: OpenRequest, dir: str) -> MapPixels needs { std.sys.Fs } {
+    let map = req.entry.map
+    if !req.maps.is_empty() {
+        let patch = std.sys.Fs.exists("${req.maps}/map_data.json") ?? false
+        let art = read_radar(req.maps, map, patch)
+        if art.upper.w > 0 || !req.discover_radar { return art }
+    }
+    read_radar(dir, map, true)
+}
+
+priv fn load_spatial_with_pack(
+    geometry: str,
+    lookup: PackLookup,
+) -> (deadeye.spatial.Assets, str, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let spatial = deadeye.spatial.load_at(lookup.map, geometry)
+    let (pack_path, shared_dir) = resolve_map_pack(lookup)
+    if !spatial.has_mesh() && !pack_path.is_empty() {
+        if (try deadeye.pack.Pack.open(pack_path)) is .Ok(pack) {
+            defer deadeye.pack.Pack.close(move pack)
+            if (try pack.collider_mesh()) is .Ok(mesh) {
+                spatial.set_pack_collider(move mesh, "Map pack collider")
+            }
+        }
+    }
+    (move spatial, move pack_path, move shared_dir)
+}
+
+// The recording, calibrated images and spatial assets share no mutable state.
+// Decode them concurrently, then validate the layers against the same sample
+// set before the UI can display any coordinates. A comparison reuses the map.
+fn load_review(root: str, home: str, req: OpenRequest) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } {
+    if req.compare { return load_recording(root, req) }
+    let map = req.entry.map
+    let patch = deadeye.spatial.find_at(map, home)
+    let geometry = if req.spatial.is_empty() { patch } else { req.spatial }
+    let (result, radar, spatial_bundle) = all {
+        load_recording(root, req),
+        radar_files(req, patch),
+        load_spatial_with_pack(geometry, PackLookup {
+            map: map.clone(),
+            packs_dir: req.packs.clone(),
+            root: root.clone(),
+            home: home.clone(),
+            resources: req.resources.clone(),
+        })
+    }
+    if !result.error.is_empty() { return result }
+    let (spatial, pack_path, shared_dir) = move spatial_bundle
+    spatial.check_positions(result.review.data)
+    radar.validate(result.review.data)
+    result.spatial = move spatial
+    result.radar = move radar
+    result.pack_path = move pack_path
+    result.shared_dir = move shared_dir
+    result
+}
+
+// Each lane has at most one outstanding request. A queued folder cannot
+// starve opening an existing cached review. The main loop owns SQLite.
+linear struct Lanes {
+    scans: std.sync.Channel<Scan>
+    lists: std.sync.Channel<ScanResult>
+    imports: std.sync.Channel<Import>
+    receipts: std.sync.Channel<Receipt>
+    opens: std.sync.Channel<OpenRequest>
+    loaded: std.sync.Channel<Loaded>
+    pack_reqs: std.sync.Channel<PackRequest>
+    pack_updates: std.sync.Channel<PackProgress>
+    world3d_reqs: std.sync.Channel<World3DRequest>
+    world3d_ready: std.sync.Channel<World3DLoaded>
+    cancel: std.sync.Atomic<u64>
+    cancel0: std.sync.Atomic<u64>
+    cancel1: std.sync.Atomic<u64>
+    cancel2: std.sync.Atomic<u64>
+    cancel3: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<u64>
+    pack_cancel: std.sync.Atomic<u64>
+}
+
+fn Lanes.new() -> Lanes {
+    Lanes {
+        scans: std.sync.Channel.unbounded(), lists: std.sync.Channel.unbounded()
+        imports: std.sync.Channel.new(IMPORT_WORKERS), receipts: std.sync.Channel.unbounded()
+        opens: std.sync.Channel.new(1), loaded: std.sync.Channel.new(1)
+        pack_reqs: std.sync.Channel.new(1), pack_updates: std.sync.Channel.unbounded()
+        world3d_reqs: std.sync.Channel.new(1), world3d_ready: std.sync.Channel.new(1)
+        cancel: std.sync.Atomic.new(0),
+        cancel0: std.sync.Atomic.new(0), cancel1: std.sync.Atomic.new(0),
+        cancel2: std.sync.Atomic.new(0), cancel3: std.sync.Atomic.new(0),
+        stop: std.sync.Atomic.new(0),
+        pack_cancel: std.sync.Atomic.new(0),
+    }
+}
+
+fn Lanes.cancel_job(j: Lanes, id: u64) {
+    match id % IMPORT_WORKERS {
+        0 => j.cancel0.store(id, .Release)
+        1 => j.cancel1.store(id, .Release)
+        2 => j.cancel2.store(id, .Release)
+        _ => j.cancel3.store(id, .Release)
+    }
+}
+
+fn fetch_pack_one(root: str, req: PackRequest, cancel: std.sync.Atomic<u64>) -> PackProgress
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !deadeye.spatial.valid_map(req.map) {
+        return PackProgress { map: req.map.clone(), done: true, ok: false, message: "Invalid map name." }
+    }
+    let .Ok(program) = try std.sys.Process.self_path() else {
+        return PackProgress { map: req.map.clone(), done: true, ok: false, message: "Cannot locate Deadeye." }
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = ["--fetch-map", req.map.clone(), "--out", req.out_dir.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
+        return PackProgress { map: req.map.clone(), done: true, ok: false, message: "Could not start the map pack worker." }
+    }
+    loop {
+        if cancel.load(.Acquire) != 0 {
+            std.sys.IoChild.abort(move child)
+            return PackProgress { map: req.map.clone(), done: true, ok: false, message: "Map pack build canceled." }
+        }
+        let .Ok(status) = try child.try_wait() else {
+            std.sys.IoChild.abort(move child)
+            return PackProgress { map: req.map.clone(), done: true, ok: false, message: "Could not check the map pack worker." }
+        }
+        if status.is_some() { break }
+        std.time.sleep(std.time.millis(50))
+    }
+    let waited = try std.sys.IoChild.wait(move child)
+    let ok = waited is .Ok(.Code { code: 0 })
+    let (pack_path, shared_dir) = if ok {
+        resolve_map_pack(PackLookup { map: req.map.clone(), packs_dir: req.out_dir.clone(), root: root.clone() })
+    } else { ("", "") }
+    PackProgress {
+        map: req.map.clone(),
+        done: true,
+        ok: ok && !pack_path.is_empty(),
+        pack_path: move pack_path,
+        shared_dir: move shared_dir,
+        message: if ok { "3D map pack ready for ${req.map}." } else { "Could not fetch or pack ${req.map}." },
+    }
+}
+
+fn pack_work(root: str, reqs: std.sync.Channel<PackRequest>, updates: std.sync.Channel<PackProgress>, cancel: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        let .Ok(req) = try reqs.recv() else { break }
+        if reqs.is_closed() { break }
+        let _ = updates.send(fetch_pack_one(root, req, cancel))
+    }
+}
+
+fn scan_work(scans: std.sync.Channel<Scan>, lists: std.sync.Channel<ScanResult>, stop: std.sync.Atomic<u64>) needs { std.sys.Fs } {
+    loop {
+        let .Ok(paths) = try scans.recv() else { break }
+        if scans.is_closed() { break }
+        let result: ScanResult = match paths {
+            .Demos { id, paths } => .Demos(discover(paths.view_of(), id, stop))
+            .Storage(root) => .Storage(cache_usage(root))
+        }
+        let _ = lists.send(move result)
+    }
+}
+
+fn parse_work(
+    root: str,
+    imports: std.sync.Channel<Import>,
+    receipts: std.sync.Channel<Receipt>,
+    cancel: std.sync.Atomic<u64>,
+    c0: std.sync.Atomic<u64>,
+    c1: std.sync.Atomic<u64>,
+    c2: std.sync.Atomic<u64>,
+    c3: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        let .Ok(next) = try imports.recv() else { break }
+        if imports.is_closed() { break }
+        let _ = receipts.send(import_one(root, next, cancel, c0, c1, c2, c3, receipts))
+    }
+}
+
+fn open_work(root: str, home: str, opens: std.sync.Channel<OpenRequest>, loaded: std.sync.Channel<Loaded>) needs { std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let .Ok(req) = try opens.recv() else { break }
+        if opens.is_closed() { break }
+        let _ = loaded.send(load_review(root, home, req))
+    }
+}
+
+fn world3d_work(reqs: std.sync.Channel<World3DRequest>, ready: std.sync.Channel<World3DLoaded>)
+    needs { std.sys.Fs, std.tasks.Tasks, deadeye.render3d.Metal3 } {
+    loop {
+        let .Ok(req) = try reqs.recv() else { break }
+        if reqs.is_closed() { break }
+        let cache = move req.cache
+        let old_w = move req.old_world
+        if old_w.ready && old_w.host != 0 {
+            deadeye.render3d.stash_world(mut old_w, mut cache)
+        }
+        let w = deadeye.render3d.prepare_cached(req.host, req.src, mut cache)
+        let _ = ready.send(World3DLoaded { order: req.order, world: move w, cache: move cache })
+    }
+}
+
+fn Lanes.finish(j: Lanes) {
+    j.stop.store(std.u64.MAX, .Release)
+    j.cancel.store(std.u64.MAX, .Release)
+    j.pack_cancel.store(std.u64.MAX, .Release)
+    std.sync.Channel.close(j.scans)
+    std.sync.Channel.close(j.imports)
+    std.sync.Channel.close(j.opens)
+    std.sync.Channel.close(j.loaded)
+    std.sync.Channel.close(j.pack_reqs)
+    std.sync.Channel.close(j.pack_updates)
+    std.sync.Channel.close(j.world3d_reqs)
+    std.sync.Channel.close(j.world3d_ready)
+}
+
+fn Lanes.release(move j: Lanes) {
+    let Lanes { scans, lists, imports, receipts, opens, loaded, pack_reqs, pack_updates, world3d_reqs, world3d_ready,
+        cancel: _, cancel0: _, cancel1: _, cancel2: _, cancel3: _, stop: _, pack_cancel: _ } = move j
+    std.sync.Channel.release(move scans)
+    std.sync.Channel.release(move lists)
+    std.sync.Channel.release(move imports)
+    std.sync.Channel.release(move receipts)
+    std.sync.Channel.release(move opens)
+    std.sync.Channel.release(move loaded)
+    std.sync.Channel.release(move pack_reqs)
+    std.sync.Channel.release(move pack_updates)
+    std.sync.Channel.release(move world3d_reqs)
+    std.sync.Channel.release(move world3d_ready)
+}

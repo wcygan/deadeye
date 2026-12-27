@@ -1,0 +1,762 @@
+namespace deadeye.pack
+
+// --- Shared Textures (`shared/textures.pack`) ---
+
+pub fn SharedTextures.decode(bytes: [u8]) -> SharedTextures fails { Error } {
+    let d = Decoder.new(bytes)
+    let entry_count = d.read_count(16)?
+    let entries = Vec.with_capacity<SharedEntry>(entry_count)
+    for _ in 0..entry_count {
+        let key = d.read_u64_2()?
+        let texture = decode_texture(mut d)?
+        entries.push(SharedEntry { key: key, texture: move texture })
+    }
+    let chunk_count = d.read_count(2)?
+    let chunks = Vec.with_capacity<Chunk>(chunk_count)
+    for _ in 0..chunk_count {
+        chunks.push(decode_chunk(mut d)?)
+    }
+    SharedTextures { entries: move entries, chunks: move chunks }
+}
+
+priv fn encode_shared_textures(st: SharedTextures) -> std.bytes.Bytes {
+    let e = Encoder.new()
+    e.write_len(st.entries.len())
+    for entry in st.entries {
+        e.write_u64_2(entry.key)
+        encode_texture(mut e, entry.texture)
+    }
+    e.write_len(st.chunks.len())
+    for c in st.chunks {
+        encode_chunk(mut e, c)
+    }
+    e.into_bytes()
+}
+
+pub fn SharedTextures.validate(st: SharedTextures, textures_len: u64) fails { Error } {
+    validate_chunks(st.chunks, textures_len)?
+    let prev_chunk: u32 = 0
+    for i in 0..st.entries.len() {
+        let t = st.entries[i].texture
+        let label = "shared texture $i (${t.name})"
+        let .Some(chunk_idx) = t.local_chunk() else {
+            fail .Invalid { message: "$label must use Local storage inside shared/textures.pack" }
+        }
+        if chunk_idx.to_u64() >= st.chunks.len() {
+            fail .Invalid { message: "$label names chunk $chunk_idx of ${st.chunks.len()}" }
+        }
+        if i > 0 && chunk_idx < prev_chunk {
+            fail .Invalid { message: "$label chunk $chunk_idx precedes previous chunk $prev_chunk" }
+        }
+        prev_chunk = chunk_idx
+        validate_texture_mips(label, t, .Some(st.chunks[chunk_idx.to_u64()].len))?
+    }
+}
+
+/// Fast O(1) lookup table from 128-bit `[u64; 2]` content key to entry index in `SharedTextures`.
+pub struct SharedTextureIndex {
+    priv map: Map<TextureKey, u64>
+}
+
+pub fn SharedTextureIndex.empty() -> SharedTextureIndex {
+    SharedTextureIndex { map: Map.new<TextureKey, u64>() }
+}
+
+pub fn SharedTextureIndex.build(st: SharedTextures) -> SharedTextureIndex {
+    let m = Map.new<TextureKey, u64>()
+    for i in 0..st.entries.len() {
+        m.insert(TextureKey.from_array(st.entries[i].key), i)
+    }
+    SharedTextureIndex { map: move m }
+}
+
+pub fn SharedTextureIndex.len(idx: SharedTextureIndex) -> u64 {
+    idx.map.len()
+}
+
+pub fn SharedTextureIndex.find(idx: SharedTextureIndex, key: [u64; 2]) -> Option<u64> {
+    idx.map.lookup(TextureKey.from_array(key))
+}
+
+/// Returns the byte `Span` inside `shared/textures.pack`'s `Textures` section for entry `entry`, mip `level`.
+pub fn SharedTextures.mip_span(st: SharedTextures, entry: u64, level: u64) -> Span fails { Error } {
+    if entry >= st.entries.len() {
+        fail .Invalid { message: "shared texture entry $entry out of range" }
+    }
+    let t = st.entries[entry].texture
+    let .Some(chunk_idx) = t.local_chunk() else {
+        fail .Invalid { message: "shared texture entry $entry is not Local" }
+    }
+    if chunk_idx.to_u64() >= st.chunks.len() {
+        fail .Invalid { message: "shared texture chunk $chunk_idx out of range" }
+    }
+    if level >= t.mips.len() {
+        fail .Invalid { message: "shared texture mip $level out of range" }
+    }
+    let c = st.chunks[chunk_idx.to_u64()]
+    let m = t.mips[level]
+    let offset = try { c.offset.checked_add(m.offset)? } catch {
+        std.Overflow {} => fail .Truncated
+    }
+    Span { offset: offset, len: m.len() }
+}
+
+/// Decodes and validates the `SharedTextures` section of `shared/textures.pack`.
+pub fn Pack.shared_textures(p: Pack) -> SharedTextures fails { Error } {
+    let bytes = p.section(.SharedTextures)?
+    let st = SharedTextures.decode(bytes)?
+    st.validate(p.textures().len())?
+    st
+}
+
+/// Resolves a local map texture's mip `level` to a zero-copy byte range in the map pack's `Textures` section.
+pub fn resolve_local_mip(scene: Scene, texture: u32, level: u64) -> ResolvedMip fails { Error } {
+    if texture.to_u64() >= scene.textures.len() {
+        fail .Invalid { message: "texture index $texture out of range" }
+    }
+    let t = scene.textures[texture.to_u64()]
+    let sp = scene.local_mip_span(texture, level)?
+    ResolvedMip { origin: .Local, offset: sp.offset, len: sp.len, mip: t.mips[level] }
+}
+
+/// Resolves a map texture's mip `level` to a zero-copy byte range in either the map pack
+/// (`TextureOrigin.Local`) or `shared/textures.pack` (`TextureOrigin.Shared`), borrowing
+/// `scene`, `shared`, and `shared_index` without cloning. Pass `SharedTextures.empty()` and
+/// `SharedTextureIndex.empty()` when no shared texture pack is loaded.
+pub fn resolve_mip(
+    scene: Scene,
+    shared: SharedTextures,
+    shared_index: SharedTextureIndex,
+    texture: u32,
+    level: u64,
+) -> ResolvedMip fails { Error } {
+    if texture.to_u64() >= scene.textures.len() {
+        fail .Invalid { message: "texture index $texture out of range" }
+    }
+    let t = scene.textures[texture.to_u64()]
+    match t.storage {
+        .Local { .. } => {
+            let sp = scene.local_mip_span(texture, level)?
+            ResolvedMip { origin: .Local, offset: sp.offset, len: sp.len, mip: t.mips[level] }
+        }
+        .Shared { key } => {
+            let .Some(entry_idx) = shared_index.find(key) else {
+                fail .Invalid { message: "shared texture key not found for texture $texture (${t.name})" }
+            }
+            let sp = shared.mip_span(entry_idx, level)?
+            let mip = shared.entries[entry_idx].texture.mips[level]
+            ResolvedMip { origin: .Shared, offset: sp.offset, len: sp.len, mip: mip }
+        }
+    }
+}
+
+/// Deterministic 128-bit content+descriptor key matching `nades_pack::shared_textures::texture_key`.
+priv fn mix_bytes(h0: u64, h1: u64, xs: [u8]) -> (u64, u64) {
+    let a = h0
+    let b = h1
+    for byte in xs {
+        a = (a ^ byte.to_u64()).wrapping_mul(0x0100_0000_01B3)
+        b = (b ^ byte.to_u64()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        b = b.rotate_left(13)
+    }
+    (a, b)
+}
+
+priv fn mix_u32_le(h0: u64, h1: u64, v: u32) -> (u64, u64) {
+    let buf: [u8; 4] = [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8(),
+    ]
+    mix_bytes(h0, h1, buf)
+}
+
+/// Computes the 128-bit shared texture key for `t` whose padded mip bytes reside in `section`
+/// starting at `chunk_offset`.
+pub fn texture_key_in_section(t: Texture, section: [u8], chunk_offset: u64) -> [u64; 2] fails { Error } {
+    let h0: u64 = 0xCBF2_9CE4_8422_2325
+    let h1: u64 = 0x8422_2325_CBF2_9CE4 ^ 0x9E37_79B9_7F4A_7C15
+    let hdr: [u8; 3] = [
+        t.format.tag(),
+        if t.srgb { 1 } else { 0 },
+        if t.volume { 1 } else { 0 },
+    ]
+    let p = mix_bytes(h0, h1, hdr)
+    h0 = p.0; h1 = p.1
+    p = mix_u32_le(h0, h1, t.width); h0 = p.0; h1 = p.1
+    p = mix_u32_le(h0, h1, t.height); h0 = p.0; h1 = p.1
+    p = mix_u32_le(h0, h1, t.layers); h0 = p.0; h1 = p.1
+    p = mix_u32_le(h0, h1, t.mips.len().to_u32()); h0 = p.0; h1 = p.1
+    for m in t.mips {
+        p = mix_u32_le(h0, h1, m.width); h0 = p.0; h1 = p.1
+        p = mix_u32_le(h0, h1, m.height); h0 = p.0; h1 = p.1
+        p = mix_u32_le(h0, h1, m.bytes_per_row); h0 = p.0; h1 = p.1
+        p = mix_u32_le(h0, h1, m.rows); h0 = p.0; h1 = p.1
+        let start = try { chunk_offset.checked_add(m.offset)? } catch {
+            std.Overflow {} => fail .Truncated
+        }
+        let end = try { start.checked_add(m.len())? } catch {
+            std.Overflow {} => fail .Truncated
+        }
+        if end > section.len() { fail .Truncated }
+        let data = section[start..end]
+        let words = data.len() / 8
+        for wi in 0..words {
+            let w = std.bytes.load_u64_le(data, wi * 8)
+            h0 = (h0 ^ w).wrapping_mul(0x0100_0000_01B3)
+            h1 = (h1 ^ w.rotate_left(7)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            h1 = h1.rotate_left(17)
+        }
+        let rem_start = words * 8
+        if rem_start < data.len() {
+            p = mix_bytes(h0, h1, data[rem_start..data.len()])
+            h0 = p.0; h1 = p.1
+        }
+    }
+    [h0, h1]
+}
+
+// --- Skinned Models & Clips (`viewmodel.pack` and `players-v1.pack`) ---
+
+pub fn decode_joint(mut d: Decoder) -> Joint fails { Error } {
+    let name = d.read_str()?
+    let parent = d.read_opt_u16()?
+    let inverse_bind = d.read_f32_16()?
+    Joint { name: move name, parent: parent, inverse_bind: inverse_bind }
+}
+
+priv fn encode_joint(mut e: Encoder, j: Joint) {
+    e.write_str(j.name)
+    enc_write_opt_u16(mut e, j.parent)
+    e.write_f32_16(j.inverse_bind)
+}
+
+pub fn decode_part(mut d: Decoder) -> Part fails { Error } {
+    let positions = d.read_vec_f32_3()?
+    let normals = d.read_vec_f32_3()?
+    let uvs = d.read_vec_f32_2()?
+    let bones = d.read_vec_u16_4()?
+    let weights = d.read_vec_f32_4()?
+    let indices = d.read_vec_u32()?
+    let width = d.read_u32()?
+    let height = d.read_u32()?
+    let rgba = d.read_bytes_vec()?
+    Part {
+        positions: move positions,
+        normals: move normals,
+        uvs: move uvs,
+        bones: move bones,
+        weights: move weights,
+        indices: move indices,
+        width: width,
+        height: height,
+        rgba: move rgba,
+    }
+}
+
+priv fn encode_part(mut e: Encoder, p: Part) {
+    enc_write_vec_f32_3(mut e, p.positions)
+    enc_write_vec_f32_3(mut e, p.normals)
+    enc_write_vec_f32_2(mut e, p.uvs)
+    enc_write_vec_u16_4(mut e, p.bones)
+    enc_write_vec_f32_4(mut e, p.weights)
+    enc_write_vec_u32(mut e, p.indices)
+    e.write_u32(p.width)
+    e.write_u32(p.height)
+    e.write_bytes(p.rgba.view_of())
+}
+
+pub fn decode_skinned(mut d: Decoder) -> Skinned fails { Error } {
+    let jn = d.read_count(64)?
+    let joints = Vec.with_capacity<Joint>(jn)
+    for _ in 0..jn { joints.push(decode_joint(mut d)?) }
+    let pn = d.read_count(9)?
+    let parts = Vec.with_capacity<Part>(pn)
+    for _ in 0..pn { parts.push(decode_part(mut d)?) }
+    Skinned { joints: move joints, parts: move parts }
+}
+
+priv fn encode_skinned(mut e: Encoder, s: Skinned) {
+    e.write_len(s.joints.len())
+    for j in s.joints { encode_joint(mut e, j) }
+    e.write_len(s.parts.len())
+    for p in s.parts { encode_part(mut e, p) }
+}
+
+pub fn decode_clip(mut d: Decoder) -> Clip fails { Error } {
+    let name = d.read_str()?
+    let fps = d.read_f32()?
+    let bones = d.read_vec_str()?
+    let parents = d.read_vec_opt_u16()?
+    let locals = d.read_vec_f32_7()?
+    Clip {
+        name: move name,
+        fps: fps,
+        bones: move bones,
+        parents: move parents,
+        locals: move locals,
+    }
+}
+
+priv fn encode_clip(mut e: Encoder, c: Clip) {
+    e.write_str(c.name)
+    e.write_f32(c.fps)
+    enc_write_vec_str(mut e, c.bones)
+    enc_write_vec_opt_u16(mut e, c.parents)
+    enc_write_vec_f32_7(mut e, c.locals)
+}
+
+pub fn validate_skinned(label: str, m: Skinned) fails { Error } {
+    let joint_count = m.joints.len()
+    for i in 0..joint_count {
+        if m.joints[i].parent is .Some(p) && p.to_u64() >= i {
+            fail .Invalid { message: "$label joint $i references parent $p >= $i" }
+        }
+    }
+    for p in m.parts {
+        let n = p.positions.len()
+        let tex_bytes = p.width.to_u64() * p.height.to_u64() * 4
+        if p.normals.len() != n || p.uvs.len() != n || p.bones.len() != n
+            || p.weights.len() != n || (p.indices.len() % 3) != 0 || p.rgba.len() != tex_bytes {
+            fail .Invalid { message: "$label part streams or texture size do not agree" }
+        }
+        for idx in p.indices {
+            if idx.to_u64() >= n {
+                fail .Invalid { message: "$label part index $idx out of bounds ($n)" }
+            }
+        }
+        for b in p.bones {
+            for k in 0..4 {
+                if b[k].to_u64() >= joint_count {
+                    fail .Invalid { message: "$label part bone ${b[k]} out of bounds ($joint_count)" }
+                }
+            }
+        }
+    }
+}
+
+pub fn validate_clip(owner: str, c: Clip) fails { Error } {
+    if c.bones.is_empty() || c.parents.len() != c.bones.len()
+        || (c.locals.len() % c.bones.len()) != 0 || !(c.fps.is_finite() && c.fps > 0.0) {
+        fail .Invalid { message: "$owner clip ${c.name} header/locals mismatch" }
+    }
+    for i in 0..c.parents.len() {
+        if c.parents[i] is .Some(p) && p.to_u64() >= i {
+            fail .Invalid { message: "$owner clip ${c.name} bone $i has parent $p >= $i" }
+        }
+    }
+}
+
+// --- ViewModels (`shared/viewmodel.pack`) ---
+
+pub fn ViewModels.decode(bytes: [u8]) -> ViewModels fails { Error } {
+    let d = Decoder.new(bytes)
+    let version = d.read_u32()?
+    if version != VIEWMODEL_VERSION {
+        fail .Version { found: version }
+    }
+    let arms = decode_skinned(mut d)?
+    let gn = d.read_count(3)?
+    let gloves = Vec.with_capacity<GloveModel>(gn)
+    for _ in 0..gn {
+        let gname = d.read_str()?
+        let gmodel = decode_skinned(mut d)?
+        gloves.push(GloveModel { name: move gname, model: move gmodel })
+    }
+    let in_count = d.read_count(4)?
+    let items = Vec.with_capacity<ViewModelItem>(in_count)
+    for _ in 0..in_count {
+        let iname = d.read_str()?
+        let imodel = decode_skinned(mut d)?
+        let cn = d.read_count(8)?
+        let clips = Vec.with_capacity<Clip>(cn)
+        for _ in 0..cn { clips.push(decode_clip(mut d)?) }
+        items.push(ViewModelItem { name: move iname, model: move imodel, clips: move clips })
+    }
+    let vm = ViewModels {
+        version: version,
+        arms: move arms,
+        gloves: move gloves,
+        items: move items,
+    }
+    vm.validate()?
+    vm
+}
+
+priv fn encode_view_models(vm: ViewModels) -> std.bytes.Bytes {
+    let e = Encoder.new()
+    e.write_u32(vm.version)
+    encode_skinned(mut e, vm.arms)
+    e.write_len(vm.gloves.len())
+    for g in vm.gloves {
+        e.write_str(g.name)
+        encode_skinned(mut e, g.model)
+    }
+    e.write_len(vm.items.len())
+    for item in vm.items {
+        e.write_str(item.name)
+        encode_skinned(mut e, item.model)
+        e.write_len(item.clips.len())
+        for c in item.clips { encode_clip(mut e, c) }
+    }
+    e.into_bytes()
+}
+
+pub fn ViewModels.validate(vm: ViewModels) fails { Error } {
+    if vm.version != VIEWMODEL_VERSION {
+        fail .Version { found: vm.version }
+    }
+    validate_skinned("arms", vm.arms)?
+    for g in vm.gloves {
+        validate_skinned(g.name, g.model)?
+    }
+    for item in vm.items {
+        validate_skinned(item.name, item.model)?
+        for c in item.clips {
+            validate_clip(item.name, c)?
+        }
+    }
+}
+
+pub fn Pack.view_models(p: Pack) -> ViewModels fails { Error } {
+    ViewModels.decode(p.section(.ViewModels)?)?
+}
+
+/// Zero-copy span index over `shared/viewmodel.pack` so individual weapons can be decoded
+/// without paging or allocating 240+ MiB of unused weapons/gloves/pixels.
+@derive(Copy)
+pub struct ViewModelItemSpan {
+    pub model: Span
+    pub clips: Span
+}
+
+pub struct ViewModelIndex {
+    pub version: u32
+    pub arms: Span
+    pub items: Map<str, ViewModelItemSpan>
+}
+
+priv fn skip_joint(mut d: Decoder) fails { Error } {
+    d.skip_str()?
+    d.skip_opt_u16()?
+    d.skip_raw(64)?
+}
+
+priv fn skip_part(mut d: Decoder) fails { Error } {
+    d.skip_vec_fixed(12)? // positions
+    d.skip_vec_fixed(12)? // normals
+    d.skip_vec_fixed(8)?  // uvs
+    d.skip_vec_u16_4()?   // bones
+    d.skip_vec_fixed(16)? // weights
+    d.skip_vec_u32()?     // indices
+    d.skip_varint(5)?     // width
+    d.skip_varint(5)?     // height
+    d.skip_bytes()?       // rgba pixels (zero page faults!)
+}
+
+priv fn skip_skinned(mut d: Decoder) fails { Error } {
+    let jn = d.read_count(64)?
+    for _ in 0..jn { skip_joint(mut d)? }
+    let pn = d.read_count(9)?
+    for _ in 0..pn { skip_part(mut d)? }
+}
+
+pub fn skip_clip(mut d: Decoder) fails { Error } {
+    d.skip_str()? // name
+    d.skip_raw(4)? // fps
+    let bn = d.read_count(1)?
+    for _ in 0..bn { d.skip_str()? }
+    let pn = d.read_count(1)?
+    for _ in 0..pn { d.skip_opt_u16()? }
+    d.skip_vec_fixed(28)? // locals ([f32; 7])
+}
+
+/// Scans `shared/viewmodel.pack`'s `ViewModels` section into a lightweight `Span` table.
+pub fn ViewModelIndex.scan(bytes: [u8]) -> ViewModelIndex fails { Error } {
+    let d = Decoder.new(bytes)
+    let version = d.read_u32()?
+    if version != VIEWMODEL_VERSION {
+        fail .Version { found: version }
+    }
+    let arms_start = d.pos
+    skip_skinned(mut d)?
+    let arms = Span { offset: arms_start, len: d.pos - arms_start }
+
+    // Skip unused glove meshes.
+    let gn = d.read_count(3)?
+    for _ in 0..gn {
+        d.skip_str()?
+        skip_skinned(mut d)?
+    }
+
+    let in_count = d.read_count(4)?
+    let items = Map.new<str, ViewModelItemSpan>()
+    for _ in 0..in_count {
+        let name = d.read_str()?
+        let m_start = d.pos
+        skip_skinned(mut d)?
+        let model = Span { offset: m_start, len: d.pos - m_start }
+        let c_start = d.pos
+        let cn = d.read_count(8)?
+        for _ in 0..cn { skip_clip(mut d)? }
+        let clips = Span { offset: c_start, len: d.pos - c_start }
+        items.insert(move name, ViewModelItemSpan { model, clips })
+    }
+    ViewModelIndex { version, arms, items: move items }
+}
+
+pub fn Pack.view_model_index(p: Pack) -> ViewModelIndex fails { Error } {
+    ViewModelIndex.scan(p.section(.ViewModels)?)?
+}
+
+/// Decodes and validates a single `Skinned` mesh at `span` inside a `ViewModels` section.
+pub fn decode_skinned_at(section: [u8], span: Span, label: str) -> Skinned fails { Error } {
+    if span.offset > section.len() || span.len > section.len() - span.offset {
+        fail .Truncated
+    }
+    let d = Decoder.new(section[span.offset..span.offset + span.len])
+    let m = decode_skinned(mut d)?
+    validate_skinned(label, m)?
+    m
+}
+
+/// Decodes and validates a single weapon's `Vec<Clip>` at `span` inside a `ViewModels` section.
+pub fn decode_clips_at(section: [u8], span: Span, owner: str) -> Vec<Clip> fails { Error } {
+    if span.offset > section.len() || span.len > section.len() - span.offset {
+        fail .Truncated
+    }
+    let d = Decoder.new(section[span.offset..span.offset + span.len])
+    let cn = d.read_count(8)?
+    let clips = Vec.with_capacity<Clip>(cn)
+    for _ in 0..cn {
+        let c = decode_clip(mut d)?
+        validate_clip(owner, c)?
+        clips.push(move c)
+    }
+    clips
+}
+
+// --- Players (`shared/players-v1.pack`, raw Postcard) ---
+
+pub fn PlayersPack.decode(bytes: [u8]) -> PlayersPack fails { Error } {
+    let d = Decoder.new(bytes)
+    let ct = decode_skinned(mut d)?
+    let t = decode_skinned(mut d)?
+    let cn = d.read_count(8)?
+    let clips = Vec.with_capacity<Clip>(cn)
+    for _ in 0..cn { clips.push(decode_clip(mut d)?) }
+    let pp = PlayersPack { ct: move ct, t: move t, clips: move clips }
+    pp.validate()?
+    pp
+}
+
+priv fn encode_players_pack(pp: PlayersPack) -> std.bytes.Bytes {
+    let e = Encoder.new()
+    encode_skinned(mut e, pp.ct)
+    encode_skinned(mut e, pp.t)
+    e.write_len(pp.clips.len())
+    for c in pp.clips { encode_clip(mut e, c) }
+    e.into_bytes()
+}
+
+pub fn PlayersPack.validate(pp: PlayersPack) fails { Error } {
+    validate_skinned("ctm_sas", pp.ct)?
+    validate_skinned("tm_phoenix", pp.t)?
+    for c in pp.clips {
+        validate_clip("players", c)?
+    }
+}
+
+/// Opens and decodes raw-Postcard `shared/players-v1.pack` via read-only memory mapping.
+pub fn open_players_pack(path: str) -> PlayersPack needs { std.sys.Fs } fails { Error } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot map $path" }
+    }
+    defer {
+        let _ = close_map_quiet(move map)
+    }
+    PlayersPack.decode(map.view_of())?
+}
+
+// --- Effects (`shared/effects.pack`) ---
+
+priv fn decode_flipbook(mut d: Decoder) -> Flipbook fails { Error } {
+    let name = d.read_str()?
+    let cell = d.read_u32()?
+    let columns = d.read_u32()?
+    let rows = d.read_u32()?
+    let sn = d.read_count(2)?
+    let sequences = Vec.with_capacity<FlipbookSequence>(sn)
+    for _ in 0..sn {
+        let first = d.read_u32()?
+        let count = d.read_u32()?
+        sequences.push(FlipbookSequence { first: first, count: count })
+    }
+    let rgba = d.read_bytes_vec()?
+    Flipbook {
+        name: move name,
+        cell: cell,
+        columns: columns,
+        rows: rows,
+        sequences: move sequences,
+        rgba: move rgba,
+    }
+}
+
+priv fn encode_flipbook(mut e: Encoder, f: Flipbook) {
+    e.write_str(f.name)
+    e.write_u32(f.cell)
+    e.write_u32(f.columns)
+    e.write_u32(f.rows)
+    e.write_len(f.sequences.len())
+    for s in f.sequences {
+        e.write_u32(s.first)
+        e.write_u32(s.count)
+    }
+    e.write_bytes(f.rgba.view_of())
+}
+
+priv fn decode_grenade_part(mut d: Decoder) -> GrenadePart fails { Error } {
+    let positions = d.read_vec_f32_3()?
+    let normals = d.read_vec_f32_3()?
+    let uvs = d.read_vec_f32_2()?
+    let indices = d.read_vec_u32()?
+    let width = d.read_u32()?
+    let height = d.read_u32()?
+    let rgba = d.read_bytes_vec()?
+    GrenadePart {
+        positions: move positions,
+        normals: move normals,
+        uvs: move uvs,
+        indices: move indices,
+        width: width,
+        height: height,
+        rgba: move rgba,
+    }
+}
+
+priv fn encode_grenade_part(mut e: Encoder, p: GrenadePart) {
+    enc_write_vec_f32_3(mut e, p.positions)
+    enc_write_vec_f32_3(mut e, p.normals)
+    enc_write_vec_f32_2(mut e, p.uvs)
+    enc_write_vec_u32(mut e, p.indices)
+    e.write_u32(p.width)
+    e.write_u32(p.height)
+    e.write_bytes(p.rgba.view_of())
+}
+
+/// Decodes `Effects`, supporting both current packs (with grenades) and legacy v1 packs (without grenades).
+pub fn Effects.decode(bytes: [u8]) -> Effects fails { Error } {
+    let d = Decoder.new(bytes)
+    let noise = d.read_bytes_vec()?
+    let fn_count = d.read_count(6)?
+    let flipbooks = Vec.with_capacity<Flipbook>(fn_count)
+    for _ in 0..fn_count { flipbooks.push(decode_flipbook(mut d)?) }
+    let grenades: Vec<GrenadeModel> = []
+    if !d.is_empty() {
+        let gn = d.read_count(2)?
+        grenades = Vec.with_capacity<GrenadeModel>(gn)
+        for _ in 0..gn {
+            let gname = d.read_str()?
+            let pn = d.read_count(7)?
+            let parts = Vec.with_capacity<GrenadePart>(pn)
+            for _ in 0..pn { parts.push(decode_grenade_part(mut d)?) }
+            grenades.push(GrenadeModel { name: move gname, parts: move parts })
+        }
+    }
+    Effects { noise: move noise, flipbooks: move flipbooks, grenades: move grenades }
+}
+
+priv fn encode_effects(ef: Effects) -> std.bytes.Bytes {
+    let e = Encoder.new()
+    e.write_bytes(ef.noise.view_of())
+    e.write_len(ef.flipbooks.len())
+    for f in ef.flipbooks { encode_flipbook(mut e, f) }
+    e.write_len(ef.grenades.len())
+    for g in ef.grenades {
+        e.write_str(g.name)
+        e.write_len(g.parts.len())
+        for p in g.parts { encode_grenade_part(mut e, p) }
+    }
+    e.into_bytes()
+}
+
+pub fn Effects.validate(ef: Effects) fails { Error } {
+    let want_noise = NOISE_SIZE * NOISE_SIZE * NOISE_SIZE
+    if ef.noise.len() != want_noise {
+        fail .Invalid { message: "effects noise holds ${ef.noise.len()} bytes, expected $want_noise" }
+    }
+    for f in ef.flipbooks {
+        let w = f.columns.to_u64() * f.cell.to_u64()
+        let h = f.rows.to_u64() * f.cell.to_u64()
+        let want = w * h * 4
+        if f.rgba.len() != want {
+            fail .Invalid { message: "flipbook ${f.name} holds ${f.rgba.len()} bytes, expected $want" }
+        }
+        let frames = f.columns.to_u64() * f.rows.to_u64()
+        for seq in f.sequences {
+            if seq.first.to_u64() + seq.count.to_u64() > frames {
+                fail .Invalid { message: "flipbook ${f.name} sequence exceeds atlas frames" }
+            }
+        }
+    }
+    for g in ef.grenades {
+        for p in g.parts {
+            let n = p.positions.len()
+            let tex_bytes = p.width.to_u64() * p.height.to_u64() * 4
+            if p.normals.len() != n || p.uvs.len() != n
+                || (p.indices.len() % 3) != 0 || p.rgba.len() != tex_bytes {
+                fail .Invalid { message: "grenade ${g.name} part streams or texture size do not agree" }
+            }
+            for idx in p.indices {
+                if idx.to_u64() >= n {
+                    fail .Invalid { message: "grenade ${g.name} part index $idx out of bounds ($n)" }
+                }
+            }
+        }
+    }
+}
+
+pub fn Pack.effects(p: Pack) -> Effects fails { Error } {
+    let ef = Effects.decode(p.section(.Effects)?)?
+    ef.validate()?
+    ef
+}
+
+// --- Path resolution helpers for a packs directory ---
+
+/// Returns `<packs_dir>/<map>.pack`.
+pub fn map_pack_path(packs_dir: str, map: str) -> str {
+    std.path.join(packs_dir, "$map.pack")
+}
+
+/// Returns `<packs_dir>/shared/<filename>`.
+priv fn shared_pack_path(packs_dir: str, filename: str) -> str {
+    std.path.join(std.path.join(packs_dir, "shared"), filename)
+}
+
+/// Opens a map `.pack` file from `<packs_dir>/<map>.pack` read-only.
+priv fn open_map_pack(packs_dir: str, map: str) -> Pack needs { std.sys.Fs } fails { Error } {
+    Pack.open(map_pack_path(packs_dir, map))?
+}
+
+/// Opens `<packs_dir>/shared/textures.pack` read-only.
+priv fn open_shared_textures_pack(packs_dir: str) -> Pack needs { std.sys.Fs } fails { Error } {
+    Pack.open(shared_pack_path(packs_dir, "textures.pack"))?
+}
+
+/// Opens `<packs_dir>/shared/viewmodel.pack` read-only.
+priv fn open_viewmodel_pack(packs_dir: str) -> Pack needs { std.sys.Fs } fails { Error } {
+    Pack.open(shared_pack_path(packs_dir, "viewmodel.pack"))?
+}
+
+/// Opens `<packs_dir>/shared/effects.pack` read-only.
+priv fn open_effects_pack(packs_dir: str) -> Pack needs { std.sys.Fs } fails { Error } {
+    Pack.open(shared_pack_path(packs_dir, "effects.pack"))?
+}
+
+/// Opens and decodes `<packs_dir>/shared/players-v1.pack` read-only.
+priv fn open_players_from_dir(packs_dir: str) -> PlayersPack needs { std.sys.Fs } fails { Error } {
+    open_players_pack(shared_pack_path(packs_dir, "players-v1.pack"))?
+}

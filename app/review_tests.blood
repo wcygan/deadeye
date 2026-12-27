@@ -1,0 +1,28 @@
+namespace deadeye
+
+test "a lead-in is five seconds of the recording and cannot cross the round start" {
+    assert lead_in(100, 419, 64.0) == 100
+    assert lead_in(100, 870, 64.0) == 550
+    assert lead_in(500, 2400, 128.0) == 1760
+}
+
+test "changing player preserves reference, fractional playback reaches exact end, no wrap" {
+    let r = Review {}
+    r.summary.rounds.push(deadeye.game.Round { start: 100, live: 200, end: 600, last: 640, ct: 0, winner: 2 })
+    r.summary.rounds.push(deadeye.game.Round { start: 650, live: 720, end: 800, last: 820, ct: 1, winner: 3 })
+    r.summary.players.push(deadeye.game.Player { id: 42, name: "A", team: 0 })
+    r.watch(0, 501, 0, false)
+    assert r.tick == 181
+    r.select(42)
+    assert r.selected == 42 && r.reference == 501 && r.tick == 181
+    r.seek(0, 640)
+    r.toggle(false)
+    assert !r.advance(1, false)
+    assert !r.advance(8_000_001, false)
+    assert r.advance(16_000_001, false)
+    assert r.round == 1 && r.tick == 720
+    assert r.advance(1_016_000_001, false)
+    assert r.tick == 784
+    assert r.advance(2_016_000_001, false)
+    assert r.tick == 820 && !r.running
+}

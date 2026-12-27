@@ -1,0 +1,14 @@
+namespace deadeye
+
+// A synthetic Source 2 header. This checks the signature, not a complete demo.
+priv fn has_demo_signature(data: [u8]) -> bool {
+    let result = try bloodhound.demo.verify_magic(data)
+    result.is_ok()
+}
+
+
+test "Bloodhound accepts a Source 2 header and rejects invalid input" {
+    assert has_demo_signature(b"PBDEMS2\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert !has_demo_signature(b"PBDEMS2")
+    assert !has_demo_signature(b"NOTADEMO00000000")
+}

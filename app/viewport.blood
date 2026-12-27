@@ -1,0 +1,89 @@
+namespace deadeye
+
+// Transparent margins differ sharply between maps. Keep one frame of
+// reference for both floors. The transform is never inferred or changed.
+@derive(Copy)
+struct Footprint {
+    left: f32 = 1.0
+    top: f32 = 1.0
+    right: f32 = 0.0
+    bottom: f32 = 0.0
+}
+
+fn Footprint.include(mut f: Footprint, u: f32, v: f32) {
+    if !(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) { return }
+    f.left = std.num.min(f.left, u)
+    f.top = std.num.min(f.top, v)
+    f.right = std.num.max(f.right, u)
+    f.bottom = std.num.max(f.bottom, v)
+}
+
+fn Footprint.artwork(mut f: Footprint, pic: image.Image) {
+    let width = pic.w.to_u64()
+    if width == 0 || pic.w != pic.h { return }
+    let pixels = pic.pixels.view_of()
+    let left = width
+    let right: u64 = 0
+    let top = width
+    let bottom: u64 = 0
+    for y in 0..width {
+        let row = y * width * 4 + 3
+        for x in 0..width {
+            // Ignore translucent silhouettes of the other floor and the
+            // one-pixel outline on some overview exports.
+            if pixels[row + 4 * x] < 192 { continue }
+            left = std.num.min(left, x)
+            right = std.num.max(right, x + 1)
+            top = std.num.min(top, y)
+            bottom = y + 1
+        }
+    }
+    if left >= right { return }
+    let w = width.to_f32()
+    f.include(left.to_f32() / w, top.to_f32() / w)
+    f.include(right.to_f32() / w, bottom.to_f32() / w)
+}
+
+// Retain outlying player positions even on translucent parts of the art.
+fn Footprint.players(mut f: Footprint, t: Transform, data: bloodhound.datasets.MatchData) {
+    if !t.valid() { return }
+    let p = data.snapshots.view_of()
+    for i in 0..p.tick.len() {
+        if !p.has_pos[i] || p.health[i] <= 0 || (p.side[i] != 2 && p.side[i] != 3) { continue }
+        let (u, v) = t.uv(p.x[i], p.y[i])
+        f.include(u, v)
+    }
+}
+
+fn Camera2D.frame(mut c: Camera2D, layout: Stage, field: Footprint) {
+    c.wide = layout.center / layout.side
+    c.tall = layout.height / layout.side
+    if c.fitted && !c.follow {
+        let w = field.right - field.left
+        let h = field.bottom - field.top
+        if w > 0.0 && h > 0.0 {
+            // Four percent of the short edge on each side for the markers.
+            c.zoom = std.num.clamp(std.num.min((c.wide - 0.08) / w, (c.tall - 0.08) / h), 1.0, 2.0)
+            c.center((field.left + field.right) * 0.5, (field.top + field.bottom) * 0.5)
+            return
+        }
+    }
+    let u = c.u
+    let v = c.v
+    c.center(u, v)
+}
+
+// All overlays, labels and pointer input use the very same integer crop as
+// the uploaded texture. Scale uniformly even after rounding to whole pixels.
+fn MapView.dimensions(m: MapView, layout: Stage) -> ui.Size {
+    let w = m.crop.size.to_f32()
+    let h = m.crop.height.to_f32()
+    if w <= 0.0 || h <= 0.0 { return ui.Size { w: layout.side, h: layout.side } }
+    let scale = std.num.min(layout.center / w, layout.height / h)
+    ui.Size { w: scale * w, h: scale * h }
+}
+
+fn MapView.height(m: MapView, width: f32) -> f32 {
+    if m.crop.size == 0 || m.crop.height == 0 { return width }
+    width * m.crop.height.to_f32() / m.crop.size.to_f32()
+}

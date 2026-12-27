@@ -1,0 +1,136 @@
+namespace deadeye
+
+fn App.log_view(s: App, mut v: ui.View<Msg>) {
+    let r = s.review
+    if !r.ready() { dialog_header(mut v, "No recording loaded"); return }
+    let rnd = r.summary.rounds[r.round]
+    let effects = s.log_effects
+    let events = r.collect(if effects { .RoundUtility } else { .Round })
+    dialog_header(mut v, "Round ${rnd.number} events")
+    v.row("category", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        small(mut v, "combat", "Kills & bomb", if effects { .Bare } else { .Selected }, .LogEffects(false))
+        small(mut v, "utility", "Utility", if effects { .Selected } else { .Bare }, .LogEffects(true))
+        v.space()
+        if effects { caption(mut v, "scope", "Blooms, fires and individual flash victims") }
+        else { caption(mut v, "scope", "Eliminations, plants and defuses") }
+    }
+    caption(mut v, "clock", "Time from freeze end. Select a row for the five-second lead-in or a tick for the event.")
+    let height = std.num.clamp(events.len().to_f32() * 45.0, 92.0, v.height() - 238.0)
+    v.scroll(if effects { "effects" } else { "log" }, ui.Box { h: px(height) }) { mut v =>
+        if events.is_empty() {
+            caption(mut v, "empty", if effects { "No recorded utility effects." } else { "No kills or bomb events recorded." })
+        }
+        for i in 0..events.len() {
+            let e = events[i]
+            let label = match e.kind {
+                .Bomb => moment_label(e)
+                .Kill | .Death => "${e.actor}    →    ${e.target}    ·    ${e.detail}"
+                .Smoke | .Fire => "${e.actor}    ·    ${e.detail}"
+                .Blind => "${e.actor}    →    ${e.target}    ·    Flash    ${decimal(r.data.blinds[e.source].duration)} s"
+            }
+            v.row_at("event", i, ui.Box { h: px(45.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0),
+                style: band(mut v, r.highlights(e), i) }) { mut v =>
+                v.row("lead", ui.Box { h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    v.on_click(e.action(false))
+                    v.describe(0, label)
+                    cell(mut v, "time", elapsed(r, e.round, e.tick), px(49.0), 13.0, ACTION, ui.FACE_TABULAR_MONO, .Left)
+                    cell(mut v, "label", label, .Fill, 13.0, if e.kind == .Bomb { T } else { INK }, ui.FACE_MEDIUM, .Left)
+                }
+                small(mut v, "exact", "Tick ${e.tick}", .Button, e.action(true))
+            }
+        }
+    }
+}
+
+// Keep score, date and build readable even for long names and repeat fixtures.
+priv fn comparison_choice(mut v: ui.View<Msg>, e: deadeye.library.Entry, on: bool) {
+    let date = deadeye.library.file_date(e.mtime)
+    let score = "${e.score_left} – ${e.score_right}"
+    let build = build_label(e.build)
+    let file = std.path.file_name(e.path) ?? "Recording"
+    let ink = if on { ACTION } else { INK }
+    v.col(e.key, ui.Box { h: px(60.0), gap: 3.0, justify: .Center, pad: ui.Insets.xy(10.0, 0.0),
+        style: band(mut v, on, 0) }) { mut v =>
+        v.on_click(.Request(.Compare { key: e.key.clone() }))
+        v.describe(0, "${e.left} $score ${e.right}   ·   $date   ·   $file   ·   $build")
+        v.row("result", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            cell(mut v, "left", e.left, .Fill, 14.0, ink, ui.FACE_MEDIUM, .Right)
+            cell(mut v, "score", score, px(68.0), 14.0, ink, ui.FACE_TABULAR_MONO, .Center)
+            cell(mut v, "right", e.right, .Fill, 14.0, ink, ui.FACE_MEDIUM, .Left)
+            cell(mut v, "date", date, px(130.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+        }
+        v.row("info", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            if on { symbol(mut v, "check", "checkmark", 12.0, ACTION) }
+            cell(mut v, "file", file, .Fill, 12.0, DIM, ui.FACE_MEDIUM, .Left)
+            cell(mut v, "build", build, px(160.0), 12.0, DIM, ui.FACE_MEDIUM, .Right)
+        }
+    }
+}
+
+fn App.compare_dialog(s: App, mut v: ui.View<Msg>) {
+    dialog_header(mut v, "Compare opening routes")
+    caption(mut v, "help", "Select a recording on ${map_name(s.review.summary.map)}, then choose the other round.")
+    let build = if s.catalog.find(s.review.key) is .Some(i) { s.catalog.entries[i].build } else { 0 }
+    choice(mut v, "self", "Another round in this match    ·    ${build_label(build)}", !s.comparison.ready(), .Request(.Compare { key: s.review.key.clone() }))
+    let height = std.num.min(356.0, v.height() - 245.0)
+    v.scroll("matches", ui.Box { h: px(height) }) { mut v =>
+        let found = false
+        for e in s.catalog.entries {
+            if e.key == s.review.key || e.map != s.review.summary.map { continue }
+            comparison_choice(mut v, e, e.key == s.comparison.key)
+            found = true
+        }
+        if !found { caption(mut v, "none", "Import another recording of this map to compare matches.") }
+    }
+    caption(mut v, "revision", "Compare the game builds. The same map name can cover different layouts.")
+}
+
+fn App.dialog_view(s: App, mut v: ui.View<Msg>) {
+    let width: f32 = match s.dialog {
+        .Economy => 804.0
+        .Sort | .Maps => 340.0
+        .Metrics | .Shortcuts | .Log | .Assets | .Compare => 660.0
+        _ => 550.0
+    }
+    let style = v.style(ui.Style { bg: .Some(rgb(SURFACE)), radius: 12.0, border_w: 1.0,
+        border: .Some(rgb(STROKE)), shadow_blur: 26.0, shadow_alpha: 0.46, shadow_dy: 9.0 })
+    v.col("dialog", ui.Box { w: px(width), pad: ui.Insets.xy(22.0, 18.0), style, gap: 13.0 }) { mut v =>
+        v.describe_dialog()
+        match s.dialog {
+            .Note => s.note_dialog(mut v)
+            .Storage | .Remove | .Clear => s.storage_dialog(mut v)
+            .DeleteNote => {
+                dialog_header(mut v, "Delete this bookmark?")
+                text(mut v, "what", "This deletes the note and saved position for round ${s.note_round}.", 14.0, SUB, ui.FACE_MEDIUM)
+                if !s.note.is_empty() { cell(mut v, "note", s.note, .Fill, 13.0, DIM, ui.FACE_REGULAR, .Left) }
+                dialog_action(mut v, "Delete bookmark", .Danger, .Confirm)
+            }
+            .Maps => {
+                dialog_header(mut v, "Filter by map")
+                let height = std.num.min(422.0, (s.library.maps.len() + 1).to_f32() * 39.0)
+                v.scroll("maps", ui.Box { h: px(height) }) { mut v =>
+                    choice(mut v, "all", "All maps", s.library.map.is_empty(), .FilterMap(""))
+                    for map in s.library.maps {
+                        choice(mut v, map, map_name(map), s.library.map == map, .FilterMap(map.clone()))
+                    }
+                }
+            }
+            .Sort => {
+                dialog_header(mut v, "Sort matches")
+                v.col("options", ui.Box {}) { mut v =>
+                    for order in [deadeye.library.Sort.Newest, .Oldest, .Recent, .Map, .Rounds] {
+                        let label = sort_label(order)
+                        choice(mut v, label, label, order == s.library.sort, .Sort(order))
+                    }
+                }
+            }
+            .Shortcuts => help_dialog(mut v)
+            .Assets => s.asset_dialog(mut v)
+            .Compare => s.compare_dialog(mut v)
+            .Metrics => metrics_dialog(mut v)
+            .Economy => s.economy_view(mut v)
+            .Log => s.log_view(mut v)
+            .None => {}
+        }
+    }
+}

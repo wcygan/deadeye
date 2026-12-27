@@ -1,0 +1,913 @@
+namespace deadeye.source2
+
+// ============================================================================
+// Postcard Encoders for Shared Packs (Exact Wire Match with deadeye.pack)
+// ============================================================================
+
+priv fn enc_u16(mut e: deadeye.pack.Encoder, v: u16) {
+    e.write_u64(v.to_u64())
+}
+
+priv fn enc_opt_u16(mut e: deadeye.pack.Encoder, v: Option<u16>) {
+    if v is .Some(x) {
+        e.write_option_tag(true)
+        enc_u16(mut e, x)
+    } else {
+        e.write_option_tag(false)
+    }
+}
+
+priv fn enc_joint(mut e: deadeye.pack.Encoder, j: deadeye.pack.Joint) {
+    e.write_str(j.name)
+    enc_opt_u16(mut e, j.parent)
+    e.write_f32_16(j.inverse_bind)
+}
+
+priv fn enc_part(mut e: deadeye.pack.Encoder, p: deadeye.pack.Part) {
+    e.write_len(p.positions.len())
+    for v in p.positions { e.write_f32_3(v) }
+    e.write_len(p.normals.len())
+    for v in p.normals { e.write_f32_3(v) }
+    e.write_len(p.uvs.len())
+    for v in p.uvs { e.write_f32_2(v) }
+    e.write_len(p.bones.len())
+    for b in p.bones {
+        for k in 0..4 { enc_u16(mut e, b[k]) }
+    }
+    e.write_len(p.weights.len())
+    for w in p.weights { e.write_f32_4(w) }
+    e.write_len(p.indices.len())
+    for i in p.indices { e.write_u32(i) }
+    e.write_u32(p.width)
+    e.write_u32(p.height)
+    e.write_bytes(p.rgba.view_of())
+}
+
+priv fn enc_skinned(mut e: deadeye.pack.Encoder, s: deadeye.pack.Skinned) {
+    e.write_len(s.joints.len())
+    for j in s.joints { enc_joint(mut e, j) }
+    e.write_len(s.parts.len())
+    for p in s.parts { enc_part(mut e, p) }
+}
+
+priv fn enc_clip(mut e: deadeye.pack.Encoder, c: deadeye.pack.Clip) {
+    e.write_str(c.name)
+    e.write_f32(c.fps)
+    e.write_len(c.bones.len())
+    for b in c.bones { e.write_str(b) }
+    e.write_len(c.parents.len())
+    for p in c.parents { enc_opt_u16(mut e, p) }
+    e.write_len(c.locals.len())
+    for row in c.locals {
+        for k in 0..7 { e.write_f32(row[k]) }
+    }
+}
+
+/// Encodes `PlayersPack` into raw Postcard bytes (`([Skinned; 2], Vec<Clip>)`).
+pub fn encode_players_pack_bytes(pp: deadeye.pack.PlayersPack) -> Vec<u8> {
+    let e = deadeye.pack.Encoder.new()
+    enc_skinned(mut e, pp.ct)
+    enc_skinned(mut e, pp.t)
+    e.write_len(pp.clips.len())
+    for c in pp.clips { enc_clip(mut e, c) }
+    e.into_vec()
+}
+
+/// Encodes `ViewModels` section payload in Postcard wire format.
+pub fn encode_view_models_bytes(vm: deadeye.pack.ViewModels) -> Vec<u8> {
+    let e = deadeye.pack.Encoder.new()
+    e.write_u32(vm.version)
+    enc_skinned(mut e, vm.arms)
+    e.write_len(vm.gloves.len())
+    for g in vm.gloves {
+        e.write_str(g.name)
+        enc_skinned(mut e, g.model)
+    }
+    e.write_len(vm.items.len())
+    for item in vm.items {
+        e.write_str(item.name)
+        enc_skinned(mut e, item.model)
+        e.write_len(item.clips.len())
+        for c in item.clips { enc_clip(mut e, c) }
+    }
+    e.into_vec()
+}
+
+/// Encodes `Effects` section payload in Postcard wire format.
+pub fn encode_effects_bytes(ef: deadeye.pack.Effects) -> Vec<u8> {
+    let e = deadeye.pack.Encoder.new()
+    e.write_bytes(ef.noise.view_of())
+    e.write_len(ef.flipbooks.len())
+    for f in ef.flipbooks {
+        e.write_str(f.name)
+        e.write_u32(f.cell)
+        e.write_u32(f.columns)
+        e.write_u32(f.rows)
+        e.write_len(f.sequences.len())
+        for s in f.sequences {
+            e.write_u32(s.first)
+            e.write_u32(s.count)
+        }
+        e.write_bytes(f.rgba.view_of())
+    }
+    e.write_len(ef.grenades.len())
+    for g in ef.grenades {
+        e.write_str(g.name)
+        e.write_len(g.parts.len())
+        for p in g.parts {
+            e.write_len(p.positions.len())
+            for v in p.positions { e.write_f32_3(v) }
+            e.write_len(p.normals.len())
+            for v in p.normals { e.write_f32_3(v) }
+            e.write_len(p.uvs.len())
+            for v in p.uvs { e.write_f32_2(v) }
+            e.write_len(p.indices.len())
+            for i in p.indices { e.write_u32(i) }
+            e.write_u32(p.width)
+            e.write_u32(p.height)
+            e.write_bytes(p.rgba.view_of())
+        }
+    }
+    e.into_vec()
+}
+
+/// Encodes `SharedTextures` section payload in Postcard wire format.
+priv fn encode_shared_textures_bytes(st: deadeye.pack.SharedTextures) -> Vec<u8> {
+    let e = deadeye.pack.Encoder.new()
+    e.write_len(st.entries.len())
+    for entry in st.entries {
+        e.write_u64_2(entry.key)
+        deadeye.pack.encode_texture(mut e, entry.texture)
+    }
+    e.write_len(st.chunks.len())
+    for c in st.chunks {
+        deadeye.pack.encode_chunk(mut e, c)
+    }
+    e.into_vec()
+}
+
+// ============================================================================
+// Atomic 0600 Shared Pack Writers & Post-Publish Validators
+// ============================================================================
+
+pub fn shared_pack_file(out_dir: str, filename: str) -> str {
+    std.path.join(std.path.join(out_dir, "shared"), filename)
+}
+
+/// Returns `true` if `<path>` exists and decodes/validates cleanly via `deadeye.pack.open_players_pack`.
+pub fn verify_players_pack(path: str) -> bool needs { std.sys.Fs } {
+    (try deadeye.pack.open_players_pack(path)).is_ok()
+}
+
+/// Returns `true` if `<path>` exists and decodes/validates cleanly via `Pack.view_models`.
+pub fn verify_viewmodel_pack(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(pack) = try deadeye.pack.Pack.open(path) else { return false }
+    defer deadeye.pack.Pack.close(move pack)
+    (try pack.view_models()).is_ok()
+}
+
+/// Returns `true` if `<path>` exists and decodes/validates cleanly via `Pack.effects`.
+pub fn verify_effects_pack(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(pack) = try deadeye.pack.Pack.open(path) else { return false }
+    defer deadeye.pack.Pack.close(move pack)
+    (try pack.effects()).is_ok()
+}
+
+/// Returns `true` if `<path>` exists and decodes/validates cleanly via `Pack.shared_textures`.
+priv fn verify_shared_textures_pack(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(pack) = try deadeye.pack.Pack.open(path) else { return false }
+    defer deadeye.pack.Pack.close(move pack)
+    (try pack.shared_textures()).is_ok()
+}
+
+/// Atomically writes and verifies `<out_dir>/shared/players-v1.pack` (raw Postcard).
+pub fn write_players_pack(out_dir: str, pp: deadeye.pack.PlayersPack) -> (str, u64) needs { std.sys.Fs } fails { Error } {
+    try { pp.validate()? } catch { e => fail from_pack_error(e) }
+    let bytes = encode_players_pack_bytes(pp)
+    let path = shared_pack_file(out_dir, "players-v1.pack")
+    let len = bytes.len()
+    publish_atomic_0600(path, bytes.view_of())?
+    let _rt = try { deadeye.pack.open_players_pack(path)? } catch { e => fail from_pack_error(e) }
+    (move path, len)
+}
+
+/// Atomically writes and verifies `<out_dir>/shared/viewmodel.pack` (`NADESPK` v5).
+pub fn write_viewmodel_pack(
+    out_dir: str,
+    vm: deadeye.pack.ViewModels,
+    game_build: str,
+) -> (str, u64) needs { std.sys.Fs } fails { Error } {
+    try { vm.validate()? } catch { e => fail from_pack_error(e) }
+    let payload = encode_view_models_bytes(vm)
+    let hash = std.text.fmt_hex_u64(std.hash.fnv1a(payload.view_of()), 16)
+    let source = deadeye.pack.Source {
+        map: "viewmodel",
+        game_build: game_build.clone(),
+        export_hash: move hash,
+    }
+    let sections: Vec<deadeye.pack.SectionData> = [
+        deadeye.pack.SectionData { kind: .ViewModels, bytes: move payload },
+    ]
+    let encoded = try { deadeye.pack.encode_pack(source, sections)? } catch { e => fail from_pack_error(e) }
+    let path = shared_pack_file(out_dir, "viewmodel.pack")
+    let len = encoded.len()
+    publish_atomic_0600(path, encoded.view_of())?
+    let pack = try { deadeye.pack.Pack.open(path)? } catch { e => fail from_pack_error(e) }
+    defer deadeye.pack.Pack.close(move pack)
+    let _rt = try { pack.view_models()? } catch { e => fail from_pack_error(e) }
+    (move path, len)
+}
+
+/// Atomically writes and verifies `<out_dir>/shared/effects.pack` (`NADESPK` v5).
+pub fn write_effects_pack(
+    out_dir: str,
+    ef: deadeye.pack.Effects,
+    game_build: str,
+) -> (str, u64) needs { std.sys.Fs } fails { Error } {
+    try { ef.validate()? } catch { e => fail from_pack_error(e) }
+    let payload = encode_effects_bytes(ef)
+    let hash = std.text.fmt_hex_u64(std.hash.fnv1a(payload.view_of()), 16)
+    let source = deadeye.pack.Source {
+        map: "effects",
+        game_build: game_build.clone(),
+        export_hash: move hash,
+    }
+    let sections: Vec<deadeye.pack.SectionData> = [
+        deadeye.pack.SectionData { kind: .Effects, bytes: move payload },
+    ]
+    let encoded = try { deadeye.pack.encode_pack(source, sections)? } catch { e => fail from_pack_error(e) }
+    let path = shared_pack_file(out_dir, "effects.pack")
+    let len = encoded.len()
+    publish_atomic_0600(path, encoded.view_of())?
+    let pack = try { deadeye.pack.Pack.open(path)? } catch { e => fail from_pack_error(e) }
+    defer deadeye.pack.Pack.close(move pack)
+    let _rt = try { pack.effects()? } catch { e => fail from_pack_error(e) }
+    (move path, len)
+}
+
+// ============================================================================
+// Cross-Map Texture Deduplication (`shared/textures.pack`)
+// ============================================================================
+
+@derive(Copy)
+pub struct SharedTexturesReport {
+    pub maps_scanned: u64
+    pub maps_rewritten: u64
+    pub shared_textures: u64
+    pub shared_pack_bytes: u64
+    pub total_before_bytes: u64
+    pub total_after_bytes: u64
+}
+
+priv fn clone_texture_source(s: deadeye.pack.TextureSource) -> deadeye.pack.TextureSource {
+    match s {
+        .ByName { file, first_mip } => .ByName { file: file.clone(), first_mip: first_mip }
+        .ByTextureParams { param, file, first_mip } => .ByTextureParams { param: param.clone(), file: file.clone(), first_mip: first_mip }
+        .ExportImage { image } => .ExportImage { image: image }
+        .MapVpk { vpk, entry } => .MapVpk { vpk: vpk.clone(), entry: entry.clone() }
+    }
+}
+
+priv fn clone_texture(t: deadeye.pack.Texture) -> deadeye.pack.Texture {
+    deadeye.pack.Texture {
+        name: t.name.clone(),
+        format: t.format,
+        srgb: t.srgb,
+        semantic: t.semantic,
+        width: t.width,
+        height: t.height,
+        layers: t.layers,
+        volume: t.volume,
+        storage: t.storage,
+        mips: [m for m in t.mips],
+        source: clone_texture_source(t.source),
+    }
+}
+
+priv fn rebase_texture_mips_zero(mut t: deadeye.pack.Texture) {
+    if t.mips.is_empty() { return }
+    let base = t.mips[0].offset
+    for m in mut t.mips {
+        m.offset -= base
+    }
+}
+
+priv fn extract_contiguous_mips(t: deadeye.pack.Texture, section: [u8], chunk_offset: u64) -> Vec<u8> fails { Error } {
+    if t.mips.is_empty() { return [] }
+    let base = t.mips[0].offset
+    let last = t.mips[t.mips.len() - 1]
+    let span_len = (last.offset - base) + last.len()
+    let out = Vec.with_capacity<u8>(span_len)
+    for _ in 0..span_len { out.push(0) }
+    for m in t.mips {
+        let s0 = checked_add_u64(chunk_offset, m.offset, "copy mip src")?
+        let s1 = checked_add_u64(s0, m.len(), "copy mip src end")?
+        if s1 > section.len() { fail .Truncated { context: "copy mip src" } }
+        let d0 = m.offset - base
+        for k in 0..m.len() {
+            out[d0 + k] = section[s0 + k]
+        }
+    }
+    out
+}
+
+priv struct SharedKeyOrigin {
+    is_existing_shared: bool
+    map_idx: u64
+    tex_idx: u64
+    proto: deadeye.pack.Texture
+    byte_size: u64
+}
+
+/// Scans all `<packs_dir>/*.pack` files, deduplicates textures used by >= 2 distinct maps into
+/// `<packs_dir>/shared/textures.pack`, and rewrites affected map packs to `TextureStorage.Shared { key }`.
+/// Strictly idempotent: re-running when maps already reference `shared/textures.pack` preserves all shared entries.
+pub fn build_shared_textures_pack(
+    packs_dir: str,
+    game_build: str,
+) -> SharedTexturesReport needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(packs_dir)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot list $packs_dir" }
+    }
+    let map_paths: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".pack") {
+            let full = std.path.join(packs_dir, e.name)
+            if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
+                map_paths.push(move full)
+            }
+        }
+    }
+    map_paths.sort()
+
+    let shared_path = shared_pack_file(packs_dir, "textures.pack")
+    let has_existing_shared = verify_shared_textures_pack(shared_path)
+    let total_before: u64 = if has_existing_shared { file_len(shared_path) } else { 0 }
+    for p in map_paths { total_before += file_len(p) }
+
+    // Pass 1: Scan each map pack (and existing shared pack metadata) to count distinct map users per 128-bit key.
+    let existing_protos = Map.new<deadeye.pack.TextureKey, (u64, deadeye.pack.Texture)>()
+    if has_existing_shared {
+        let sp = try { deadeye.pack.Pack.open(shared_path)? } catch { e => fail from_pack_error(e) }
+        defer deadeye.pack.Pack.close(move sp)
+        let st = try { sp.shared_textures()? } catch { e => fail from_pack_error(e) }
+        for ei in 0..st.entries.len() {
+            let k = deadeye.pack.TextureKey.from_array(st.entries[ei].key)
+            existing_protos.insert(k, (ei, clone_texture(st.entries[ei].texture)))
+        }
+    }
+
+    let user_counts = Map.new<deadeye.pack.TextureKey, u64>()
+    let origins = Map.new<deadeye.pack.TextureKey, SharedKeyOrigin>()
+    let map_keys: Vec<Vec<[u64; 2]>> = []
+
+    for mi in 0..map_paths.len() {
+        let mp = map_paths[mi]
+        let pack = try { deadeye.pack.Pack.open(mp)? } catch { e => fail from_pack_error(e) }
+        defer deadeye.pack.Pack.close(move pack)
+        let scene = try { pack.scene()? } catch { e => fail from_pack_error(e) }
+        let tex_bytes = pack.textures()
+        let seen_in_map = Set.new<deadeye.pack.TextureKey>()
+        let keys = Vec.with_capacity<[u64; 2]>(scene.textures.len())
+
+        for ti in 0..scene.textures.len() {
+            let t = scene.textures[ti]
+            let key: [u64; 2] = match t.storage {
+                .Local { chunk } => {
+                    let base = scene.chunks[chunk.to_u64()].offset
+                    let k = try { deadeye.pack.texture_key_in_section(t, tex_bytes, base)? } catch {
+                        e => fail from_pack_error(e)
+                    }
+                    let tk = deadeye.pack.TextureKey.from_array(k)
+                    if !origins.contains(tk) {
+                        origins.insert(tk, SharedKeyOrigin {
+                            is_existing_shared: false,
+                            map_idx: mi,
+                            tex_idx: ti,
+                            proto: clone_texture(t),
+                            byte_size: t.total_bytes(),
+                        })
+                    }
+                    k
+                }
+                .Shared { key } => {
+                    let tk = deadeye.pack.TextureKey.from_array(key)
+                    if !origins.contains(tk) {
+                        let .Some(ep) = existing_protos.get_view(tk) else {
+                            fail .Pack { message: "map $mp references missing shared texture key" }
+                        }
+                        origins.insert(tk, SharedKeyOrigin {
+                            is_existing_shared: true,
+                            map_idx: 0,
+                            tex_idx: ep.0,
+                            proto: clone_texture(ep.1),
+                            byte_size: ep.1.total_bytes(),
+                        })
+                    }
+                    key
+                }
+            }
+            let tk = deadeye.pack.TextureKey.from_array(key)
+            if seen_in_map.insert(tk) {
+                let prev = user_counts.lookup(tk) ?? 0
+                user_counts.insert(tk, prev + 1)
+            }
+            keys.push(key)
+        }
+        map_keys.push(move keys)
+    }
+
+    // Collect every key used by >= 2 distinct maps, sorted largest-first then by name.
+    let shared_key_set = Set.new<deadeye.pack.TextureKey>()
+    let shared_list: Vec<(deadeye.pack.TextureKey, u64, str)> = []
+    for k in user_counts.keys_view() {
+        let cnt = user_counts.lookup(k) ?? 0
+        if cnt >= 2 {
+            let _ = shared_key_set.insert(k)
+            if origins.get_view(k) is .Some(orig) {
+                shared_list.push((k, orig.byte_size, orig.proto.name.clone()))
+            }
+        }
+    }
+    shared_list.sort_by { a, b =>
+        if a.1 > b.1 { .Less }
+        else if a.1 < b.1 { .Greater }
+        else if a.2 < b.2 { .Less }
+        else if a.2 > b.2 { .Greater }
+        else { .Equal }
+    }
+
+    // Pass 2: Build `shared/textures.pack` by reading authoritative mip payloads.
+    let shared_count = shared_list.len()
+    let shared_pack_bytes: u64 = 0
+    if shared_count > 0 {
+        let tb = TexturePackBuilder.new_with_compact(false)
+        let entry_keys = Vec.with_capacity<[u64; 2]>(shared_count)
+
+        for si in 0..shared_count {
+            let tk = shared_list[si].0
+            let .Some(orig) = origins.get_view(tk) else { continue }
+            let mip_payload: Vec<u8> = if orig.is_existing_shared {
+                let sp = try { deadeye.pack.Pack.open(shared_path)? } catch { e => fail from_pack_error(e) }
+                defer deadeye.pack.Pack.close(move sp)
+                let st = try { sp.shared_textures()? } catch { e => fail from_pack_error(e) }
+                let src_t = st.entries[orig.tex_idx].texture
+                let ch = src_t.local_chunk() ?? 0
+                let base = st.chunks[ch.to_u64()].offset
+                extract_contiguous_mips(src_t, sp.textures(), base)?
+            } else {
+                let mp = map_paths[orig.map_idx]
+                let pack = try { deadeye.pack.Pack.open(mp)? } catch { e => fail from_pack_error(e) }
+                defer deadeye.pack.Pack.close(move pack)
+                let scene = try { pack.scene()? } catch { e => fail from_pack_error(e) }
+                let src_t = scene.textures[orig.tex_idx]
+                let ch = src_t.local_chunk() ?? 0
+                let base = scene.chunks[ch.to_u64()].offset
+                extract_contiguous_mips(src_t, pack.textures(), base)?
+            }
+            let t_copy = clone_texture(orig.proto)
+            rebase_texture_mips_zero(mut t_copy)
+            let _idx = tb.add_local("", move t_copy, mip_payload.view_of())
+            entry_keys.push(tk.to_array())
+        }
+
+        let (st_textures, st_chunks, st_tex_bytes) = tb.finish()
+        let st_entries = Vec.with_capacity<deadeye.pack.SharedEntry>(st_textures.len())
+        for i in 0..st_textures.len() {
+            st_entries.push(deadeye.pack.SharedEntry {
+                key: entry_keys[i],
+                texture: clone_texture(st_textures[i]),
+            })
+        }
+        let table = deadeye.pack.SharedTextures { entries: move st_entries, chunks: move st_chunks }
+        try { table.validate(st_tex_bytes.len())? } catch { e => fail from_pack_error(e) }
+        let table_bytes = encode_shared_textures_bytes(table)
+        let hash = std.text.fmt_hex_u64(std.hash.fnv1a(table_bytes.view_of()), 16)
+        let src = deadeye.pack.Source {
+            map: "textures",
+            game_build: game_build.clone(),
+            export_hash: move hash,
+        }
+        let secs: Vec<deadeye.pack.SectionData> = [
+            deadeye.pack.SectionData { kind: .SharedTextures, bytes: move table_bytes },
+            deadeye.pack.SectionData { kind: .Textures, bytes: move st_tex_bytes },
+        ]
+        let encoded = try { deadeye.pack.encode_pack(src, secs)? } catch { e => fail from_pack_error(e) }
+        shared_pack_bytes = encoded.len()
+        publish_atomic_0600(shared_path, encoded.view_of())?
+        let check_p = try { deadeye.pack.Pack.open(shared_path)? } catch { e => fail from_pack_error(e) }
+        defer deadeye.pack.Pack.close(move check_p)
+        let _ok = try { check_p.shared_textures()? } catch { e => fail from_pack_error(e) }
+    } else if has_existing_shared {
+        try { std.sys.Fs.remove(shared_path)? } catch {
+            std.sys.IoError { .. } => fail .Io { message: "cannot remove stale shared textures pack $shared_path" }
+        }
+    }
+
+    // Pass 3: Rewrite any map pack whose local/shared assignment changed.
+    let maps_rewritten: u64 = 0
+    let total_after = shared_pack_bytes
+    for mi in 0..map_paths.len() {
+        let mp = map_paths[mi]
+        let keys = map_keys[mi]
+        let needs_rewrite = false
+        let rewritten_bytes: Option<Vec<u8>> = .None
+
+        {
+            let pack = try { deadeye.pack.Pack.open(mp)? } catch { e => fail from_pack_error(e) }
+            defer deadeye.pack.Pack.close(move pack)
+            let scene = try { pack.scene()? } catch { e => fail from_pack_error(e) }
+            for ti in 0..scene.textures.len() {
+                let should_share = shared_key_set.contains(deadeye.pack.TextureKey.from_array(keys[ti]))
+                if should_share != scene.textures[ti].shared_key().is_some() {
+                    needs_rewrite = true
+                    break
+                }
+            }
+            if needs_rewrite {
+                let tb = TexturePackBuilder.new_with_compact(false)
+                for ti in 0..scene.textures.len() {
+                    let k = keys[ti]
+                    let tk = deadeye.pack.TextureKey.from_array(k)
+                    let orig_t = scene.textures[ti]
+                    if shared_key_set.contains(tk) {
+                        let t_shared = clone_texture(orig_t)
+                        rebase_texture_mips_zero(mut t_shared)
+                        let _ = tb.add_shared("", move t_shared, k)
+                    } else {
+                        let mip_payload: Vec<u8> = match orig_t.storage {
+                            .Local { chunk } => {
+                                let base = scene.chunks[chunk.to_u64()].offset
+                                extract_contiguous_mips(orig_t, pack.textures(), base)?
+                            }
+                            .Shared { key } => {
+                                // Pull back from existing shared pack if no longer shared across >= 2 maps.
+                                let sp = try { deadeye.pack.Pack.open(shared_path)? } catch { e => fail from_pack_error(e) }
+                                defer deadeye.pack.Pack.close(move sp)
+                                let st = try { sp.shared_textures()? } catch { e => fail from_pack_error(e) }
+                                let sidx = deadeye.pack.SharedTextureIndex.build(st)
+                                let .Some(ei) = sidx.find(key) else {
+                                    fail .Pack { message: "shared texture missing while compacting $mp" }
+                                }
+                                let st_tex = st.entries[ei].texture
+                                let ch = st_tex.local_chunk() ?? 0
+                                extract_contiguous_mips(st_tex, sp.textures(), st.chunks[ch.to_u64()].offset)?
+                            }
+                        }
+                        let t_loc = clone_texture(orig_t)
+                        rebase_texture_mips_zero(mut t_loc)
+                        let _ = tb.add_local("", move t_loc, mip_payload.view_of())
+                    }
+                }
+                let (new_textures, new_chunks, new_tex_bytes) = tb.finish()
+                scene.textures = move new_textures
+                scene.chunks = move new_chunks
+
+                let geom_slice = pack.geometry()
+                let geom_copy = std.bytes.Bytes.with_capacity(geom_slice.len())
+                geom_copy.push_bytes(geom_slice)
+                let geom_vec = std.bytes.Bytes.into_vec(move geom_copy)
+
+                try { scene.validate(geom_vec.len(), new_tex_bytes.len())? } catch { e => fail from_pack_error(e) }
+                let scene_bytes = std.bytes.Bytes.into_vec(scene.encode())
+                let sections: Vec<deadeye.pack.SectionData> = [
+                    deadeye.pack.SectionData { kind: .Scene, bytes: move scene_bytes },
+                    deadeye.pack.SectionData { kind: .Geometry, bytes: move geom_vec },
+                    deadeye.pack.SectionData { kind: .Textures, bytes: move new_tex_bytes },
+                ]
+                if pack.has_section(.Collider) {
+                    let cs = try { pack.section(.Collider)? } catch { e => fail from_pack_error(e) }
+                    let cb = std.bytes.Bytes.with_capacity(cs.len())
+                    cb.push_bytes(cs)
+                    sections.push(deadeye.pack.SectionData { kind: .Collider, bytes: std.bytes.Bytes.into_vec(move cb) })
+                }
+                if pack.has_section(.GrenadeCollider) {
+                    let gs = try { pack.section(.GrenadeCollider)? } catch { e => fail from_pack_error(e) }
+                    let gb = std.bytes.Bytes.with_capacity(gs.len())
+                    gb.push_bytes(gs)
+                    sections.push(deadeye.pack.SectionData { kind: .GrenadeCollider, bytes: std.bytes.Bytes.into_vec(move gb) })
+                }
+                let src = deadeye.pack.Source {
+                    map: pack.contents.source.map.clone(),
+                    game_build: pack.contents.source.game_build.clone(),
+                    export_hash: pack.contents.source.export_hash.clone(),
+                }
+                let enc = try { deadeye.pack.encode_pack(src, sections)? } catch { e => fail from_pack_error(e) }
+                rewritten_bytes = .Some(std.bytes.Bytes.into_vec(move enc))
+            }
+        }
+
+        if rewritten_bytes is .Some(raw) {
+            publish_atomic_0600(mp, raw.view_of())?
+            let _v = verify_pack_file(mp, "", "")?
+            maps_rewritten += 1
+        }
+        total_after += file_len(mp)
+    }
+
+    SharedTexturesReport {
+        maps_scanned: map_paths.len(),
+        maps_rewritten: maps_rewritten,
+        shared_textures: shared_count,
+        shared_pack_bytes: shared_pack_bytes,
+        total_before_bytes: total_before,
+        total_after_bytes: total_after,
+    }
+}
+
+// ============================================================================
+// High-Level Idempotent Shared Pack Builder (`run_pack_shared`)
+// ============================================================================
+
+pub struct SharedPackOutcome {
+    pub players_path: str
+    pub viewmodel_path: str
+    pub effects_path: str
+    pub players_built: bool
+    pub viewmodel_built: bool
+    pub effects_built: bool
+    pub players_skipped: bool
+    pub viewmodel_skipped: bool
+    pub effects_skipped: bool
+    pub bytes_written: u64
+}
+
+pub fn SharedPackOutcome.empty(out_dir: str) -> SharedPackOutcome {
+    SharedPackOutcome {
+        players_path: shared_pack_file(out_dir, "players-v1.pack"),
+        viewmodel_path: shared_pack_file(out_dir, "viewmodel.pack"),
+        effects_path: shared_pack_file(out_dir, "effects.pack"),
+        players_built: false,
+        viewmodel_built: false,
+        effects_built: false,
+        players_skipped: false,
+        viewmodel_skipped: false,
+        effects_skipped: false,
+        bytes_written: 0,
+    }
+}
+
+/// Resolves `pak01_dir.vpk` from a CS2 game root (`<dir>/game/csgo/pak01_dir.vpk`) or direct dir.
+pub fn resolve_pak01_path(vpk_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if vpk_dir.is_empty() { return .None }
+    let nested = std.path.join(vpk_dir, "game/csgo/pak01_dir.vpk")
+    if (try std.sys.Fs.lstat(nested)) is .Ok(st) && st.kind == .File {
+        return .Some(move nested)
+    }
+    let direct = std.path.join(vpk_dir, "pak01_dir.vpk")
+    if (try std.sys.Fs.lstat(direct)) is .Ok(st) && st.kind == .File {
+        return .Some(move direct)
+    }
+    .None
+}
+
+/// Builds any missing/invalid shared packs (`players-v1.pack`, `viewmodel.pack`, `effects.pack`)
+/// from `pak01_dir.vpk` under `vpk_dir`. Strictly idempotent: any shared pack that already exists
+/// and passes full read-back validation is skipped untouched!
+pub fn run_pack_shared(
+    vpk_dir: str,
+    out_dir: str,
+    game_build: str,
+) -> SharedPackOutcome needs { std.sys.Fs } fails { Error } {
+    let outcome = SharedPackOutcome.empty(out_dir)
+
+    let need_players = !verify_players_pack(outcome.players_path)
+    let need_viewmodel = !verify_viewmodel_pack(outcome.viewmodel_path)
+    let need_effects = !verify_effects_pack(outcome.effects_path)
+    outcome.players_skipped = !need_players
+    outcome.viewmodel_skipped = !need_viewmodel
+    outcome.effects_skipped = !need_effects
+
+    if !need_players && !need_viewmodel && !need_effects {
+        return outcome
+    }
+
+    let .Some(pak_path) = resolve_pak01_path(vpk_dir) else {
+        fail .Missing { path: std.path.join(vpk_dir, "game/csgo/pak01_dir.vpk") }
+    }
+    let pak = Vpk.open(pak_path)?
+    defer Vpk.close(move pak)
+
+    let build_str = if game_build.is_empty() { "local" } else { game_build.clone() }
+
+    if need_players {
+        let pp = build_players_from_vpk(pak)?
+        let (_, written) = write_players_pack(out_dir, pp)?
+        outcome.players_built = true
+        outcome.bytes_written += written
+    }
+    if need_viewmodel {
+        let vm = build_viewmodels_from_vpk(pak)?
+        let (_, written) = write_viewmodel_pack(out_dir, vm, build_str)?
+        outcome.viewmodel_built = true
+        outcome.bytes_written += written
+    }
+    if need_effects {
+        let ef = build_effects_from_vpk(pak)?
+        let (_, written) = write_effects_pack(out_dir, ef, build_str)?
+        outcome.effects_built = true
+        outcome.bytes_written += written
+    }
+    outcome
+}
+
+/// Best-effort idempotent shared-pack helper used by `run_fetch_map_with_hooks`:
+/// skips any shared pack that already exists & validates, and builds any missing ones
+/// whose required models/textures are present in `vpk_dir`'s `pak01_dir.vpk`.
+pub fn try_pack_missing_shared(
+    vpk_dir: str,
+    out_dir: str,
+    game_build: str,
+    on_progress: str -> (),
+) -> SharedPackOutcome needs { std.sys.Fs } {
+    let outcome = SharedPackOutcome.empty(out_dir)
+    let need_players = !verify_players_pack(outcome.players_path)
+    let need_viewmodel = !verify_viewmodel_pack(outcome.viewmodel_path)
+    let need_effects = !verify_effects_pack(outcome.effects_path)
+    outcome.players_skipped = !need_players
+    outcome.viewmodel_skipped = !need_viewmodel
+    outcome.effects_skipped = !need_effects
+
+    if !need_players && !need_viewmodel && !need_effects {
+        return outcome
+    }
+    let .Some(pak_path) = resolve_pak01_path(vpk_dir) else {
+        return outcome
+    }
+    let .Ok(pak) = try Vpk.open(pak_path) else { return outcome }
+    defer Vpk.close(move pak)
+
+    let build_str = if game_build.is_empty() { "local" } else { game_build.clone() }
+
+    if need_players && pak.has_local_entry("agents/models/ctm_sas/ctm_sas.vmdl_c")
+        && pak.has_local_entry("agents/models/tm_phoenix/tm_phoenix.vmdl_c") {
+        on_progress("Building shared/players-v1.pack")
+        if (try build_players_from_vpk(pak)) is .Ok(pp) {
+            if (try write_players_pack(out_dir, pp)) is .Ok((_, w)) {
+                outcome.players_built = true
+                outcome.bytes_written += w
+            }
+        }
+    }
+    if need_viewmodel && pak.has_local_entry(VIEWMODEL_ARMS_PATH) {
+        on_progress("Building shared/viewmodel.pack")
+        if (try build_viewmodels_from_vpk(pak)) is .Ok(vm) {
+            if (try write_viewmodel_pack(out_dir, vm, build_str)) is .Ok((_, w)) {
+                outcome.viewmodel_built = true
+                outcome.bytes_written += w
+            }
+        }
+    }
+    if need_effects && pak.has_local_entry(EFFECTS_NOISE_PATH) {
+        on_progress("Building shared/effects.pack")
+        if (try build_effects_from_vpk(pak)) is .Ok(ef) {
+            if (try write_effects_pack(out_dir, ef, build_str)) is .Ok((_, w)) {
+                outcome.effects_built = true
+                outcome.bytes_written += w
+            }
+        }
+    }
+    outcome
+}
+
+// ============================================================================
+// `shared/cues-v2.pack` Audio Cue Bank Reader/Encoder (for Wave B app/audio.blood)
+// ============================================================================
+//
+// `shared/cues-v2.pack` Postcard wire format:
+//   Raw Postcard tuple `Bank(BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<Cue>>)`
+//   (the 3rd field `Option<Ambience>` has `#[serde(skip)]` and is absent on the wire):
+//     1. `samples`: varint count + ascending-key-sorted `(name: String, pcm_i16_le: Vec<u8>)`
+//        where `pcm_i16_le` is 44100 Hz mono signed 16-bit little-endian PCM.
+//     2. `tracks` (optional for legacy `cues-v1.pack`): varint count + ascending-key-sorted
+//        `(track_key: String, cues: Vec<Cue>)`, where each `Cue` is:
+//          - `at: f64` (8-byte IEEE-754 LE seconds from clip start)
+//          - `name: String` (sample key, e.g. `"@weapons/ak47/ak47_clipout"`)
+//          - `level: f32` (4-byte IEEE-754 LE linear gain = sqrt(volume))
+
+pub const CUES_SAMPLE_RATE: u32 = 44100
+
+pub struct AudioCue {
+    pub at: f64
+    pub name: str
+    pub level: f32
+}
+
+pub struct AudioCueTrack {
+    pub key: str
+    pub cues: Vec<AudioCue>
+}
+
+pub struct AudioSample {
+    pub name: str
+    pub pcm_i16_le: Vec<u8>
+}
+
+pub struct AudioCueBank {
+    pub samples: Vec<AudioSample>
+    pub tracks: Vec<AudioCueTrack>
+}
+
+priv fn decode_f64_pc(mut d: deadeye.pack.Decoder) -> f64 fails { Error } {
+    let raw = try { d.read_raw_slice(8)? } catch { e => fail from_pack_error(e) }
+    std.f64.from_bits(std.bytes.load_u64_le(raw, 0))
+}
+
+/// Decodes raw Postcard `shared/cues-v2.pack` (and legacy `shared/cues-v1.pack`).
+pub fn AudioCueBank.decode(bytes: [u8]) -> AudioCueBank fails { Error } {
+    let d = deadeye.pack.Decoder.new(bytes)
+    let sample_count = try { d.read_count(2)? } catch { e => fail from_pack_error(e) }
+    let samples = Vec.with_capacity<AudioSample>(sample_count)
+    for _ in 0..sample_count {
+        let name = try { d.read_str()? } catch { e => fail from_pack_error(e) }
+        let pcm = try { d.read_bytes_vec()? } catch { e => fail from_pack_error(e) }
+        if (pcm.len() % 2) != 0 {
+            fail .Corrupt { message: "cues sample '$name' has odd PCM byte length ${pcm.len()}" }
+        }
+        samples.push(AudioSample { name: move name, pcm_i16_le: move pcm })
+    }
+
+    let tracks: Vec<AudioCueTrack> = []
+    if !d.is_empty() {
+        let track_count = try { d.read_count(2)? } catch { e => fail from_pack_error(e) }
+        tracks = Vec.with_capacity<AudioCueTrack>(track_count)
+        for _ in 0..track_count {
+            let key = try { d.read_str()? } catch { e => fail from_pack_error(e) }
+            let cue_count = try { d.read_count(13)? } catch { e => fail from_pack_error(e) }
+            let cues = Vec.with_capacity<AudioCue>(cue_count)
+            for _ in 0..cue_count {
+                let at = decode_f64_pc(mut d)?
+                let cname = try { d.read_str()? } catch { e => fail from_pack_error(e) }
+                let level = try { d.read_f32()? } catch { e => fail from_pack_error(e) }
+                cues.push(AudioCue { at: at, name: move cname, level: level })
+            }
+            tracks.push(AudioCueTrack { key: move key, cues: move cues })
+        }
+    }
+    AudioCueBank { samples: move samples, tracks: move tracks }
+}
+
+/// Encodes `AudioCueBank` in `shared/cues-v2.pack` Postcard wire format.
+pub fn AudioCueBank.encode(bank: AudioCueBank) -> Vec<u8> {
+    let e = deadeye.pack.Encoder.new()
+    let s_order = [i for i in 0..bank.samples.len()]
+    s_order.sort_by { a, b =>
+        if bank.samples[a].name < bank.samples[b].name { .Less }
+        else if bank.samples[a].name > bank.samples[b].name { .Greater }
+        else { .Equal }
+    }
+    e.write_len(s_order.len())
+    for idx in s_order {
+        e.write_str(bank.samples[idx].name)
+        e.write_bytes(bank.samples[idx].pcm_i16_le.view_of())
+    }
+    let t_order = [i for i in 0..bank.tracks.len()]
+    t_order.sort_by { a, b =>
+        if bank.tracks[a].key < bank.tracks[b].key { .Less }
+        else if bank.tracks[a].key > bank.tracks[b].key { .Greater }
+        else { .Equal }
+    }
+    e.write_len(t_order.len())
+    for idx in t_order {
+        let tr = bank.tracks[idx]
+        e.write_str(tr.key)
+        e.write_len(tr.cues.len())
+        for c in tr.cues {
+            e.out.push_u64_le(c.at.to_bits())
+            e.write_str(c.name)
+            e.write_f32(c.level)
+        }
+    }
+    e.into_vec()
+}
+
+/// Opens and decodes `shared/cues-v2.pack` (or legacy `cues-v1.pack`) read-only.
+pub fn open_cues_pack(path: str) -> AudioCueBank needs { std.sys.Fs } fails { Error } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot read cues pack $path" }
+    }
+    AudioCueBank.decode(raw.view_of())?
+}
+
+/// Looks up a cue sample by name, applying the grenade-cue fallback table when absent.
+pub fn AudioCueBank.find_sample(bank: AudioCueBank, name: str) -> Option<[u8]> {
+    for s in bank.samples {
+        if s.name == name { return .Some(s.pcm_i16_le.view_of()) }
+    }
+    let fallback: str = match name {
+        "draw_inc" => "draw_fire"
+        "throw_inc" => "throw_fire"
+        "pin_inc" => "pin_fire"
+        "impact_inc" => "fire"
+        "draw_decoy" | "draw_flash" | "draw_he" => "draw"
+        "throw_decoy" | "throw_flash" | "throw_he" => "throw"
+        "pin_decoy" | "pin_he" => "pin"
+        "bounce_he" => "bounce"
+        _ => ""
+    }
+    if fallback.is_empty() { return .None }
+    for s in bank.samples {
+        if s.name == fallback { return .Some(s.pcm_i16_le.view_of()) }
+    }
+    .None
+}

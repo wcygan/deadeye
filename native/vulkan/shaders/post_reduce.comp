@@ -1,0 +1,67 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, std140) uniform PostParams {
+    vec4 texel;
+    vec4 a;
+    vec4 b;
+    vec4 bloom;
+    vec4 curve;
+    vec4 curve2;
+    vec4 lut;
+    vec4 pov_fx;
+} params;
+
+layout(set = 1, binding = 1) uniform texture2D u_input;
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D u_output;
+
+const float LOG_LUMA_MIN = -8.0;
+const float LOG_LUMA_MAX = 5.0;
+const float LOG_LUMA_RANGE = 13.0;
+const uint HIST_BINS = 64u;
+const float SAMPLE_COUNT = 2304.0;
+const float EXPOSURE_TRIM_LOW = 0.05;
+const float EXPOSURE_TRIM_HIGH = 0.70;
+
+shared uint reduce_hist[64];
+
+void main() {
+    uint idx = gl_LocalInvocationIndex;
+    if (idx < HIST_BINS) reduce_hist[idx] = 0u;
+    barrier();
+    if (params.b.x > 0.0) {
+        for (uint i = idx; i < 2304u; i += 256u) {
+            ivec2 p = ivec2(int(i & 63u), int(i >> 6u));
+            float l = clamp(texelFetch(sampler2D(u_input, u_samplers[3]), p, 0).r, LOG_LUMA_MIN, LOG_LUMA_MAX);
+            uint bin = min(uint(((l - LOG_LUMA_MIN) / LOG_LUMA_RANGE) * float(HIST_BINS)), HIST_BINS - 1u);
+            atomicAdd(reduce_hist[bin], 1u);
+        }
+    }
+    barrier();
+    if (idx == 0u) {
+        float avg_log = 0.0;
+        if (params.b.x > 0.0) {
+            float low_cut = SAMPLE_COUNT * EXPOSURE_TRIM_LOW;
+            float high_cut = SAMPLE_COUNT * EXPOSURE_TRIM_HIGH;
+            float seen = 0.0, weight_sum = 0.0, weighted_log = 0.0;
+            for (uint b = 0u; b < HIST_BINS; b++) {
+                float count = float(reduce_hist[b]);
+                float bin_lo = seen, bin_hi = seen + count;
+                seen = bin_hi;
+                float kept = max(0.0, min(bin_hi, high_cut) - max(bin_lo, low_cut));
+                if (kept > 0.0) {
+                    float bin_center = LOG_LUMA_MIN + (float(b) + 0.5) / float(HIST_BINS) * LOG_LUMA_RANGE;
+                    weighted_log += kept * bin_center;
+                    weight_sum += kept;
+                }
+            }
+            if (weight_sum > 0.0) avg_log = weighted_log / weight_sum;
+        }
+        float avg = exp2(avg_log);
+        float target_exp = (params.b.x > 0.0) ? (params.b.x / max(avg, 0.0001)) : 1.0;
+        imageStore(u_output, ivec2(0, 0), vec4(max(min(target_exp, params.b.z), params.b.y), 0.0, 0.0, 1.0));
+    }
+}

@@ -1,0 +1,467 @@
+namespace deadeye.library
+
+pub struct Error { pub message: str }
+
+pub struct Entry {
+    pub key: str = ""
+    pub path: str = ""
+    pub size: u64 = 0
+    pub mtime: i64 = 0
+    pub map: str = ""
+    pub build: i32 = 0
+    pub left: str = ""
+    pub right: str = ""
+    pub score_left: i32 = 0
+    pub score_right: i32 = 0
+    pub rounds: u64 = 0
+    pub players: str = ""
+    pub favorite: bool = false
+    pub tick: i32 = 0
+    pub player: u64 = 0
+    pub round_seconds: i32 = 0
+    pub bomb_seconds: i32 = 0
+    pub partial: bool = false
+    pub reviewed: i64 = 0
+    pub notes: u64 = 0
+}
+
+/// Copy only catalog metadata. A completed import does not need to load
+/// the replay cache on the UI thread.
+pub fn Entry.from_report(report: deadeye.ingest.Report) -> Entry {
+    Entry {
+        key: report.key.clone(), path: report.path.clone(), size: report.size, mtime: report.mtime,
+        map: report.map.clone(), build: report.build, rounds: report.rounds, players: report.players.clone(),
+        left: report.left.clone(), right: report.right.clone(),
+        score_left: report.score_left, score_right: report.score_right, partial: report.partial,
+        round_seconds: report.round_seconds, bomb_seconds: report.bomb_seconds,
+    }
+}
+
+pub struct Note {
+    pub id: i64 = 0
+    pub key: str
+    pub tick: i32
+    pub player: u64 = 0
+    pub round: u64
+    pub player_name: str = ""
+    pub text: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Sort { Newest, Oldest, Recent, Map, Rounds }
+
+pub struct Catalog {
+    pub entries: Vec<Entry>
+    pub notes: Vec<Note>
+    pub settings: Map<str, str>
+    priv words: Map<str, str>
+}
+
+pub fn Catalog.empty() -> Catalog {
+    Catalog { entries: [], notes: [], settings: Map.new(), words: Map.new() }
+}
+
+pub fn Catalog.find(c: Catalog, key: str) -> Option<u64> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Catalog.recent(c: Catalog) -> Option<u64> {
+    let result: Option<u64> = .None
+    let newest: i64 = 0
+    for i in 0..c.entries.len() {
+        if c.entries[i].reviewed > newest {
+            newest = c.entries[i].reviewed
+            result = .Some(i)
+        }
+    }
+    result
+}
+
+/// Modification dates use UTC. A missing timestamp has no display date.
+pub fn file_date(mtime: i64) -> str {
+    if mtime == 0 { return "" }
+    let day = mtime / 86400
+    if mtime % 86400 < 0 { day -= 1 }
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return "" }
+    std.time.format_date(std.time.civil_from_days(day))
+}
+
+priv fn search_text(e: Entry) -> str {
+    let file = std.path.file_name_in(std.path.host_flavor(), e.path) ?? ""
+    std.text.lower("${e.map} ${deadeye.map_name(e.map)} ${e.left} ${e.right} ${e.players} ${file_date(e.mtime)} $file")
+}
+
+priv fn order(a: Entry, b: Entry, sort: Sort) -> Ordering {
+    match sort {
+        .Newest => {}
+        .Oldest => if a.mtime != b.mtime { return a.mtime.cmp(b.mtime) }
+        .Recent => if a.reviewed != b.reviewed { return b.reviewed.cmp(a.reviewed) }
+        .Map => if a.map != b.map { return a.map.cmp(b.map) }
+        .Rounds => if a.rounds != b.rounds { return b.rounds.cmp(a.rounds) }
+    }
+    if a.mtime != b.mtime { return b.mtime.cmp(a.mtime) }
+    a.key.cmp(b.key)
+}
+
+priv fn all_terms(text: str, terms: [str]) -> bool {
+    for term in terms {
+        if !text.contains(term) { return false }
+    }
+    true
+}
+
+/// Match each search term across the row. Sort indices, never the source records.
+pub fn Catalog.search(c: Catalog, query: str, map: str, favorites: bool, sort: Sort) -> Vec<u64> {
+    let terms = std.text.split_whitespace(std.text.lower(query))
+    let rows: Vec<u64> = Vec.with_capacity(c.entries.len())
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        if favorites && !e.favorite { continue }
+        if !map.is_empty() && map != e.map { continue }
+        if !terms.is_empty() {
+            let found = if c.words.get_view(e.key) is .Some(s) { all_terms(s, terms) }
+                else { all_terms(search_text(e), terms) }
+            if !found { continue }
+        }
+        rows.push(i)
+    }
+    rows.sort_by { a, b => order(c.entries[a], c.entries[b], sort) }
+    rows
+}
+
+priv fn database_error(e: bsqlite.Error) -> Error {
+    let message = match e {
+        .Busy => "Another process is using the library. Close it and try again."
+        .Io => "Cannot access the library. Check that the application folder is writable."
+        .Full => "The library is full. Free up disk space and try again."
+        .Unsupported => "This library version requires a newer version of Deadeye."
+        .InvalidHeader | .Truncated | .Corrupt => "Cannot read library.sqlite3. Check the file or restore a backup."
+        .NotFound => "This match or note is no longer in the library."
+        .Constraint => "The library could not save this change. Check for saved moments before removing a match."
+        _ => "Library error (${bsqlite.error_text(e)})."
+    }
+    Error { message }
+}
+
+priv fn access<T>(root: str, work: |mut bsqlite.Database| -> Result<T, bsqlite.Error> from { work }) -> T needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() { fail Error { message: "Choose a folder for the match library." } }
+    try {
+        let db = bsqlite.Database.open_rw(std.path.join(root, "library.sqlite3"))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON")?
+        migrate(mut db)?
+        // A fully synchronized WAL avoids repeated rollback-journal directory
+        // flushes at pause. Windows uses bsqlite's default exclusive journal.
+        if std.path.host_flavor() == .Posix {
+            let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?
+        }
+        match work(mut db) { .Err(e) => fail e, .Ok(v) => move v }
+    } catch { e => fail database_error(e) }
+}
+
+// SQLite application_id is ASCII DEYE. Refuse foreign and future libraries
+// before touching their contents, even if they happen to have similar tables.
+priv const APP_ID: i64 = 0x44455945
+priv const VERSION: i64 = 4
+
+priv fn initialize(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("
+        CREATE TABLE matches (
+            digest TEXT PRIMARY KEY NOT NULL, path TEXT NOT NULL,
+            bytes INTEGER NOT NULL, mtime INTEGER NOT NULL, map TEXT NOT NULL,
+            team_a TEXT NOT NULL, team_b TEXT NOT NULL, score_a INTEGER NOT NULL,
+            score_b INTEGER NOT NULL, rounds INTEGER NOT NULL, players TEXT NOT NULL,
+            favorite INTEGER NOT NULL DEFAULT 0, tick INTEGER NOT NULL DEFAULT 0,
+            player TEXT NOT NULL DEFAULT '0', reviewed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, digest TEXT NOT NULL REFERENCES matches(digest),
+            tick INTEGER NOT NULL, player TEXT NOT NULL, round_no INTEGER NOT NULL, body TEXT NOT NULL
+        );
+        CREATE INDEX notes_by_match ON notes(digest);
+        CREATE TABLE settings (name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+        PRAGMA application_id=0x44455945;
+        PRAGMA user_version=1;
+    ")?
+}
+
+priv fn number(value: bsqlite.OwnedVal) -> i64 fails { bsqlite.Error } {
+    let .Some(v) = value.as_i64() else { fail .Corrupt }
+    v
+}
+
+priv fn first(rows: bsqlite.RowSet) -> i64 fails { bsqlite.Error } {
+    let .Some(v) = rows.cell(0, 0) else { fail .Corrupt }
+    number(v)?
+}
+
+// Older imports have no recorded timer settings or completeness indicator.
+priv fn add_timers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("
+        ALTER TABLE matches ADD COLUMN round_seconds INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE matches ADD COLUMN bomb_seconds INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE matches ADD COLUMN partial INTEGER NOT NULL DEFAULT 1;
+        CREATE INDEX matches_by_review ON matches(reviewed);
+        PRAGMA user_version=2;
+    ")?
+}
+
+priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let app = first(db.returning("PRAGMA application_id")?)?
+    let version = first(db.returning("PRAGMA user_version")?)?
+    if app == 0 && version == 0 {
+        if !db.query("SELECT 1 FROM sqlite_schema LIMIT 1")?.is_empty() { fail .InvalidHeader }
+    } else if app != APP_ID || version < 1 {
+        fail .InvalidHeader
+    }
+    if version > VERSION { fail .Unsupported }
+    if version == VERSION { return }
+    db.transaction_immediate { mut tx =>
+        if version == 0 { initialize(mut tx)? }
+        if version < 2 { add_timers(mut tx)? }
+        if version < 3 {
+            let _ = tx.exec("
+                ALTER TABLE matches ADD COLUMN build INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version=3;
+            ")?
+        }
+        if version < 4 {
+            let _ = tx.exec("
+                ALTER TABLE notes ADD COLUMN player_name TEXT NOT NULL DEFAULT '';
+                PRAGMA user_version=4;
+            ")?
+        }
+    }?
+}
+
+priv fn text(value: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(value))
+}
+
+priv fn flag(value: bool) -> bsqlite.OwnedVal {
+    .Int(if value { 1 } else { 0 })
+}
+
+priv fn string(value: bsqlite.OwnedVal) -> str fails { bsqlite.Error } {
+    let .Some(s) = value.as_str() else { fail .Corrupt }
+    s
+}
+
+priv fn boolean(value: bsqlite.OwnedVal) -> bool fails { bsqlite.Error } {
+    let n = number(value)?
+    if n != 0 && n != 1 { fail .Corrupt }
+    n == 1
+}
+
+priv fn unsigned(value: bsqlite.OwnedVal) -> u64 fails { bsqlite.Error } {
+    let n = number(value)?
+    if n < 0 { fail .Corrupt }
+    n.to_u64()
+}
+
+priv fn int(value: bsqlite.OwnedVal) -> i32 fails { bsqlite.Error } {
+    let n = number(value)?
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail .Corrupt }
+    n.to_i32()
+}
+
+// The player identifier is unsigned. Decimal TEXT preserves its entire range.
+priv fn player_id(value: bsqlite.OwnedVal) -> u64 fails { bsqlite.Error } {
+    let s = string(value)?
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail .Corrupt }
+}
+
+priv fn valid(e: Entry) -> bool {
+    deadeye.ingest.valid_key(e.key) && !e.path.is_empty() && !e.path.contains("\x00")
+        && e.size <= std.i64.MAX.to_u64() && e.rounds <= std.i32.MAX.to_u64()
+        && e.score_left >= 0 && e.score_right >= 0
+        && e.round_seconds >= 0 && e.bomb_seconds >= 0 && e.build >= 0
+}
+
+priv fn read_catalog(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let catalog = Catalog.empty()
+    let positions: Map<str, u64> = Map.new()
+    let matches = db.query("
+        SELECT digest, path, bytes, mtime, map, team_a, team_b, score_a, score_b,
+            rounds, players, favorite, tick, player, reviewed, round_seconds, bomb_seconds, partial, build
+        FROM matches ORDER BY rowid DESC")?
+    for row in matches.rows {
+        let v = row.vals
+        if v.len() != 19 { fail .Corrupt }
+        let e = Entry {
+            key: string(v[0])?, path: string(v[1])?, size: unsigned(v[2])?, mtime: number(v[3])?,
+            map: string(v[4])?, left: string(v[5])?, right: string(v[6])?,
+            score_left: int(v[7])?, score_right: int(v[8])?, rounds: unsigned(v[9])?,
+            players: string(v[10])?, favorite: boolean(v[11])?, tick: int(v[12])?,
+            player: player_id(v[13])?, reviewed: number(v[14])?,
+            round_seconds: int(v[15])?, bomb_seconds: int(v[16])?, partial: boolean(v[17])?, build: int(v[18])?,
+        }
+        if !valid(e) || e.reviewed < 0 { fail .Corrupt }
+        positions.insert(e.key.clone(), catalog.entries.len())
+        catalog.words.insert(e.key.clone(), search_text(e))
+        catalog.entries.push(move e)
+    }
+    let notes = db.query("SELECT id, digest, tick, player, round_no, body, player_name FROM notes ORDER BY id DESC")?
+    for row in notes.rows {
+        let v = row.vals
+        if v.len() != 7 { fail .Corrupt }
+        let note = Note {
+            id: number(v[0])?, key: string(v[1])?, tick: int(v[2])?,
+            player: player_id(v[3])?, round: unsigned(v[4])?, text: string(v[5])?, player_name: string(v[6])?,
+        }
+        let .Some(i) = positions.lookup(note.key) else { fail .Corrupt }
+        if note.id < 1 || note.round == 0 || note.round > std.i32.MAX.to_u64() { fail .Corrupt }
+        catalog.entries[i].notes += 1
+        catalog.notes.push(move note)
+    }
+    let settings = db.query("SELECT name, value FROM settings")?
+    for row in settings.rows {
+        if row.vals.len() != 2 { fail .Corrupt }
+        catalog.settings.insert(string(row.vals[0])?, string(row.vals[1])?)
+    }
+    move catalog
+}
+
+priv fn snapshot(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction { mut tx => read_catalog(mut tx)? }?
+}
+
+/// Return one consistent snapshot for the UI. No file handle survives this call.
+pub fn load(root: str) -> Catalog needs { std.sys.Fs } fails { Error } {
+    access(root) { mut db => try snapshot(mut db) }?
+}
+
+priv fn write_entry(mut db: bsqlite.Database, e: Entry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("
+        INSERT INTO matches (
+            digest, path, bytes, mtime, map, team_a, team_b, score_a, score_b, rounds,
+            players, round_seconds, bomb_seconds, partial, favorite, tick, player, build
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(digest) DO UPDATE SET
+            path=excluded.path, bytes=excluded.bytes, mtime=excluded.mtime,
+            map=excluded.map, team_a=excluded.team_a, team_b=excluded.team_b,
+            score_a=excluded.score_a, score_b=excluded.score_b, rounds=excluded.rounds,
+            players=excluded.players, round_seconds=excluded.round_seconds,
+            bomb_seconds=excluded.bomb_seconds, partial=excluded.partial, build=excluded.build",
+        [text(e.key), text(e.path), .Int(e.size.to_i64()), .Int(e.mtime), text(e.map),
+         text(e.left), text(e.right), .Int(e.score_left.to_i64()), .Int(e.score_right.to_i64()),
+         .Int(e.rounds.to_i64()), text(e.players), .Int(e.round_seconds.to_i64()),
+         .Int(e.bomb_seconds.to_i64()), flag(e.partial), flag(e.favorite),
+         .Int(e.tick.to_i64()), text("${e.player}"), .Int(e.build.to_i64())])?
+}
+
+/// Reimporting updates the source path and derived metadata only.
+pub fn upsert(root: str, entry: Entry) needs { std.sys.Fs } fails { Error } {
+    if !valid(entry) { fail Error { message: "The demo has invalid library metadata." } }
+    access(root) { mut db => try write_entry(mut db, entry) }?
+}
+
+priv fn require_one(count: i64) fails { bsqlite.Error } {
+    if count != 1 { fail .NotFound }
+}
+
+priv fn write_resume(mut db: bsqlite.Database, key: str, tick: i32, player: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        // The rowid is internal to this transaction. Using it for the update
+        // keeps bsqlite on the point mutation path even on large libraries.
+        let hit = tx.query_params("SELECT rowid FROM matches WHERE digest=?", [text(key)])?
+        if hit.is_empty() { fail bsqlite.Error.NotFound }
+        let id = first(hit)?
+        let previous = first(tx.query("SELECT MAX(reviewed) FROM matches")?)?
+        if previous == std.i64.MAX { fail bsqlite.Error.IntegerOverflow }
+        require_one(tx.exec_params("UPDATE matches SET tick=?, player=?, reviewed=? WHERE rowid=?",
+            [.Int(tick.to_i64()), text("$player"), .Int(previous + 1), .Int(id)])?)?
+    }?
+}
+
+/// Advance a monotonic review order in the same transaction as the cursor.
+/// A wall clock adjustment cannot make an older review the most recent.
+pub fn resume(root: str, key: str, tick: i32, player: u64) needs { std.sys.Fs } fails { Error } {
+    access(root) { mut db => try write_resume(mut db, key, tick, player) }?
+}
+
+pub fn favorite(root: str, key: str, on: bool) needs { std.sys.Fs } fails { Error } {
+    access(root) { mut db =>
+        try { require_one(db.exec_params("UPDATE matches SET favorite=? WHERE digest=?", [flag(on), text(key)])?)? }
+    }?
+}
+
+/// Bookmarks created before schema 4 have only the player ID. Resolve them
+/// against this recording's roster when a normal review is saved. Names
+/// already stored with a bookmark are historical and must stay unchanged.
+pub fn Catalog.remember_players(mut c: Catalog, root: str, key: str, summary: deadeye.game.Summary)
+    needs { std.sys.Fs } fails { Error } {
+    let pending: Vec<(u64, u64)> = []
+    for i in 0..c.notes.len() {
+        let n = c.notes[i]
+        if n.key != key || n.player == 0 || !n.player_name.is_empty() { continue }
+        if summary.player_index(n.player) is .Some(j) && !summary.players[j].name.is_empty() {
+            pending.push((i, j))
+        }
+    }
+    if pending.is_empty() { return }
+    access(root) { mut db => try write_names(mut db, c, key, pending, summary) }?
+    for (i, j) in pending { c.notes[i].player_name = summary.players[j].name.clone() }
+}
+
+priv fn write_names(mut db: bsqlite.Database, c: Catalog, key: str, pending: Vec<(u64, u64)>, summary: deadeye.game.Summary)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        for (i, j) in pending {
+            let p = summary.players[j]
+            require_one(tx.exec_params("UPDATE notes SET player_name=?
+                WHERE id=? AND digest=? AND player=? AND player_name=''",
+                [text(p.name), .Int(c.notes[i].id), text(key), text("${p.id}")])?)?
+        }
+    }?
+}
+
+/// A note's id remains zero until insertion. An edit may change only its text.
+pub fn save_note(root: str, note: Note) needs { std.sys.Fs } fails { Error } {
+    if note.id < 0 || note.round == 0 || note.round > std.i32.MAX.to_u64() || !deadeye.ingest.valid_key(note.key) {
+        fail Error { message: "Choose a valid match and round before saving a moment." }
+    }
+    access(root) { mut db =>
+        try {
+            if note.id == 0 {
+                let _ = db.exec_params("INSERT INTO notes(digest,tick,player,round_no,body,player_name) VALUES(?,?,?,?,?,?)",
+                    [text(note.key), .Int(note.tick.to_i64()), text("${note.player}"),
+                     .Int(note.round.to_i64()), text(note.text), text(note.player_name)])?
+            } else {
+                require_one(db.exec_params("UPDATE notes SET body=? WHERE id=? AND digest=?",
+                    [text(note.text), .Int(note.id), text(note.key)])?)?
+            }
+        }
+    }?
+}
+
+pub fn delete_note(root: str, id: i64) needs { std.sys.Fs } fails { Error } {
+    access(root) { mut db =>
+        try { require_one(db.exec_params("DELETE FROM notes WHERE id=?", [.Int(id)])?)? }
+    }?
+}
+
+pub fn set(root: str, name: str, value: str) needs { std.sys.Fs } fails { Error } {
+    access(root) { mut db =>
+        try {
+            let _ = db.exec_params("INSERT INTO settings(name,value) VALUES(?,?)
+                ON CONFLICT(name) DO UPDATE SET value=excluded.value", [text(name), text(value)])?
+        }
+    }?
+}
+
+priv fn delete_match(mut db: bsqlite.Database, key: str, discard_notes: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        if discard_notes { let _ = tx.exec_params("DELETE FROM notes WHERE digest=?", [text(key)])? }
+        require_one(tx.exec_params("DELETE FROM matches WHERE digest=?", [text(key)])?)?
+    }?
+}
+
+/// Clearing the cache never calls this. Deletion is strictly catalog-local.
+/// Foreign keys reject deletion while notes exist without explicit confirmation.
+pub fn remove(root: str, key: str, discard_notes: bool) needs { std.sys.Fs } fails { Error } {
+    access(root) { mut db => try delete_match(mut db, key, discard_notes) }?
+}

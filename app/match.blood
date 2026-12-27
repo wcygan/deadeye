@@ -1,0 +1,358 @@
+namespace deadeye.game
+
+/// Teams have stable indices throughout a match. Team 0 starts as CT.
+pub struct Summary {
+    pub map: str = ""
+    pub rate: f64 = 64.0
+    pub rounds: Vec<Round> = []
+    pub players: Vec<Player> = []
+    pub teams: Vec<str> = ["Team A", "Team B"]
+    pub scores: Vec<i32> = [0, 0]
+    pub partial: bool = false
+}
+
+pub struct Player {
+    pub id: u64
+    pub name: str
+    pub team: u64
+    pub stats: Option<bloodhound.stats.PlayerStats> = .None
+}
+
+/// All tick bounds are inclusive. Side codes match Bloodhound (CT 3, T 2).
+pub struct Round {
+    pub source: u64 = 0
+    pub number: i32 = 1
+    pub start: i32
+    pub live: i32
+    pub end: i32
+    pub last: i32
+    pub ct: u64
+    pub confirmed: bool = true
+    pub winner: u8
+    pub before: [i32; 2] = [0; 2]
+    pub reason: str = ""
+    pub ct_buy: str = ""
+    pub t_buy: str = ""
+    pub ct_value: Option<i32> = .None
+    pub t_value: Option<i32> = .None
+}
+
+pub fn Round.score(r: Round, tick: i32) -> [i32; 2] {
+    let result = r.before
+    if r.confirmed && tick >= r.end {
+        if r.winner == 3 { result[r.ct] += 1 }
+        if r.winner == 2 { result[1 - r.ct] += 1 }
+    }
+    result
+}
+
+/// Reject ticks in warmup, unrecorded intervals and excluded rounds.
+pub fn Summary.round_at(s: Summary, tick: i32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = s.rounds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.rounds[mid].start <= tick { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || tick > s.rounds[lo - 1].last { .None } else { .Some(lo - 1) }
+}
+
+/// Deaths and other combat events during the buy phase do not count.
+pub fn Summary.live_at(s: Summary, tick: i32) -> Option<u64> {
+    let .Some(i) = s.round_at(tick) else { return .None }
+    if tick >= s.rounds[i].live { .Some(i) } else { .None }
+}
+
+/// Match Bloodhound's attacker-credit rule when building a player's kill list.
+pub fn counts_as_kill(k: bloodhound.datasets.Kill) -> bool {
+    let .Some(id) = k.attacker_steamid else { return false }
+    if id == 0 || k.victim_steamid == .Some(id) { return false }
+    if k.attacker_side is .Some(a) && k.victim_side is .Some(v) { return a != v }
+    true
+}
+
+pub fn Summary.player_index(s: Summary, id: u64) -> Option<u64> {
+    for i in 0..s.players.len() {
+        if s.players[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn economy(mut r: Round, m: bloodhound.datasets.MatchData) {
+    for e in m.round_economy {
+        if e.round_num != r.number || e.n_players <= 0 || e.equipment_value < 0 { continue }
+        if e.side == "counter-terrorist" {
+            r.ct_buy = e.buy_type.clone()
+            r.ct_value = .Some(e.equipment_value)
+        } else if e.side == "terrorist" {
+            r.t_buy = e.buy_type.clone()
+            r.t_value = .Some(e.equipment_value)
+        }
+    }
+}
+
+// A recording can end between two sampled player frames. Exact event ticks
+// are evidence of play. An estimated grenade or smoke expiration is not.
+priv fn final_tick(m: bloodhound.datasets.MatchData, end: i32) -> i32 {
+    let last = end
+    if m.snapshots.len() > 0 { last = std.num.max(last, m.snapshots.tick[m.snapshots.len() - 1]) }
+    for k in m.kills { last = std.num.max(last, k.tick) }
+    for d in m.damages { last = std.num.max(last, d.tick) }
+    for shot in m.shots { last = std.num.max(last, shot.tick) }
+    for blind in m.blinds { last = std.num.max(last, blind.tick) }
+    for b in m.bomb { last = std.num.max(last, b.tick) }
+    for g in m.grenades { last = std.num.max(last, g.tick) }
+    for smoke in m.smokes { last = std.num.max(last, smoke.start_tick) }
+    for fire in m.fires { last = std.num.max(last, fire.start_tick) }
+    for e in m.item_events { last = std.num.max(last, e.tick) }
+    last
+}
+
+priv fn periods(mut s: Summary, m: bloodhound.datasets.MatchData) {
+    let coverage = bloodhound.demo.round_coverage(m.rounds.view_of())
+    if coverage.first_round_num != .Some(1) || m.snapshots.len() == 0 { s.partial = true }
+    for i in 0..m.rounds.len() {
+        let raw = m.rounds[i]
+        if raw.is_knife_round || raw.round_num <= 0 { continue }
+        let start = raw.live_start()
+        let live = raw.freeze_end_tick ?? start
+        let end = raw.end_tick
+        if start < 0 || live < start || end < live || (!s.rounds.is_empty() && s.rounds[s.rounds.len() - 1].end >= start) {
+            s.partial = true
+            continue
+        }
+        if raw.start_tick.is_none() || raw.freeze_end_tick.is_none()
+            || (i > 0 && raw.round_num.to_i64() != m.rounds[i - 1].round_num.to_i64() + 1) {
+            s.partial = true
+        }
+        // The official end can be the first frame of the next buy, even
+        // when that buy is abandoned and the next round is restarted.
+        let official = raw.official_end_tick ?? end
+        let last = if official > end { official - 1 } else { end }
+        if i + 1 < m.rounds.len() {
+            if m.rounds[i + 1].start_tick is .Some(next) && next > end {
+                last = if official > end { std.num.min(last, next - 1) } else { next - 1 }
+            } else if m.rounds[i + 1].live_start() <= end {
+                last = end
+                s.partial = true
+            }
+        } else if official <= end {
+            // The final point can be awarded while the demo is still rolling.
+            last = final_tick(m, end)
+        }
+        let winner: u8 = if raw.winner == 2 || raw.winner == 3 { raw.winner.to_u8() } else { 0 }
+        if winner == 0 { s.partial = true }
+        let r = Round {
+            source: i, number: raw.round_num, start, live, end, last: std.num.max(last, end),
+            ct: 0, winner, reason: raw.reason_name.clone()
+        }
+        economy(mut r, m)
+        s.rounds.push(move r)
+    }
+}
+
+priv fn observe(mut roster: Map<u64, u8>, id: u64, side: u8) {
+    if id != 0 && (side == 2 || side == 3) && !roster.contains(id) {
+        roster.insert(id, side)
+    }
+}
+
+priv fn side_code(side: Option<str>) -> u8 {
+    match side {
+        .Some("counter-terrorist") => 3
+        .Some("terrorist") => 2
+        _ => 0
+    }
+}
+
+/// Use a player's first live side, never the final side in the player directory.
+/// A kill or shot can recover a player omitted from the sampled frames.
+priv fn observations(s: Summary, m: bloodhound.datasets.MatchData) -> Vec<Map<u64, u8>> {
+    let rows = m.snapshots.view_of()
+    let groups: Vec<Map<u64, u8>> = []
+    for r in s.rounds {
+        let roster: Map<u64, u8> = Map.new()
+        let i = bloodhound.datasets.partition_point_i32(rows.tick, r.live - 1)
+        while i < rows.tick.len() && rows.tick[i] <= r.end {
+            if rows.has_steamid[i] { observe(mut roster, rows.steamid[i], rows.side[i]) }
+            i += 1
+        }
+        groups.push(move roster)
+    }
+    for k in m.kills {
+        let .Some(i) = s.live_at(k.tick) else { continue }
+        observe(mut groups[i], k.attacker_steamid ?? 0, side_code(k.attacker_side))
+        observe(mut groups[i], k.victim_steamid ?? 0, side_code(k.victim_side))
+        observe(mut groups[i], k.assister_steamid ?? 0, side_code(k.assister_side))
+    }
+    for shot in m.shots {
+        let .Some(i) = s.live_at(shot.tick) else { continue }
+        observe(mut groups[i], shot.steamid ?? 0, side_code(shot.side))
+    }
+    for d in m.damages {
+        let .Some(i) = s.live_at(d.tick) else { continue }
+        observe(mut groups[i], d.attacker_steamid ?? 0, side_code(d.attacker_side))
+        observe(mut groups[i], d.victim_steamid ?? 0, side_code(d.victim_side))
+    }
+    groups
+}
+
+/// Compare each round with all players already assigned to a team. Keep the
+/// first assignment through disconnects. A missing roster cannot earn a point.
+priv fn assign(mut s: Summary, groups: Vec<Map<u64, u8>>) -> Map<u64, u8> {
+    let original: Map<u64, u8> = Map.new()
+    let score: [i32; 2] = [0; 2]
+    let ct: u64 = 0
+    for i in 0..groups.len() {
+        let current = groups[i]
+        let known: u64 = 0
+        let same: u64 = 0
+        for id in current.keys_view() {
+            if original.lookup(id) is .Some(side) {
+                known += 1
+                if current.lookup(id) == .Some(side) { same += 1 }
+            }
+        }
+        let confirmed = if original.is_empty() { !current.is_empty() } else { same != known - same }
+        if confirmed {
+            ct = if bloodhound.datasets.sides_flipped(original, current) { 1 } else { 0 }
+            for id in current.keys_view() {
+                let side = current.lookup(id) ?? 0
+                observe(mut original, id, if ct == 0 { side } else { 5 - side })
+            }
+        } else { s.partial = true }
+        s.rounds[i].ct = ct
+        s.rounds[i].confirmed = confirmed
+        s.rounds[i].before = score
+        score = s.rounds[i].score(s.rounds[i].end)
+    }
+    s.scores = [score[0], score[1]]
+    original
+}
+
+priv fn kills(p: Player) -> i32 {
+    if p.stats is .Some(st) { st.kills } else { -1 }
+}
+
+priv fn team_name(s: Summary, m: bloodhound.datasets.MatchData, team: u64) -> str {
+    let votes: Map<str, u64> = Map.new()
+    let count: u64 = 0
+    let fallback = if team == 0 { "Team A" } else { "Team B" }
+    for player in s.players {
+        if player.team != team { continue }
+        if count == 0 && player.name != "Unknown" { fallback = "Team ${player.name}" }
+        count += 1
+        for p in m.players {
+            if p.steamid != .Some(player.id) { continue }
+            let name = (p.team_clan_name ?? "").trim()
+            if name.is_empty() || name == "CT" || name == "T" || name == "Counter-Terrorists" || name == "Terrorists" {
+                continue
+            }
+            let total = (votes.lookup(name) ?? 0) + 1
+            votes.insert(move name, total)
+            break
+        }
+    }
+    for name in votes.keys_view() {
+        if (votes.lookup(name) ?? 0) > count / 2 { return name.clone() }
+    }
+    fallback
+}
+
+// Bloodhound excludes warmup and freeze time. For a restarted or incomplete
+// match, also exclude discarded intervals that no longer belong to a round.
+priv fn statistics(s: Summary, m: bloodhound.datasets.MatchData) -> Vec<bloodhound.stats.PlayerStats> {
+    if s.rounds.is_empty() { return [] }
+    let tail = s.rounds[s.rounds.len() - 1]
+    let closed = (m.rounds[tail.source].official_end_tick ?? tail.end) > tail.end
+    let gaps = s.partial || closed || s.rounds.len() != m.rounds.len()
+    for i in 1..s.rounds.len() {
+        if s.rounds[i].start - 1 != s.rounds[i - 1].last { gaps = true }
+    }
+    // Bloodhound matches trades before filtering its freeze windows. A
+    // discarded death must never count as a revenge kill for a live one.
+    for k in m.kills {
+        if s.live_at(k.tick).is_none() { gaps = true; break }
+    }
+    let rate = s.rate.to_f32()
+    let trades = bloodhound.datasets.trade_ticks(rate)
+    if !gaps {
+        return bloodhound.stats.player_stats(m.kills, m.damages, m.blinds, m.shots, m.rounds, trades, true, rate)
+    }
+    let rounds: Vec<bloodhound.datasets.Round> = []
+    for r in s.rounds { rounds.push(m.rounds[r.source].clone()) }
+    let eliminations = m.kills.filter { k => s.live_at(k.tick).is_some() }
+    let damage = m.damages.filter { d => s.live_at(d.tick).is_some() }
+    let blinds = m.blinds.filter { b => s.live_at(b.tick).is_some() }
+    let shots = m.shots.filter { shot => s.live_at(shot.tick).is_some() }
+    bloodhound.stats.player_stats(eliminations, damage, blinds, shots, rounds, trades, true, rate)
+}
+
+priv fn players(mut s: Summary, m: bloodhound.datasets.MatchData, original: Map<u64, u8>) {
+    let stats = statistics(s, m)
+    for id in original.keys_view() {
+        let team: u64 = if original.lookup(id) == .Some(3) { 0 } else { 1 }
+        let p = Player { id, team, name: "" }
+        for pl in m.players {
+            if pl.steamid == .Some(id) {
+                p.name = (pl.name ?? "").trim()
+                break
+            }
+        }
+        for st in stats {
+            if st.steamid == id {
+                p.stats = .Some(st.clone())
+                if p.name.is_empty() { p.name = st.name.trim() }
+                break
+            }
+        }
+        if p.name.is_empty() {
+            let rows = m.snapshots.view_of()
+            for i in 0..rows.tick.len() {
+                if rows.has_steamid[i] && rows.steamid[i] == id {
+                    let index = rows.name_idx[i].to_u64()
+                    if index < m.player_names.len() {
+                        p.name = m.player_names[index].trim()
+                        if !p.name.is_empty() { break }
+                    }
+                }
+            }
+        }
+        if p.name.is_empty() { p.name = "Unknown" }
+        s.players.push(move p)
+    }
+    s.players.sort_by { a, b =>
+        if a.team != b.team { a.team.cmp(b.team) }
+        else if kills(a) != kills(b) { kills(b).cmp(kills(a)) }
+        else { a.id.cmp(b.id) }
+    }
+    let a = team_name(s, m, 0)
+    let b = team_name(s, m, 1)
+    if a != b { s.teams = [move a, move b] }
+}
+
+/// Only call a result complete for a competitive finish, tie or surrender.
+/// Other rulesets still retain all observed rounds and scores.
+priv fn finished(s: Summary) -> bool {
+    if s.rounds.is_empty() { return false }
+    let reason = s.rounds[s.rounds.len() - 1].reason
+    if reason == "ct_surrender" || reason == "terrorists_surrender" { return true }
+    let high = std.num.max(s.scores[0], s.scores[1])
+    let low = std.num.min(s.scores[0], s.scores[1])
+    if high == low { return high >= 12 && high % 3 == 0 }
+    if high == 13 { return low <= 11 }
+    high >= 16 && (high - 13) % 3 == 0 && high - low >= 2 && high - low <= 4
+}
+
+pub fn describe(m: bloodhound.datasets.MatchData) -> Summary {
+    let s = Summary { map: m.map_name.clone() }
+    if std.f32.is_finite(m.tickrate) && m.tickrate > 0.0 && m.tickrate <= 1024.0 {
+        s.rate = m.tickrate.to_f64()
+    } else { s.partial = true }
+    periods(mut s, m)
+    let groups = observations(s, m)
+    let original = assign(mut s, groups)
+    players(mut s, m, original)
+    if !finished(s) { s.partial = true }
+    s
+}

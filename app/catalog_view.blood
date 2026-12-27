@@ -1,0 +1,180 @@
+namespace deadeye
+
+const BATCH_SIZE: u64 = 40
+
+fn page_start(index: u64) -> u64 { index / BATCH_SIZE * BATCH_SIZE }
+
+fn sort_label(order: deadeye.library.Sort) -> str {
+    match order {
+        .Newest => "Newest file"
+        .Oldest => "Oldest file"
+        .Map => "Map name"
+        .Rounds => "Most rounds"
+        .Recent => "Recently reviewed"
+    }
+}
+
+fn map_label(map: str) -> str { if map.is_empty() { "All maps" } else { map_name(map) } }
+
+fn page_bar(mut v: ui.View<Msg>, first: u64, n: u64, hint: str) {
+    let last = std.num.min(n, first + BATCH_SIZE)
+    v.row("pages", ui.Box { h: px(43.0), align: .Center, gap: 10.0 }) { mut v =>
+        caption(mut v, "hint", hint)
+        v.space()
+        if n > BATCH_SIZE {
+            let step = BATCH_SIZE.to_i32()
+            if first > 0 {
+                small(mut v, "prev", "Previous", .Button, .MovePage(-step))
+                v.key(.PageUp, ui.Mods {}, .MovePage(-step))
+            }
+            caption(mut v, "total", "${first + 1}–$last of $n")
+            if last < n {
+                small(mut v, "next", "Next", .Button, .MovePage(step))
+                v.key(.PageDown, ui.Mods {}, .MovePage(step))
+            }
+        }
+    }
+}
+
+fn page_pad(w: f32) -> f32 {
+    if w < 1240.0 { 24.0 } else { std.num.max(38.0, (w - 1580.0) * 0.5) }
+}
+
+fn App.first_run(s: App, mut v: ui.View<Msg>) {
+    v.col("first-run", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 18.0 }) { mut v =>
+        v.col("drop", ui.Box { w: px(546.0), h: px(284.0), align: .Center, justify: .Center, gap: 15.0,
+            style: panel(mut v, SURFACE, STROKE, 12.0) }) { mut v =>
+            symbol(mut v, "icon", "tray.and.arrow.down", 36.0, ACTION)
+            title(mut v, "Review your first match")
+            text(mut v, "info", if s.drop_supported { "Drop a CS2 demo or a folder anywhere in this window." }
+                else { "Choose a CS2 demo or a folder to get started." }, 14.0, SUB, ui.FACE_REGULAR)
+            v.spacer("air", px(1.0), px(2.0))
+            action(mut v, "browse", "Choose demos or folders", .Primary, .Request(.Browse))
+            caption(mut v, "hint", "⌘O    ·    Uncompressed .dem files")
+        }
+        caption(mut v, "privacy", "Review offline. Your recordings stay on this Mac and are never modified.")
+    }
+}
+
+fn table_header(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, align: ui.TextAlign) {
+    cell(mut v, key, label, w, 12.0, DIM, ui.FACE_MEDIUM, align)
+}
+
+fn App.library_row(s: App, mut v: ui.View<Msg>, i: u64, wide: bool) {
+    let e = s.catalog.entries[s.library.rows[i]]
+    let name = map_name(e.map)
+    let date = deadeye.library.file_date(e.mtime)
+    let selected = s.review.key == e.key
+    let map_w: f32 = if wide { 176.0 } else { 138.0 }
+    v.row(e.key, ui.Box { h: px(64.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0),
+        style: band(mut v, selected, i) }) { mut v =>
+        icon_button(mut v, "favorite", if e.favorite { "star.fill" } else { "star" },
+            if e.favorite { "Remove $name from favorites" } else { "Favorite $name" },
+            if e.favorite { .Selected } else { .Quiet }, .Request(.Favorite { key: e.key.clone() }))
+        v.row("match", ui.Box { h: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            v.on_click(.Request(.Open { key: e.key.clone(), page: .Overview }))
+            v.describe(0, "$name   ${e.left} ${e.score_left} to ${e.score_right} ${e.right}   $date")
+            v.row("map", ui.Box { w: px(map_w), gap: 12.0, align: .Center }) { mut v =>
+                badge(mut v, s, e.map, 38.0)
+                v.col("name", ui.Box { gap: 3.0 }) { mut v =>
+                    cell(mut v, "map", name, .Fill, 15.0, INK, ui.FACE_SEMIBOLD, .Left)
+                    if e.partial { text(mut v, "partial", "Partial match", 12.0, T, ui.FACE_MEDIUM) }
+                    else { caption(mut v, "rounds", quantity(e.rounds, "round")) }
+                }
+            }
+            cell(mut v, "a", e.left, .Fill, 14.0, if e.score_left >= e.score_right { INK } else { SUB }, ui.FACE_MEDIUM, .Right)
+            v.row("score", ui.Box { w: px(92.0), gap: 7.0, align: .Center, justify: .Center }) { mut v =>
+                cell(mut v, "a", "${e.score_left}", px(31.0), 18.0, if e.score_left >= e.score_right { INK } else { DIM }, ui.FACE_TABULAR_MONO, .Right)
+                caption(mut v, "dash", "–")
+                cell(mut v, "b", "${e.score_right}", px(31.0), 18.0, if e.score_right >= e.score_left { INK } else { DIM }, ui.FACE_TABULAR_MONO, .Left)
+            }
+            cell(mut v, "b", e.right, .Fill, 14.0, if e.score_right >= e.score_left { INK } else { SUB }, ui.FACE_MEDIUM, .Left)
+            if wide { figure(mut v, "size", file_size(e.size), 96.0, DIM) }
+            figure(mut v, "date", if date.is_empty() { "—" } else { date }, 110.0, SUB)
+            if e.notes > 0 {
+                v.row("notes", ui.Box { w: px(60.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                    symbol(mut v, "pin", "bookmark.fill", 11.0, ACTION)
+                    caption(mut v, "count", "${e.notes}")
+                }
+            } else { v.spacer("notes", px(60.0), px(1.0)) }
+        }
+        v.button_box("replay", if e.reviewed > 0 { "Resume" } else { "Replay" }, px(78.0), px(30.0),
+            control_style(mut v, .Button, 13.0, 0.0), .Request(.Open { key: e.key.clone(), page: .Radar }))
+        icon_button(mut v, "manage", "ellipsis", "Manage match and replay cache", .Bare, .Request(.Manage(e.key.clone())))
+    }
+    line(mut v, "line$i")
+}
+
+fn App.library_view(s: App, mut v: ui.View<Msg>) {
+    let wide = v.width() >= 1320.0
+    let l = s.library
+    let count = s.catalog.entries.len()
+    let n = l.rows.len()
+    let pad = page_pad(v.width())
+    v.col("library", ui.Box { h: .Fill, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+        if count == 0 && !s.queue.pending() {
+            s.first_run(mut v)
+        } else {
+            v.row("heading", ui.Box { h: px(76.0), gap: 11.0, align: .Center }) { mut v =>
+                title(mut v, "Match library")
+                caption(mut v, "n", if count == 1 { "1 match" } else { "$count matches" })
+                v.space()
+                if s.catalog.recent() is .Some(i) {
+                    let entry = s.catalog.entries[i]
+                    caption(mut v, "recent", "Last reviewed")
+                    action(mut v, "resume", "Resume ${map_name(entry.map)}", .Button,
+                        .Request(.Open { key: entry.key.clone(), page: .Radar }))
+                }
+            }
+            v.row("filters", ui.Box { h: px(40.0), gap: 9.0, align: .Center }) { mut v =>
+                v.field("query", "Search map, team, player or file", l.query,
+                    ui.FieldSpec { w: px(if wide { 386.0 } else { 310.0 }), h: px(34.0), style: input_style(mut v) }) {
+                    move q => .Search(move q)
+                }
+                if n > 0 && s.dialog == .None && s.loading.is_empty() && !s.dropping {
+                    let first_key = s.catalog.entries[l.rows[l.offset]].key
+                    v.on_key(.Enter, ui.Mods {}, .Request(.Open { key: first_key.clone(), page: .Overview }))
+                }
+                if !l.query.is_empty() { icon_button(mut v, "clear", "xmark.circle.fill", "Clear search", .Bare, .Search("")) }
+                action(mut v, "map", "${map_label(l.map)}   ▾", if l.map.is_empty() { .Button } else { .Selected }, .Dialog(.Maps))
+                action(mut v, "favorites", "Favorites", if l.favorites { .Selected } else { .Button }, .Favorites)
+                v.space()
+                caption(mut v, "sort-by", "Sort by")
+                action(mut v, "sort", "${sort_label(l.sort)}   ▾", .Button, .Dialog(.Sort))
+            }
+            if s.queue.pending() {
+                v.row("pending", ui.Box { h: px(40.0), align: .Center, gap: 10.0 }) { mut v =>
+                    symbol(mut v, "status", "tray.and.arrow.down", 14.0, ACTION)
+                    if s.queue.cursor < s.queue.rows.len() {
+                        let row = s.queue.rows[s.queue.cursor]
+                        cell(mut v, "file", "Importing ${row.file}    ·    ${row.details}", .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left)
+                    } else { caption(mut v, "scanning", "Scanning for demos…"); v.space() }
+                    small(mut v, "queue", "View queue", .Bare, .Go(.Imports))
+                    small(mut v, "cancel", "Cancel", .Button, .Request(.CancelAll))
+                }
+            }
+            if n == 0 {
+                if s.queue.pending() { v.space() }
+                else { empty_state(mut v, EmptyState { icon: "magnifyingglass", heading: "No matching demos",
+                info: "Try another player, team or map." }, "Reset filters", .ResetFilters) }
+            } else {
+                v.row("columns", ui.Box { h: px(45.0), pad: ui.Insets.xy(12.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
+                    v.spacer("star", px(32.0), px(1.0))
+                    table_header(mut v, "map", "Map", px(if wide { 176.0 } else { 138.0 }), .Left)
+                    table_header(mut v, "teams", "Final score", .Fill, .Center)
+                    if wide { table_header(mut v, "size", "File size", px(96.0), .Right) }
+                    table_header(mut v, "date", "File date", px(110.0), .Right)
+                    v.spacer("actions", px(194.0), px(1.0))
+                }
+                line(mut v, "rule")
+                let first = l.offset
+                v.scroll("matches$first", ui.Box.fill()) { mut v =>
+                    for i in first..std.num.min(n, first + BATCH_SIZE) { s.library_row(mut v, i, wide) }
+                }
+                let hint = if count == n { "Drop demos or folders anywhere    ·    ⌘O to import    ·    ⌘F to search" }
+                    else { "$n of $count matches" }
+                page_bar(mut v, first, n, hint)
+            }
+        }
+    }
+}

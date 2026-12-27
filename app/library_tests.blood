@@ -1,0 +1,396 @@
+namespace deadeye.library
+
+priv const KEY_A: str = "0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const KEY_B: str = "fedcba9876543210fedcba9876543210fedcba9876543210"
+
+priv fn example(key: str) -> Entry {
+    Entry {
+        key: key.clone(), path: "demo's ?1.dem", map: "de_mirage", mtime: 1672531200,
+        size: 12345, left: "Azure", right: "Golden", score_left: 13, score_right: 11,
+        rounds: 24, players: "Sable Tähti 群", round_seconds: 115, bomb_seconds: 40,
+    }
+}
+
+test "catalog relinks by content without resetting favorites, notes or playback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.join("library")?
+        let first = load(root)?
+        assert first.entries.is_empty() && first.recent().is_none()
+        let e = example(KEY_A)
+        upsert(root, e)?
+        favorite(root, e.key, true)?
+        resume(root, e.key, 101, std.u64.MAX)?
+        let note = Note { key: e.key.clone(), round: 2, tick: 102, player: std.u64.MAX, player_name: "Tähti 群", text: "Round 2\nHold B? '); DELETE FROM matches; --" }
+        save_note(root, note)?
+        set(root, "radar", "first")?
+        set(root, "radar", "New folder/地图")?
+        e.path = "Moved/renamed.dem"
+        e.mtime = 1672617600
+        e.partial = true
+        e.build = 31415
+        upsert(root, e)?
+        let catalog = load(root)?
+        assert catalog.entries.len() == 1 && catalog.recent() == .Some(0)
+        let actual = catalog.entries[0]
+        assert actual.path == e.path && actual.mtime == e.mtime && actual.partial && actual.build == e.build
+        assert actual.favorite && actual.tick == 101 && actual.player == std.u64.MAX
+        assert actual.round_seconds == 115 && actual.bomb_seconds == 40
+        assert actual.notes == 1 && catalog.notes.len() == 1
+        let saved = catalog.notes[0]
+        assert saved.id > 0 && saved.key == e.key
+        assert saved.tick == note.tick && saved.player == note.player && saved.round == note.round
+        assert saved.text == note.text && saved.player_name == note.player_name
+        assert catalog.settings.lookup("radar") == .Some("New folder/地图")
+        note.id = saved.id
+        note.text = "Revised"
+        save_note(root, note)?
+        let edited = load(root)?
+        assert edited.notes.len() == 1 && edited.notes[0].text == "Revised"
+        assert edited.notes[0].player_name == "Tähti 群"
+        delete_note(root, note.id)?
+        assert load(root)?.notes.is_empty()
+    }
+}
+
+test "removing a match requires consent for notes and leaves recordings alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let e = example(KEY_A)
+        e.path = dir.join("original.dem")?
+        std.sys.write_text(e.path, "original bytes")?
+        upsert(root, e)?
+        save_note(root, Note { key: e.key.clone(), round: 1, tick: 10 })?
+        assert (try remove(root, e.key, false)).is_err()
+        let before = load(root)?
+        assert before.entries.len() == 1 && before.notes.len() == 1
+        remove(root, e.key, true)?
+        let after = load(root)?
+        assert after.entries.is_empty() && after.notes.is_empty()
+        assert std.sys.Fs.read_text(e.path)? == "original bytes"
+        assert (try save_note(root, Note { key: e.key.clone(), round: 1, tick: 10 })).is_err()
+        assert (try favorite(root, e.key, true)).is_err()
+        assert (try resume(root, e.key, 20, 1)).is_err()
+        assert (try upsert(root, example("../untrusted"))).is_err()
+    }
+}
+
+test "replacing the file at one path cannot move or overwrite another match's notes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        upsert(root, example(KEY_A))?
+        save_note(root, Note { key: KEY_A, round: 8, tick: 200, player: 16, text: "Hold" })?
+        let b = example(KEY_B)
+        b.map = "de_nuke"
+        upsert(root, b)?
+        let c = load(root)?
+        assert c.entries.len() == 2 && c.notes.len() == 1
+        let id = c.notes[0].id
+        assert (try save_note(root, Note { key: KEY_B, id, round: 4, tick: 90, text: "Wrong match" })).is_err()
+        save_note(root, Note { key: KEY_A, id, round: 1, tick: 90, text: "Late utility" })?
+        let next = load(root)?
+        let n = next.notes[0]
+        assert n.id == id && n.key == KEY_A && n.text == "Late utility"
+        assert n.tick == 200 && n.round == 8 && n.player == 16
+        delete_note(root, id)?
+        save_note(root, Note { key: KEY_A, round: 1, tick: 50 })?
+        assert (try delete_note(root, id)).is_err()
+        assert load(root)?.notes[0].id != id
+    }
+}
+
+test "an unfinished deletion is rolled back when the connection closes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        upsert(root, example(KEY_A))?
+        resume(root, KEY_A, 110, 225)?
+        save_note(root, Note { key: KEY_A, round: 1, tick: 110, text: "Trade" })?
+        {
+            let db = bsqlite.Database.open_rw(dir.join("library.sqlite3")?)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("BEGIN IMMEDIATE; DELETE FROM notes; DELETE FROM matches")?
+            assert db.query("SELECT 1 FROM matches")?.is_empty()
+        }
+        let c = load(root)?
+        assert c.entries.len() == 1 && c.entries[0].tick == 110 && c.entries[0].player == 225
+        assert c.entries[0].notes == 1 && c.notes[0].text == "Trade"
+    }
+}
+
+test "search covers all terms, dates, Unicode, players, map, favorites and review order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        upsert(root, example(KEY_A))?
+        let b = example(KEY_B)
+        b.left = "Green"
+        b.map = "de_ancient"
+        b.mtime += 86400
+        b.rounds = 17
+        b.favorite = true
+        upsert(root, b)?
+        resume(root, KEY_B, 5, 1)?
+        resume(root, KEY_A, 150, 2)?
+        let c = load(root)?
+        assert c.entries.len() == 2
+        let a = c.find(KEY_A) ?? 99
+        let index_b = c.find(KEY_B) ?? 99
+        assert c.recent() == .Some(a)
+        assert c.search(" 2023-01-01\tTÄH  mirage  azu  群 ", "", false, .Newest) == [a]
+        assert c.search("Sable", "de_ancient", true, .Oldest) == [index_b]
+        assert c.search("Sable", "de_mirage", true, .Oldest).is_empty()
+        assert c.search("Green mirage", "", false, .Newest).is_empty()
+        assert c.search("", "", false, .Newest) == [index_b, a]
+        assert c.search("", "", false, .Oldest) == [a, index_b]
+        assert c.search("", "", false, .Recent) == [a, index_b]
+        assert c.search("", "", false, .Map) == [index_b, a]
+        assert c.search("", "", false, .Rounds) == [a, index_b]
+        assert file_date(0) == "" && file_date(-1) == "1969-12-31"
+        assert file_date(std.i64.MAX) == ""
+    }
+}
+
+test "migration preserves legacy notes and refuses newer schemas without overwriting" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            initialize(mut db)?
+            let _ = db.exec_params("INSERT INTO matches(digest,path,bytes,mtime,map,team_a,team_b,score_a,score_b,rounds,players)
+                VALUES(?, 'round.dem', 100, 1, 'de_mirage', 'A', 'B', 13, 9, 22, 'Sable')", [text(KEY_A)])?
+            let _ = db.exec_params("INSERT INTO notes(digest,tick,player,round_no,body)
+                VALUES(?, 511, '3', 1, 'Anchor')", [text(KEY_A)])?
+        }
+        let c = load(dir.path())?
+        assert c.entries.len() == 1 && c.entries[0].partial && c.entries[0].build == 0
+        assert c.entries[0].bomb_seconds == 0 && c.entries[0].round_seconds == 0
+        assert c.notes[0].player_name.is_empty()
+        assert c.notes.len() == 1 && c.notes[0].tick == 511 && c.notes[0].text == "Anchor"
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("PRAGMA user_version=500")?
+        }
+        let bytes = std.sys.Fs.read(file)?
+        assert (try load(dir.path())).is_err()
+        assert (try favorite(dir.path(), KEY_A, true)).is_err()
+        assert std.sys.Fs.read(file)? == bytes
+    }
+}
+
+test "older bookmark names resolve from the same recording and never replace a saved label" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-labels")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for k in [KEY_A, KEY_B] {
+            upsert(root, example(k))?
+            save_note(root, Note { key: k.clone(), round: 1, tick: 150, player: 3, text: "Check angle" })?
+        }
+        save_note(root, Note { key: KEY_A, round: 2, tick: 602, player: 3, player_name: "Earlier name" })?
+        save_note(root, Note { key: KEY_A, round: 1, tick: 211, player: 7 })?
+        let c = load(root)?
+        let summary = deadeye.game.Summary { players: [deadeye.game.Player { id: 3, name: "Tähti", team: 0 }] }
+        c.remember_players(root, KEY_A, summary)?
+        c.remember_players(root, KEY_A, summary)?
+        assert c.notes[3].player_name == "Tähti" && c.notes[2].player_name.is_empty()
+        let after = load(root)?
+        assert after.notes[3].player_name == "Tähti" && after.notes[3].text == "Check angle"
+        assert after.notes[3].tick == 150 && after.notes[3].player == 3
+        assert after.notes[2].player_name.is_empty() && after.notes[1].player_name == "Earlier name"
+        assert after.notes[0].player_name.is_empty()
+    }
+}
+
+test "adding a game build preserves the previous schema's recorded clocks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            initialize(mut db)?
+            add_timers(mut db)?
+            let _ = db.exec_params("INSERT INTO matches(digest,path,bytes,mtime,map,team_a,team_b,score_a,score_b,
+                rounds,players,round_seconds,bomb_seconds,partial,tick,player,reviewed)
+                VALUES(?, 'old.dem', 100, 1, 'de_anubis', 'A', 'B', 13, 4, 17, 'Sable', 99, 35, 0, 419, '7', 1)",
+                [text(KEY_A)])?
+        }
+        let c = load(dir.path())?
+        assert c.recent() == .Some(0)
+        let e = c.entries[0]
+        assert e.build == 0 && e.round_seconds == 99 && e.bomb_seconds == 35
+        assert !e.partial && e.tick == 419 && e.player == 7
+    }
+}
+
+test "foreign or damaged databases stay untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE unrelated(data TEXT); INSERT INTO unrelated VALUES('preserve')")?
+        }
+        let bytes = std.sys.Fs.read(file)?
+        assert (try load(dir.path())).is_err()
+        assert std.sys.Fs.read(file)? == bytes
+        std.sys.write_text(file, "unfinished")?
+        assert (try load(dir.path())).is_err()
+        assert std.sys.Fs.read_text(file)? == "unfinished"
+    }
+}
+
+priv fn seed(mut db: bsqlite.Database, count: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        for i in 0..count {
+            let e = example("00000000000000000000000000000000${std.text.fmt_hex_u64(i, 16)}")
+            if i % 2 == 1 { e.map = "de_nuke" }
+            e.players = "Sable North Reed Kite Dawn Copper Aspen Vale Moss Wave"
+            e.path = "matches/season-${i % 20}/qualifier-$i.dem"
+            e.mtime += ((i * 717) % count).to_i64()
+            write_entry(mut tx, e)?
+        }
+    }?
+}
+
+// Small regression by default. Set DEADEYE_LIBRARY_BENCH=5000 for timing.
+test "library scale and persistent cursor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let count = std.num.clamp(std.num.parse_u64(std.sys.Env.var("DEADEYE_LIBRARY_BENCH") ?? "") ?? 32, 2, 50000)
+        let repetitions: u64 = if count > 32 { 100 } else { 2 }
+        access(root) { mut db => try seed(mut db, count) }?
+        let start = std.perf.now_ns()
+        let c = load(root)?
+        let load_us = (std.perf.now_ns() - start) / 1000
+        assert c.entries.len() == count
+        let filter_us: Vec<u64> = []
+        let sort_us: Vec<u64> = []
+        let save_us: Vec<u64> = []
+        for i in 0..repetitions {
+            let a = std.perf.now_ns()
+            let ids = c.search("miRage Sable", "", false, .Newest)
+            filter_us.push((std.perf.now_ns() - a) / 1000)
+            assert ids.len() == (count + 1) / 2
+            let b = std.perf.now_ns()
+            let sorted = c.search("", "", false, .Newest)
+            sort_us.push((std.perf.now_ns() - b) / 1000)
+            assert sorted.len() == count
+            assert c.entries[sorted[0]].mtime >= c.entries[sorted[count - 1]].mtime
+            let d = std.perf.now_ns()
+            resume(root, c.entries[i % count].key, i.to_i32(), 3)?
+            save_us.push((std.perf.now_ns() - d) / 1000)
+        }
+        let after = load(root)?
+        assert after.recent() == .Some((repetitions - 1) % count)
+        assert after.entries[(repetitions - 1) % count].tick == (repetitions - 1).to_i32()
+        if repetitions == 100 {
+            filter_us.sort()
+            sort_us.sort()
+            save_us.sort()
+            std.sys.Stdio.write_out("rows=$count load_us=$load_us sort_p95_us=${sort_us[94]} filter_sort_p95_us=${filter_us[94]} resume_p95_us=${save_us[94]}\n")?
+        }
+    }
+}
+
+priv fn death_to_save(key: str, m: bloodhound.datasets.MatchData, s: deadeye.game.Summary) -> Option<Note> {
+    for k in m.kills {
+        let .Some(player) = k.victim_steamid else { continue }
+        let .Some(round) = s.live_at(k.tick) else { continue }
+        if player == 0 || s.player_index(player).is_none() { continue }
+        return .Some(Note { key: key.clone(), tick: k.tick, round: s.rounds[round].number.to_u64(), player, text: "Watch the gap" })
+    }
+    .None
+}
+
+priv fn actor_at_death(m: bloodhound.datasets.MatchData, start: i32, note: Note) -> Option<deadeye.playback.Actor> {
+    let index = deadeye.playback.index(m)
+    let frame = deadeye.playback.frame(m, index, start, note.tick)
+    let .Some(i) = deadeye.playback.find(frame.players.view_of(), note.player) else { return .None }
+    frame.players.get_cloned(i)
+}
+
+// Set DEADEYE_TEST_DEMO to a complete match with recorded player deaths.
+test "a real death bookmark survives cache removal and reimport" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Report-only search must also work before the first catalog reload.
+        let c = Catalog.empty()
+        c.entries.push(Entry.from_report(deadeye.ingest.Report {
+            key: KEY_A, complete: true, success: true, path: "match.dem",
+            map: "de_mirage", players: "Sable", rounds: 17, build: 31415,
+            left: "Azure", right: "Golden", score_left: 13, score_right: 4,
+        }))
+        assert c.search("Sable mirage Azure", "", false, .Newest) == [0u64]
+        assert c.entries[0].rounds == 17 && c.entries[0].score_right == 4 && c.entries[0].build == 31415
+        if std.sys.Env.var("DEADEYE_TEST_DEMO") is .Some(path) {
+            let dir = std.r#test.TempDir.with_prefix("deadeye-bookmark")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = dir.path()
+            let original = std.sys.Fs.stat(path)?
+            assert deadeye.ingest.run(root, "first", path) == 0
+            let report = deadeye.ingest.read_job(root, "first") ?? deadeye.ingest.Report {}
+            assert report.success && !report.cached
+            let (expected, actor) = {
+                let m = deadeye.ingest.load(root, report.key)?
+                let s = deadeye.game.describe(m)
+                let .Some(note) = death_to_save(report.key, m, s) else { assert false; return }
+                let .Some(round) = s.live_at(note.tick) else { assert false; return }
+                let start = s.rounds[round].start
+                let .Some(a) = actor_at_death(m, start, note) else { assert false; return }
+                assert !a.alive && a.death == .Some(note.tick)
+                upsert(root, Entry.from_report(report))?
+                favorite(root, note.key, true)?
+                resume(root, note.key, note.tick, note.player)?
+                save_note(root, note)?
+                (move note, move a)
+            }
+            assert deadeye.ingest.remove_cache(root, report.key)
+            assert (try deadeye.ingest.load(root, report.key)).is_err()
+            assert load(root)?.notes.len() == 1
+            assert deadeye.ingest.run(root, "rebuild", path) == 0
+            let rebuilt = deadeye.ingest.read_job(root, "rebuild") ?? deadeye.ingest.Report {}
+            assert rebuilt.success && !rebuilt.cached && rebuilt.key == report.key
+            let restored = deadeye.ingest.load(root, rebuilt.key)?
+            let summary = deadeye.game.describe(restored)
+            upsert(root, Entry.from_report(rebuilt))?
+            let c = load(root)?
+            assert c.entries.len() == 1 && c.notes.len() == 1 && c.entries[0].favorite
+            let note = c.notes[0]
+            assert c.entries[0].build == report.build && rebuilt.build == report.build
+            assert c.entries[0].map == summary.map && c.entries[0].rounds == summary.rounds.len()
+            assert c.entries[0].score_left == summary.scores[0] && c.entries[0].score_right == summary.scores[1]
+            assert note.key == expected.key && note.tick == expected.tick && note.text == expected.text
+            assert note.player == expected.player && note.round == expected.round
+            assert c.entries[0].tick == note.tick && c.entries[0].player == note.player
+            let .Some(round) = summary.live_at(note.tick) else { assert false; return }
+            assert summary.rounds[round].number.to_u64() == note.round
+            let .Some(a) = actor_at_death(restored, summary.rounds[round].start, note) else { assert false; return }
+            assert !a.alive && a.id == actor.id && a.death == actor.death
+            assert a.sample.has_pos == actor.sample.has_pos
+            if a.sample.has_pos {
+                assert a.sample.x == actor.sample.x && a.sample.y == actor.sample.y && a.sample.z == actor.sample.z
+            }
+            assert std.sys.Fs.stat(path)? == original
+            std.sys.Stdio.write_out("Restored a recorded death after cache removal and reimport (${summary.rounds.len()} rounds).\n")?
+        } else {
+            std.sys.Stdio.write_out("DEADEYE_TEST_DEMO unset. Checked worker metadata without importing a demo.\n")?
+        }
+    }
+}

@@ -1,0 +1,341 @@
+namespace deadeye.ingest
+
+priv fn sample_round(number: i32) -> bloodhound.datasets.Round {
+    let start = number * 100
+    bloodhound.datasets.Round {
+        round_num: number
+        start_tick: .Some(start)
+        freeze_end_tick: .Some(start + 10)
+        end_tick: start + 90
+        official_end_tick: .Some(start + 100)
+        winner: 3
+        winner_side: "counter-terrorist"
+        reason: 8
+        reason_name: "CTs_Win"
+        is_knife_round: false
+    }
+}
+
+test "non-contiguous or missing round boundaries request one-segment extraction" {
+    let two = [sample_round(1), sample_round(2)]
+    assert continuous(two)
+    two[1].round_num = 3
+    assert !continuous(two)
+    two[1].round_num = 1
+    assert !continuous(two)
+    two[1] = sample_round(2)
+    two[1].start_tick = .None
+    assert !continuous(two)
+    two[1].start_tick = .Some(two[0].end_tick)
+    assert !continuous(two)
+    two[1].start_tick = .Some(199)
+    two[1].freeze_end_tick = .None
+    assert !continuous(two)
+    two[1].freeze_end_tick = .Some(290)
+    two[1].end_tick = 285
+    assert !continuous(two)
+}
+
+test "local match identity covers all file bytes and rejects path-like keys" {
+    provide { std.tasks.PoolTasks } {
+        let key = fingerprint(b"same data")
+        assert valid_key(key)
+        // Library keys outlive a compiler upgrade. Changes require migration.
+        assert key == "000000000000000911c3ff40f70166e15e01bae51f0c4e82"
+        assert key == fingerprint(b"same data")
+        assert key != fingerprint(b"same Data")
+        assert key != fingerprint(b"same data ")
+        assert !valid_key("../other")
+        assert !valid_key("00000000000000000000000000000000000000000000000G")
+        assert cache_path("/root", "../../other").is_empty()
+        assert report_path("/root", "../test").is_empty()
+        assert report_path("/root", "job-12_batch").ends_with("job-12_batch.json")
+    }
+}
+
+test "cache roundtrip rejects incomplete, modified, foreign and stale records" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/review"
+        std.sys.Fs.make_dir_all("/review/cache")?
+        let key = fingerprint(b"one")
+        let timers = Clocks { round_seconds: 115, bomb_seconds: 40 }
+        let game = bloodhound.datasets.MatchData.empty()
+        game.map_name = "de_mirage"
+        game.rounds.push(sample_round(1))
+        game.rounds.push(sample_round(2))
+        let bytes = encode(game, key, timers)
+        let filename = cache_path(root, key)
+        publish(filename, bytes, true)?
+        let (_, actual) = read_record(root, key)?
+        assert actual == timers
+        let loaded = load(root, key)?
+        assert loaded.map_name == game.map_name
+        assert loaded.rounds.len() == 2
+        assert loaded.rounds[1].start_tick == .Some(200)
+        assert (try checked(bytes, fingerprint(b"two"))).is_err()
+        assert (try checked(bytes.view_of()[0..bytes.len() - 1], key)).is_err()
+
+        // Simulate cancellation between staging and the atomic rename.
+        let f = std.sys.AtomicFile.create(filename, 384)?
+        let wrote = try f.write_all(b"truncated")
+        std.sys.AtomicFile.abort(move f)
+        assert wrote.is_ok()
+        assert load(root, key)?.rounds.len() == 2
+
+        // A bit flip must not reach the Bloodhound decoder, even in headers.
+        bytes[16] ^= 1
+        publish(filename, bytes, true)?
+        assert (try load(root, key)).is_err()
+        assert (try read_record(root, key)).is_err()
+        bytes[16] ^= 1
+
+        // An older cache version still fails validation with a valid checksum.
+        let tag_at = bytes.len() - stamp(key).len() - 16
+        bytes[tag_at + 8] = '0'
+        let end = bytes.len() - 8
+        bytes.truncate(end)
+        let sum = std.hash.xxh64(bytes, 0)
+        bytes.push_u64_le(sum)
+        assert (try checked(bytes, key)).is_err()
+        assert remove_cache(root, key)
+        assert !std.sys.Fs.exists(filename)?
+        assert !remove_cache(root, "../../other")
+    }
+}
+
+test "missing invalid and truncated recordings report actionable errors without writes to the demos" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let root = "/review"
+        let file = "/input.dem"
+        assert run(root, "missing", file) == 1
+        let report = read_job(root, "missing") ?? Report {}
+        assert report.complete && !report.success
+        assert report.message.contains("not found")
+        assert !std.sys.Fs.exists(file)?
+        assert run(root, "../bad", file) == 2
+
+        std.sys.write_text(file, "Not a valid CS2 demo")?
+        assert run(root, "invalid", file) == 1
+        assert (read_job(root, "invalid") ?? Report {}).message.contains("Counter-Strike 2")
+        assert std.sys.Fs.read_text(file)? == "Not a valid CS2 demo"
+
+        let partial = "PBDEMS2\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        std.sys.write_text(file, partial)?
+        let before = std.sys.Fs.stat(file)?
+        assert run(root, "partial", file) == 1
+        assert (read_job(root, "partial") ?? Report {}).message.contains("end of demo")
+        assert std.sys.Fs.stat(file)? == before
+        assert std.sys.Fs.read_text(file)? == partial
+        assert !std.sys.Fs.exists("/review/cache")?
+    }
+}
+
+test "malformed job JSON never looks like a successful import" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/review/jobs")?
+        std.sys.write_text("/review/jobs/one.json", "{\"success\":true")?
+        assert read_job("/review", "one").is_none()
+        assert read_job("/review", "two").is_none()
+        let r = Report {
+            pid: 17, path: "/source.dem", key: fingerprint(b"one"),
+            success: true, complete: true, progress: 92, rounds: 20
+        }
+        publish("/review/jobs/one.json", std.json.encode(r), false)?
+        assert read_job("/review", "one").is_none()
+        r.progress = 100
+        r.rounds = 0
+        publish("/review/jobs/one.json", std.json.encode(r), false)?
+        assert read_job("/review", "one").is_none()
+        r.rounds = 20
+        publish("/review/jobs/one.json", std.json.encode(r), false)?
+        assert read_job("/review", "one").is_some()
+    }
+}
+
+test "unsupported and missing clock data stay unknown" {
+    let vars: Map<str, str> = Map.new()
+    assert setting(vars, "timer", 1.0) == 0
+    vars.insert("timer", "1.92")
+    assert setting(vars, "timer", 60.0) == 115
+    vars.insert("timer", "NaN")
+    assert setting(vars, "timer", 1.0) == 0
+    vars.insert("timer", "-7")
+    assert setting(vars, "timer", 1.0) == 0
+    vars.insert("timer", "1e99")
+    assert setting(vars, "timer", 1.0) == 0
+}
+
+test "cancellation and stale job cleanup only touch matching Deadeye files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let root = "/review"
+        std.sys.Fs.make_dir_all("/review/cache")?
+        std.sys.Fs.make_dir_all("/review/jobs")?
+        let key = fingerprint(b"one")
+        let r = Report { pid: 17, key: key.clone(), path: "/demo.dem", progress: 92 }
+        publish(report_path(root, "first"), std.json.encode(r), false)?
+        publish(report_path(root, "second"), std.json.encode(r), false)?
+        let pending = "/review/cache/.$key.bhc.blood-tmp-17-413"
+        let other = "/review/cache/.$key.bhc.blood-tmp-27-413"
+        let done = cache_path(root, key)
+        let original = "/review/cache/.$key.bhc.blood-tmp-17-413.dem"
+        let external = "/review/jobs/notes.json"
+        for file in [pending.clone(), other.clone(), done.clone(), original.clone(), external.clone()] {
+            std.sys.write_text(file, "preserve")?
+        }
+        cleanup_job(root, "first")
+        assert read_job(root, "first").is_none()
+        assert !std.sys.Fs.exists(pending)?
+        assert std.sys.Fs.exists(other)?
+        assert read_job(root, "second").is_some()
+        recover(root)
+        assert std.sys.Fs.exists(other)?
+        std.sys.Clock.Test.advance(std.time.seconds(86410))
+        recover(root)
+        assert !std.sys.Fs.exists(other)?
+        assert read_job(root, "second").is_none()
+        assert std.sys.Fs.exists(done)?
+        assert std.sys.Fs.exists(original)?
+        assert std.sys.Fs.exists(external)?
+    }
+}
+
+// Optional. DEADEYE_TEST_DEMO should point to a finalized local match.
+test "real demo survives import, cache reuse, corruption and recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lock = std.sys.Fs.read_text("package.lock")?
+        assert lock.contains("commit: \"$REVISION\"")
+        if std.sys.Env.var("DEADEYE_TEST_DEMO") is .Some(source) {
+            let sandbox = std.r#test.TempDir.with_prefix("deadeye-ingest")?
+            defer std.r#test.TempDir.close(move sandbox)?
+            let root = sandbox.path()
+            let before = std.sys.Fs.stat(source)?
+            let started = std.perf.now_ns()
+            assert run(root, "cold", source) == 0
+            let cold_us = (std.perf.now_ns() - started) / 1000
+            let cold = read_job(root, "cold") ?? Report {}
+            assert cold.complete && cold.success && !cold.cached
+            assert valid_key(cold.key)
+            let loading = std.perf.now_ns()
+            let match_data = load(root, cold.key)?
+            let load_us = (std.perf.now_ns() - loading) / 1000
+            assert !match_data.rounds.is_empty()
+            assert match_data.snapshots.len() > 0
+            let file = cache_path(root, cold.key)
+            let first = std.sys.Fs.stat(file)?
+            let reused = std.perf.now_ns()
+            assert run(root, "duplicate", source) == 0
+            let duplicate_us = (std.perf.now_ns() - reused) / 1000
+            let hot = read_job(root, "duplicate") ?? Report {}
+            assert hot.complete && hot.success && hot.cached
+            assert hot.key == cold.key
+            assert hot.build == cold.build
+            assert hot.round_seconds == cold.round_seconds
+            assert hot.players == cold.players && hot.map == cold.map
+            assert hot.left == cold.left && hot.right == cold.right
+            assert hot.score_left == cold.score_left && hot.score_right == cold.score_right
+            assert hot.rounds == cold.rounds && hot.partial == cold.partial
+            assert std.sys.Fs.stat(file)? == first
+            std.sys.Stdio.write_out("demo_bytes=${before.len} cache_bytes=${first.len} import_us=$cold_us load_us=$load_us duplicate_us=$duplicate_us\n")?
+            let other = "000000000000000000000000000000000000000000000000"
+            assert run(root, "wrong", source, .Rebuild(other.clone())) == 1
+            let wrong = read_job(root, "wrong") ?? Report {}
+            assert wrong.complete && !wrong.success && wrong.message.contains("different recording")
+            assert std.sys.Fs.stat(file)? == first
+            assert !(std.sys.Fs.exists(cache_path(root, other)) ?? true)
+            assert run(root, "refresh", source, .Rebuild(cold.key.clone())) == 0
+            let refreshed = read_job(root, "refresh") ?? Report {}
+            assert refreshed.success && !refreshed.cached && refreshed.key == cold.key
+            assert refreshed.build == cold.build
+            assert refreshed.rounds == cold.rounds
+            if first.file_id().is_some() {
+                assert std.sys.Fs.stat(file)?.file_id() != first.file_id()
+            }
+            std.sys.write_text(file, "interrupted")?
+            assert (try load(root, cold.key)).is_err()
+            assert run(root, "repair", source) == 0
+            let repaired = read_job(root, "repair") ?? Report {}
+            assert repaired.key == cold.key && !repaired.cached
+            let recovered = load(root, repaired.key)?
+            assert recovered.kills.len() == match_data.kills.len()
+            assert recovered.rounds.len() == match_data.rounds.len()
+            assert recovered.snapshots.len() == match_data.snapshots.len()
+            assert std.bytes.eq(bloodhound.cache.encode_match(match_data), bloodhound.cache.encode_match(recovered))
+
+            // Repeated parallel parses could reproduce the same missing round.
+            // Compare against a direct Bloodhound parse without segment joins.
+            let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(source))?
+            defer unmap(move mapping)?
+            let bytes = mapping.view_of()
+            let prep = bloodhound.demo.prepare_demo_par(bytes)?
+            assert cold.build == std.num.max(prep.header.build_num, 0)
+            let serial = bloodhound.demo.parse_match_with_workers(bytes, prep,
+                bloodhound.datasets.DatasetMask.of(bloodhound.datasets.DS_ALL), .Some(4), Set.new(), 0, std.i32.MAX, 1)?
+            assert serial.rounds.len() == recovered.rounds.len()
+            // Parallel extraction can reorder unrelated purchases on one tick.
+            // Preserve the full C4 sequence, which affects replay state.
+            assert serial.item_events.len() == recovered.item_events.len()
+            for i in 0..serial.item_events.len() {
+                assert serial.item_events[i].tick == recovered.item_events[i].tick
+            }
+            serial.item_events = serial.item_events.filter { e => e.item == "c4" }
+            recovered.item_events = recovered.item_events.filter { e => e.item == "c4" }
+            assert std.bytes.eq(bloodhound.cache.encode_match(serial), bloodhound.cache.encode_match(recovered))
+            assert std.sys.Fs.stat(source)? == before
+        }
+    }
+}
+
+test "summary fields stay bounded and preserve complete UTF-8 text" {
+    let r = Report { path: "/test.dem" }
+    let s = deadeye.game.Summary {}
+    assert (try describe(mut r, s)).is_err()
+    s.rounds.push(deadeye.game.Round { start: 0, live: 8, end: 144, last: 145, ct: 0, winner: 3 })
+    s.map = "de_mirage"
+    s.teams = [" team\tOne ", "team\nTwo"]
+    let name = ""
+    for _ in 0..100 { name.push("星") }
+    for i in 1..1000 {
+        s.players.push(deadeye.game.Player { id: i, team: i % 2, name: name.clone() })
+    }
+    describe(mut r, s)?
+    assert r.left == "team One" && r.right == "team Two"
+    assert r.rounds == 1
+    assert r.players.len() <= 4096 && r.players.starts_with("星")
+    assert std.json.encode(r).len() < 65536
+}
+
+test "a changed source fails the final consistency check" {
+    provide { std.sys.MemFs } {
+        let r = Report { path: "/input.dem" }
+        std.sys.write_text(r.path, "input")?
+        let before = std.sys.Fs.stat(r.path)?
+        unchanged(r, before)?
+        std.sys.write_text(r.path, "changed")?
+        assert (try unchanged(r, before)).is_err()
+    }
+}
+
+test "worker output cannot replace its own source" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let root = "/review"
+        std.sys.Fs.make_dir_all("/review/jobs")?
+        let path = report_path(root, "existing")
+        std.sys.write_text(path, "recording")?
+        assert run(root, "existing", path) == 2
+        assert std.sys.Fs.read_text(path)? == "recording"
+    }
+}
+
+test "a failed forced import leaves a previously published file intact" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let root = "/review"
+        std.sys.Fs.make_dir_all("/review/cache")?
+        let input = "PBDEMS2\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        let key = fingerprint(input)
+        let prior = cache_path(root, key)
+        std.sys.write_text("/source.dem", input)?
+        std.sys.write_text(prior, "previous")?
+        assert run(root, "retry", "/source.dem", .Rebuild(key.clone())) == 1
+        assert std.sys.Fs.read_text(prior)? == "previous"
+    }
+}

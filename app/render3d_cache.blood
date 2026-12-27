@@ -1,0 +1,830 @@
+namespace deadeye.render3d
+
+// ============================================================================
+// Flat GPU-Ready `.m3bin` Metadata Sidecar Cache
+//
+// Caches pre-packed GPU tables (`GpuSlot[]`, `GpuMaterial[]`, `GpuDrawBatch[]`,
+// `BatchBounds[]`, `GpuProbeVolume[]`, `GpuEnvMapVolume[]`, `GpuIndoorLight[]`,
+// `slot_lists[]`, CPU cull/probe/pass metadata, LUT, and texture descriptors)
+// atomically (`0600`) under `<cache_dir>/m3-<key>.m3bin`.
+//
+// On warm open, validating the magic, schema version, pack size, `export_hash`,
+// and trailing `xxh64` checksum lets Metal 3 skip Postcard `Scene.decode` and
+// all CPU slot/material/volume-overlap construction.
+// ============================================================================
+
+const M3BIN_MAGIC: [u8; 8] = [68, 77, 51, 66, 73, 78, 48, 49] // "DM3BIN01"
+const M3BIN_VERSION: u32 = 1
+
+const TEX_KIND_2D: u8 = 0
+const TEX_KIND_SKY_CUBE: u8 = 1
+const TEX_KIND_ENV_ARRAY: u8 = 2
+const TEX_KIND_PARALLAX_CUBE: u8 = 3
+const TEX_KIND_PROBE_IRR: u8 = 4
+const TEX_KIND_PROBE_SH: u8 = 5
+
+priv struct CachedTexEntry {
+    slot: u32
+    kind: u8
+    extra_slot: u32
+    gpu_fmt: u32
+    pack_fmt: u8
+    width: u32
+    height: u32
+    mip_count: u32
+    is_shared: bool
+    shared_key: [u64; 2]
+    mips: Vec<GpuMipDesc>
+}
+
+priv struct M3Sidecar {
+    pack_size: u64
+    export_hash: str
+    map_name: str
+    total_tris: u64
+    texture_count: u32
+    slots: Vec<GpuSlot>
+    materials: Vec<GpuMaterial>
+    batches: Vec<GpuDrawBatch>
+    batch_bounds: Vec<[f32; 6]>
+    probes_gpu: Vec<GpuProbeVolume>
+    probes_cpu: Vec<ProbeCpu>
+    env_maps: Vec<GpuEnvMapVolume>
+    indoor_lights: Vec<GpuIndoorLight>
+    slot_lists: Vec<u32>
+    map_items: Vec<CullItem>
+    sky_items: Vec<CullItem>
+    tex_entries: Vec<CachedTexEntry>
+    lut_dim: u32
+    lut_rgba: Vec<u8>
+    map_meta: PassMeta
+    sky_meta: PassMeta
+    skybox: Option<SkyPlacement>
+    post_look: GpuPostLook
+    has_sun: bool
+    sun_dir_scene: [f32; 4]
+    sun_color: [f32; 4]
+    sun_dir_src: [f32; 3]
+    sky_tint: [f32; 4]
+    sky_info: [f32; 4]
+    sky_cos: f32
+    sky_sin: f32
+}
+
+priv fn pack_fmt_to_u8(fmt: deadeye.pack.TextureFormat) -> u8 {
+    match fmt {
+        .Bc1 => 0
+        .Bc3 => 1
+        .Bc4 => 2
+        .Bc5 => 3
+        .Bc6h => 4
+        .Bc7 => 5
+        .Rgba8 => 6
+    }
+}
+
+priv fn pack_fmt_from_u8(v: u8) -> deadeye.pack.TextureFormat {
+    match v {
+        0 => .Bc1
+        1 => .Bc3
+        2 => .Bc4
+        3 => .Bc5
+        4 => .Bc6h
+        5 => .Bc7
+        _ => .Rgba8
+    }
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.of_str(digits)
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16 {
+        let shift = (15 - i) * 4
+        let nib = (v >> shift) & 0xF
+        out.push_byte(b[nib])
+    }
+    if (try std.bytes.to_str(out.view_of())) is .Ok(s) { s } else { "0000000000000000" }
+}
+
+/// Computes deterministic `.m3bin` sidecar path for a map pack inside `cache_dir`.
+pub fn sidecar_path(cache_dir: str, pack_path: str, export_hash: str) -> str {
+    if cache_dir.is_empty() || pack_path.is_empty() { return "" }
+    let key_input = "$pack_path|$export_hash|v$M3BIN_VERSION"
+    let h = std.hash.xxh64(std.bytes.of_str(key_input).view_of(), 0)
+    std.path.join(cache_dir, "m3-${hex_u64(h)}.m3bin")
+}
+
+/// Computes deterministic 64-bit VRAM LRU cache key for `(pack_path, export_hash, max_tex_dim)`.
+pub fn compute_map_key(pack_path: str, export_hash: str, max_tex_dim: u32) -> u64 {
+    let key_input = "$pack_path|$export_hash|$max_tex_dim"
+    let h = std.hash.xxh64(std.bytes.of_str(key_input).view_of(), 0xD3ADE7E1u64)
+    if h == 0 { 1 } else { h }
+}
+
+// ============================================================================
+// Flat Little-Endian Writer & Bounds-Checked Reader
+// ============================================================================
+
+priv struct BinWriter {
+    buf: std.bytes.Bytes
+}
+
+priv fn BinWriter.with_capacity(cap: u64) -> BinWriter {
+    BinWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+priv fn BinWriter.u8(mut w: BinWriter, v: u8) { w.buf.push_byte(v) }
+priv fn BinWriter.u32(mut w: BinWriter, v: u32) { w.buf.push_u32_le(v) }
+priv fn BinWriter.u64(mut w: BinWriter, v: u64) { w.buf.push_u64_le(v) }
+priv fn BinWriter.f32(mut w: BinWriter, v: f32) { w.buf.push_u32_le(std.f32.to_bits(v)) }
+priv fn BinWriter.u32_4(mut w: BinWriter, a: [u32; 4]) { for i in 0..4 { w.u32(a[i]) } }
+priv fn BinWriter.f32_3(mut w: BinWriter, a: [f32; 3]) { for i in 0..3 { w.f32(a[i]) } }
+priv fn BinWriter.f32_4(mut w: BinWriter, a: [f32; 4]) { for i in 0..4 { w.f32(a[i]) } }
+priv fn BinWriter.f32_6(mut w: BinWriter, a: [f32; 6]) { for i in 0..6 { w.f32(a[i]) } }
+priv fn BinWriter.f32_12(mut w: BinWriter, a: [f32; 12]) { for i in 0..12 { w.f32(a[i]) } }
+priv fn BinWriter.f32_16(mut w: BinWriter, a: [f32; 16]) { for i in 0..16 { w.f32(a[i]) } }
+
+priv fn BinWriter.str(mut w: BinWriter, s: str) {
+    let bytes = std.bytes.of_str(s)
+    w.u32(bytes.len().to_u32())
+    w.buf.push_bytes(bytes.view_of())
+}
+
+priv fn BinWriter.pass_meta(mut w: BinWriter, m: PassMeta) {
+    w.u32_4(m.lightmaps)
+    w.f32(m.shadow_width)
+    w.f32_4(m.shadow_mask)
+    w.f32_4(m.fog.gradient)
+    w.f32_4(m.fog.gradient_exp)
+    w.f32_4(m.fog.gradient_color)
+    w.f32_4(m.fog.cube)
+    w.f32_4(m.fog.cube_height)
+    w.f32_4(m.fog.cube_color)
+    w.u32(m.probes)
+    w.u32(m.env_maps)
+    w.u32(m.indoor_lights)
+}
+
+@derive(Copy)
+priv struct BinReader {
+    data: [u8]
+    pos: u64
+    ok: bool
+}
+
+priv fn BinReader.new(data: [u8]) -> BinReader { BinReader { data, pos: 0, ok: true } }
+
+priv fn BinReader.need(mut r: BinReader, n: u64) -> bool {
+    if !r.ok || n > r.data.len() || r.pos > r.data.len() - n {
+        r.ok = false
+        return false
+    }
+    true
+}
+
+priv fn BinReader.u8(mut r: BinReader) -> u8 {
+    if !r.need(1) { return 0 }
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn BinReader.u32(mut r: BinReader) -> u32 {
+    if !r.need(4) { return 0 }
+    let v = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos += 4
+    v
+}
+
+priv fn BinReader.u64(mut r: BinReader) -> u64 {
+    if !r.need(8) { return 0 }
+    let v = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos += 8
+    v
+}
+
+priv fn BinReader.f32(mut r: BinReader) -> f32 { std.f32.from_bits(r.u32()) }
+priv fn BinReader.u32_4(mut r: BinReader) -> [u32; 4] { [r.u32(), r.u32(), r.u32(), r.u32()] }
+priv fn BinReader.f32_3(mut r: BinReader) -> [f32; 3] { [r.f32(), r.f32(), r.f32()] }
+priv fn BinReader.f32_4(mut r: BinReader) -> [f32; 4] { [r.f32(), r.f32(), r.f32(), r.f32()] }
+priv fn BinReader.f32_6(mut r: BinReader) -> [f32; 6] { [r.f32(), r.f32(), r.f32(), r.f32(), r.f32(), r.f32()] }
+priv fn BinReader.f32_12(mut r: BinReader) -> [f32; 12] {
+    let o: [f32; 12] = [0.0; 12]
+    for i in 0..12 { o[i] = r.f32() }
+    o
+}
+priv fn BinReader.f32_16(mut r: BinReader) -> [f32; 16] {
+    let o: [f32; 16] = [0.0; 16]
+    for i in 0..16 { o[i] = r.f32() }
+    o
+}
+
+priv fn BinReader.str(mut r: BinReader) -> str {
+    let n = r.u32().to_u64()
+    if n > 65536 || !r.need(n) { r.ok = false; return "" }
+    let s = if (try std.bytes.to_str(r.data[r.pos..r.pos + n])) is .Ok(val) {
+        val
+    } else {
+        r.ok = false
+        ""
+    }
+    r.pos += n
+    s
+}
+
+priv fn BinReader.pass_meta(mut r: BinReader) -> PassMeta {
+    let lightmaps = r.u32_4()
+    let shadow_width = r.f32()
+    let shadow_mask = r.f32_4()
+    let fog = FogValues {
+        gradient: r.f32_4(),
+        gradient_exp: r.f32_4(),
+        gradient_color: r.f32_4(),
+        cube: r.f32_4(),
+        cube_height: r.f32_4(),
+        cube_color: r.f32_4(),
+    }
+    let probes = r.u32()
+    let env_maps = r.u32()
+    let indoor_lights = r.u32()
+    PassMeta { lightmaps, shadow_width, shadow_mask, fog, probes, env_maps, indoor_lights }
+}
+
+// ============================================================================
+// Encode & Decode `.m3bin` Sidecar
+// ============================================================================
+
+priv fn encode_m3bin(sc: M3Sidecar) -> Vec<u8> {
+    let est: u64 = 1024 + sc.slots.len() * 208 + sc.materials.len() * 880
+        + sc.batches.len() * 32 + sc.batch_bounds.len() * 24
+        + sc.probes_gpu.len() * 256 + sc.env_maps.len() * 176
+        + sc.indoor_lights.len() * 112 + sc.slot_lists.len() * 4
+        + sc.lut_rgba.len() + sc.tex_entries.len() * 160
+    let w = BinWriter.with_capacity(est)
+    w.buf.push_bytes(M3BIN_MAGIC)
+    w.u32(M3BIN_VERSION)
+    w.u64(sc.pack_size)
+    w.str(sc.export_hash)
+    w.str(sc.map_name)
+    w.u64(sc.total_tris)
+    w.u32(sc.texture_count)
+
+    // Pass metas, skybox, post_look, sun/sky scalars.
+    w.pass_meta(sc.map_meta)
+    w.pass_meta(sc.sky_meta)
+    if sc.skybox is .Some(sb) {
+        w.u8(1); w.f32(sb.scale); w.f32_3(sb.origin); w.f32_3(sb.reference); w.f32(sb.radius)
+    } else {
+        w.u8(0)
+    }
+    w.f32_4(sc.post_look.adapt)
+    w.f32_4(sc.post_look.bloom_params)
+    w.f32_4(sc.post_look.bloom_mix)
+    w.f32_4(sc.post_look.curve)
+    w.f32_4(sc.post_look.curve2)
+    w.f32_4(sc.post_look.lut)
+    w.u8(if sc.has_sun { 1 } else { 0 })
+    w.f32_4(sc.sun_dir_scene)
+    w.f32_4(sc.sun_color)
+    w.f32_3(sc.sun_dir_src)
+    w.f32_4(sc.sky_tint)
+    w.f32_4(sc.sky_info)
+    w.f32(sc.sky_cos)
+    w.f32(sc.sky_sin)
+
+    // LUT 3D.
+    w.u32(sc.lut_dim)
+    w.u32(sc.lut_rgba.len().to_u32())
+    if !sc.lut_rgba.is_empty() { w.buf.push_bytes(sc.lut_rgba.view_of()) }
+
+    // Slots.
+    w.u32(sc.slots.len().to_u32())
+    for s in sc.slots {
+        w.f32_16(s.world); w.f32_12(s.normal_matrix)
+        w.u32(s.positions); w.u32(s.uv0); w.u32(s.uv1); w.u32(s.lightmap)
+        w.u32(s.frames); w.u32(s.colors); w.u32(s.paint); w.u32(s.material)
+        w.u32(s.probe_offset); w.u32(s.probe_count); w.u32(s.uv_flags); w.u32(s.pad1)
+        w.f32_4(s.uv0_xform); w.f32_4(s.uv1_xform)
+        w.u32(s.env_offset); w.u32(s.env_count); w.u32(s.light_offset); w.u32(s.light_count)
+    }
+
+    // Materials.
+    w.u32(sc.materials.len().to_u32())
+    for m in sc.materials {
+        w.u32_4(m.tex0); w.u32_4(m.tex1); w.u32_4(m.tex2); w.u32_4(m.info)
+        w.f32_4(m.factor); w.f32_4(m.tint); w.f32_4(m.tint2)
+        for i in 0..6 { w.f32_4(m.uv[i]) }
+        for i in 0..9 { w.f32_4(m.adjust[i]) }
+        for i in 0..9 { w.f32_4(m.tint_adjust[i]) }
+        for i in 0..3 { w.f32_4(m.layer_a[i]) }
+        for i in 0..3 { w.f32_4(m.layer_b[i]) }
+        for i in 0..3 { w.f32_4(m.layer_c[i]) }
+        w.f32_4(m.fade); w.f32_4(m.fresnel); w.f32_4(m.effects)
+        for i in 0..3 { w.f32_4(m.masks[i]) }
+        for i in 0..2 { w.f32_4(m.facing[i]) }
+        w.f32_4(m.facing_range)
+        w.u32_4(m.tex3); w.u32_4(m.tex4)
+        w.f32_4(m.pbr); w.f32_4(m.emissive); w.f32_4(m.emissive2); w.f32_4(m.parallax_blur)
+    }
+
+    // Batches + bounds.
+    w.u32(sc.batches.len().to_u32())
+    for b in sc.batches {
+        w.u32(b.index_offset_bytes); w.u32(b.index_count); w.u32(b.index_type); w.u32(b.first_slot)
+        w.u32(b.instance_count); w.u32(b.stage); w.u32(b.flags); w.u32(b.pad)
+    }
+    w.u32(sc.batch_bounds.len().to_u32())
+    for bb in sc.batch_bounds { w.f32_6(bb) }
+
+    // Probes (GPU + CPU).
+    w.u32(sc.probes_gpu.len().to_u32())
+    for p in sc.probes_gpu {
+        w.f32_16(p.to_local); w.f32_4(p.atlas_scale); w.f32_4(p.atlas_offset)
+        w.f32_4(p.border_min); w.f32_4(p.border_max); w.f32_4(p.inverse_edge); w.f32_4(p.bounds_extend)
+    }
+    w.u32(sc.probes_cpu.len().to_u32())
+    for p in sc.probes_cpu {
+        w.f32_16(p.to_local); w.f32_3(p.atlas_scale); w.f32_3(p.atlas_offset)
+        w.f32_3(p.border_min); w.f32_3(p.border_max); w.f32_3(p.inverse_edge); w.f32_3(p.bounds_extend)
+    }
+
+    // Env maps, indoor lights, slot lists.
+    w.u32(sc.env_maps.len().to_u32())
+    for e in sc.env_maps {
+        w.f32_16(e.to_local); w.f32_4(e.box_mins); w.f32_4(e.box_maxs)
+        w.f32_4(e.proj_mins); w.f32_4(e.proj_maxs); w.f32_4(e.inv_edge)
+        w.f32_4(e.normalization_sh); w.u32_4(e.env_info)
+    }
+    w.u32(sc.indoor_lights.len().to_u32())
+    for l in sc.indoor_lights {
+        w.f32_4(l.pos_range); w.f32_4(l.color_skirt); w.f32_4(l.dir_param)
+        w.f32_4(l.right_param); w.f32_4(l.shape); w.f32_4(l.extra); w.u32_4(l.light_info)
+    }
+    w.u32(sc.slot_lists.len().to_u32())
+    for idx in sc.slot_lists { w.u32(idx) }
+
+    // CPU frustum cull items.
+    w.u32(sc.map_items.len().to_u32())
+    for it in sc.map_items { w.f32_3(it.center); w.f32_3(it.half); w.u32(it.batch_idx) }
+    w.u32(sc.sky_items.len().to_u32())
+    for it in sc.sky_items { w.f32_3(it.center); w.f32_3(it.half); w.u32(it.batch_idx) }
+
+    // Texture upload descriptors.
+    w.u32(sc.tex_entries.len().to_u32())
+    for te in sc.tex_entries {
+        w.u32(te.slot); w.u8(te.kind); w.u32(te.extra_slot); w.u32(te.gpu_fmt)
+        w.u8(te.pack_fmt); w.u32(te.width); w.u32(te.height); w.u32(te.mip_count)
+        w.u8(if te.is_shared { 1 } else { 0 })
+        w.u64(te.shared_key[0]); w.u64(te.shared_key[1])
+        w.u32(te.mips.len().to_u32())
+        for m in te.mips {
+            w.u64(m.byte_offset); w.u32(m.byte_len); w.u32(m.width); w.u32(m.height); w.u32(m.bytes_per_row)
+        }
+    }
+
+    // Trailing xxh64 checksum over entire payload.
+    let checksum = std.hash.xxh64(w.buf.view_of(), 0)
+    w.u64(checksum)
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+priv fn decode_m3bin(bytes: [u8], expected_pack_size: u64, expected_hash: str) -> Option<M3Sidecar> {
+    if bytes.len() < 24 { return .None }
+    let payload_len = bytes.len() - 8
+    let stored_sum = std.bytes.load_u64_le(bytes, payload_len)
+    if std.hash.xxh64(bytes[0..payload_len], 0) != stored_sum { return .None }
+
+    let r = BinReader.new(bytes[0..payload_len])
+    for i in 0..8 {
+        if r.u8() != M3BIN_MAGIC[i] { return .None }
+    }
+    if r.u32() != M3BIN_VERSION { return .None }
+    let pack_size = r.u64()
+    if pack_size != expected_pack_size { return .None }
+    let export_hash = r.str()
+    if !r.ok || export_hash != expected_hash { return .None }
+    let map_name = r.str()
+    let total_tris = r.u64()
+    let texture_count = r.u32()
+
+    let map_meta = r.pass_meta()
+    let sky_meta = r.pass_meta()
+    let has_sb = r.u8()
+    let skybox: Option<SkyPlacement> = if has_sb == 1 {
+        .Some(SkyPlacement { scale: r.f32(), origin: r.f32_3(), reference: r.f32_3(), radius: r.f32() })
+    } else if has_sb == 0 { .None } else { return .None }
+
+    let post_look = GpuPostLook {
+        adapt: r.f32_4(), bloom_params: r.f32_4(), bloom_mix: r.f32_4(),
+        curve: r.f32_4(), curve2: r.f32_4(), lut: r.f32_4(),
+    }
+    let has_sun = r.u8() != 0
+    let sun_dir_scene = r.f32_4()
+    let sun_color = r.f32_4()
+    let sun_dir_src = r.f32_3()
+    let sky_tint = r.f32_4()
+    let sky_info = r.f32_4()
+    let sky_cos = r.f32()
+    let sky_sin = r.f32()
+
+    let lut_dim = r.u32()
+    let lut_len = r.u32().to_u64()
+    if lut_len > 1_048_576 || !r.need(lut_len) { return .None }
+    let lut_rgba = Vec.filled<u8>(lut_len, 0)
+    if lut_len > 0 {
+        std.buf.copy_from_slice(mut lut_rgba.items, 0, r.data, r.pos, lut_len)
+        r.pos += lut_len
+    }
+
+    let n_slots = r.u32().to_u64()
+    if n_slots > 1_000_000 || !r.ok { return .None }
+    let slots = Vec.with_capacity<GpuSlot>(n_slots)
+    for _ in 0..n_slots {
+        let world = r.f32_16(); let normal_matrix = r.f32_12()
+        let positions = r.u32(); let uv0 = r.u32(); let uv1 = r.u32(); let lightmap = r.u32()
+        let frames = r.u32(); let colors = r.u32(); let paint = r.u32(); let material = r.u32()
+        let probe_offset = r.u32(); let probe_count = r.u32(); let uv_flags = r.u32(); let pad1 = r.u32()
+        let uv0_xform = r.f32_4(); let uv1_xform = r.f32_4()
+        let env_offset = r.u32(); let env_count = r.u32(); let light_offset = r.u32(); let light_count = r.u32()
+        if !r.ok { return .None }
+        slots.push(GpuSlot {
+            world, normal_matrix, positions, uv0, uv1, lightmap, frames, colors, paint, material,
+            probe_offset, probe_count, uv_flags, pad1, uv0_xform, uv1_xform,
+            env_offset, env_count, light_offset, light_count,
+        })
+    }
+
+    let n_mats = r.u32().to_u64()
+    if n_mats > 100_000 || !r.ok { return .None }
+    let materials = Vec.with_capacity<GpuMaterial>(n_mats)
+    for _ in 0..n_mats {
+        let g = GpuMaterial {
+            tex0: r.u32_4(), tex1: r.u32_4(), tex2: r.u32_4(), info: r.u32_4(),
+            factor: r.f32_4(), tint: r.f32_4(), tint2: r.f32_4(),
+        }
+        for i in 0..6 { g.uv[i] = r.f32_4() }
+        for i in 0..9 { g.adjust[i] = r.f32_4() }
+        for i in 0..9 { g.tint_adjust[i] = r.f32_4() }
+        for i in 0..3 { g.layer_a[i] = r.f32_4() }
+        for i in 0..3 { g.layer_b[i] = r.f32_4() }
+        for i in 0..3 { g.layer_c[i] = r.f32_4() }
+        g.fade = r.f32_4(); g.fresnel = r.f32_4(); g.effects = r.f32_4()
+        for i in 0..3 { g.masks[i] = r.f32_4() }
+        for i in 0..2 { g.facing[i] = r.f32_4() }
+        g.facing_range = r.f32_4()
+        g.tex3 = r.u32_4(); g.tex4 = r.u32_4()
+        g.pbr = r.f32_4(); g.emissive = r.f32_4(); g.emissive2 = r.f32_4(); g.parallax_blur = r.f32_4()
+        if !r.ok { return .None }
+        materials.push(move g)
+    }
+
+    let n_batches = r.u32().to_u64()
+    if n_batches > 1_000_000 || !r.ok { return .None }
+    let batches = Vec.with_capacity<GpuDrawBatch>(n_batches)
+    for _ in 0..n_batches {
+        let b = GpuDrawBatch {
+            index_offset_bytes: r.u32(), index_count: r.u32(), index_type: r.u32(), first_slot: r.u32(),
+            instance_count: r.u32(), stage: r.u32(), flags: r.u32(), pad: r.u32(),
+        }
+        if !r.ok { return .None }
+        batches.push(b)
+    }
+
+    let n_bounds = r.u32().to_u64()
+    if n_bounds > 1_000_000 || !r.ok { return .None }
+    let batch_bounds = Vec.with_capacity<[f32; 6]>(n_bounds)
+    for _ in 0..n_bounds {
+        let bb = r.f32_6()
+        if !r.ok { return .None }
+        batch_bounds.push(bb)
+    }
+
+    let n_pg = r.u32().to_u64()
+    if n_pg > 65536 || !r.ok { return .None }
+    let probes_gpu = Vec.with_capacity<GpuProbeVolume>(n_pg)
+    for _ in 0..n_pg {
+        let p = GpuProbeVolume {
+            to_local: r.f32_16(), atlas_scale: r.f32_4(), atlas_offset: r.f32_4(),
+            border_min: r.f32_4(), border_max: r.f32_4(), inverse_edge: r.f32_4(), bounds_extend: r.f32_4(),
+        }
+        if !r.ok { return .None }
+        probes_gpu.push(move p)
+    }
+
+    let n_pc = r.u32().to_u64()
+    if n_pc > 65536 || !r.ok { return .None }
+    let probes_cpu = Vec.with_capacity<ProbeCpu>(n_pc)
+    for _ in 0..n_pc {
+        let p = ProbeCpu {
+            to_local: r.f32_16(), atlas_scale: r.f32_3(), atlas_offset: r.f32_3(),
+            border_min: r.f32_3(), border_max: r.f32_3(), inverse_edge: r.f32_3(), bounds_extend: r.f32_3(),
+        }
+        if !r.ok { return .None }
+        probes_cpu.push(move p)
+    }
+
+    let n_em = r.u32().to_u64()
+    if n_em > 65536 || !r.ok { return .None }
+    let env_maps = Vec.with_capacity<GpuEnvMapVolume>(n_em)
+    for _ in 0..n_em {
+        let e = GpuEnvMapVolume {
+            to_local: r.f32_16(), box_mins: r.f32_4(), box_maxs: r.f32_4(),
+            proj_mins: r.f32_4(), proj_maxs: r.f32_4(), inv_edge: r.f32_4(),
+            normalization_sh: r.f32_4(), env_info: r.u32_4(),
+        }
+        if !r.ok { return .None }
+        env_maps.push(move e)
+    }
+
+    let n_il = r.u32().to_u64()
+    if n_il > 65536 || !r.ok { return .None }
+    let indoor_lights = Vec.with_capacity<GpuIndoorLight>(n_il)
+    for _ in 0..n_il {
+        let l = GpuIndoorLight {
+            pos_range: r.f32_4(), color_skirt: r.f32_4(), dir_param: r.f32_4(),
+            right_param: r.f32_4(), shape: r.f32_4(), extra: r.f32_4(), light_info: r.u32_4(),
+        }
+        if !r.ok { return .None }
+        indoor_lights.push(move l)
+    }
+
+    let n_sl = r.u32().to_u64()
+    if n_sl > 8_000_000 || !r.ok { return .None }
+    let slot_lists = Vec.with_capacity<u32>(n_sl)
+    for _ in 0..n_sl { slot_lists.push(r.u32()) }
+    if !r.ok { return .None }
+
+    let n_mi = r.u32().to_u64()
+    if n_mi > 1_000_000 || !r.ok { return .None }
+    let map_items = Vec.with_capacity<CullItem>(n_mi)
+    for _ in 0..n_mi { map_items.push(CullItem { center: r.f32_3(), half: r.f32_3(), batch_idx: r.u32() }) }
+    if !r.ok { return .None }
+
+    let n_si = r.u32().to_u64()
+    if n_si > 1_000_000 || !r.ok { return .None }
+    let sky_items = Vec.with_capacity<CullItem>(n_si)
+    for _ in 0..n_si { sky_items.push(CullItem { center: r.f32_3(), half: r.f32_3(), batch_idx: r.u32() }) }
+    if !r.ok { return .None }
+
+    let n_te = r.u32().to_u64()
+    if n_te > 65536 || !r.ok { return .None }
+    let tex_entries = Vec.with_capacity<CachedTexEntry>(n_te)
+    for _ in 0..n_te {
+        let slot = r.u32(); let kind = r.u8(); let extra_slot = r.u32(); let gpu_fmt = r.u32()
+        let pack_fmt = r.u8(); let width = r.u32(); let height = r.u32(); let mip_count = r.u32()
+        let is_shared = r.u8() != 0
+        let k0 = r.u64(); let k1 = r.u64()
+        let n_mips = r.u32().to_u64()
+        if n_mips > 4096 || !r.ok { return .None }
+        let mips = Vec.with_capacity<GpuMipDesc>(n_mips)
+        for _ in 0..n_mips {
+            mips.push(GpuMipDesc {
+                byte_offset: r.u64(), byte_len: r.u32(), width: r.u32(), height: r.u32(), bytes_per_row: r.u32(),
+            })
+        }
+        if !r.ok { return .None }
+        tex_entries.push(CachedTexEntry {
+            slot, kind, extra_slot, gpu_fmt, pack_fmt, width, height, mip_count,
+            is_shared, shared_key: [k0, k1], mips: move mips,
+        })
+    }
+
+    if !r.ok || r.pos != payload_len { return .None }
+    .Some(M3Sidecar {
+        pack_size, export_hash: move export_hash, map_name: move map_name, total_tris, texture_count,
+        slots: move slots, materials: move materials, batches: move batches, batch_bounds: move batch_bounds,
+        probes_gpu: move probes_gpu, probes_cpu: move probes_cpu, env_maps: move env_maps,
+        indoor_lights: move indoor_lights, slot_lists: move slot_lists,
+        map_items: move map_items, sky_items: move sky_items, tex_entries: move tex_entries,
+        lut_dim, lut_rgba: move lut_rgba, map_meta: move map_meta, sky_meta: move sky_meta,
+        skybox, post_look: move post_look, has_sun, sun_dir_scene, sun_color, sun_dir_src,
+        sky_tint, sky_info, sky_cos, sky_sin,
+    })
+}
+
+/// Atomically publishes a `.m3bin` sidecar with `0600` permissions via `std.sys.AtomicFile`.
+priv fn write_m3bin_atomic(path: str, sc: M3Sidecar) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    }
+    let bytes = encode_m3bin(sc)
+    let .Ok(f) = (try std.sys.AtomicFile.create(path, 384)) else { return false }
+    if (try f.write_all(bytes.view_of())).is_err() {
+        std.sys.AtomicFile.abort(move f)
+        return false
+    }
+    (try std.sys.AtomicFile.commit(move f)).is_ok()
+}
+
+/// Loads and validates a `.m3bin` sidecar if present and matching `pack_size` & `export_hash`.
+priv fn load_m3bin(path: str, expected_pack_size: u64, expected_hash: str) -> Option<M3Sidecar> needs { std.sys.Fs } {
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let .Ok(bytes) = (try std.sys.Fs.read(path)) else { return .None }
+    decode_m3bin(bytes.view_of(), expected_pack_size, expected_hash)
+}
+
+// ============================================================================
+// Persistent `ViewModelIndex` Sidecar Cache (`vmidx-<hash>.bin`, 106ms -> <0.2ms)
+// ============================================================================
+
+const VMIDX_MAGIC: [u8; 8] = [86, 77, 73, 68, 88, 48, 49, 0] // "VMIDX01\0"
+const VMIDX_VERSION: u32 = 1
+
+pub fn vm_index_sidecar_path(sidecar_dir: str, vm_pack_path: str, export_hash: str) -> str {
+    if sidecar_dir.is_empty() || vm_pack_path.is_empty() { return "" }
+    let key_input = "$vm_pack_path|$export_hash|vmidx-v$VMIDX_VERSION"
+    let h = std.hash.xxh64(std.bytes.of_str(key_input).view_of(), 0)
+    std.path.join(sidecar_dir, "vmidx-${hex_u64(h)}.bin")
+}
+
+priv fn encode_vm_index_bin(pack_size: u64, export_hash: str, idx: deadeye.pack.ViewModelIndex) -> std.bytes.Bytes {
+    let w = BinWriter.with_capacity(4096)
+    for b in VMIDX_MAGIC { w.u8(b) }
+    w.u32(VMIDX_VERSION)
+    w.u64(pack_size)
+    w.str(export_hash)
+    w.u64(idx.arms.offset)
+    w.u64(idx.arms.len)
+    w.u32(idx.items.len().to_u32())
+    for k in idx.items.keys_view() {
+        if idx.items.lookup(k) is .Some(sp) {
+            w.str(k)
+            w.u64(sp.model.offset)
+            w.u64(sp.model.len)
+            w.u64(sp.clips.offset)
+            w.u64(sp.clips.len)
+        }
+    }
+    let checksum = std.hash.xxh64(w.buf.view_of(), 0x564D4944u64)
+    w.u64(checksum)
+    move w.buf
+}
+
+priv fn decode_vm_index_bin(bytes: [u8], expected_pack_size: u64, expected_hash: str) -> Option<deadeye.pack.ViewModelIndex> {
+    if bytes.len() < 28 { return .None }
+    for i in 0..8 {
+        if bytes[i] != VMIDX_MAGIC[i] { return .None }
+    }
+    let payload_len = bytes.len() - 8
+    let want_sum = std.bytes.load_u64_le(bytes, payload_len)
+    let got_sum = std.hash.xxh64(bytes[0..payload_len], 0x564D4944u64)
+    if want_sum != got_sum { return .None }
+
+    let r = BinReader.new(bytes[0..payload_len])
+    r.pos = 8
+    if r.u32() != VMIDX_VERSION { return .None }
+    if r.u64() != expected_pack_size { return .None }
+    let hash = r.str()
+    if !r.ok || hash != expected_hash { return .None }
+    let arms_off = r.u64()
+    let arms_len = r.u64()
+    let count = r.u32().to_u64()
+    if !r.ok || count > 4096 { return .None }
+    let items = Map.new<str, deadeye.pack.ViewModelItemSpan>()
+    for _ in 0..count {
+        let name = r.str()
+        let m_off = r.u64()
+        let m_len = r.u64()
+        let c_off = r.u64()
+        let c_len = r.u64()
+        if !r.ok { return .None }
+        items.insert(move name, deadeye.pack.ViewModelItemSpan {
+            model: deadeye.pack.Span { offset: m_off, len: m_len },
+            clips: deadeye.pack.Span { offset: c_off, len: c_len },
+        })
+    }
+    if !r.ok || r.pos != payload_len { return .None }
+    .Some(deadeye.pack.ViewModelIndex {
+        version: deadeye.pack.VIEWMODEL_VERSION,
+        arms: deadeye.pack.Span { offset: arms_off, len: arms_len },
+        items: move items,
+    })
+}
+
+priv fn write_vm_index_bin_atomic(path: str, pack_size: u64, export_hash: str, idx: deadeye.pack.ViewModelIndex) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    }
+    let bytes = encode_vm_index_bin(pack_size, export_hash, idx)
+    let .Ok(f) = (try std.sys.AtomicFile.create(path, 384)) else { return false }
+    if (try f.write_all(bytes.view_of())).is_err() {
+        std.sys.AtomicFile.abort(move f)
+        return false
+    }
+    (try std.sys.AtomicFile.commit(move f)).is_ok()
+}
+
+priv fn load_vm_index_bin(path: str, expected_pack_size: u64, expected_hash: str) -> Option<deadeye.pack.ViewModelIndex> needs { std.sys.Fs } {
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let .Ok(bytes) = (try std.sys.Fs.read(path)) else { return .None }
+    decode_vm_index_bin(bytes.view_of(), expected_pack_size, expected_hash)
+}
+
+// ============================================================================
+// Persistent `PovMeta` Sidecar Cache (`povfin-<hash>.bin`, ~4 KB / <50 us)
+// ============================================================================
+
+const POVFIN_MAGIC: [u8; 8] = [68, 80, 70, 78, 48, 48, 48, 49] // "DPFN0001"
+const POVFIN_VERSION: u32 = 2
+
+priv struct PovMeta {
+    finishes: Map<str, GpuFinish> = Map.new()
+    clip_spans: Map<str, deadeye.pack.Span> = Map.new()
+    kit_count: u64 = 0
+}
+
+pub fn pov_finishes_sidecar_path(sidecar_dir: str, pov_path: str) -> str {
+    if sidecar_dir.is_empty() || pov_path.is_empty() { return "" }
+    let key_input = "$pov_path|povfin-v$POVFIN_VERSION"
+    let h = std.hash.xxh64(std.bytes.of_str(key_input).view_of(), 0)
+    std.path.join(sidecar_dir, "povfin-${hex_u64(h)}.bin")
+}
+
+priv fn encode_pov_finishes_bin(pack_size: u64, meta: PovMeta) -> std.bytes.Bytes {
+    let w = BinWriter.with_capacity(4096)
+    for b in POVFIN_MAGIC { w.u8(b) }
+    w.u32(POVFIN_VERSION)
+    w.u64(pack_size)
+    w.u64(meta.kit_count)
+    w.u32(meta.finishes.len().to_u32())
+    for wname in meta.finishes.keys_view() {
+        if meta.finishes.get_view(wname) is .Some(fin) {
+            w.str(wname)
+            for i in 0..4 { w.u32(fin.options[i]) }
+            for i in 0..4 { w.f32(fin.properties[i]) }
+        }
+    }
+    w.u32(meta.clip_spans.len().to_u32())
+    for wname in meta.clip_spans.keys_view() {
+        if meta.clip_spans.lookup(wname) is .Some(sp) {
+            w.str(wname)
+            w.u64(sp.offset)
+            w.u64(sp.len)
+        }
+    }
+    let checksum = std.hash.xxh64(w.buf.view_of(), 0x504F5646u64)
+    w.u64(checksum)
+    move w.buf
+}
+
+priv fn decode_pov_finishes_bin(bytes: [u8], expected_pack_size: u64) -> Option<PovMeta> {
+    if bytes.len() < 40 { return .None }
+    for i in 0..8 {
+        if bytes[i] != POVFIN_MAGIC[i] { return .None }
+    }
+    let payload_len = bytes.len() - 8
+    let want_sum = std.bytes.load_u64_le(bytes, payload_len)
+    let got_sum = std.hash.xxh64(bytes[0..payload_len], 0x504F5646u64)
+    if want_sum != got_sum { return .None }
+
+    let r = BinReader.new(bytes[0..payload_len])
+    r.pos = 8
+    if r.u32() != POVFIN_VERSION { return .None }
+    if r.u64() != expected_pack_size { return .None }
+    let kit_count = r.u64()
+    let count = r.u32().to_u64()
+    if !r.ok || count > 4096 { return .None }
+    let finishes = Map.new<str, GpuFinish>()
+    for _ in 0..count {
+        let wname = r.str()
+        let opts = r.u32_4()
+        let props = r.f32_4()
+        if !r.ok { return .None }
+        finishes.insert(move wname, GpuFinish { options: opts, properties: props })
+    }
+    let clip_count = r.u32().to_u64()
+    if !r.ok || clip_count > 4096 { return .None }
+    let clip_spans = Map.new<str, deadeye.pack.Span>()
+    for _ in 0..clip_count {
+        let wname = r.str()
+        let offset = r.u64()
+        let len = r.u64()
+        if !r.ok { return .None }
+        clip_spans.insert(move wname, deadeye.pack.Span { offset, len })
+    }
+    if !r.ok || r.pos != payload_len { return .None }
+    .Some(PovMeta { finishes: move finishes, clip_spans: move clip_spans, kit_count })
+}
+
+priv fn write_pov_finishes_bin_atomic(path: str, pack_size: u64, meta: PovMeta) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if (try std.path.parent(path)) is .Ok(dir) && !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    }
+    let bytes = encode_pov_finishes_bin(pack_size, meta)
+    let .Ok(f) = (try std.sys.AtomicFile.create(path, 384)) else { return false }
+    if (try f.write_all(bytes.view_of())).is_err() {
+        std.sys.AtomicFile.abort(move f)
+        return false
+    }
+    (try std.sys.AtomicFile.commit(move f)).is_ok()
+}
+
+priv fn load_pov_finishes_bin(path: str, expected_pack_size: u64) -> Option<PovMeta> needs { std.sys.Fs } {
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let .Ok(bytes) = (try std.sys.Fs.read(path)) else { return .None }
+    decode_pov_finishes_bin(bytes.view_of(), expected_pack_size)
+}

@@ -1,0 +1,445 @@
+namespace deadeye.source2
+
+pub const VTEX_FLAG_SUGGEST_CLAMP_S: u16 = 0x01
+pub const VTEX_FLAG_SUGGEST_CLAMP_T: u16 = 0x02
+pub const VTEX_FLAG_SUGGEST_CLAMP_U: u16 = 0x04
+pub const VTEX_FLAG_NO_LOD: u16 = 0x08
+pub const VTEX_FLAG_CUBE: u16 = 0x10
+pub const VTEX_FLAG_VOLUME: u16 = 0x20
+pub const VTEX_FLAG_ARRAY: u16 = 0x40
+
+priv const MAX_VTEX_EXTRAS: u64 = 256
+priv const MAX_SHEET_SEQUENCES: u64 = 4096
+priv const MAX_SHEET_FRAMES: u64 = 65536
+
+@derive(Copy, Eq)
+pub enum VtexFormat {
+    Dxt1
+    Dxt5
+    Rgba8888
+    Bc6h
+    Bc7
+    Ati2n
+    Ati1n
+}
+
+pub fn VtexFormat.from_byte(b: u8) -> VtexFormat fails { Error } {
+    match b {
+        1 => .Dxt1
+        2 => .Dxt5
+        4 => .Rgba8888
+        19 => .Bc6h
+        20 => .Bc7
+        21 => .Ati2n
+        27 => .Ati1n
+        _ => fail .Corrupt { message: "unsupported VTEX format byte $b" }
+    }
+}
+
+pub fn VtexFormat.block_dim(f: VtexFormat) -> u32 {
+    if f == .Rgba8888 { 1 } else { 4 }
+}
+
+pub fn VtexFormat.block_bytes(f: VtexFormat) -> u64 {
+    match f {
+        .Dxt1 | .Ati1n => 8
+        .Rgba8888 => 4
+        .Dxt5 | .Bc6h | .Bc7 | .Ati2n => 16
+    }
+}
+
+pub fn VtexFormat.to_pack_format(f: VtexFormat) -> deadeye.pack.TextureFormat {
+    match f {
+        .Dxt1 => .Bc1
+        .Dxt5 => .Bc3
+        .Rgba8888 => .Rgba8
+        .Bc6h => .Bc6h
+        .Bc7 => .Bc7
+        .Ati2n => .Bc5
+        .Ati1n => .Bc4
+    }
+}
+
+pub fn VtexFormat.is_color(f: VtexFormat) -> bool {
+    match f {
+        .Dxt1 | .Dxt5 | .Bc7 | .Rgba8888 => true
+        .Bc6h | .Ati1n | .Ati2n => false
+    }
+}
+
+@derive(Copy)
+pub struct SheetFrame {
+    pub cropped_min: [f32; 2]
+    pub cropped_max: [f32; 2]
+    pub uncropped_min: [f32; 2]
+    pub uncropped_max: [f32; 2]
+}
+
+pub struct SheetSequence {
+    pub id: u32
+    pub frames: Vec<SheetFrame>
+}
+
+/// Parsed `.vtex_c` header, mip byte table, optional `SHEET v8` sequences, and `CUBEMAP_RADIANCE_SH`.
+pub struct Vtex {
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub format: VtexFormat
+    pub mips: u32
+    pub flags: u16
+    /// Stored byte size per mip (index 0 = largest mip).
+    pub stored: Vec<u32>
+    /// Whether smaller-than-decoded mips are LZ4 block compressed (`COMPRESSED_MIP_SIZE` method 1).
+    pub lz4: bool
+    /// File offset where mip bytes begin (stored smallest-first).
+    pub data_start: u64
+    /// Optional per-cube L0-L2 spherical harmonics (27 floats per cube).
+    pub cubemap_sh: Vec<[f32; 27]>
+    /// Optional `SHEET` v8 sprite sequences (extra block kind 2).
+    pub sheet: Vec<SheetSequence>
+}
+
+pub fn Vtex.is_2d(v: Vtex) -> bool {
+    (v.flags & (VTEX_FLAG_CUBE | VTEX_FLAG_VOLUME)) == 0 && v.depth <= 1
+}
+
+pub fn Vtex.is_cube(v: Vtex) -> bool {
+    (v.flags & VTEX_FLAG_CUBE) != 0 && (v.flags & VTEX_FLAG_VOLUME) == 0 && v.depth <= 1
+}
+
+pub fn Vtex.is_cube_array(v: Vtex) -> bool {
+    (v.flags & VTEX_FLAG_CUBE) != 0 && (v.flags & VTEX_FLAG_VOLUME) == 0
+}
+
+pub fn Vtex.is_volume(v: Vtex) -> bool {
+    (v.flags & VTEX_FLAG_VOLUME) != 0
+}
+
+pub fn Vtex.faces(v: Vtex) -> u32 {
+    if v.is_cube_array() {
+        6 * (if v.depth > 1 { v.depth } else { 1 })
+    } else {
+        1
+    }
+}
+
+pub fn Vtex.slices(v: Vtex, mip: u32) -> u32 {
+    if v.is_volume() {
+        let d = v.depth >> mip
+        if d == 0 { 1 } else { d }
+    } else {
+        v.faces()
+    }
+}
+
+pub fn Vtex.mip_dimensions(v: Vtex, mip: u32) -> (u32, u32) {
+    let wr = v.width >> mip
+    let hr = v.height >> mip
+    (if wr == 0 { 1 } else { wr }, if hr == 0 { 1 } else { hr })
+}
+
+pub fn Vtex.mip_face_bytes(v: Vtex, mip: u32) -> u64 {
+    let (w, h) = v.mip_dimensions(mip)
+    let dim = v.format.block_dim()
+    let cols = deadeye.pack.div_ceil_u32(w, dim).to_u64()
+    let rows = deadeye.pack.div_ceil_u32(h, dim).to_u64()
+    cols * rows * v.format.block_bytes()
+}
+
+pub fn Vtex.mip_bytes(v: Vtex, mip: u32) -> u64 {
+    v.mip_face_bytes(mip) * v.slices(mip).to_u64()
+}
+
+/// Returns `(offset, stored_len)` for `mip` inside the `.vtex_c` file (mips are stored smallest-first).
+pub fn Vtex.mip_range(v: Vtex, mip: u32) -> (u64, u64) fails { Error } {
+    let idx = mip.to_u64()
+    if idx >= v.stored.len() { fail .Corrupt { message: "VTEX mip $mip out of range" } }
+    let before: u64 = 0
+    for k in (idx + 1)..v.stored.len() {
+        before = checked_add_u64(before, v.stored[k].to_u64(), "VTEX mip range")?
+    }
+    (checked_add_u64(v.data_start, before, "VTEX mip start")?, v.stored[idx].to_u64())
+}
+
+/// Decodes raw GPU blocks for mip `mip` into a tightly packed byte vector of exact length `mip_bytes(mip)`.
+pub fn Vtex.read_mip(v: Vtex, file: [u8], mip: u32) -> Vec<u8> fails { Error } {
+    let (at, stored) = v.mip_range(mip)?
+    let end = checked_add_u64(at, stored, "VTEX mip end")?
+    if end > file.len() { fail .Truncated { context: "VTEX mip $mip" } }
+    let source = file[at..end]
+    let want = v.mip_bytes(mip)
+    if stored == want {
+        let b = std.bytes.Bytes.with_capacity(want)
+        b.push_bytes(source)
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if !v.lz4 {
+        fail .Corrupt { message: "VTEX mip $mip stored $stored bytes uncompressed, expected $want" }
+    }
+    let decoded = decompress_lz4_block(source, want)?
+    if decoded.len() != want {
+        fail .Decompress { message: "VTEX mip $mip LZ4 gave ${decoded.len()} bytes, expected $want" }
+    }
+    decoded
+}
+
+/// Parses a `SHEET` v8 extra-data payload into sequences of sprite frames.
+pub fn parse_sheet_bytes(s: [u8]) -> Vec<SheetSequence> fails { Error } {
+    if s.len() < 8 { fail .Truncated { context: "VTEX SHEET header" } }
+    let version = read_u32_at(s, 0, "SHEET version")?
+    if version != 8 { fail .UnsupportedVersion { context: "VTEX SHEET", found: version } }
+    let seq_count = read_u32_at(s, 4, "SHEET seq count")?.to_u64()
+    if seq_count > MAX_SHEET_SEQUENCES { fail .Corrupt { message: "SHEET sequence count exceeds cap" } }
+
+    let out = Vec.with_capacity<SheetSequence>(seq_count)
+    for k in 0..seq_count {
+        let so = checked_add_u64(8, checked_mul_u64(k, 32, "SHEET seq")?, "SHEET seq")?
+        if checked_add_u64(so, 32, "SHEET seq")? > s.len() { fail .Truncated { context: "SHEET sequence" } }
+        let id = read_u32_at(s, so, "SHEET seq id")?
+        let frames_rel = read_i32_at(s, so + 8, "SHEET frames rel")?
+        let frame_count = read_u32_at(s, so + 12, "SHEET frame count")?.to_u64()
+        if frame_count > MAX_SHEET_FRAMES { fail .Corrupt { message: "SHEET frame count exceeds cap" } }
+        let frames_off = add_signed_offset(so + 8, frames_rel, "SHEET frames")?
+
+        let frames = Vec.with_capacity<SheetFrame>(frame_count)
+        for f in 0..frame_count {
+            let fo = checked_add_u64(frames_off, checked_mul_u64(f, 12, "SHEET frame")?, "SHEET frame")?
+            if checked_add_u64(fo, 12, "SHEET frame")? > s.len() { fail .Truncated { context: "SHEET frame" } }
+            let images_rel = read_i32_at(s, fo + 4, "SHEET images rel")?
+            let image_count = read_u32_at(s, fo + 8, "SHEET image count")?
+            if image_count < 1 { fail .Corrupt { message: "SHEET frame has 0 images" } }
+            let img_off = add_signed_offset(fo + 4, images_rel, "SHEET image")?
+            if checked_add_u64(img_off, 32, "SHEET image rect")? > s.len() {
+                fail .Truncated { context: "SHEET image rect" }
+            }
+            let u0 = read_f32_at(s, img_off, "SHEET u0")?
+            let v0 = read_f32_at(s, img_off + 4, "SHEET v0")?
+            let u1 = read_f32_at(s, img_off + 8, "SHEET u1")?
+            let v1 = read_f32_at(s, img_off + 12, "SHEET v1")?
+            let uu0 = read_f32_at(s, img_off + 16, "SHEET uu0")?
+            let uv0 = read_f32_at(s, img_off + 20, "SHEET uv0")?
+            let uu1 = read_f32_at(s, img_off + 24, "SHEET uu1")?
+            let uv1 = read_f32_at(s, img_off + 28, "SHEET uv1")?
+            if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()
+                && uu0.is_finite() && uv0.is_finite() && uu1.is_finite() && uv1.is_finite()) {
+                fail .Corrupt { message: "SHEET contains non-finite UV" }
+            }
+            frames.push(SheetFrame {
+                cropped_min: [u0, v0],
+                cropped_max: [u1, v1],
+                uncropped_min: [uu0, uv0],
+                uncropped_max: [uu1, uv1],
+            })
+        }
+        out.push(SheetSequence { id: id, frames: move frames })
+    }
+    out
+}
+
+/// Parses a `.vtex_c` resource header, extra data (`SHEET`, `COMPRESSED_MIP_SIZE`, `CUBEMAP_RADIANCE_SH`).
+pub fn parse_vtex(bytes: [u8]) -> Vtex fails { Error } {
+    if bytes.len() < 16 { fail .Truncated { context: "VTEX resource header" } }
+    let data_start = read_u32_at(bytes, 0, "VTEX data_start")?.to_u64()
+    let table_rel = read_u32_at(bytes, 8, "VTEX table_rel")?.to_u64()
+    let table = checked_add_u64(8, table_rel, "VTEX block table")?
+    let blocks = read_u32_at(bytes, 12, "VTEX block count")?.to_u64()
+
+    let data_at: Option<u64> = .None
+    for i in 0..blocks {
+        let entry = checked_add_u64(table, checked_mul_u64(i, 12, "VTEX block")?, "VTEX block")?
+        if checked_add_u64(entry, 12, "VTEX block")? > bytes.len() {
+            fail .Truncated { context: "VTEX block table" }
+        }
+        if bytes[entry] == 68 && bytes[entry + 1] == 65 && bytes[entry + 2] == 84 && bytes[entry + 3] == 65 {
+            let rel = read_u32_at(bytes, entry + 4, "VTEX DATA rel")?.to_u64()
+            data_at = .Some(checked_add_u64(entry + 4, rel, "VTEX DATA offset")?)
+            break
+        }
+    }
+    let .Some(at) = data_at else {
+        fail .Missing { path: "VTEX DATA block" }
+    }
+    if checked_add_u64(at, 40, "VTEX DATA header")? > bytes.len() {
+        fail .Truncated { context: "VTEX DATA header" }
+    }
+    let version = read_u16_at(bytes, at, "VTEX version")?
+    if version != 1 { fail .UnsupportedVersion { context: "VTEX", found: version.to_u32() } }
+    let flags = read_u16_at(bytes, at + 2, "VTEX flags")?
+    let width = read_u16_at(bytes, at + 20, "VTEX width")?.to_u32()
+    let height = read_u16_at(bytes, at + 22, "VTEX height")?.to_u32()
+    let depth = read_u16_at(bytes, at + 24, "VTEX depth")?.to_u32()
+    let format = VtexFormat.from_byte(read_u8_at(bytes, at + 26, "VTEX format")?)?
+    let mips = read_u8_at(bytes, at + 27, "VTEX mips")?.to_u32()
+    if mips == 0 { fail .Corrupt { message: "VTEX has 0 mips" } }
+
+    let extra_rel = read_u32_at(bytes, at + 32, "VTEX extra_rel")?.to_u64()
+    let extra_base = if extra_rel >= 8 {
+        checked_add_u64(at + 32, extra_rel, "VTEX extra_base")?
+    } else {
+        at + 40
+    }
+    let extras = read_u32_at(bytes, at + 36, "VTEX extra count")?.to_u64()
+    if extras > MAX_VTEX_EXTRAS { fail .Corrupt { message: "VTEX extra data count exceeds cap" } }
+
+    let has_stored = false
+    let stored: Vec<u32> = []
+    let lz4 = false
+    let cubemap_sh: Vec<[f32; 27]> = []
+    let sheet: Vec<SheetSequence> = []
+
+    for i in 0..extras {
+        let entry = checked_add_u64(extra_base, checked_mul_u64(i, 12, "VTEX extra")?, "VTEX extra")?
+        if checked_add_u64(entry, 12, "VTEX extra")? > bytes.len() {
+            fail .Truncated { context: "VTEX extra entry" }
+        }
+        let kind = read_u32_at(bytes, entry, "VTEX extra kind")?
+        let rel = read_u32_at(bytes, entry + 4, "VTEX extra rel")?.to_u64()
+        let size = read_u32_at(bytes, entry + 8, "VTEX extra size")?.to_u64()
+
+        if kind == 2 {
+            // SHEET v8
+            let start = checked_add_u64(entry + 4, rel, "VTEX SHEET start")?
+            let end = checked_add_u64(start, size, "VTEX SHEET end")?
+            if end <= bytes.len() {
+                if (try parse_sheet_bytes(bytes[start..end])) is .Ok(seqs) {
+                    sheet = move seqs
+                }
+            }
+        } else if kind == 4 {
+            // COMPRESSED_MIP_SIZE
+            let extra = checked_add_u64(entry + 4, rel, "VTEX COMPRESSED_MIP_SIZE")?
+            let method = read_u32_at(bytes, extra, "VTEX mip compression method")?
+            if method == 0 { lz4 = false }
+            else if method == 1 { lz4 = true }
+            else { fail .Corrupt { message: "unknown VTEX mip compression method $method" } }
+            let arr_rel = read_u32_at(bytes, extra + 4, "VTEX mip sizes rel")?.to_u64()
+            let arr_off = checked_add_u64(extra + 4, arr_rel, "VTEX mip sizes")?
+            let count = read_u32_at(bytes, extra + 8, "VTEX mip sizes count")?.to_u64()
+            if count != mips.to_u64() {
+                fail .Corrupt { message: "COMPRESSED_MIP_SIZE count $count != mips $mips" }
+            }
+            stored = Vec.with_capacity<u32>(count)
+            for k in 0..count {
+                stored.push(read_u32_at(bytes, arr_off + k * 4, "VTEX mip stored size")?)
+            }
+            has_stored = true
+        } else if kind == 5 {
+            // CUBEMAP_RADIANCE_SH (27 floats per cube)
+            let ed = checked_add_u64(entry + 4, rel, "VTEX SH")?
+            if ed + 8 <= bytes.len() {
+                let c_rel = read_u32_at(bytes, ed, "VTEX SH rel")?.to_u64()
+                let count = read_u32_at(bytes, ed + 4, "VTEX SH count")?.to_u64()
+                let start = checked_add_u64(ed, c_rel, "VTEX SH start")?
+                let end = checked_add_u64(start, checked_mul_u64(count, 4, "VTEX SH bytes")?, "VTEX SH end")?
+                if count > 0 && (count % 27) == 0 && end <= bytes.len() {
+                    let cubes = count / 27
+                    for c in 0..cubes {
+                        let sh: [f32; 27] = [0.0; 27]
+                        for k in 0..27 {
+                            sh[k] = read_f32_at(bytes, start + (c * 27 + k) * 4, "VTEX SH f32")?
+                        }
+                        cubemap_sh.push(sh)
+                    }
+                }
+            }
+        }
+    }
+
+    let vtex = Vtex {
+        width: width,
+        height: height,
+        depth: depth,
+        format: format,
+        mips: mips,
+        flags: flags,
+        stored: move stored,
+        lz4: lz4,
+        data_start: data_start,
+        cubemap_sh: move cubemap_sh,
+        sheet: move sheet,
+    }
+    if !has_stored {
+        for m in 0..mips {
+            vtex.stored.push(vtex.mip_bytes(m).to_u32())
+        }
+    }
+    vtex
+}
+
+/// First mip level whose longest side is at most `max_size`.
+pub fn first_fitting_mip(width: u32, height: u32, mips: u32, max_size: u32) -> u32 {
+    let first: u32 = 0
+    let longest = if width >= height { width } else { height }
+    while (longest >> first) > max_size && first + 1 < mips {
+        first += 1
+    }
+    first
+}
+
+/// Packs raw GPU mip blocks from `vtex` starting at `first_mip` with 256-byte row alignment
+/// and 256-byte mip alignment, matching `deadeye.pack.mip_chain` and `deadeye.pack.validate_texture_mips`.
+/// Returns `(packed_texture_metadata, padded_mip_bytes, content_key_128)`.
+pub fn pack_vtex_mips(
+    name: str,
+    vtex: Vtex,
+    file: [u8],
+    first_mip: u32,
+    srgb: bool,
+    semantic: deadeye.pack.Semantic,
+    move source: deadeye.pack.TextureSource,
+) -> (deadeye.pack.Texture, Vec<u8>, [u64; 2]) fails { Error } {
+    if first_mip >= vtex.mips {
+        fail .Corrupt { message: "first_mip $first_mip >= vtex.mips ${vtex.mips}" }
+    }
+    let fmt = vtex.format.to_pack_format()
+    let (w0, h0) = vtex.mip_dimensions(first_mip)
+    let block = fmt.block_dim()
+    if w0 == 0 || h0 == 0 || (w0 % block) != 0 || (h0 % block) != 0 {
+        fail .Corrupt { message: "VTEX mip $first_mip dimensions ${w0}x${h0} are not whole blocks" }
+    }
+    let layers = vtex.slices(first_mip)
+    let volume = vtex.is_volume()
+    let levels: u32 = if volume { 1 } else { vtex.mips - first_mip }
+    let (mips_meta, total_len) = deadeye.pack.mip_chain(fmt, w0, h0, levels, layers)
+
+    let padded = Vec.with_capacity<u8>(total_len)
+    for _ in 0..total_len { padded.push(0) }
+
+    for lvl in 0..levels.to_u64() {
+        let src_mip = first_mip + lvl.to_u32()
+        let m = mips_meta[lvl]
+        let raw = vtex.read_mip(file, src_mip)?
+        let row_bytes = deadeye.pack.div_ceil_u32(m.width, block).to_u64() * fmt.block_bytes().to_u64()
+        let stride = m.bytes_per_row.to_u64()
+        let total_rows = m.rows.to_u64() * m.layers.to_u64()
+        if raw.len() != row_bytes * total_rows {
+            fail .Corrupt { message: "VTEX mip $src_mip byte length mismatch (${raw.len()} vs ${row_bytes * total_rows})" }
+        }
+        for r in 0..total_rows {
+            let src_off = r * row_bytes
+            let dst_off = m.offset + r * stride
+            for k in 0..row_bytes {
+                padded[dst_off + k] = raw[src_off + k]
+            }
+        }
+    }
+
+    let tex = deadeye.pack.Texture {
+        name: name.clone(),
+        format: fmt,
+        srgb: srgb && fmt.has_srgb(),
+        semantic: semantic,
+        width: w0,
+        height: h0,
+        layers: layers,
+        volume: volume,
+        storage: .Local { chunk: 0 },
+        mips: move mips_meta,
+        source: move source,
+    }
+    let key = try { deadeye.pack.texture_key_in_section(tex, padded.view_of(), 0)? } catch {
+        e => fail from_pack_error(e)
+    }
+    (move tex, move padded, key)
+}

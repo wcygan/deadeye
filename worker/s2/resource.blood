@@ -1,0 +1,545 @@
+namespace deadeye.source2
+
+pub const SOURCE2_HEADER_VERSION: u16 = 12
+priv const MAX_RES_BLOCKS: u64 = 256
+priv const MAX_RERL_RECORDS: u64 = 131_072
+priv const MAX_RES_PATH_LEN: u64 = 1024
+priv const MAX_NTRO_ITEMS: u64 = 65_536
+priv const MAX_NTRO_ARRAY: u64 = 1_000_000
+priv const MAX_NTRO_DEPTH: u64 = 64
+
+/// One validated block entry inside a Source 2 compiled resource (`v*_c`).
+@derive(Copy, Eq)
+pub struct ResourceBlock {
+    pub tag: [u8; 4]
+    pub offset: u64
+    pub size: u64
+}
+
+pub fn make_tag4(s: str) -> [u8; 4] {
+    if s.len() < 4 { return [0, 0, 0, 0] }
+    [s.byte(0), s.byte(1), s.byte(2), s.byte(3)]
+}
+
+pub fn tag4_eq(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+/// One external resource dependency recorded in a `RERL` block.
+@derive(Eq)
+pub struct ExternalRef {
+    pub id: u64
+    pub path: str
+    pub compiled_path: str
+}
+
+/// Decoded structured `DATA` payload (either Binary KV3 or `NTRO`-reflected struct).
+pub enum ResourceData {
+    Kv3 { doc: Kv3Document }
+    Ntro { root_struct: str, root: Kv3Value }
+}
+
+pub fn ResourceData.root(d: view ResourceData) -> view Kv3Value {
+    match d {
+        .Kv3 { doc } => doc.root
+        .Ntro { root, .. } => root
+    }
+}
+
+pub fn ResourceData.into_root(move d: ResourceData) -> Kv3Value {
+    match move d {
+        .Kv3 { doc } => doc.root
+        .Ntro { root, .. } => root
+    }
+}
+
+/// Parsed Source 2 Resource v12 container header and validated block table.
+pub struct Resource {
+    pub declared_file_size: u32
+    pub header_version: u16
+    pub resource_version: u16
+    pub blocks: Vec<ResourceBlock>
+}
+
+priv fn is_valid_tag_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+/// Parses a Source 2 Resource v12 container and validates every block range within `bytes`.
+pub fn Resource.parse(bytes: [u8]) -> Resource fails { Error } {
+    if bytes.len() < 16 { fail .Truncated { context: "Source 2 resource header" } }
+    let declared_file_size = std.bytes.load_u32_le(bytes, 0)
+    let header_version = std.bytes.load_u16_le(bytes, 4)
+    let resource_version = std.bytes.load_u16_le(bytes, 6)
+    if header_version != SOURCE2_HEADER_VERSION {
+        fail .UnsupportedVersion { context: "Source 2 resource", found: header_version.to_u32() }
+    }
+    let table_rel = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let table = checked_add_u64(8, table_rel, "resource block table")?
+    let block_count = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if block_count > MAX_RES_BLOCKS {
+        fail .Corrupt { message: "Source 2 resource has too many blocks ($block_count)" }
+    }
+    let table_bytes = checked_mul_u64(block_count, 12, "resource block table size")?
+    let table_end = checked_add_u64(table, table_bytes, "resource block table end")?
+    if table_end > bytes.len() {
+        fail .Truncated { context: "Source 2 resource block table" }
+    }
+
+    let blocks = Vec.with_capacity<ResourceBlock>(block_count)
+    for i in 0..block_count {
+        let entry = table + i * 12
+        let tag: [u8; 4] = [bytes[entry], bytes[entry + 1], bytes[entry + 2], bytes[entry + 3]]
+        if !is_valid_tag_byte(tag[0]) || !is_valid_tag_byte(tag[1])
+            || !is_valid_tag_byte(tag[2]) || !is_valid_tag_byte(tag[3]) {
+            fail .Corrupt { message: "invalid Source 2 block tag" }
+        }
+        let rel = std.bytes.load_u32_le(bytes, entry + 4).to_u64()
+        let size = std.bytes.load_u32_le(bytes, entry + 8).to_u64()
+        let offset = checked_add_u64(entry + 4, rel, "block offset")?
+        let end = checked_add_u64(offset, size, "block end")?
+        if end > bytes.len() {
+            fail .Truncated { context: "Source 2 block payload" }
+        }
+        blocks.push(ResourceBlock { tag: tag, offset: offset, size: size })
+    }
+
+    Resource {
+        declared_file_size: declared_file_size,
+        header_version: header_version,
+        resource_version: resource_version,
+        blocks: move blocks,
+    }
+}
+
+pub fn Resource.block(r: Resource, tag: [u8; 4]) -> Option<ResourceBlock> {
+    for b in r.blocks {
+        if tag4_eq(b.tag, tag) { return .Some(b) }
+    }
+    .None
+}
+
+pub fn Resource.blocks_by_tag(r: Resource, tag: [u8; 4]) -> Vec<ResourceBlock> {
+    let out: Vec<ResourceBlock> = []
+    for b in r.blocks {
+        if tag4_eq(b.tag, tag) { out.push(b) }
+    }
+    out
+}
+
+pub fn Resource.slice(r: Resource, bytes: [u8], b: ResourceBlock) -> [u8] {
+    bytes[b.offset..b.offset + b.size]
+}
+
+pub fn Resource.block_bytes(r: Resource, bytes: [u8], tag: [u8; 4]) -> Option<[u8]> {
+    let .Some(b) = r.block(tag) else { return .None }
+    .Some(bytes[b.offset..b.offset + b.size])
+}
+
+/// Parses external resource dependencies from the `RERL` block (empty if absent).
+pub fn Resource.external_references(r: Resource, bytes: [u8]) -> Vec<ExternalRef> fails { Error } {
+    let .Some(payload) = r.block_bytes(bytes, make_tag4("RERL")) else { return [] }
+    if payload.len() < 8 { fail .Truncated { context: "RERL header" } }
+    let records_at = std.bytes.load_u32_le(payload, 0).to_u64()
+    let raw_count = std.bytes.load_u32_le(payload, 4).to_u64()
+    let count = if raw_count > MAX_RERL_RECORDS { MAX_RERL_RECORDS } else { raw_count }
+    let records_len = checked_mul_u64(count, 16, "RERL records")?
+    let records_end = checked_add_u64(records_at, records_len, "RERL end")?
+    if records_end > payload.len() { fail .Truncated { context: "RERL records" } }
+
+    let out = Vec.with_capacity<ExternalRef>(if count > 1024 { 1024 } else { count })
+    for i in 0..count {
+        let rec = records_at + i * 16
+        let id = std.bytes.load_u64_le(payload, rec)
+        let name_rel = std.bytes.load_u32_le(payload, rec + 8).to_u64()
+        let name_pos = rec + 8 + name_rel
+        if name_pos >= payload.len() { continue }
+        let .Ok((raw_path, _)) = try read_cstr_at(payload, name_pos, MAX_RES_PATH_LEN, "RERL path") else {
+            continue
+        }
+        if raw_path.is_empty() { continue }
+        let compiled = if raw_path.ends_with("_c") { raw_path.clone() } else { "${raw_path}_c" }
+        out.push(ExternalRef { id: id, path: move raw_path, compiled_path: move compiled })
+    }
+    out
+}
+
+pub fn Resource.decode_kv3_block(r: Resource, bytes: [u8], b: ResourceBlock) -> Kv3Document fails { Error } {
+    decode_kv3(r.slice(bytes, b))?
+}
+
+pub fn Resource.decode_tag_kv3(r: Resource, bytes: [u8], tag: [u8; 4]) -> Kv3Document fails { Error } {
+    let .Some(b) = r.block(tag) else {
+        fail .Missing { path: "resource block" }
+    }
+    decode_kv3(r.slice(bytes, b))?
+}
+
+// --- NTRO introspection fallback ---
+
+pub struct NtroField {
+    pub name: str
+    pub count: i16
+    pub disk_offset: i16
+    pub indirections: Vec<u8>
+    pub type_data: u32
+    pub field_type: i16
+}
+
+pub struct NtroStruct {
+    pub version: u32
+    pub id: u32
+    pub name: str
+    pub disk_crc: u32
+    pub user_version: i32
+    pub disk_size: u16
+    pub alignment: u16
+    pub base_struct_id: u32
+    pub fields: Vec<NtroField>
+    pub flags: u8
+}
+
+pub struct NtroEnumValue {
+    pub name: str
+    pub value: i32
+}
+
+pub struct NtroEnum {
+    pub version: u32
+    pub id: u32
+    pub name: str
+    pub disk_crc: u32
+    pub user_version: i32
+    pub values: Vec<NtroEnumValue>
+}
+
+pub struct NtroManifest {
+    pub version: u32
+    pub structs: Vec<NtroStruct>
+    pub enums: Vec<NtroEnum>
+}
+
+priv fn read_rel_cstr(bytes: [u8], field_offset: u64, ctx: str) -> str fails { Error } {
+    let rel = read_i32_at(bytes, field_offset, ctx)?
+    if rel == 0 { return "" }
+    let pos = add_signed_offset(field_offset, rel, ctx)?
+    let (s, _) = read_cstr_at(bytes, pos, MAX_RES_PATH_LEN, ctx)?
+    s
+}
+
+pub fn NtroManifest.parse(bytes: [u8]) -> NtroManifest fails { Error } {
+    if bytes.len() < 20 { fail .Truncated { context: "NTRO header" } }
+    let version = read_u32_at(bytes, 0, "NTRO version")?
+    let structs_offset = checked_add_u64(4, read_u32_at(bytes, 4, "NTRO structs offset")?.to_u64(), "NTRO structs")?
+    let structs_count = read_u32_at(bytes, 8, "NTRO structs count")?.to_u64()
+    let enums_offset = checked_add_u64(12, read_u32_at(bytes, 12, "NTRO enums offset")?.to_u64(), "NTRO enums")?
+    let enums_count = read_u32_at(bytes, 16, "NTRO enums count")?.to_u64()
+    if structs_count > MAX_NTRO_ITEMS || enums_count > MAX_NTRO_ITEMS {
+        fail .Corrupt { message: "NTRO struct/enum count exceeds limit" }
+    }
+
+    let structs = Vec.with_capacity<NtroStruct>(if structs_count > 256 { 256 } else { structs_count })
+    for i in 0..structs_count {
+        let base = checked_add_u64(structs_offset, checked_mul_u64(i, 40, "NTRO struct")?, "NTRO struct")?
+        if checked_add_u64(base, 40, "NTRO struct")? > bytes.len() {
+            fail .Truncated { context: "NTRO struct entry" }
+        }
+        let s_ver = read_u32_at(bytes, base, "struct ver")?
+        let id = read_u32_at(bytes, base + 4, "struct id")?
+        let name = read_rel_cstr(bytes, base + 8, "struct name")?
+        let disk_crc = read_u32_at(bytes, base + 12, "struct crc")?
+        let user_version = read_i32_at(bytes, base + 16, "struct user_version")?
+        let disk_size = read_u16_at(bytes, base + 20, "struct disk_size")?
+        let alignment = read_u16_at(bytes, base + 22, "struct alignment")?
+        let base_struct_id = read_u32_at(bytes, base + 24, "struct base_id")?
+        let fields_rel = read_u32_at(bytes, base + 28, "struct fields_rel")?.to_u64()
+        let fields_count = read_u32_at(bytes, base + 32, "struct fields_count")?.to_u64()
+        let flags = bytes[base + 36]
+        if fields_count > MAX_NTRO_ITEMS {
+            fail .Corrupt { message: "NTRO field count exceeds limit" }
+        }
+        let fields = Vec.with_capacity<NtroField>(if fields_count > 128 { 128 } else { fields_count })
+        if fields_count > 0 {
+            let fbase = checked_add_u64(base + 28, fields_rel, "NTRO fields")?
+            for j in 0..fields_count {
+                let fb = checked_add_u64(fbase, checked_mul_u64(j, 24, "NTRO field")?, "NTRO field")?
+                if checked_add_u64(fb, 24, "NTRO field")? > bytes.len() {
+                    fail .Truncated { context: "NTRO field entry" }
+                }
+                let fname = read_rel_cstr(bytes, fb, "field name")?
+                let count = read_i16_at(bytes, fb + 4, "field count")?
+                let disk_offset = read_i16_at(bytes, fb + 6, "field offset")?
+                let ind_rel = read_u32_at(bytes, fb + 8, "field ind rel")?.to_u64()
+                let ind_count = read_u32_at(bytes, fb + 12, "field ind count")?.to_u64()
+                let type_data = read_u32_at(bytes, fb + 16, "field type_data")?
+                let field_type = read_i16_at(bytes, fb + 20, "field type")?
+                if ind_count > 16 { fail .Corrupt { message: "excessive NTRO indirections" } }
+                let inds: Vec<u8> = []
+                if ind_count > 0 {
+                    let ib = checked_add_u64(fb + 8, ind_rel, "NTRO indirections")?
+                    let iend = checked_add_u64(ib, ind_count, "NTRO indirections")?
+                    if iend > bytes.len() { fail .Truncated { context: "NTRO indirections" } }
+                    for k in ib..iend { inds.push(bytes[k]) }
+                }
+                fields.push(NtroField {
+                    name: move fname,
+                    count: count,
+                    disk_offset: disk_offset,
+                    indirections: move inds,
+                    type_data: type_data,
+                    field_type: field_type,
+                })
+            }
+        }
+        structs.push(NtroStruct {
+            version: s_ver,
+            id: id,
+            name: move name,
+            disk_crc: disk_crc,
+            user_version: user_version,
+            disk_size: disk_size,
+            alignment: alignment,
+            base_struct_id: base_struct_id,
+            fields: move fields,
+            flags: flags,
+        })
+    }
+
+    let enums = Vec.with_capacity<NtroEnum>(if enums_count > 128 { 128 } else { enums_count })
+    for i in 0..enums_count {
+        let base = checked_add_u64(enums_offset, checked_mul_u64(i, 28, "NTRO enum")?, "NTRO enum")?
+        if checked_add_u64(base, 28, "NTRO enum")? > bytes.len() {
+            fail .Truncated { context: "NTRO enum entry" }
+        }
+        let e_ver = read_u32_at(bytes, base, "enum ver")?
+        let id = read_u32_at(bytes, base + 4, "enum id")?
+        let name = read_rel_cstr(bytes, base + 8, "enum name")?
+        let disk_crc = read_u32_at(bytes, base + 12, "enum crc")?
+        let user_version = read_i32_at(bytes, base + 16, "enum user_version")?
+        let vals_rel = read_u32_at(bytes, base + 20, "enum vals rel")?.to_u64()
+        let vals_count = read_u32_at(bytes, base + 24, "enum vals count")?.to_u64()
+        if vals_count > MAX_NTRO_ITEMS { fail .Corrupt { message: "NTRO enum values exceed limit" } }
+        let values = Vec.with_capacity<NtroEnumValue>(if vals_count > 64 { 64 } else { vals_count })
+        if vals_count > 0 {
+            let vb = checked_add_u64(base + 20, vals_rel, "NTRO enum values")?
+            for j in 0..vals_count {
+                let eb = checked_add_u64(vb, checked_mul_u64(j, 8, "NTRO enum val")?, "NTRO enum val")?
+                if checked_add_u64(eb, 8, "NTRO enum val")? > bytes.len() {
+                    fail .Truncated { context: "NTRO enum value" }
+                }
+                let vname = read_rel_cstr(bytes, eb, "enum val name")?
+                let val = read_i32_at(bytes, eb + 4, "enum val")?
+                values.push(NtroEnumValue { name: move vname, value: val })
+            }
+        }
+        enums.push(NtroEnum {
+            version: e_ver,
+            id: id,
+            name: move name,
+            disk_crc: disk_crc,
+            user_version: user_version,
+            values: move values,
+        })
+    }
+
+    NtroManifest { version: version, structs: move structs, enums: move enums }
+}
+
+priv fn find_ntro_struct_idx(m: NtroManifest, id: u32) -> Option<u64> {
+    for i in 0..m.structs.len() {
+        if m.structs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_ntro_enum_idx(m: NtroManifest, id: u32) -> Option<u64> {
+    for i in 0..m.enums.len() {
+        if m.enums[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ntro_elem_size(m: NtroManifest, f: NtroField, ind_idx: u64) -> u64 fails { Error } {
+    if ind_idx < f.indirections.len() {
+        let ind = f.indirections[ind_idx]
+        if ind == 3 { return 4 }
+        if ind == 4 { return 8 }
+        fail .Corrupt { message: "unsupported NTRO nested indirection $ind" }
+    }
+    match f.field_type {
+        1 => {
+            let .Some(si) = find_ntro_struct_idx(m, f.type_data) else {
+                fail .Corrupt { message: "unknown NTRO struct id in array" }
+            }
+            m.structs[si].disk_size.to_u64()
+        }
+        2 | 4 | 14 | 15 | 18 | 28 | 31 => 4
+        3 | 16 | 17 | 21 => 8
+        10 | 11 | 30 => 1
+        12 | 13 => 2
+        22 => 12
+        23 | 25 | 27 => 16
+        33 | 36 => 48
+        44 => 32
+        _ => fail .Corrupt { message: "unsupported NTRO array element type ${f.field_type}" }
+    }
+}
+
+priv fn read_f32_vec_ntro(data: [u8], offset: u64, count: u64) -> Kv3Value fails { Error } {
+    let items = Vec.with_capacity<Kv3Value>(count)
+    for i in 0..count {
+        let f = read_f32_at(data, offset + i * 4, "NTRO float vec")?
+        items.push(Kv3Value.plain(.Float { value: f.to_f64() }))
+    }
+    Kv3Value.plain(.Array { items: move items })
+}
+
+priv fn decode_ntro_leaf(m: NtroManifest, data: [u8], offset: u64, f: NtroField, depth: u64) -> Kv3Value fails { Error } {
+    match f.field_type {
+        1 => {
+            let .Some(si) = find_ntro_struct_idx(m, f.type_data) else {
+                fail .Corrupt { message: "unknown NTRO struct id ${f.type_data}" }
+            }
+            decode_ntro_struct(m, data, offset, si, depth + 1)?
+        }
+        2 => {
+            let raw = read_i32_at(data, offset, "NTRO enum")?
+            if find_ntro_enum_idx(m, f.type_data) is .Some(ei) {
+                for v in m.enums[ei].values {
+                    if v.value == raw { return Kv3Value.plain(.String { value: v.name.clone() }) }
+                }
+            }
+            Kv3Value.plain(.Int64 { value: raw.to_i64() })
+        }
+        3 => Kv3Value.plain(.UInt64 { value: read_u64_at(data, offset, "NTRO external ref")? })
+        4 => Kv3Value.plain(.String { value: read_rel_cstr(data, offset, "NTRO string")? })
+        10 => Kv3Value.plain(.Int64 { value: read_u8_at(data, offset, "NTRO i8")?.to_i8().to_i64() })
+        11 => Kv3Value.plain(.UInt64 { value: read_u8_at(data, offset, "NTRO u8")?.to_u64() })
+        12 => Kv3Value.plain(.Int64 { value: read_i16_at(data, offset, "NTRO i16")?.to_i64() })
+        13 => Kv3Value.plain(.UInt64 { value: read_u16_at(data, offset, "NTRO u16")?.to_u64() })
+        14 => Kv3Value.plain(.Int64 { value: read_i32_at(data, offset, "NTRO i32")?.to_i64() })
+        15 => Kv3Value.plain(.UInt64 { value: read_u32_at(data, offset, "NTRO u32")?.to_u64() })
+        16 => Kv3Value.plain(.Int64 { value: read_i64_at(data, offset, "NTRO i64")? })
+        17 => Kv3Value.plain(.UInt64 { value: read_u64_at(data, offset, "NTRO u64")? })
+        18 => Kv3Value.plain(.Float { value: read_f32_at(data, offset, "NTRO f32")?.to_f64() })
+        21 => read_f32_vec_ntro(data, offset, 2)?
+        22 => read_f32_vec_ntro(data, offset, 3)?
+        23 | 25 | 27 => read_f32_vec_ntro(data, offset, 4)?
+        28 => {
+            if checked_add_u64(offset, 4, "NTRO color")? > data.len() { fail .Truncated { context: "NTRO color" } }
+            let items = Vec.with_capacity<Kv3Value>(4)
+            for k in 0..4 { items.push(Kv3Value.plain(.UInt64 { value: data[offset + k].to_u64() })) }
+            Kv3Value.plain(.Array { items: move items })
+        }
+        30 => Kv3Value.plain(.Bool { value: read_u8_at(data, offset, "NTRO bool")? != 0 })
+        31 => Kv3Value.flagged(.ResourceName, .String { value: read_rel_cstr(data, offset, "NTRO resource string")? })
+        33 | 36 => read_f32_vec_ntro(data, offset, 12)?
+        44 => read_f32_vec_ntro(data, offset, 8)?
+        _ => Kv3Value.plain(.Null)
+    }
+}
+
+priv fn decode_ntro_field(
+    m: NtroManifest,
+    data: [u8],
+    offset: u64,
+    f: NtroField,
+    ind_idx: u64,
+    depth: u64,
+) -> Kv3Value fails { Error } {
+    if depth >= MAX_NTRO_DEPTH { fail .Corrupt { message: "NTRO recursion limit exceeded" } }
+    if ind_idx < f.indirections.len() {
+        let ind = f.indirections[ind_idx]
+        if ind == 3 {
+            let rel = read_i32_at(data, offset, "NTRO ptr")?
+            if rel == 0 { return Kv3Value.plain(.Null) }
+            let target = add_signed_offset(offset, rel, "NTRO ptr")?
+            return decode_ntro_field(m, data, target, f, ind_idx + 1, depth + 1)?
+        }
+        if ind == 4 {
+            let rel = read_i32_at(data, offset, "NTRO array off")?
+            let count = read_u32_at(data, offset + 4, "NTRO array count")?.to_u64()
+            if count > MAX_NTRO_ARRAY { fail .Corrupt { message: "NTRO array count exceeds limit" } }
+            if count == 0 { return Kv3Value.plain(.Array { items: [] }) }
+            let target = add_signed_offset(offset, rel, "NTRO array target")?
+            if ind_idx + 1 == f.indirections.len() && f.field_type == 11 {
+                let end = checked_add_u64(target, count, "NTRO byte array")?
+                if end > data.len() { fail .Truncated { context: "NTRO byte array" } }
+                let b = std.bytes.Bytes.with_capacity(count)
+                b.push_bytes(data[target..end])
+                return Kv3Value.plain(.BinaryBlob { bytes: std.bytes.Bytes.into_vec(move b) })
+            }
+            let esz = ntro_elem_size(m, f, ind_idx + 1)?
+            let items = Vec.with_capacity<Kv3Value>(if count > 1024 { 1024 } else { count })
+            for i in 0..count {
+                let eoff = checked_add_u64(target, checked_mul_u64(i, esz, "NTRO array elem")?, "NTRO array elem")?
+                items.push(decode_ntro_field(m, data, eoff, f, ind_idx + 1, depth + 1)?)
+            }
+            return Kv3Value.plain(.Array { items: move items })
+        }
+        fail .Corrupt { message: "unsupported NTRO indirection $ind" }
+    }
+
+    if f.count > 1 {
+        let fixed = f.count.to_u64()
+        let esz = ntro_elem_size(m, f, ind_idx)?
+        let items = Vec.with_capacity<Kv3Value>(if fixed > 1024 { 1024 } else { fixed })
+        for i in 0..fixed {
+            let eoff = checked_add_u64(offset, checked_mul_u64(i, esz, "NTRO fixed elem")?, "NTRO fixed elem")?
+            items.push(decode_ntro_leaf(m, data, eoff, f, depth + 1)?)
+        }
+        return Kv3Value.plain(.Array { items: move items })
+    }
+
+    decode_ntro_leaf(m, data, offset, f, depth)?
+}
+
+priv fn decode_ntro_struct(
+    m: NtroManifest,
+    data: [u8],
+    base: u64,
+    struct_idx: u64,
+    depth: u64,
+) -> Kv3Value fails { Error } {
+    if depth >= MAX_NTRO_DEPTH { fail .Corrupt { message: "NTRO recursion limit exceeded" } }
+    let schema = m.structs[struct_idx]
+    let out: Vec<Kv3Field> = []
+    if schema.base_struct_id != 0 {
+        if find_ntro_struct_idx(m, schema.base_struct_id) is .Some(pi) {
+            let parent_val = decode_ntro_struct(m, data, base, pi, depth + 1)?
+            if move parent_val.kind is .Object { fields } {
+                for f in move fields { out.push(move f) }
+            }
+        }
+    }
+    for i in 0..schema.fields.len() {
+        let field = schema.fields[i]
+        if field.disk_offset < 0 { fail .Corrupt { message: "negative NTRO field offset" } }
+        let foff = checked_add_u64(base, field.disk_offset.to_u64(), "NTRO field offset")?
+        let val = decode_ntro_field(m, data, foff, field, 0, depth + 1)?
+        out.push(Kv3Field { key: field.name.clone(), value: move val })
+    }
+    Kv3Value.plain(.Object { fields: move out })
+}
+
+pub fn NtroManifest.decode_data(m: NtroManifest, data: [u8]) -> (str, Kv3Value) fails { Error } {
+    if m.structs.is_empty() { fail .Corrupt { message: "NTRO manifest has no structs" } }
+    let root = decode_ntro_struct(m, data, 0, 0, 0)?
+    (m.structs[0].name.clone(), move root)
+}
+
+/// Decodes a resource's `DATA` block via Binary KV3, automatically falling back to `NTRO` when needed.
+pub fn Resource.decode_data(r: Resource, bytes: [u8]) -> ResourceData fails { Error } {
+    let .Some(payload) = r.block_bytes(bytes, make_tag4("DATA")) else {
+        fail .Missing { path: "DATA block" }
+    }
+    if is_kv3_magic(payload) {
+        return .Kv3 { doc: decode_kv3(payload)? }
+    }
+    if r.block_bytes(bytes, make_tag4("NTRO")) is .Some(ntro_bytes) {
+        let manifest = NtroManifest.parse(ntro_bytes)?
+        let (root_struct, root) = manifest.decode_data(payload)?
+        return .Ntro { root_struct: move root_struct, root: move root }
+    }
+    .Kv3 { doc: decode_kv3(payload)? }
+}

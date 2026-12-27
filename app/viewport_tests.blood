@@ -1,0 +1,62 @@
+namespace deadeye
+
+test "the radar fits wide and tall maps with the same scale on both axes" {
+    for (w, h) in [(1080.0f32, 700.0f32), (1440.0, 900.0), (1920.0, 1080.0), (1080.0, 1400.0)] {
+        let layout = stage(w, h)
+        for f in [Footprint { left: 0.06, right: 0.98, top: 0.26, bottom: 0.74 },
+                Footprint { left: 0.15, right: 0.84, top: 0.02, bottom: 0.97 }] {
+            let c = Camera2D {}
+            c.frame(layout, f)
+            let view = MapView { transform: Transform { left: 0.0, top: 0.0, span: 1024.0 },
+                width: 1024, crop: c.crop(1024) }
+            let size = view.dimensions(layout)
+            assert size.w <= layout.center + 0.1 && size.h <= layout.height + 0.1
+            let a = view.xy(1024.0 * f.left, -1024.0 * f.top, size.w)
+            let b = view.xy(1024.0 * f.right, -1024.0 * f.bottom, size.w)
+            assert a.x >= 0.0 && a.y >= 0.0 && b.x <= size.w && b.y <= size.h
+            let origin = view.xy(512.0, -512.0, size.w)
+            let offset = view.xy(617.0, -617.0, size.w)
+            assert std.f32.abs((offset.x - origin.x) - (offset.y - origin.y)) < 0.01
+            assert std.f32.abs(view.height(size.w) - size.h) < 0.01
+            if f.bottom == 0.74 && w >= 1440.0 { assert size.w > layout.side * 1.16 }
+            c.lower = true
+            let lower = c.crop(1024)
+            assert lower.x == view.crop.x && lower.y == view.crop.y && lower.height == view.crop.height
+        }
+    }
+}
+
+test "a wide camera clamps its axes independently and zooms around the pointer" {
+    let c = Camera2D { wide: 1.5, zoom: 2.0 }
+    c.center(0.5, 0.5)
+    c.scale(2.0, 0.625, 0.25)
+    assert !c.fitted
+    let crop = c.crop(1024)
+    assert crop.size == 384 && crop.height == 256
+    assert crop.x + 240 == 608 && crop.y + 64 == 384
+    c.center(-1.0, 2.0)
+    assert c.crop(1024).x == 0 && c.crop(1024).y == 768
+    c.scale(0.1, 0.5, 0.5)
+    assert c.crop(1024).size == 1024 && c.crop(1024).height == 1024
+}
+
+test "radar fitting includes positions outside the solid floor artwork" {
+    let f = Footprint {}
+    let pic = image.Image { w: 128, h: 128, pixels: Vec.filled(128 * 128 * 4, 0) }
+    for y in 32..96 {
+        for x in 16..112 { pic.pixels[(y * 128 + x) * 4 + 3] = 250 }
+    }
+    for y in 0..128 { pic.pixels[(y * 128 + 127) * 4 + 3] = 142 }
+    f.artwork(pic)
+    assert f.left == 0.125 && f.right == 0.875 && f.top == 0.25 && f.bottom == 0.75
+    let m = bloodhound.datasets.MatchData.empty()
+    let p = deadeye.game.sample(404, 3, 3)
+    p.x = 124.0
+    p.y = -16.0
+    m.snapshots.push(p)
+    p.has_pos = false
+    p.x = 2.0
+    m.snapshots.push(p)
+    f.players(Transform { span: 128.0 }, m)
+    assert f.left == 0.125 && f.right == 0.96875 && f.top == 0.125
+}

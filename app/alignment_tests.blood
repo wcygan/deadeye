@@ -1,0 +1,64 @@
+namespace deadeye
+
+priv fn half_mask(left: bool) -> image.Image {
+    let pic = image.Image { w: 128, h: 128, pixels: Vec.filled(128 * 128 * 4, 0) }
+    for i in 0..(128u64 * 128) {
+        if (i % 128 < 64) == left { pic.pixels[4 * i + 3] = 255 }
+    }
+    pic
+}
+
+test "alignment distinguishes an opaque floor from empty artwork at the same XY" {
+    let data = bloodhound.datasets.MatchData.empty()
+    let t = Transform { left: -500.0, top: 500.0, span: 1000.0, split: .Some(0.0) }
+    let radar = MapPixels { transform: t, upper: half_mask(true), lower: half_mask(false) }
+    for i in 0..512 {
+        let p = deadeye.game.sample(i.to_i32() * 4, 5, 2)
+        p.x = if i % 2 == 0 { -200.0 } else { 200.0 }
+        p.z = if i % 2 == 0 { 0.0 } else { -100.0 }
+        data.snapshots.push(p)
+    }
+    assert radar.aligned(data)
+    radar.lower = empty_image()
+    assert radar.aligned(data)
+    radar.lower = half_mask(true)
+    radar.upper = half_mask(false)
+    assert !radar.aligned(data)
+    radar.validate(data)
+    assert radar.rejected && !radar.transform.valid() && radar.upper.w == 0 && radar.lower.w == 0
+}
+
+test "radar bounds reject displaced maps but sparse positions are inconclusive" {
+    let data = bloodhound.datasets.MatchData.empty()
+    let radar = MapPixels { transform: Transform { left: 1200.0, top: 480.0, span: 1750.0 }, upper: half_mask(true) }
+    for i in 0..63 { data.snapshots.push(deadeye.game.sample(i.to_i32(), 17, 3)) }
+    assert radar.aligned(data)
+    data.snapshots.push(deadeye.game.sample(64, 17, 3))
+    assert !radar.aligned(data)
+    radar.transform.left = -200.0
+    assert radar.aligned(data)
+}
+
+test "opening paths and aggregate samples reuse only the same recording and filter" {
+    let s = App { root: "", resources: "" }
+    s.layer = .Opening
+    s.scope = .T
+    let key = s.study_key(s.study_filter())
+    assert key.is_some()
+    s.review.tick += 10
+    assert s.study_key(s.study_filter()) == key
+    s.comparison_round += 1
+    assert s.study_key(s.study_filter()) != key
+    s.comparison_round -= 1
+    s.review.round += 1
+    assert s.study_key(s.study_filter()) != key
+    s.layer = .Smokes
+    let grouped = s.study_key(s.study_filter())
+    s.review.round += 1
+    assert s.study_key(s.study_filter()) == grouped
+    s.camera.lower = !s.camera.lower
+    assert s.study_key(s.study_filter()) != grouped
+    s.layer = .Vision
+    assert s.study_key(s.study_filter()).is_none()
+}
+

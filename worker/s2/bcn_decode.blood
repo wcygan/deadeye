@@ -1,0 +1,1221 @@
+namespace deadeye.source2
+
+priv const MAX_DECODE_TEX_DIM: u32 = 16384
+
+// ============================================================================
+// Pure-Blood BCn (BC1 / BC3 / BC4 / BC5 / BC6H / BC7) CPU Block Decoders
+// ============================================================================
+
+@derive(Copy)
+priv struct BcBitstream {
+    low: u64
+    high: u64
+}
+
+priv fn BcBitstream.new(block: [u8]) -> BcBitstream {
+    BcBitstream {
+        low: std.bytes.load_u64_le(block, 0),
+        high: std.bytes.load_u64_le(block, 8),
+    }
+}
+
+priv fn BcBitstream.read_bits(mut bs: BcBitstream, num_bits: u32) -> u32 {
+    if num_bits == 0 { return 0 }
+    let mask = (1u64 << num_bits) - 1
+    let bits = bs.low & mask
+    bs.low = (bs.low >> num_bits) | ((bs.high & mask) << (64 - num_bits))
+    bs.high = bs.high >> num_bits
+    bits.to_u32()
+}
+
+priv fn BcBitstream.read_bit(mut bs: BcBitstream) -> u32 {
+    bs.read_bits(1)
+}
+
+priv fn BcBitstream.read_bits_i32(mut bs: BcBitstream, num_bits: u32) -> i32 {
+    bs.read_bits(num_bits).to_i32()
+}
+
+priv fn BcBitstream.read_bit_i32(mut bs: BcBitstream) -> i32 {
+    bs.read_bits(1).to_i32()
+}
+
+priv fn BcBitstream.read_bits_rev(mut bs: BcBitstream, num_bits: u32) -> i32 {
+    let bits = bs.read_bits(num_bits)
+    let result: u32 = 0
+    for _ in 0..num_bits {
+        result = (result << 1) | (bits & 1)
+        bits = bits >> 1
+    }
+    result.to_i32()
+}
+
+// 2-subset BPTC partition table (64 partitions x 16 texels; MSB 0x80 marks fix-up index).
+// First 32 partitions are also the exact BC6H 2-region partition table.
+priv const BPTC_PARTITIONS_2: [u8; 1024] = [
+    128, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 129, // 0
+    128, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 129, // 1
+    128, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 129, // 2
+    128, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 129, // 3
+    128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 129, // 4
+    128, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 129, // 5
+    128, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 129, // 6
+    128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 129, // 7
+    128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 129, // 8
+    128, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 129, // 9
+    128, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 129, // 10
+    128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 129, // 11
+    128, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 129, // 12
+    128, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 129, // 13
+    128, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 129, // 14
+    128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 129, // 15
+    128, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 129, // 16
+    128, 1, 129, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, // 17
+    128, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0, 1, 1, 1, 0, // 18
+    128, 1, 129, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, // 19
+    128, 0, 129, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, // 20
+    128, 0, 0, 0, 1, 0, 0, 0, 129, 1, 0, 0, 1, 1, 1, 0, // 21
+    128, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0, 1, 1, 0, 0, // 22
+    128, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 129, // 23
+    128, 0, 129, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, // 24
+    128, 0, 0, 0, 1, 0, 0, 0, 129, 0, 0, 0, 1, 1, 0, 0, // 25
+    128, 1, 129, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, // 26
+    128, 0, 129, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0, // 27
+    128, 0, 0, 1, 0, 1, 1, 1, 129, 1, 1, 0, 1, 0, 0, 0, // 28
+    128, 0, 0, 0, 1, 1, 1, 1, 129, 1, 1, 1, 0, 0, 0, 0, // 29
+    128, 1, 129, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, // 30
+    128, 0, 129, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, // 31
+    128, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 129, // 32
+    128, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 129, // 33
+    128, 1, 0, 1, 1, 0, 129, 0, 0, 1, 0, 1, 1, 0, 1, 0, // 34
+    128, 0, 1, 1, 0, 0, 1, 1, 129, 1, 0, 0, 1, 1, 0, 0, // 35
+    128, 0, 129, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, // 36
+    128, 1, 0, 1, 0, 1, 0, 1, 129, 0, 1, 0, 1, 0, 1, 0, // 37
+    128, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 129, // 38
+    128, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 129, // 39
+    128, 1, 129, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, // 40
+    128, 0, 0, 1, 0, 0, 1, 1, 129, 1, 0, 0, 1, 0, 0, 0, // 41
+    128, 0, 129, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, // 42
+    128, 0, 129, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0, // 43
+    128, 1, 129, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0, // 44
+    128, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 129, // 45
+    128, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 129, // 46
+    128, 0, 0, 0, 0, 1, 129, 0, 0, 1, 1, 0, 0, 0, 0, 0, // 47
+    128, 1, 0, 0, 1, 1, 129, 0, 0, 1, 0, 0, 0, 0, 0, 0, // 48
+    128, 0, 129, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, // 49
+    128, 0, 0, 0, 0, 0, 129, 0, 0, 1, 1, 1, 0, 0, 1, 0, // 50
+    128, 0, 0, 0, 0, 1, 0, 0, 129, 1, 1, 0, 0, 1, 0, 0, // 51
+    128, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 129, // 52
+    128, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 129, // 53
+    128, 1, 129, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, // 54
+    128, 0, 129, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, // 55
+    128, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 129, // 56
+    128, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 129, // 57
+    128, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 129, // 58
+    128, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 129, // 59
+    128, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 129, // 60
+    128, 0, 129, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, // 61
+    128, 0, 129, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, // 62
+    128, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 129, // 63
+]
+
+// 3-subset BPTC partition table (64 partitions x 16 texels; MSB 0x80 marks fix-up index).
+priv const BPTC_PARTITIONS_3: [u8; 1024] = [
+    128, 0, 1, 129, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 130, // 0
+    128, 0, 0, 129, 0, 0, 1, 1, 130, 2, 1, 1, 2, 2, 2, 1, // 1
+    128, 0, 0, 0, 2, 0, 0, 1, 130, 2, 1, 1, 2, 2, 1, 129, // 2
+    128, 2, 2, 130, 0, 0, 2, 2, 0, 0, 1, 1, 0, 1, 1, 129, // 3
+    128, 0, 0, 0, 0, 0, 0, 0, 129, 1, 2, 2, 1, 1, 2, 130, // 4
+    128, 0, 1, 129, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 2, 130, // 5
+    128, 0, 2, 130, 0, 0, 2, 2, 1, 1, 1, 1, 1, 1, 1, 129, // 6
+    128, 0, 1, 1, 0, 0, 1, 1, 130, 2, 1, 1, 2, 2, 1, 129, // 7
+    128, 0, 0, 0, 0, 0, 0, 0, 129, 1, 1, 1, 2, 2, 2, 130, // 8
+    128, 0, 0, 0, 1, 1, 1, 1, 129, 1, 1, 1, 2, 2, 2, 130, // 9
+    128, 0, 0, 0, 1, 1, 129, 1, 2, 2, 2, 2, 2, 2, 2, 130, // 10
+    128, 0, 1, 2, 0, 0, 129, 2, 0, 0, 1, 2, 0, 0, 1, 130, // 11
+    128, 1, 1, 2, 0, 1, 129, 2, 0, 1, 1, 2, 0, 1, 1, 130, // 12
+    128, 1, 2, 2, 0, 129, 2, 2, 0, 1, 2, 2, 0, 1, 2, 130, // 13
+    128, 0, 1, 129, 0, 1, 1, 2, 1, 1, 2, 2, 1, 2, 2, 130, // 14
+    128, 0, 1, 129, 2, 0, 0, 1, 130, 2, 0, 0, 2, 2, 2, 0, // 15
+    128, 0, 0, 129, 0, 0, 1, 1, 0, 1, 1, 2, 1, 1, 2, 130, // 16
+    128, 1, 1, 129, 0, 0, 1, 1, 130, 0, 0, 1, 2, 2, 0, 0, // 17
+    128, 0, 0, 0, 1, 1, 2, 2, 129, 1, 2, 2, 1, 1, 2, 130, // 18
+    128, 0, 2, 130, 0, 0, 2, 2, 0, 0, 2, 2, 1, 1, 1, 129, // 19
+    128, 1, 1, 129, 0, 1, 1, 1, 0, 2, 2, 2, 0, 2, 2, 130, // 20
+    128, 0, 0, 129, 0, 0, 0, 1, 130, 2, 2, 1, 2, 2, 2, 1, // 21
+    128, 0, 0, 0, 0, 0, 129, 1, 0, 1, 2, 2, 0, 1, 2, 130, // 22
+    128, 0, 0, 0, 1, 1, 0, 0, 130, 2, 129, 0, 2, 2, 1, 0, // 23
+    128, 1, 2, 130, 0, 129, 2, 2, 0, 0, 1, 1, 0, 0, 0, 0, // 24
+    128, 0, 1, 2, 0, 0, 1, 2, 129, 1, 2, 2, 2, 2, 2, 130, // 25
+    128, 1, 1, 0, 1, 2, 130, 1, 129, 2, 2, 1, 0, 1, 1, 0, // 26
+    128, 0, 0, 0, 0, 1, 129, 0, 1, 2, 130, 1, 1, 2, 2, 1, // 27
+    128, 0, 2, 2, 1, 1, 0, 2, 129, 1, 0, 2, 0, 0, 2, 130, // 28
+    128, 1, 1, 0, 0, 129, 1, 0, 2, 0, 0, 2, 2, 2, 2, 130, // 29
+    128, 0, 1, 1, 0, 1, 2, 2, 0, 1, 130, 2, 0, 0, 1, 129, // 30
+    128, 0, 0, 0, 2, 0, 0, 0, 130, 2, 1, 1, 2, 2, 2, 129, // 31
+    128, 0, 0, 0, 0, 0, 0, 2, 129, 1, 2, 2, 1, 2, 2, 130, // 32
+    128, 2, 2, 130, 0, 0, 2, 2, 0, 0, 1, 2, 0, 0, 1, 129, // 33
+    128, 0, 1, 129, 0, 0, 1, 2, 0, 0, 2, 2, 0, 2, 2, 130, // 34
+    128, 1, 2, 0, 0, 129, 2, 0, 0, 1, 130, 0, 0, 1, 2, 0, // 35
+    128, 0, 0, 0, 1, 1, 129, 1, 2, 2, 130, 2, 0, 0, 0, 0, // 36
+    128, 1, 2, 0, 1, 2, 0, 1, 130, 0, 129, 2, 0, 1, 2, 0, // 37
+    128, 1, 2, 0, 2, 0, 1, 2, 129, 130, 0, 1, 0, 1, 2, 0, // 38
+    128, 0, 1, 1, 2, 2, 0, 0, 1, 1, 130, 2, 0, 0, 1, 129, // 39
+    128, 0, 1, 1, 1, 1, 130, 2, 2, 2, 0, 0, 0, 0, 1, 129, // 40
+    128, 1, 0, 129, 0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 130, // 41
+    128, 0, 0, 0, 0, 0, 0, 0, 130, 1, 2, 1, 2, 1, 2, 129, // 42
+    128, 0, 2, 2, 1, 129, 2, 2, 0, 0, 2, 2, 1, 1, 2, 130, // 43
+    128, 0, 2, 130, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 1, 129, // 44
+    128, 2, 2, 0, 1, 2, 130, 1, 0, 2, 2, 0, 1, 2, 2, 129, // 45
+    128, 1, 0, 1, 2, 2, 130, 2, 2, 2, 2, 2, 0, 1, 0, 129, // 46
+    128, 0, 0, 0, 2, 1, 2, 1, 130, 1, 2, 1, 2, 1, 2, 129, // 47
+    128, 1, 0, 129, 0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 130, // 48
+    128, 2, 2, 130, 0, 1, 1, 1, 0, 2, 2, 2, 0, 1, 1, 129, // 49
+    128, 0, 0, 2, 1, 129, 1, 2, 0, 0, 0, 2, 1, 1, 1, 130, // 50
+    128, 0, 0, 0, 2, 129, 1, 2, 2, 1, 1, 2, 2, 1, 1, 130, // 51
+    128, 2, 2, 2, 0, 129, 1, 1, 0, 1, 1, 1, 0, 2, 2, 130, // 52
+    128, 0, 0, 2, 1, 1, 1, 2, 129, 1, 1, 2, 0, 0, 0, 130, // 53
+    128, 1, 1, 0, 0, 129, 1, 0, 0, 1, 1, 0, 2, 2, 2, 130, // 54
+    128, 0, 0, 0, 0, 0, 0, 0, 2, 1, 129, 2, 2, 1, 1, 130, // 55
+    128, 1, 1, 0, 0, 129, 1, 0, 2, 2, 2, 2, 2, 2, 2, 130, // 56
+    128, 0, 2, 2, 0, 0, 1, 1, 0, 0, 129, 1, 0, 0, 2, 130, // 57
+    128, 0, 2, 2, 1, 1, 2, 2, 129, 1, 2, 2, 0, 0, 2, 130, // 58
+    128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 129, 1, 130, // 59
+    128, 0, 0, 130, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 129, // 60
+    128, 2, 2, 2, 1, 2, 2, 2, 0, 2, 2, 2, 129, 2, 2, 130, // 61
+    128, 1, 0, 129, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 130, // 62
+    128, 1, 1, 129, 2, 0, 1, 1, 130, 2, 0, 1, 2, 2, 2, 0, // 63
+]
+
+priv const BPTC_WEIGHT2: [u32; 4] = [0, 21, 43, 64]
+priv const BPTC_WEIGHT3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64]
+priv const BPTC_WEIGHT4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+
+priv fn bptc_interp_u32(a: u32, b: u32, weight: u32) -> u32 {
+    (a * (64 - weight) + b * weight + 32) >> 6
+}
+
+priv fn bptc_interp_i32(a: i32, b: i32, weight: i32) -> i32 {
+    (a * (64 - weight) + b * weight + 32) >> 6
+}
+
+// --- BC1 (DXT1) & BC3 (DXT5) ---
+
+priv fn decode_bc1_color_block(block: [u8], mut out: [u8], out_base: u64, pitch: u64, only_opaque: bool) {
+    let c0 = std.bytes.load_u16_le(block, 0)
+    let c1 = std.bytes.load_u16_le(block, 2)
+    let r0 = (c0.to_u32() >> 11) & 0x1F
+    let g0 = (c0.to_u32() >> 5) & 0x3F
+    let b0 = c0.to_u32() & 0x1F
+    let r1 = (c1.to_u32() >> 11) & 0x1F
+    let g1 = (c1.to_u32() >> 5) & 0x3F
+    let b1 = c1.to_u32() & 0x1F
+
+    let pal: [[u8; 4]; 4] = [[0, 0, 0, 255]; 4]
+    pal[0] = [((r0 * 527 + 23) >> 6).to_u8(), ((g0 * 259 + 33) >> 6).to_u8(), ((b0 * 527 + 23) >> 6).to_u8(), 255]
+    pal[1] = [((r1 * 527 + 23) >> 6).to_u8(), ((g1 * 259 + 33) >> 6).to_u8(), ((b1 * 527 + 23) >> 6).to_u8(), 255]
+
+    if c0 > c1 || only_opaque {
+        pal[2] = [
+            (((2 * r0 + r1) * 351 + 61) >> 7).to_u8(),
+            (((2 * g0 + g1) * 2763 + 1039) >> 11).to_u8(),
+            (((2 * b0 + b1) * 351 + 61) >> 7).to_u8(),
+            255,
+        ]
+        pal[3] = [
+            (((r0 + 2 * r1) * 351 + 61) >> 7).to_u8(),
+            (((g0 + 2 * g1) * 2763 + 1039) >> 11).to_u8(),
+            (((b0 + 2 * b1) * 351 + 61) >> 7).to_u8(),
+            255,
+        ]
+    } else {
+        pal[2] = [
+            (((r0 + r1) * 1053 + 125) >> 8).to_u8(),
+            (((g0 + g1) * 4145 + 1019) >> 11).to_u8(),
+            (((b0 + b1) * 1053 + 125) >> 8).to_u8(),
+            255,
+        ]
+        pal[3] = [0, 0, 0, 0]
+    }
+
+    let indices = std.bytes.load_u32_le(block, 4)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let idx = (indices & 3).to_u64()
+            let dst = out_base + y * pitch + x * 4
+            out[dst] = pal[idx][0]
+            out[dst + 1] = pal[idx][1]
+            out[dst + 2] = pal[idx][2]
+            out[dst + 3] = pal[idx][3]
+            indices = indices >> 2
+        }
+    }
+}
+
+priv fn decode_smooth_alpha(block: [u8], mut out: [u8], out_base: u64, pitch: u64, pixel_stride: u64) {
+    let a: [u32; 8] = [0; 8]
+    a[0] = block[0].to_u32()
+    a[1] = block[1].to_u32()
+    if a[0] > a[1] {
+        a[2] = (6 * a[0] + a[1] + 1) / 7
+        a[3] = (5 * a[0] + 2 * a[1] + 1) / 7
+        a[4] = (4 * a[0] + 3 * a[1] + 1) / 7
+        a[5] = (3 * a[0] + 4 * a[1] + 1) / 7
+        a[6] = (2 * a[0] + 5 * a[1] + 1) / 7
+        a[7] = (a[0] + 6 * a[1] + 1) / 7
+    } else {
+        a[2] = (4 * a[0] + a[1] + 1) / 5
+        a[3] = (3 * a[0] + 2 * a[1] + 1) / 5
+        a[4] = (2 * a[0] + 3 * a[1] + 1) / 5
+        a[5] = (a[0] + 4 * a[1] + 1) / 5
+        a[6] = 0
+        a[7] = 255
+    }
+    let indices = std.bytes.load_u64_le(block, 0) >> 16
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            out[out_base + y * pitch + x * pixel_stride] = a[indices & 7].to_u8()
+            indices = indices >> 3
+        }
+    }
+}
+
+/// Decodes one 8-byte BC1 (DXT1) block into RGBA8 at `out[out_base..]` with row stride `pitch`.
+pub fn decode_bc1_block(block: [u8], mut out: [u8], out_base: u64, pitch: u64) {
+    decode_bc1_color_block(block, mut out, out_base, pitch, false)
+}
+
+/// Decodes one 16-byte BC3 (DXT5) block into RGBA8 at `out[out_base..]` with row stride `pitch`.
+pub fn decode_bc3_block(block: [u8], mut out: [u8], out_base: u64, pitch: u64) {
+    decode_bc1_color_block(block[8..16], mut out, out_base, pitch, true)
+    decode_smooth_alpha(block[0..8], mut out, out_base + 3, pitch, 4)
+}
+
+// --- BC4 (ATI1N) & BC5 (ATI2N) ---
+
+priv fn decode_bc4_channel(block: [u8], mut out: [u8], out_base: u64, pitch: u64, pixel_stride: u64, is_signed: bool) {
+    let w4: [i32; 4] = [13107, 26215, 39321, 52429]
+    let w6: [i32; 6] = [9363, 18724, 28086, 37450, 46812, 56173]
+    let a: [i32; 8] = [0; 8]
+    if is_signed {
+        let a0 = block[0].to_i8().to_i32()
+        let a1 = block[1].to_i8().to_i32()
+        a[0] = if a0 < -127 { -127 } else { a0 }
+        a[1] = if a1 < -127 { -127 } else { a1 }
+    } else {
+        a[0] = block[0].to_i32()
+        a[1] = block[1].to_i32()
+    }
+    if a[0] > a[1] {
+        a[2] = (w6[5] * a[0] + w6[0] * a[1] + 32768) >> 16
+        a[3] = (w6[4] * a[0] + w6[1] * a[1] + 32768) >> 16
+        a[4] = (w6[3] * a[0] + w6[2] * a[1] + 32768) >> 16
+        a[5] = (w6[2] * a[0] + w6[3] * a[1] + 32768) >> 16
+        a[6] = (w6[1] * a[0] + w6[4] * a[1] + 32768) >> 16
+        a[7] = (w6[0] * a[0] + w6[5] * a[1] + 32768) >> 16
+    } else {
+        a[2] = (w4[3] * a[0] + w4[0] * a[1] + 32768) >> 16
+        a[3] = (w4[2] * a[0] + w4[1] * a[1] + 32768) >> 16
+        a[4] = (w4[1] * a[0] + w4[2] * a[1] + 32768) >> 16
+        a[5] = (w4[0] * a[0] + w4[3] * a[1] + 32768) >> 16
+        a[6] = if is_signed { -127 } else { 0 }
+        a[7] = if is_signed { 127 } else { 255 }
+    }
+    let indices = std.bytes.load_u64_le(block, 0) >> 16
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            out[out_base + y * pitch + x * pixel_stride] = (a[indices & 7] & 0xFF).to_u8()
+            indices = indices >> 3
+        }
+    }
+}
+
+/// Decodes one 8-byte BC4 (ATI1N) block into RGBA8 (`R, R, R, 255`).
+pub fn decode_bc4_block_rgba8(block: [u8], mut out: [u8], out_base: u64, pitch: u64) {
+    let ch: [u8; 16] = [0; 16]
+    decode_bc4_channel(block, mut ch, 0, 4, 1, false)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let v = ch[y * 4 + x]
+            let dst = out_base + y * pitch + x * 4
+            out[dst] = v; out[dst + 1] = v; out[dst + 2] = v; out[dst + 3] = 255
+        }
+    }
+}
+
+/// Decodes one 16-byte BC5 (ATI2N) block into RGBA8 (`R, G, 0, 255`).
+pub fn decode_bc5_block_rgba8(block: [u8], mut out: [u8], out_base: u64, pitch: u64) {
+    let rch: [u8; 16] = [0; 16]
+    let gch: [u8; 16] = [0; 16]
+    decode_bc4_channel(block[0..8], mut rch, 0, 4, 1, false)
+    decode_bc4_channel(block[8..16], mut gch, 0, 4, 1, false)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let idx = y * 4 + x
+            let dst = out_base + y * pitch + x * 4
+            out[dst] = rch[idx]; out[dst + 1] = gch[idx]; out[dst + 2] = 0; out[dst + 3] = 255
+        }
+    }
+}
+
+// --- BC6H (All 14 Modes, Unsigned & Signed HDR Half-Float) ---
+
+priv const BC6H_BITS_W: [u32; 14] = [10, 7, 11, 11, 11, 9, 8, 8, 8, 6, 10, 11, 12, 16]
+priv const BC6H_BITS_DR: [u32; 14] = [5, 6, 5, 4, 4, 5, 6, 5, 5, 6, 10, 9, 8, 4]
+priv const BC6H_BITS_DG: [u32; 14] = [5, 6, 4, 5, 4, 5, 5, 6, 5, 6, 10, 9, 8, 4]
+priv const BC6H_BITS_DB: [u32; 14] = [5, 6, 4, 4, 5, 5, 5, 5, 6, 6, 10, 9, 8, 4]
+
+priv fn bc6h_extend_sign(val: i32, bits: u32) -> i32 {
+    if bits == 0 || bits >= 32 { return val }
+    let mask = (1u32 << bits) - 1
+    let sign_bit = 1u32 << (bits - 1)
+    let v = val.to_u32() & mask
+    if (v & sign_bit) != 0 {
+        (v | (mask ^ 0xFFFF_FFFFu32)).to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+@overflow(wrap)
+priv fn bc6h_transform_inverse(val: i32, a0: i32, bits: u32, is_signed: bool) -> i32 {
+    let mask = ((1u32 << bits) - 1).to_i32()
+    let v = (val + a0) & mask
+    if is_signed { bc6h_extend_sign(v, bits) } else { v }
+}
+
+priv fn bc6h_unquantize(val_in: i32, bits: u32, is_signed: bool) -> i32 {
+    if !is_signed {
+        if bits >= 15 { return val_in }
+        if val_in == 0 { return 0 }
+        let max_v = ((1u32 << bits) - 1).to_i32()
+        if val_in == max_v { return 0xFFFF }
+        return (((val_in.to_u32() << 16) + 0x8000u32) >> bits).to_i32()
+    }
+    if bits >= 16 { return val_in }
+    let val = val_in
+    let neg = false
+    if val < 0 {
+        neg = true
+        val = 0 - val
+    }
+    let unq: i32 = if val == 0 {
+        0
+    } else if val >= ((1u32 << (bits - 1)) - 1).to_i32() {
+        0x7FFF
+    } else {
+        (((val.to_u32() << 15) + 0x4000u32) >> (bits - 1)).to_i32()
+    }
+    if neg { 0 - unq } else { unq }
+}
+
+priv fn bc6h_finish_unquantize(val_in: i32, is_signed: bool) -> u16 {
+    if !is_signed {
+        return ((val_in * 31) >> 6).to_u16()
+    }
+    let scaled: i32 = if val_in < 0 {
+        0 - (((0 - val_in) * 31) >> 5)
+    } else {
+        (val_in * 31) >> 5
+    }
+    if scaled < 0 {
+        (0x8000u32 | (0 - scaled).to_u32()).to_u16()
+    } else {
+        scaled.to_u16()
+    }
+}
+
+/// Decodes one 16-byte BC6H block into 4x4 RGB IEEE-754 binary16 values (`48 u16`s).
+pub fn decode_bc6h_block_half(block: [u8], is_signed: bool) -> [u16; 48] {
+    let out: [u16; 48] = [0; 48]
+    let bs = BcBitstream.new(block)
+    let r: [i32; 4] = [0; 4]
+    let g: [i32; 4] = [0; 4]
+    let b: [i32; 4] = [0; 4]
+
+    let raw_mode = bs.read_bits(2)
+    if raw_mode > 1 {
+        raw_mode = raw_mode | (bs.read_bits(3) << 2)
+    }
+
+    let partition: u64 = 0
+    let mode: u64 = 0
+
+    match raw_mode {
+        0b00 => {
+            g[2] |= bs.read_bit_i32() << 4
+            b[2] |= bs.read_bit_i32() << 4
+            b[3] |= bs.read_bit_i32() << 4
+            r[0] |= bs.read_bits_i32(10)
+            g[0] |= bs.read_bits_i32(10)
+            b[0] |= bs.read_bits_i32(10)
+            r[1] |= bs.read_bits_i32(5)
+            g[3] |= bs.read_bit_i32() << 4
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32()
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 2
+            r[3] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 3
+            partition = bs.read_bits(5).to_u64()
+            mode = 0
+        }
+        0b01 => {
+            g[2] |= bs.read_bit_i32() << 5
+            g[3] |= bs.read_bit_i32() << 4
+            g[3] |= bs.read_bit_i32() << 5
+            r[0] |= bs.read_bits_i32(7)
+            b[3] |= bs.read_bit_i32()
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bit_i32() << 4
+            g[0] |= bs.read_bits_i32(7)
+            b[2] |= bs.read_bit_i32() << 5
+            b[3] |= bs.read_bit_i32() << 2
+            g[2] |= bs.read_bit_i32() << 4
+            b[0] |= bs.read_bits_i32(7)
+            b[3] |= bs.read_bit_i32() << 3
+            b[3] |= bs.read_bit_i32() << 5
+            b[3] |= bs.read_bit_i32() << 4
+            r[1] |= bs.read_bits_i32(6)
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(6)
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(6)
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(6)
+            r[3] |= bs.read_bits_i32(6)
+            partition = bs.read_bits(5).to_u64()
+            mode = 1
+        }
+        0b00010 => {
+            r[0] |= bs.read_bits_i32(10)
+            g[0] |= bs.read_bits_i32(10)
+            b[0] |= bs.read_bits_i32(10)
+            r[1] |= bs.read_bits_i32(5)
+            r[0] |= bs.read_bit_i32() << 10
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(4)
+            g[0] |= bs.read_bit_i32() << 10
+            b[3] |= bs.read_bit_i32()
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(4)
+            b[0] |= bs.read_bit_i32() << 10
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 2
+            r[3] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 3
+            partition = bs.read_bits(5).to_u64()
+            mode = 2
+        }
+        0b00110 => {
+            r[0] |= bs.read_bits_i32(10)
+            g[0] |= bs.read_bits_i32(10)
+            b[0] |= bs.read_bits_i32(10)
+            r[1] |= bs.read_bits_i32(4)
+            r[0] |= bs.read_bit_i32() << 10
+            g[3] |= bs.read_bit_i32() << 4
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(5)
+            g[0] |= bs.read_bit_i32() << 10
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(4)
+            b[0] |= bs.read_bit_i32() << 10
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(4)
+            b[3] |= bs.read_bit_i32()
+            b[3] |= bs.read_bit_i32() << 2
+            r[3] |= bs.read_bits_i32(4)
+            g[2] |= bs.read_bit_i32() << 4
+            b[3] |= bs.read_bit_i32() << 3
+            partition = bs.read_bits(5).to_u64()
+            mode = 3
+        }
+        0b01010 => {
+            r[0] |= bs.read_bits_i32(10)
+            g[0] |= bs.read_bits_i32(10)
+            b[0] |= bs.read_bits_i32(10)
+            r[1] |= bs.read_bits_i32(4)
+            r[0] |= bs.read_bit_i32() << 10
+            b[2] |= bs.read_bit_i32() << 4
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(4)
+            g[0] |= bs.read_bit_i32() << 10
+            b[3] |= bs.read_bit_i32()
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(5)
+            b[0] |= bs.read_bit_i32() << 10
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(4)
+            b[3] |= bs.read_bit_i32() << 1
+            b[3] |= bs.read_bit_i32() << 2
+            r[3] |= bs.read_bits_i32(4)
+            b[3] |= bs.read_bit_i32() << 4
+            b[3] |= bs.read_bit_i32() << 3
+            partition = bs.read_bits(5).to_u64()
+            mode = 4
+        }
+        0b01110 => {
+            r[0] |= bs.read_bits_i32(9)
+            b[2] |= bs.read_bit_i32() << 4
+            g[0] |= bs.read_bits_i32(9)
+            g[2] |= bs.read_bit_i32() << 4
+            b[0] |= bs.read_bits_i32(9)
+            b[3] |= bs.read_bit_i32() << 4
+            r[1] |= bs.read_bits_i32(5)
+            g[3] |= bs.read_bit_i32() << 4
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32()
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 2
+            r[3] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 3
+            partition = bs.read_bits(5).to_u64()
+            mode = 5
+        }
+        0b10010 => {
+            r[0] |= bs.read_bits_i32(8)
+            g[3] |= bs.read_bit_i32() << 4
+            b[2] |= bs.read_bit_i32() << 4
+            g[0] |= bs.read_bits_i32(8)
+            b[3] |= bs.read_bit_i32() << 2
+            g[2] |= bs.read_bit_i32() << 4
+            b[0] |= bs.read_bits_i32(8)
+            b[3] |= bs.read_bit_i32() << 3
+            b[3] |= bs.read_bit_i32() << 4
+            r[1] |= bs.read_bits_i32(6)
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32()
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(6)
+            r[3] |= bs.read_bits_i32(6)
+            partition = bs.read_bits(5).to_u64()
+            mode = 6
+        }
+        0b10110 => {
+            r[0] |= bs.read_bits_i32(8)
+            b[3] |= bs.read_bit_i32()
+            b[2] |= bs.read_bit_i32() << 4
+            g[0] |= bs.read_bits_i32(8)
+            g[2] |= bs.read_bit_i32() << 5
+            g[2] |= bs.read_bit_i32() << 4
+            b[0] |= bs.read_bits_i32(8)
+            g[3] |= bs.read_bit_i32() << 5
+            b[3] |= bs.read_bit_i32() << 4
+            r[1] |= bs.read_bits_i32(5)
+            g[3] |= bs.read_bit_i32() << 4
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(6)
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 2
+            r[3] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 3
+            partition = bs.read_bits(5).to_u64()
+            mode = 7
+        }
+        0b11010 => {
+            r[0] |= bs.read_bits_i32(8)
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bit_i32() << 4
+            g[0] |= bs.read_bits_i32(8)
+            b[2] |= bs.read_bit_i32() << 5
+            g[2] |= bs.read_bit_i32() << 4
+            b[0] |= bs.read_bits_i32(8)
+            b[3] |= bs.read_bit_i32() << 5
+            b[3] |= bs.read_bit_i32() << 4
+            r[1] |= bs.read_bits_i32(5)
+            g[3] |= bs.read_bit_i32() << 4
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32()
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(6)
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 2
+            r[3] |= bs.read_bits_i32(5)
+            b[3] |= bs.read_bit_i32() << 3
+            partition = bs.read_bits(5).to_u64()
+            mode = 8
+        }
+        0b11110 => {
+            r[0] |= bs.read_bits_i32(6)
+            g[3] |= bs.read_bit_i32() << 4
+            b[3] |= bs.read_bit_i32()
+            b[3] |= bs.read_bit_i32() << 1
+            b[2] |= bs.read_bit_i32() << 4
+            g[0] |= bs.read_bits_i32(6)
+            g[2] |= bs.read_bit_i32() << 5
+            b[2] |= bs.read_bit_i32() << 5
+            b[3] |= bs.read_bit_i32() << 2
+            g[2] |= bs.read_bit_i32() << 4
+            b[0] |= bs.read_bits_i32(6)
+            g[3] |= bs.read_bit_i32() << 5
+            b[3] |= bs.read_bit_i32() << 3
+            b[3] |= bs.read_bit_i32() << 5
+            b[3] |= bs.read_bit_i32() << 4
+            r[1] |= bs.read_bits_i32(6)
+            g[2] |= bs.read_bits_i32(4)
+            g[1] |= bs.read_bits_i32(6)
+            g[3] |= bs.read_bits_i32(4)
+            b[1] |= bs.read_bits_i32(6)
+            b[2] |= bs.read_bits_i32(4)
+            r[2] |= bs.read_bits_i32(6)
+            r[3] |= bs.read_bits_i32(6)
+            partition = bs.read_bits(5).to_u64()
+            mode = 9
+        }
+        0b00011 => {
+            r[0] |= bs.read_bits_i32(10)
+            g[0] |= bs.read_bits_i32(10)
+            b[0] |= bs.read_bits_i32(10)
+            r[1] |= bs.read_bits_i32(10)
+            g[1] |= bs.read_bits_i32(10)
+            b[1] |= bs.read_bits_i32(10)
+            mode = 10
+        }
+        0b00111 => {
+            r[0] |= bs.read_bits_i32(10)
+            g[0] |= bs.read_bits_i32(10)
+            b[0] |= bs.read_bits_i32(10)
+            r[1] |= bs.read_bits_i32(9)
+            r[0] |= bs.read_bit_i32() << 10
+            g[1] |= bs.read_bits_i32(9)
+            g[0] |= bs.read_bit_i32() << 10
+            b[1] |= bs.read_bits_i32(9)
+            b[0] |= bs.read_bit_i32() << 10
+            mode = 11
+        }
+        0b01011 => {
+            r[0] |= bs.read_bits_i32(10)
+            g[0] |= bs.read_bits_i32(10)
+            b[0] |= bs.read_bits_i32(10)
+            r[1] |= bs.read_bits_i32(8)
+            r[0] |= bs.read_bits_rev(2) << 10
+            g[1] |= bs.read_bits_i32(8)
+            g[0] |= bs.read_bits_rev(2) << 10
+            b[1] |= bs.read_bits_i32(8)
+            b[0] |= bs.read_bits_rev(2) << 10
+            mode = 12
+        }
+        0b01111 => {
+            r[0] |= bs.read_bits_i32(10)
+            g[0] |= bs.read_bits_i32(10)
+            b[0] |= bs.read_bits_i32(10)
+            r[1] |= bs.read_bits_i32(4)
+            r[0] |= bs.read_bits_rev(6) << 10
+            g[1] |= bs.read_bits_i32(4)
+            g[0] |= bs.read_bits_rev(6) << 10
+            b[1] |= bs.read_bits_i32(4)
+            b[0] |= bs.read_bits_rev(6) << 10
+            mode = 13
+        }
+        _ => return out
+    }
+
+    let ep_count: u64 = if mode >= 10 { 2 } else { 4 }
+    let w_bits = BC6H_BITS_W[mode]
+    if is_signed {
+        r[0] = bc6h_extend_sign(r[0], w_bits)
+        g[0] = bc6h_extend_sign(g[0], w_bits)
+        b[0] = bc6h_extend_sign(b[0], w_bits)
+    }
+    if (mode != 9 && mode != 10) || is_signed {
+        for i in 1..ep_count {
+            r[i] = bc6h_extend_sign(r[i], BC6H_BITS_DR[mode])
+            g[i] = bc6h_extend_sign(g[i], BC6H_BITS_DG[mode])
+            b[i] = bc6h_extend_sign(b[i], BC6H_BITS_DB[mode])
+        }
+    }
+    if mode != 9 && mode != 10 {
+        for i in 1..ep_count {
+            r[i] = bc6h_transform_inverse(r[i], r[0], w_bits, is_signed)
+            g[i] = bc6h_transform_inverse(g[i], g[0], w_bits, is_signed)
+            b[i] = bc6h_transform_inverse(b[i], b[0], w_bits, is_signed)
+        }
+    }
+    for i in 0..ep_count {
+        r[i] = bc6h_unquantize(r[i], w_bits, is_signed)
+        g[i] = bc6h_unquantize(g[i], w_bits, is_signed)
+        b[i] = bc6h_unquantize(b[i], w_bits, is_signed)
+    }
+
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let pset: u64 = if mode >= 10 {
+                if (y | x) != 0 { 0 } else { 128 }
+            } else {
+                BPTC_PARTITIONS_2[partition * 16 + y * 4 + x].to_u64()
+            }
+            let idx_bits: u32 = if mode >= 10 { 4 } else { 3 }
+            if (pset & 0x80) != 0 { idx_bits -= 1 }
+            let subset = pset & 1
+            let idx = bs.read_bits(idx_bits).to_u64()
+            let weight: i32 = if mode >= 10 { BPTC_WEIGHT4[idx].to_i32() } else { BPTC_WEIGHT3[idx].to_i32() }
+            let ep = subset * 2
+            let dst = (y * 4 + x) * 3
+            out[dst] = bc6h_finish_unquantize(bptc_interp_i32(r[ep], r[ep + 1], weight), is_signed)
+            out[dst + 1] = bc6h_finish_unquantize(bptc_interp_i32(g[ep], g[ep + 1], weight), is_signed)
+            out[dst + 2] = bc6h_finish_unquantize(bptc_interp_i32(b[ep], b[ep + 1], weight), is_signed)
+        }
+    }
+    out
+}
+
+/// Decodes one 16-byte BC6H block into 4x4 RGB float32 values (`48 f32`s).
+pub fn decode_bc6h_block_f32(block: [u8], is_signed: bool) -> [f32; 48] {
+    let halfs = decode_bc6h_block_half(block, is_signed)
+    let out: [f32; 48] = [0.0; 48]
+    for i in 0..48 {
+        out[i] = f16_to_f32(halfs[i])
+    }
+    out
+}
+
+/// Converts BC6H linear HDR float to 8-bit linear (matching 16-bit HDR PNG high byte).
+pub fn linear_hdr_to_u8(x: f32) -> u8 {
+    if !x.is_finite() { return 0 }
+    let u16_val = (x.clamp(0.0, 1.0) * 65535.0).round().clamp(0.0, 65535.0).to_u16()
+    (u16_val >> 8).to_u8()
+}
+
+/// Decodes one 16-byte BC6H block into RGBA8 (alpha = 255).
+pub fn decode_bc6h_block_rgba8(block: [u8], mut out: [u8], out_base: u64, pitch: u64, is_signed: bool) {
+    let rgb = decode_bc6h_block_f32(block, is_signed)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let si = (y * 4 + x) * 3
+            let di = out_base + y * pitch + x * 4
+            out[di] = linear_hdr_to_u8(rgb[si])
+            out[di + 1] = linear_hdr_to_u8(rgb[si + 1])
+            out[di + 2] = linear_hdr_to_u8(rgb[si + 2])
+            out[di + 3] = 255
+        }
+    }
+}
+
+// --- BC7 (All 8 Modes) ---
+
+priv const BC7_COLOR_BITS: [u32; 8] = [4, 6, 5, 7, 5, 7, 7, 5]
+priv const BC7_ALPHA_BITS: [u32; 8] = [0, 0, 0, 0, 6, 8, 7, 5]
+
+/// Decodes one 16-byte BC7 block (all 8 modes) into RGBA8 at `out[out_base..]` with row stride `pitch`.
+pub fn decode_bc7_block(block: [u8], mut out: [u8], out_base: u64, pitch: u64) {
+    let bs = BcBitstream.new(block)
+    let mode: u64 = 0
+    while mode < 8 && bs.read_bit() == 0 {
+        mode += 1
+    }
+    if mode >= 8 {
+        for y in 0..4u64 {
+            let row = out_base + y * pitch
+            for k in 0..16u64 { out[row + k] = 0 }
+        }
+        return
+    }
+
+    let partition: u64 = 0
+    let num_partitions: u64 = 1
+    let rotation: u32 = 0
+    let index_sel: u32 = 0
+
+    if mode == 0 || mode == 1 || mode == 2 || mode == 3 || mode == 7 {
+        num_partitions = if mode == 0 || mode == 2 { 3 } else { 2 }
+        partition = bs.read_bits(if mode == 0 { 4 } else { 6 }).to_u64()
+    }
+    let num_endpoints = num_partitions * 2
+
+    if mode == 4 || mode == 5 {
+        rotation = bs.read_bits(2)
+        if mode == 4 { index_sel = bs.read_bit() }
+    }
+
+    let endpoints: [[u32; 4]; 6] = [[0; 4]; 6]
+    let cbits = BC7_COLOR_BITS[mode]
+    let abits = BC7_ALPHA_BITS[mode]
+    for ch in 0..3u64 {
+        for ep in 0..num_endpoints {
+            endpoints[ep][ch] = bs.read_bits(cbits)
+        }
+    }
+    if abits > 0 {
+        for ep in 0..num_endpoints {
+            endpoints[ep][3] = bs.read_bits(abits)
+        }
+    }
+
+    let has_pbits: u32 = (0b1100_1011u32 >> mode.to_u32()) & 1
+    if mode == 0 || mode == 1 || mode == 3 || mode == 6 || mode == 7 {
+        for ep in 0..num_endpoints {
+            for ch in 0..4u64 {
+                endpoints[ep][ch] = endpoints[ep][ch] << 1
+            }
+        }
+        if mode == 1 {
+            let p0 = bs.read_bit()
+            let p1 = bs.read_bit()
+            for ch in 0..3u64 {
+                endpoints[0][ch] |= p0
+                endpoints[1][ch] |= p0
+                endpoints[2][ch] |= p1
+                endpoints[3][ch] |= p1
+            }
+        } else if has_pbits != 0 {
+            for ep in 0..num_endpoints {
+                let pb = bs.read_bit()
+                for ch in 0..4u64 {
+                    endpoints[ep][ch] |= pb
+                }
+            }
+        }
+    }
+
+    let cprec = cbits + has_pbits
+    let aprec = abits + has_pbits
+    for ep in 0..num_endpoints {
+        for ch in 0..3u64 {
+            let v = endpoints[ep][ch] << (8 - cprec)
+            endpoints[ep][ch] = v | (v >> cprec)
+        }
+        if abits == 0 {
+            endpoints[ep][3] = 255
+        } else {
+            let v = endpoints[ep][3] << (8 - aprec)
+            endpoints[ep][3] = v | (v >> aprec)
+        }
+    }
+
+    let base_idx_bits: u32 = if mode == 0 || mode == 1 { 3 } else if mode == 6 { 4 } else { 2 }
+    let idx_bits2: u32 = if mode == 4 { 3 } else if mode == 5 { 2 } else { 0 }
+
+    let primary_idx: [u8; 16] = [0; 16]
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let cell = y * 4 + x
+            let pset: u64 = if num_partitions == 1 {
+                if cell != 0 { 0 } else { 128 }
+            } else if num_partitions == 2 {
+                BPTC_PARTITIONS_2[partition * 16 + cell].to_u64()
+            } else {
+                BPTC_PARTITIONS_3[partition * 16 + cell].to_u64()
+            }
+            let bits = if (pset & 0x80) != 0 { base_idx_bits - 1 } else { base_idx_bits }
+            primary_idx[cell] = bs.read_bits(bits).to_u8()
+        }
+    }
+
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let cell = y * 4 + x
+            let pset: u64 = if num_partitions == 1 {
+                0
+            } else if num_partitions == 2 {
+                (BPTC_PARTITIONS_2[partition * 16 + cell] & 3).to_u64()
+            } else {
+                (BPTC_PARTITIONS_3[partition * 16 + cell] & 3).to_u64()
+            }
+            let idx1 = primary_idx[cell].to_u64()
+            let w1: u32 = if base_idx_bits == 2 {
+                BPTC_WEIGHT2[idx1]
+            } else if base_idx_bits == 3 {
+                BPTC_WEIGHT3[idx1]
+            } else {
+                BPTC_WEIGHT4[idx1]
+            }
+
+            let ep0 = pset * 2
+            let ep1 = ep0 + 1
+            let r: u32 = 0
+            let g: u32 = 0
+            let b: u32 = 0
+            let a: u32 = 0
+            if idx_bits2 == 0 {
+                r = bptc_interp_u32(endpoints[ep0][0], endpoints[ep1][0], w1)
+                g = bptc_interp_u32(endpoints[ep0][1], endpoints[ep1][1], w1)
+                b = bptc_interp_u32(endpoints[ep0][2], endpoints[ep1][2], w1)
+                a = bptc_interp_u32(endpoints[ep0][3], endpoints[ep1][3], w1)
+            } else {
+                let bits2 = if cell != 0 { idx_bits2 } else { idx_bits2 - 1 }
+                let idx2 = bs.read_bits(bits2).to_u64()
+                let w2: u32 = if idx_bits2 == 2 { BPTC_WEIGHT2[idx2] } else { BPTC_WEIGHT3[idx2] }
+                let cw = if index_sel == 0 { w1 } else { w2 }
+                let aw = if index_sel == 0 { w2 } else { w1 }
+                r = bptc_interp_u32(endpoints[ep0][0], endpoints[ep1][0], cw)
+                g = bptc_interp_u32(endpoints[ep0][1], endpoints[ep1][1], cw)
+                b = bptc_interp_u32(endpoints[ep0][2], endpoints[ep1][2], cw)
+                a = bptc_interp_u32(endpoints[ep0][3], endpoints[ep1][3], aw)
+            }
+
+            if rotation == 1 {
+                let tmp = a; a = r; r = tmp
+            } else if rotation == 2 {
+                let tmp = a; a = g; g = tmp
+            } else if rotation == 3 {
+                let tmp = a; a = b; b = tmp
+            }
+
+            let dst = out_base + y * pitch + x * 4
+            out[dst] = r.to_u8()
+            out[dst + 1] = g.to_u8()
+            out[dst + 2] = b.to_u8()
+            out[dst + 3] = a.to_u8()
+        }
+    }
+}
+
+// ============================================================================
+// Whole-Image BCn Decoders & VTEX -> RGBA8 Helper
+// ============================================================================
+
+priv fn decode_bcn_image(
+    width: u32,
+    height: u32,
+    blocks: [u8],
+    block_bytes: u64,
+    decode_block: |[u8], mut [u8], u64, u64| -> (),
+) -> Vec<u8> fails { Error } {
+    if width == 0 || height == 0 || width > MAX_DECODE_TEX_DIM || height > MAX_DECODE_TEX_DIM {
+        fail .Corrupt { message: "invalid BCn decode dimensions ${width}x${height}" }
+    }
+    let bw = deadeye.pack.div_ceil_u32(width, 4).to_u64()
+    let bh = deadeye.pack.div_ceil_u32(height, 4).to_u64()
+    let need = checked_mul_u64(checked_mul_u64(bw, bh, "BCn blocks")?, block_bytes, "BCn bytes")?
+    if blocks.len() < need {
+        fail .Truncated { context: "BCn block buffer (${blocks.len()} < $need)" }
+    }
+    let pw = bw * 4
+    let ph = bh * 4
+    let pitch = pw * 4
+    let padded = Vec.with_capacity<u8>(ph * pitch)
+    for _ in 0..(ph * pitch) { padded.push(0) }
+
+    for by in 0..bh {
+        for bx in 0..bw {
+            let boff = (by * bw + bx) * block_bytes
+            let out_off = by * 4 * pitch + bx * 16
+            decode_block(blocks[boff..boff + block_bytes], mut padded.items.slice_mut(0, padded.len()), out_off, pitch)
+        }
+    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    if pw == w64 && ph == h64 {
+        return padded
+    }
+    let out = Vec.with_capacity<u8>(w64 * h64 * 4)
+    let row_len = w64 * 4
+    for y in 0..h64 {
+        let src = y * pitch
+        for k in 0..row_len { out.push(padded[src + k]) }
+    }
+    out
+}
+
+pub fn decode_bc1_rgba8(width: u32, height: u32, blocks: [u8]) -> Vec<u8> fails { Error } {
+    decode_bcn_image(width, height, blocks, 8, { blk, mut dst, off, pitch => decode_bc1_block(blk, mut dst, off, pitch) })?
+}
+
+pub fn decode_bc3_rgba8(width: u32, height: u32, blocks: [u8]) -> Vec<u8> fails { Error } {
+    decode_bcn_image(width, height, blocks, 16, { blk, mut dst, off, pitch => decode_bc3_block(blk, mut dst, off, pitch) })?
+}
+
+pub fn decode_bc4_rgba8(width: u32, height: u32, blocks: [u8]) -> Vec<u8> fails { Error } {
+    decode_bcn_image(width, height, blocks, 8, { blk, mut dst, off, pitch => decode_bc4_block_rgba8(blk, mut dst, off, pitch) })?
+}
+
+pub fn decode_bc5_rgba8(width: u32, height: u32, blocks: [u8]) -> Vec<u8> fails { Error } {
+    decode_bcn_image(width, height, blocks, 16, { blk, mut dst, off, pitch => decode_bc5_block_rgba8(blk, mut dst, off, pitch) })?
+}
+
+pub fn decode_bc6h_rgba8(width: u32, height: u32, blocks: [u8]) -> Vec<u8> fails { Error } {
+    decode_bcn_image(width, height, blocks, 16, { blk, mut dst, off, pitch => decode_bc6h_block_rgba8(blk, mut dst, off, pitch, false) })?
+}
+
+pub fn decode_bc7_rgba8(width: u32, height: u32, blocks: [u8]) -> Vec<u8> fails { Error } {
+    decode_bcn_image(width, height, blocks, 16, { blk, mut dst, off, pitch => decode_bc7_block(blk, mut dst, off, pitch) })?
+}
+
+/// Decodes mip 0 of a `.vtex_c` resource into RGBA8 (`width * height * 4` bytes, top row first).
+pub fn decode_vtex_rgba8(bytes: [u8]) -> (u32, u32, Vec<u8>) fails { Error } {
+    let vtex = parse_vtex(bytes)?
+    let w = vtex.width
+    let h = vtex.height
+    if w == 0 || h == 0 || w > MAX_DECODE_TEX_DIM || h > MAX_DECODE_TEX_DIM {
+        fail .Corrupt { message: "invalid VTEX dimensions ${w}x${h}" }
+    }
+    let mip0 = vtex.read_mip(bytes, 0)?
+    let rgba: Vec<u8> = match vtex.format {
+        .Rgba8888 => {
+            let need = checked_mul_u64(checked_mul_u64(w.to_u64(), h.to_u64(), "RGBA8 pixels")?, 4, "RGBA8 bytes")?
+            if mip0.len() < need { fail .Truncated { context: "RGBA8 mip 0" } }
+            if mip0.len() == need { move mip0 } else { mip0.slice(0, need) }
+        }
+        .Dxt1 => decode_bc1_rgba8(w, h, mip0.view_of())?
+        .Dxt5 => decode_bc3_rgba8(w, h, mip0.view_of())?
+        .Ati1n => decode_bc4_rgba8(w, h, mip0.view_of())?
+        .Ati2n => decode_bc5_rgba8(w, h, mip0.view_of())?
+        .Bc6h => decode_bc6h_rgba8(w, h, mip0.view_of())?
+        .Bc7 => decode_bc7_rgba8(w, h, mip0.view_of())?
+    }
+    (w, h, move rgba)
+}
+
+// ============================================================================
+// Separable Premultiplied-Alpha RGBA8 Resampler (Lanczos-3 / Box-Bilinear)
+// ============================================================================
+
+priv fn sinc(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax < 1e-8 { return 1.0 }
+    let px = std.f64.PI * x
+    px.sin() / px
+}
+
+priv fn lanczos3(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax >= 3.0 { 0.0 } else { sinc(x) * sinc(x / 3.0) }
+}
+
+/// Resizes an RGBA8 image `(src_w x src_h)` to `(dst_w x dst_h)` using separable premultiplied-alpha
+/// Lanczos-3 filtering (scaled support when downscaling for crisp anti-aliased downsampling).
+pub fn resize_rgba8(src: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> fails { Error } {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0
+        || src_w > MAX_DECODE_TEX_DIM || src_h > MAX_DECODE_TEX_DIM
+        || dst_w > MAX_DECODE_TEX_DIM || dst_h > MAX_DECODE_TEX_DIM {
+        fail .Corrupt { message: "invalid resize dimensions ${src_w}x${src_h} -> ${dst_w}x${dst_h}" }
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let need = checked_mul_u64(checked_mul_u64(sw, sh, "resize src")?, 4, "resize src bytes")?
+    if src.len() < need { fail .Truncated { context: "resize_rgba8 source" } }
+    if sw == dw && sh == dh {
+        let b = std.bytes.Bytes.with_capacity(need)
+        b.push_bytes(src[0..need])
+        return std.bytes.Bytes.into_vec(move b)
+    }
+
+    // Horizontal pass into premultiplied f32 RGBA buffer of size (dw x sh).
+    let scale_x = sw.to_f64() / dw.to_f64()
+    let filter_scale_x = if scale_x > 1.0 { scale_x } else { 1.0 }
+    let support_x = 3.0 * filter_scale_x
+    let tmp = Vec.with_capacity<f32>(dw * sh * 4)
+    for _ in 0..(dw * sh * 4) { tmp.push(0.0) }
+
+    for dx in 0..dw {
+        let center = (dx.to_f64() + 0.5) * scale_x - 0.5
+        let x0_f = (center - support_x).ceil()
+        let x1_f = (center + support_x).floor()
+        let x0: i64 = if x0_f < 0.0 { 0 } else { x0_f.to_i64() }
+        let x1: i64 = if x1_f >= sw.to_f64() { sw.to_i64() - 1 } else { x1_f.to_i64() }
+        let x_start: u64 = if x0 < 0 { 0 } else { x0.to_u64() }
+        let x_end: u64 = if x1 < x0 { x_start } else { x1.to_u64() }
+
+        let klen = x_end - x_start + 1
+        let weights = Vec.with_capacity<f64>(klen)
+        let wsum: f64 = 0.0
+        for sx in x_start..=x_end {
+            let w = lanczos3((sx.to_f64() - center) / filter_scale_x)
+            weights.push(w)
+            wsum += w
+        }
+        let inv_w = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 1.0 }
+
+        for sy in 0..sh {
+            let ar: f64 = 0.0
+            let ag: f64 = 0.0
+            let ab: f64 = 0.0
+            let aa: f64 = 0.0
+            let row_off = sy * sw * 4
+            for ki in 0..klen {
+                let w = weights[ki] * inv_w
+                let p = row_off + (x_start + ki) * 4
+                let a = src[p + 3].to_f64() / 255.0
+                ar += (src[p].to_f64() * a) * w
+                ag += (src[p + 1].to_f64() * a) * w
+                ab += (src[p + 2].to_f64() * a) * w
+                aa += src[p + 3].to_f64() * w
+            }
+            let out_p = (sy * dw + dx) * 4
+            tmp[out_p] = ar.to_f32()
+            tmp[out_p + 1] = ag.to_f32()
+            tmp[out_p + 2] = ab.to_f32()
+            tmp[out_p + 3] = aa.to_f32()
+        }
+    }
+
+    // Vertical pass into final RGBA8 buffer (dw x dh), unpremultiplying alpha.
+    let scale_y = sh.to_f64() / dh.to_f64()
+    let filter_scale_y = if scale_y > 1.0 { scale_y } else { 1.0 }
+    let support_y = 3.0 * filter_scale_y
+    let out = Vec.with_capacity<u8>(dw * dh * 4)
+    for _ in 0..(dw * dh * 4) { out.push(0) }
+
+    for dy in 0..dh {
+        let center = (dy.to_f64() + 0.5) * scale_y - 0.5
+        let y0_f = (center - support_y).ceil()
+        let y1_f = (center + support_y).floor()
+        let y0: i64 = if y0_f < 0.0 { 0 } else { y0_f.to_i64() }
+        let y1: i64 = if y1_f >= sh.to_f64() { sh.to_i64() - 1 } else { y1_f.to_i64() }
+        let y_start: u64 = if y0 < 0 { 0 } else { y0.to_u64() }
+        let y_end: u64 = if y1 < y0 { y_start } else { y1.to_u64() }
+
+        let klen = y_end - y_start + 1
+        let weights = Vec.with_capacity<f64>(klen)
+        let wsum: f64 = 0.0
+        for sy in y_start..=y_end {
+            let w = lanczos3((sy.to_f64() - center) / filter_scale_y)
+            weights.push(w)
+            wsum += w
+        }
+        let inv_w = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 1.0 }
+
+        for dx in 0..dw {
+            let ar: f64 = 0.0
+            let ag: f64 = 0.0
+            let ab: f64 = 0.0
+            let aa: f64 = 0.0
+            for ki in 0..klen {
+                let w = weights[ki] * inv_w
+                let p = ((y_start + ki) * dw + dx) * 4
+                ar += tmp[p].to_f64() * w
+                ag += tmp[p + 1].to_f64() * w
+                ab += tmp[p + 2].to_f64() * w
+                aa += tmp[p + 3].to_f64() * w
+            }
+            let a_clamped = aa.clamp(0.0, 255.0)
+            let a_u8 = a_clamped.round().to_u8()
+            let dst_p = (dy * dw + dx) * 4
+            if a_u8 == 0 {
+                out[dst_p] = 0; out[dst_p + 1] = 0; out[dst_p + 2] = 0; out[dst_p + 3] = 0
+            } else {
+                let inv_a = 255.0 / a_clamped
+                out[dst_p] = (ar * inv_a).clamp(0.0, 255.0).round().to_u8()
+                out[dst_p + 1] = (ag * inv_a).clamp(0.0, 255.0).round().to_u8()
+                out[dst_p + 2] = (ab * inv_a).clamp(0.0, 255.0).round().to_u8()
+                out[dst_p + 3] = a_u8
+            }
+        }
+    }
+    out
+}

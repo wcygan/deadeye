@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 1) uniform texture2D u_input;
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D u_output;
+
+const float LOG_LUMA_MIN = -8.0;
+const float LOG_LUMA_MAX = 5.0;
+
+float post_log_luma(vec2 uv) {
+    float l = dot(textureLod(sampler2D(u_input, u_samplers[3]), uv, 0.0).rgb, vec3(0.2126, 0.7152, 0.0722));
+    return clamp(log2(max(l, 0.005)), LOG_LUMA_MIN, LOG_LUMA_MAX);
+}
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= 64u || id.y >= 36u) return;
+    vec2 uv = (vec2(id) + 0.5) / vec2(64.0, 36.0);
+    vec2 d = 0.25 / vec2(64.0, 36.0);
+    float l = 0.25 * (post_log_luma(uv + vec2(-d.x, -d.y))
+                    + post_log_luma(uv + vec2( d.x, -d.y))
+                    + post_log_luma(uv + vec2(-d.x,  d.y))
+                    + post_log_luma(uv + vec2( d.x,  d.y)));
+    imageStore(u_output, ivec2(id), vec4(l, 0.0, 0.0, 1.0));
+}

@@ -1,0 +1,173 @@
+namespace deadeye
+
+const HEADER_H: f32 = 52.0
+const WASH: u32 = 0x21242A
+const SELECT: u32 = 0x34251F
+const SHADE: u32 = 0x0B0C0F
+
+@derive(Copy, Eq)
+enum Tone { Primary, Button, Bare, Selected, Danger, Quiet }
+
+fn text(mut v: ui.View<Msg>, key: str, label: str, size: f32, color: u32, face: u8) {
+    v.text(key, label, type_style(mut v, size, color, face))
+}
+
+fn title(mut v: ui.View<Msg>, label: str) {
+    text(mut v, "title", label, 21.0, INK, ui.FACE_BOLD)
+}
+
+fn caption(mut v: ui.View<Msg>, key: str, label: str) {
+    text(mut v, key, label, 12.0, DIM, ui.FACE_MEDIUM)
+}
+
+fn cell(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, size: f32, color: u32, face: u8, align: ui.TextAlign) {
+    let style = v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(rgb(color)) })
+    v.text_box(key, label, w, px(size + 7.0), style)
+}
+
+fn figure(mut v: ui.View<Msg>, key: str, label: str, w: f32, color: u32) {
+    cell(mut v, key, label, px(w), 13.0, color, ui.FACE_TABULAR_MONO, .Right)
+}
+
+fn panel(mut v: ui.View<Msg>, fill: u32, border: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(fill)), border: .Some(rgb(border)), border_w: 1.0, radius })
+}
+
+fn band(mut v: ui.View<Msg>, active: bool, row: u64) -> ui.StyleId {
+    let odd = row % 2 != 0
+    v.style(ui.Style {
+        bg: .Some(rgb(if active { SELECT } else if odd { 0x1F2126 } else { SURFACE }))
+        hover_bg: .Some(rgb(if active { 0x453127 } else { 0x2A2D34 })), pressed_bg: .Some(rgb(0x3C3532))
+    })
+}
+
+fn line(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { h: px(1.0), style: color_box(mut v, LINE) })
+}
+
+fn divider(mut v: ui.View<Msg>, key: str, h: f32) {
+    v.rect(key, ui.Box { w: px(1.0), h: px(h), style: color_box(mut v, LINE) })
+}
+
+fn input_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(CANVAS)), border_w: 1.0, border: .Some(rgb(STROKE)), radius: 6.0
+        pressed_border: .Some(rgb(ACTION)), hover_border: .Some(rgb(DIM)), caret_ink: .Some(rgb(ACTION))
+        color: .Some(rgb(INK)), font: ui.Font.sized(14.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 8.0)
+    })
+}
+
+fn control_style(mut v: ui.View<Msg>, tone: Tone, size: f32, pad: f32) -> ui.StyleId {
+    let primary = tone == .Primary || tone == .Danger
+    let accent = if tone == .Danger { DANGER } else { ACTION }
+    let outline = tone == .Button || tone == .Selected
+    let bg = if primary { rgb(accent) } else if tone == .Selected { rgb(SOFT) }
+        else if tone == .Button { rgb(RAISED) } else { ui.Color.clear() }
+    let ink = if primary { RAIL } else if tone == .Selected { ACTION } else if tone == .Quiet { DIM }
+        else if tone == .Bare { SUB } else { INK }
+    v.style(ui.Style {
+        font: ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(rgb(ink)), hover_color: .Some(rgb(if primary { RAIL } else if tone == .Selected { 0xFFAB82 } else { INK }))
+        bg: .Some(bg), hover_bg: .Some(rgb(if primary { if tone == .Danger { 0xFF9A9F } else { 0xFF9E75 } }
+            else if tone == .Selected { 0x513024 } else { LINE }))
+        pressed_bg: .Some(rgb(if primary { accent } else { STROKE }))
+        border: .Some(rgb(if tone == .Selected { 0x85472D } else { STROKE }))
+        border_w: if outline { 1.0 } else { 0.0 }, pressed_border: .Some(rgb(ACTION))
+        radius: 6.0, pad: ui.Insets.xy(pad, if size < 13.0 { 6.0 } else { 7.0 })
+    })
+}
+
+fn action(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, move msg: Msg) {
+    let style = control_style(mut v, tone, 13.0, 13.0)
+    v.button_box(key, label, .Hug, px(32.0), style, move msg)
+}
+
+fn small(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, move msg: Msg) {
+    let style = control_style(mut v, tone, 12.0, 9.0)
+    v.button_box(key, label, .Hug, px(27.0), style, move msg)
+}
+
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: u32) {
+    v.system_symbol(key, name, size + 3.0, size, 5, .Color { color: rgb(color) })
+}
+
+fn icon_button(mut v: ui.View<Msg>, key: str, name: str, label: str, tone: Tone, msg: Msg) {
+    let style = control_style(mut v, tone, 13.0, 0.0)
+    v.row(key, ui.Box { w: px(32.0), h: px(32.0), align: .Center, justify: .Center, style, pad: ui.Insets.xy(0.0, 0.0) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(0, label)
+        let color = if tone == .Selected { ACTION } else if tone == .Primary { RAIL } else if tone == .Quiet { DIM } else { INK }
+        symbol(mut v, "icon", name, 15.0, color)
+    }
+}
+
+fn tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, h: f32, msg: Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(RAISED)) })
+    v.col(key, ui.Box { w: .Hug, h: px(h), align: .Center, style }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(0, label)
+        v.row("tab", ui.Box { w: .Hug, h: px(h - 2.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            text(mut v, "label", label, 13.0, if active { INK } else { SUB }, ui.FACE_SEMIBOLD)
+        }
+        if active { v.rect("active", ui.Box { h: px(2.0), style: color_box(mut v, ACTION) }) }
+    }
+}
+
+fn badge(mut v: ui.View<Msg>, s: App, map: str, size: f32) {
+    if s.library.badges.lookup(map) is .Some(id) && !id.is_none() {
+        v.image("badge", ui.Size { w: size, h: size }, id)
+    } else {
+        v.row("badge", ui.Box { w: px(size), h: px(size), align: .Center, justify: .Center,
+            style: panel(mut v, WASH, LINE, 8.0) }) { mut v =>
+            symbol(mut v, "map", "map.fill", size * 0.45, DIM)
+        }
+    }
+}
+
+fn slot_color(side: u8) -> u32 { if side == 3 { CT } else if side == 2 { T } else { DIM } }
+
+fn slot(mut v: ui.View<Msg>, side: u8, number: u64, alive: bool) {
+    let style = v.style(ui.Style { bg: .Some(rgb(if alive { slot_color(side) } else { STROKE })),
+        radius: if side == 3 { 12.0 } else { 4.0 } })
+    v.row("slot", ui.Box { w: px(22.0), h: px(22.0), style, align: .Center, justify: .Center }) { mut v =>
+        text(mut v, "n", "$number", 12.0, if alive { RAIL } else { INK }, ui.FACE_BOLD)
+    }
+}
+
+struct EmptyState {
+    icon: str
+    heading: str
+    info: str
+}
+
+fn empty_state(mut v: ui.View<Msg>, state: EmptyState, label: str, msg: Msg) {
+    v.col("empty", ui.Box { h: .Fill, gap: 13.0, align: .Center, justify: .Center }) { mut v =>
+        symbol(mut v, "icon", state.icon, 33.0, DIM)
+        title(mut v, state.heading)
+        text(mut v, "info", state.info, 14.0, SUB, ui.FACE_REGULAR)
+        v.spacer("gap", px(1.0), px(1.0))
+        action(mut v, "action", label, .Primary, msg.clone())
+    }
+}
+
+fn timestamp(seconds: i32) -> str {
+    let s = std.num.max(0, seconds)
+    let rem = s % 60
+    if rem < 10 { "${s / 60}:0$rem" } else { "${s / 60}:$rem" }
+}
+
+// Counts for labels with a regular English plural.
+fn quantity(n: u64, unit: str) -> str {
+    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+}
+
+fn build_label(build: i32) -> str {
+    if build > 0 { "Game build $build" } else { "Game build unknown" }
+}
+
+fn file_size(size: u64) -> str {
+    let mb = size / 100_000
+    if mb >= 10000 { "${mb / 10000}.${mb % 10000 / 1000} GB" }
+    else { "${mb / 10}.${mb % 10} MB" }
+}
+

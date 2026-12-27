@@ -1,0 +1,220 @@
+namespace deadeye
+
+struct Start {
+    w: f32 = 1440.0
+    h: f32 = 900.0
+    retina: bool = false
+    capture: str = ""
+    benchmark: u64 = 0
+    pace: u64 = 0
+    during: str = ""
+    follow: bool = false
+    page: Page = .Library
+    paths: Vec<str> = []
+    batch: bool = false
+    key: str = ""
+    compare: str = ""
+    other: u64 = 0
+    help: bool = false
+    problem: str = ""
+    round: u64 = 0
+    death: u64 = 0
+    player: u64 = 0
+    tick: i32 = -1
+    layer: Layer = .Plain
+    dialog: Dialog = .None
+    camera: deadeye.perspective.Mode = .Follow
+    packs: str = ""
+    quality: u32 = deadeye.render3d.QUALITY_HIGH
+    quality_set: bool = false
+    xray: bool = false
+}
+
+fn Start.offscreen(opt: Start) -> bool { !opt.capture.is_empty() || opt.batch || opt.benchmark > 0 }
+
+fn Start.failed(opt: Start, message: str) -> u8 needs { Desktop, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    if !opt.offscreen() && opt.pace == 0 { Desktop.start_error(ui.engine.shell_bytes(message).view_of()) }
+    1
+}
+
+fn start_options(args: [str]) -> Start needs { Desktop } {
+    let opt = Start {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--help" || arg == "-h" { opt.help = true; return opt }
+        if arg == "--" {
+            for j in i..args.len() { opt.paths.push(path_from(current_dir(), args[j])) }
+            break
+        }
+        if arg == "--retina" { opt.retina = true; continue }
+        if arg == "--follow" { opt.follow = true; continue }
+        if arg == "--import" { opt.batch = true; continue }
+        if arg == "--xray" { opt.xray = true; continue }
+        if arg.starts_with("-psn_") { continue }
+        if !arg.starts_with("--") {
+            opt.paths.push(path_from(current_dir(), arg))
+            continue
+        }
+        if i >= args.len() || args[i].starts_with("--") { opt.problem = "Expected a value after $arg."; return opt }
+        let value = args[i]
+        i += 1
+        if value.is_empty() { opt.problem = "Empty value for $arg."; return opt }
+        let numeric = match arg {
+            "--benchmark" | "--pace" | "--width" | "--height" | "--round" | "--other-round"
+                | "--death" | "--player" | "--tick" => true
+            _ => false
+        }
+        let n = std.num.parse_u64(value) ?? 0
+        if numeric && ((n == 0 && (value != "0" || arg != "--tick")) || n > 2_147_483_647) {
+            opt.problem = "Invalid number for $arg."
+            return opt
+        }
+        match arg {
+            "--capture" => opt.capture = path_from(current_dir(), value)
+            "--benchmark" => opt.benchmark = std.num.clamp(n, 1, 10000)
+            "--pace" => opt.pace = std.num.clamp(n, 1, 10000)
+            "--during-import" => opt.during = path_from(current_dir(), value)
+            "--match" => opt.key = value.clone()
+            "--compare" => opt.compare = value.clone()
+            "--other-round" => opt.other = n
+            "--width" => opt.w = std.num.clamp(n, 1080, 4096).to_f32()
+            "--height" => opt.h = std.num.clamp(n, 700, 2304).to_f32()
+            "--round" => opt.round = n
+            "--death" => opt.death = n
+            "--player" => opt.player = n
+            "--tick" => if n <= 2_147_483_647 { opt.tick = n.to_i32() }
+            "--page" => opt.page = match value {
+                "overview" => .Overview
+                "replay" | "radar" => .Radar
+                "world" | "3d" => .World
+                "settings" => .Settings
+                "imports" => .Imports
+                "saved" => .Saved
+                "library" => .Library
+                _ => { opt.problem = "Unknown page $value."; return opt }
+            }
+            "--layer" => opt.layer = match value {
+                "sight" => .Sight
+                "trades" => .Trades
+                "vision" => .Vision
+                "reach" => .Reach
+                "trails" => .Trails
+                "opening" => .Opening
+                "deaths" => .Deaths
+                "duels" => .Duels
+                "smokes" => .Smokes
+                "plain" => .Plain
+                _ => { opt.problem = "Unknown analysis layer $value."; return opt }
+            }
+            "--dialog" => opt.dialog = match value {
+                "note" => .Note
+                "help" => .Shortcuts
+                "assets" => .Assets
+                "metrics" => .Metrics
+                "economy" => .Economy
+                "log" => .Log
+                "compare" => .Compare
+                "none" => .None
+                _ => { opt.problem = "Unknown dialog $value."; return opt }
+            }
+            "--camera" => opt.camera = match value {
+                "eyes" => .Eyes, "free" => .Free, "follow" => .Follow,
+                _ => { opt.problem = "Unknown camera $value."; return opt }
+            }
+            "--packs" => opt.packs = path_from(current_dir(), value)
+            "--quality" => {
+                if deadeye.render3d.parse_quality(value) is .Some(q) {
+                    opt.quality = q
+                    opt.quality_set = true
+                } else {
+                    opt.problem = "Unknown quality $value (expected low, medium, high, or ultra)."
+                    return opt
+                }
+            }
+            _ => { opt.problem = "Unknown option $arg."; return opt }
+        }
+    }
+    if !opt.key.is_empty() && !opt.page.match_view() { opt.page = .Overview }
+    if opt.round != 0 || opt.death != 0 || opt.tick >= 0 || opt.player != 0 || opt.layer != .Plain || opt.follow || opt.camera != .Follow {
+        if !opt.page.match_view() { opt.page = if opt.camera != .Follow { .World } else { .Radar } }
+    }
+    if opt.batch && opt.paths.is_empty() { opt.problem = "Supply a demo or folder with --import." }
+    if (opt.pace > 0 || opt.benchmark > 0) && opt.dialog != .None { opt.problem = "Close dialogs before measuring playback." }
+    if opt.batch && (opt.dialog != .None || !opt.compare.is_empty() || opt.other != 0 || !opt.capture.is_empty() || opt.benchmark > 0 || opt.pace > 0 || opt.page.match_view()) {
+        opt.problem = "Use --import by itself with demo files or folders."
+    }
+    if (opt.pace > 0 && opt.offscreen()) || (opt.benchmark > 0 && !opt.capture.is_empty()) {
+        opt.problem = "Choose just one of --benchmark, --pace or --capture."
+    }
+    if !opt.during.is_empty() && opt.pace == 0 { opt.problem = "Use --during-import with --pace." }
+    if opt.dialog != .None && opt.dialog != .Shortcuts && !opt.page.match_view() { opt.page = .Overview }
+    if !opt.compare.is_empty() || opt.other != 0 { opt.page = .Radar; opt.layer = .Opening }
+    if (opt.benchmark > 0 || opt.pace > 0) && !opt.page.playback() { opt.page = .Radar }
+    opt
+}
+
+fn App.open_initial(mut s: App, j: Lanes, opt: Start) {
+    let key = if opt.key.is_empty() { s.catalog.entries[s.catalog.recent() ?? 0].key } else { opt.key }
+    s.start_open(j, key, opt.page, 0, false)
+}
+
+// Reject an impossible request before a screenshot or benchmark can
+// silently use the last reviewed tick, player or comparison round.
+fn App.apply_start(mut s: App, opt: Start) -> str {
+    if s.review.ready() {
+        if opt.round > s.review.summary.rounds.len() { return "The requested round does not exist in this recording." }
+        if opt.player > s.review.summary.players.len() { return "The requested player does not exist in this recording." }
+        if opt.tick >= 0 {
+            let .Some(i) = s.review.summary.round_at(opt.tick) else { return "The requested tick falls outside the recorded rounds." }
+            if opt.round > 0 && i + 1 != opt.round { return "The requested tick is outside the selected round." }
+        }
+        let other_count = if s.comparison.ready() { s.comparison.summary.rounds.len() } else { s.review.summary.rounds.len() }
+        if opt.other > other_count { return "The requested comparison round does not exist." }
+        if opt.round > 0 { s.round(opt.round - 1) }
+        if opt.player > 0 {
+            let id = s.review.summary.players[opt.player - 1].id
+            s.choose(id)
+        }
+        if opt.death > 0 {
+            if s.review.feed != .Deaths { s.review.feed = .Deaths; s.review.rebuild_events() }
+            if opt.death > s.review.events.len() { return "The selected player has no such death in this recording." }
+            let e = s.review.events[opt.death - 1].clone()
+            if opt.round > 0 && e.round + 1 != opt.round { return "The requested death is outside the selected round." }
+            s.watch(e.round, e.tick, e.player, false)
+            s.review.cue = e.cue()
+        }
+        if opt.tick >= 0 && s.review.summary.round_at(opt.tick) is .Some(i) { s.review.seek(i, opt.tick) }
+        if opt.page == .World { s.world.select(opt.camera, s.review.frame, s.review.selected) }
+        if opt.follow { s.camera.fitted = false; s.camera.follow = true; s.camera.zoom = 1.8 }
+        if opt.layer != .Plain { s.set_layer(opt.layer) }
+        s.layer = opt.layer
+        if opt.other > 0 { s.comparison_round = opt.other - 1 }
+        s.review.changed = true
+    }
+    s.navigate(opt.page)
+    if opt.dialog == .Note { s.mark() } else { s.dialog = opt.dialog }
+    ""
+}
+
+fn show_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Deadeye for macOS   ·   Offline CS2 review")
+    std.sys.Stdio.eprintln("  deadeye [files or folders]         Launch the app")
+    std.sys.Stdio.eprintln("  deadeye --import FILE...           Import and print local match keys")
+    std.sys.Stdio.eprintln("  deadeye --capture NEW.png          Render a native offscreen frame")
+    std.sys.Stdio.eprintln("  deadeye --benchmark N              Measure N timeline clicks and playback steps")
+    std.sys.Stdio.eprintln("  deadeye --pace N [--during-import FILE]   Time N changed frames in a window")
+    std.sys.Stdio.eprintln("  deadeye --fetch-map MAP [--out DIR] [--depot-dir DIR] [--compact]  Fetch & pack a CS2 map")
+    std.sys.Stdio.eprintln("  deadeye --pack-map MAP --vpk-dir DIR [--out DIR] [--compact]       Pack a local CS2 map")
+    std.sys.Stdio.eprintln("  deadeye --pack-shared --vpk-dir DIR [--out DIR] [--build STR]      Pack shared 3D assets")
+    std.sys.Stdio.eprintln("  deadeye --dedup-textures PACKS_DIR [--build STR]                   Deduplicate shared textures")
+    std.sys.Stdio.eprintln("  --page library|saved|imports|settings|overview|radar|world")
+    std.sys.Stdio.eprintln("  --match KEY   --round N   --player N   --death N   --tick T   --follow")
+    std.sys.Stdio.eprintln("  --layer sight|trades|vision|reach|trails|opening|deaths|duels|smokes")
+    std.sys.Stdio.eprintln("  --compare KEY   --other-round N   --camera follow|eyes|free   --xray")
+    std.sys.Stdio.eprintln("  --packs DIR   --quality low|medium|high|ultra")
+    std.sys.Stdio.eprintln("  --dialog note|help|assets|metrics|economy|log|compare")
+    std.sys.Stdio.eprintln("  --width POINTS   --height POINTS   --retina (offscreen)")
+}

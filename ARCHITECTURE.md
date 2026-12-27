@@ -1,0 +1,76 @@
+# Deadeye architecture
+
+Deadeye is one native Blood executable. The main process owns the window and the SQLite catalog. A child of that executable handles a recording. The [manifest](package.blood) uses Bloodhound’s public library at commit `decbcf718b75e3dfe0e8890469e4c755e40cb3fa`. The [lockfile](package.lock) records the source commits and package hashes. No sibling checkout participates in a build.
+
+```text
+Finder, picker, drop, command line
+                 │
+        main window and queue ────────────── SQLite catalog
+          │       │         │                  ↑
+          │       │         └─ up to 4 imports ── child processes
+          │       │                                │
+          │       └── open worker ────── binary replay cache
+          │                ├─ match and event index
+          │                ├─ radar images and transform
+          │                └─ navigation, geometry and .pack discovery
+          │       └── pack worker ────── explicit --fetch-map child (optional)
+          │
+       Review at (round, tick) ── tactical evidence + spatial CoreAudio cues
+          ├── 2D radar and overlays
+          └── 3D Metal 3 texture (NADESPK v5 .pack, async UI overlap) or collision-mesh fallback
+                 │
+           Blood UI scene
+```
+
+Only the main process commits a successful child report to the catalog. All arrows involving external recordings are reads. See [Testing](TESTING.md) for the release checks.
+
+## Host, jobs and ownership
+
+[main.blood](main.blood) resolves the data directory, acquires the library lock and enters a scoped task pool. One library can have one writer. The lock is released after child cancellation and worker joins. The desktop host remains on the main thread. [app/jobs.blood](app/jobs.blood) runs five independent tasks.
+
+| Task | Input and output | Lifetime |
+| --- | --- | --- |
+| Discovery | Expand files and folders or measure cache storage. Return paths, problems or totals. | Check cancellation during traversal. Skip hidden children and directory links. |
+| Import | Run up to four concurrent `--ingest` or `--rebuild` child processes (pooled in `app/jobs.blood` and `--import`), relay progress and return final status. | A cancellation targets a job ID. A crash or an incomplete job report cannot complete the library entry. |
+| Open | Decode the match, load radar images, discover local `.pack` files read-only and read spatial layers concurrently. Validate alignment against the recording. | Each result carries its request number. The window discards stale results after cancellation, source changes or removal. A comparison reuses the active map. |
+| World3D | Prepare uncached 3D map packs on the background `world3d_work` lane and stash outgoing maps in the 3-entry VRAM LRU cache. | Results carry their request order so stale loads are discarded; cached maps reactivate directly on the main thread. |
+| Pack | Run a `--fetch-map` child process only on explicit user click in Assets or explicit CLI invocation (never on launch or open). | Cancels cleanly via child process termination; verified `.pack` files short-circuit with zero network calls. |
+
+The separate parser process gives imports their own memory lifetime and allows cancellation during parsing. It is a failure boundary, with the application’s ordinary local permissions. Treat external files as untrusted input. Only use trusted map assets. [Import and recovery](docs/import.md) covers bounded file reads, source rechecks, parser fallback and atomic publication.
+
+[app/state.blood](app/state.blood) defines typed messages and UI state. View builders declare controls and routes without touching files. Actions that need the host accumulate as requests, which [app/io.blood](app/io.blood) handles outside layout. Confirmation captures the intended note or cache operation once. Shutdown drains persistent requests, checkpoints paused review state and saves filters before releasing the host. Edits stay local.
+
+## Recording, catalog and identity
+
+1. The [worker](worker/ingest.blood) reads source bytes through a read-only mapping. It requests all datasets and four-tick player sampling from Bloodhound. A suspect round sequence triggers a single-worker parse through the same library.
+2. The [cache](worker/cache.blood) contains Bloodhound’s binary match plus the content key, parser revision, schema, dataset mask, sampling interval, timers and integrity check. A rename publishes the result. A cache can be replaced independently of its user metadata. Bump the revision string with the pin and advance the cache schema when its interpretation changes.
+3. The [catalog](app/library.blood) stores small match rows, review positions, settings and notes. A successful reimport updates the location and derived metadata while retaining user data. A note uses a recording key, exact tick, player ID and round. A display name is only a label. See [storage and migrations](docs/storage.md) for the database schema and backup procedure.
+4. The UI keeps a searchable catalog, the active review and at most one comparison review. Opening another review can transiently retain both the previous model and an incoming model. The current match stays usable until a replacement succeeds. Only the current map needs a set of graphics resources.
+
+## Time and evidence
+
+[Match summaries](app/match.blood) assign stable teams and track side changes from roster observations. A round has a start, freeze end, result and last playable tick. Missing or contradictory evidence can produce a partial result. The UI and worker use the same [metric definitions](docs/metrics.md).
+
+[Review](app/review.blood) owns the playhead. Elapsed monotonic time, playback speed and the recording’s tick rate advance it. Fractional ticks carry forward. A gap of more than a second pauses playback. The freeze setting changes the entry point for a new round. A reference to a selected event survives a change of player. [Markers](app/markers.blood) distinguish different events sharing a tick by dataset and row, or by persistent bookmark ID.
+
+[Playback](app/playback.blood) builds a sorted event index once per recording. Each paused seek starts with the latest eligible sample group, then resolves round-local events up to the target tick. This handles recording events between samples, including a kill before the next health snapshot. Paused results never depend on the previous seek. Smoothing only changes presentation during playback, using continuous subtick and velocity (`vx`/`vy`/`vz`) interpolation. It requires adjacent valid, living samples on the same side and in the same round. Missing data, a lethal event, an excessive gap or a large teleport interrupts the blend. Stateless POV weapon-timing lookup (`find_pov_weapon_timings`, memoized in `PovTimelineCache`) scans `data.snapshots` so POV switches and seeks never trigger spurious equip (`draw`) animations.
+
+[Analysis](app/analysis.blood) computes the requested layer from that review. Opening paths and match-wide groups are reused until their inputs change. A different recording, floor, player, side, round or comparison invalidates the relevant result. Each aggregate keeps links back to [its source evidence](app/study.blood). Bloodhound performs mesh, navigation, control and pathfinding queries. The [spatial guide](docs/spatial.md) distinguishes the recorded data from the estimates.
+
+## Drawing a frame
+
+- [Artwork](app/artwork.blood) converts world coordinates to normalized overview coordinates. The x axis starts at the manifest’s left coordinate. The y axis points down from its top coordinate. An exact altitude split belongs to the upper floor. [Alignment](app/alignment.blood) checks a distributed sample against bounds and, on cutout art, opacity on the recorded floor. It can reject a mismatched file. It cannot identify every revision of a map.
+- [The viewport](app/viewport.blood) fits both floors and valid player positions to the available space. The texture, projected points, distance radii and pointer hits share one integer crop and one scale. A pan, zoom, floor change or follow movement updates the uploaded image only when the crop changes. The UI retains the decoded art.
+- [Realistic 3D rendering](app/render3d.blood) loads `NADESPK` v5 map packs (`app/pack/`, including `--compact` VPK-linked packs resolved at runtime when a local CS2 install is present) plus optional shared packs (`textures.pack`, `players-v1.pack`, `viewmodel.pack`, `pov-v1.pack`, `effects.pack`, `cues-v2.pack`) into [the Metal 3 TBDR engine](native/metal/m3_context.m). It renders all eight CS2 shading families using FP16 (`half`) PBR/lightmap/fog/GTAO/bloom shaders and FP32 Hable/LUT post-processing (`deadeye-m3-v9.metallib`, 69 PSOs compiled in parallel), GPU-driven `MTLIndirectCommandBuffer` draws (`WorldRes` fragment argument buffer), 2-pass SPD Hi-Z occlusion culling, hardware MSAA depth resolve directly into `depth2d<float>`, fused single-TG exposure reduction, 3-dispatch 13-tap Karis/Jimenez bloom on `RG11B10Float`, half-res 1× skybox drawn after opaque geometry, zero-copy `mmap` GPU uploads (`begin_upload`/`end_upload`), `MTLHeap` BC1–BC7/BC6H texture slabs with `max_tex_dim=1024` Low/Medium capping, single-batch upfront mip-0 uploads via the background `world3d_work` lane (progressive mip-2→0 streaming retained as an optional mode), flat sidecar caches ([app/render3d_cache.blood](app/render3d_cache.blood): `.m3bin`, `vmidx-*.bin`, and `povfin-*.bin` v2 at `4.2 KB`), persistent shared textures across map switches (`DEYE_M3_SHARED_TEX_FLAG`), a 3-map VRAM LRU cache (`0.28 ms` match switching), per-tick pose/smoke caching, and async `begin_world3d`/`finish_world3d` CPU/GPU overlap with Blood UI layout. On top of the map it draws skinned CT/T agents with third-person held weapons, lazy per-weapon POV viewmodels with continuous `tick + subtick` `draw`/`shoot`/`reload`/`lookat` clips from `pov-v1.pack` (and stateless snapshot-derived equip/reload timing), CS2 sniper/rifle scope overlays and first-person flashbang whiteout, wall-only 3D X-ray outlines, 60 ms bullet tracers and muzzle glows, 3D analysis rays (`sight`, `trades`, `trails`), stacked floating 3D Name+HP tags, fire flipbooks, and true `32³` voxel flood-filled smoke with HE blast-hole carving ([app/smoke_sim.blood](app/smoke_sim.blood)). When an external `.mesh` is absent, the open worker loads the `.pack`’s embedded `AWMH` v1 collider into `spatial.visibility` for Follow camera clearance, sightlines and smoke flood-fill.
+- [Spatialized 3D audio](app/audio.blood) and [native/audio.m](native/audio.m) decode `shared/cues-v2.pack` lazily during interactive 1× playback (never in headless `--capture` or `--benchmark` runs) and play distance-attenuated, stereo-panned gunshots, footsteps, grenade throws/detonations and bomb cues through CoreAudio (`AudioToolbox`), silencing cleanly on pause, seek, round change or mute (`M`).
+- [Collision-mesh 3D fallback](app/perspective.blood) and [native/perspective.m](native/perspective.m) remain intact and activate automatically whenever no `.pack` is available for a map. Both renderers size the target in physical Retina pixels (clamped to 4,096) and publish zero-copy via `sh.bind_external`. Free movement has an independent wall clock and releases its keys on blur, modal entry or a view change. See [3D rendering](docs/perspective.md).
+- [Source 2 asset extraction](worker/s2/) parses VPK v2 archives, Valve Resource Format v12, KV3, LZ4/Zstd, meshoptimizer buffers, VTEX textures (with pure-Blood BC1–BC7/BC6H decoders), AnimGraph2 `.vnmskel_c`/`.vnmclip_c` assets and physics colliders in pure Blood. It supports idempotent, resumable anonymous `DepotDownloader` staging (`--fetch-map`), local VPK packing (`--pack-map`, with optional `--compact` VPK-linked mode), shared pack building (`--pack-shared` for `players-v1`, `viewmodel`, `effects`), and cross-map texture deduplication (`--dedup-textures`).
+- The host redraws on changed data, input, exposed resources and viewport changes. A batch of keyboard events can commit a frame while routing. The display loop checks pending submissions even on an idle scene step. Headless tests drive the same controls, layouts and GPU presentation, including Retina backing.
+
+## Package and platform choices
+
+Blood UI provides native input, accessibility, system text, Metal presentation, file dialogs and offscreen rendering. The image package decodes artwork and writes PNGs. The bsqlite package handles the local database. Blood’s task, synchronization and filesystem APIs provide the worker channels and private atomic files. The standalone GPU package in Blood 0.0.19 has resource primitives and a simulator. For live Metal rendering, the UI host’s external texture interface gives the 3D pass a native presentation path.
+
+Generic video timelines and motion curves cannot own exact CS2 event ordering. A small tick clock and Bloodhound’s columnar data avoid maintaining a parallel animation timeline. Bloodhound already supplies the graph and binary match format. A second graph or general-purpose match cache would duplicate those structures.
+
+[app/platform.blood](app/platform.blood) and [native/desktop.m](native/desktop.m) isolate Finder events, file drops, the writer lock and startup errors. The macOS bridge stops a nonblocking AppKit drain after eight key presses to stay within the UI host’s 16-entry text input queue. AppKit retains the rest for the next poll. The package currently ships for Apple Silicon macOS via Metal 3 (`native/metal/`) and CoreAudio (`native/audio.m`). [app/render3d.blood](app/render3d.blood) communicates across a narrow C ABI (`deye_m3_*`), and [native/vulkan/](native/vulkan/README.md) provides a matching C23 Vulkan 1.3 backend plus 51 GLSL 4.60 shaders (`scripts/compile-vk-shaders.sh`) targeting Linux and Windows GPUs. The Vulkan 1.3 C23 implementation is compile-checked with 0 warnings on macOS (`-std=c23 -Wall -Wextra -Werror`) and awaits live runtime validation on Linux/Windows hardware alongside platform host bindings, audio, packaging and real-file checks before claiming non-macOS support.
