@@ -88,63 +88,6 @@ fn is_job_canceled(
     single == id
 }
 
-fn import_one(
-    root: str,
-    request: Import,
-    cancel: std.sync.Atomic<u64>,
-    c0: std.sync.Atomic<u64>,
-    c1: std.sync.Atomic<u64>,
-    c2: std.sync.Atomic<u64>,
-    c3: std.sync.Atomic<u64>,
-    replies: std.sync.Channel<Receipt>,
-) -> Receipt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
-        return Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }
-    }
-    let .Ok(program) = try std.sys.Process.self_path() else { return failed_job(request.id, "Cannot locate Deadeye. Reopen the application.") }
-    let cmd = std.sys.command(program)
-    let rebuild = !request.rebuilding.is_empty()
-    cmd.args = [if rebuild { "--rebuild" } else { "--ingest" }, root.clone(), request.job.clone(), request.path.clone()]
-    if rebuild { cmd.args.push(request.rebuilding.clone()) }
-    cmd.stdout = .Null
-    cmd.stderr = .Inherit
-    let t_import_start = std.perf.now_ns()
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true }
-    let t_spawn0 = std.perf.now_ns()
-    let .Ok(child) = try std.sys.spawn_io(cmd, options) else { return failed_job(request.id, "Could not start the import worker.") }
-    let child_spawn_ns = std.perf.now_ns() - t_spawn0
-    defer deadeye.ingest.cleanup_job(root, request.job)
-    let progress: u64 = 0
-    loop {
-        if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
-            std.sys.IoChild.abort(move child)
-            return Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }
-        }
-        let .Ok(status) = try child.try_wait() else {
-            std.sys.IoChild.abort(move child)
-            return failed_job(request.id, "Could not get the import worker's status.")
-        }
-        if status.is_some() { break }
-        if deadeye.ingest.read_job(root, request.job) is .Some(report)
-            && report.progress > progress && !report.complete {
-            progress = report.progress
-            let _ = replies.try_send(Receipt { id: request.id, report: report.clone() })
-        }
-        std.time.sleep(std.time.millis(2))
-    }
-    let waited = try std.sys.IoChild.wait(move child)
-    let .Some(report) = deadeye.ingest.read_job(root, request.job) else {
-        return failed_job(request.id, "The parser stopped before finishing. Check the recording and available disk space.")
-    }
-    if !report.complete || (report.success && !(waited is .Ok(.Code { code: 0 }))) {
-        return failed_job(request.id, "Import interrupted. Choose the demo again to retry.")
-    }
-    report.profile.child_spawn_ns = child_spawn_ns
-    report.profile.total_import_ns = std.perf.now_ns() - t_import_start
-    if report.profile.start_ns == 0 { report.profile.start_ns = t_import_start }
-    Receipt { id: request.id, complete: true, report: move report }
-}
-
 struct OpenRequest {
     order: u64
     entry: deadeye.library.Entry
@@ -759,6 +702,123 @@ fn scan_work(scans: std.sync.Channel<Scan>, lists: std.sync.Channel<ScanResult>,
     }
 }
 
+priv fn take_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    let data = pending.view_of()
+    for i in 0..data.len() {
+        if data[i] == 10 {
+            let end = if i > 0 && data[i - 1] == 13 { i - 1 } else { i }
+            let line = std.text.from_utf8_lossy(data[0..end])
+            let rem = std.bytes.Bytes.with_capacity(data.len() - (i + 1))
+            if i + 1 < data.len() { rem.push_bytes(data[i + 1..data.len()]) }
+            pending = move rem
+            return .Some(move line)
+        }
+    }
+    .None
+}
+
+fn import_one_persistent(
+    root: str,
+    request: Import,
+    cancel: std.sync.Atomic<u64>,
+    c0: std.sync.Atomic<u64>,
+    c1: std.sync.Atomic<u64>,
+    c2: std.sync.Atomic<u64>,
+    c3: std.sync.Atomic<u64>,
+    replies: std.sync.Channel<Receipt>,
+    move worker: Option<std.sys.IoChild>,
+    mut pending: std.bytes.Bytes,
+) -> (Receipt, Option<std.sys.IoChild>) needs { std.sys.Fs, std.sys.Process } {
+    if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
+        return (Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }, move worker)
+    }
+    let t_import_start = std.perf.now_ns()
+    let child_spawn_ns: u64 = 0
+    let child = match move worker {
+        .Some(c) => move c
+        .None => {
+            let .Ok(program) = try std.sys.Process.self_path() else {
+                return (failed_job(request.id, "Cannot locate Deadeye. Reopen the application."), .None)
+            }
+            let cmd = std.sys.command(program)
+            cmd.args = ["--ingest-worker", root.clone()]
+            cmd.stdout = .Capture
+            cmd.stderr = .Inherit
+            let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+            let t_spawn0 = std.perf.now_ns()
+            let .Ok(spawned) = try std.sys.spawn_io(cmd, options) else {
+                return (failed_job(request.id, "Could not start the import worker."), .None)
+            }
+            child_spawn_ns = std.perf.now_ns() - t_spawn0
+            pending.clear()
+            move spawned
+        }
+    }
+    defer deadeye.ingest.cleanup_job(root, request.job)
+    let req = deadeye.ingest.WorkerRequest {
+        job: request.job.clone(),
+        path: request.path.clone(),
+        rebuild: request.rebuilding.clone(),
+    }
+    let payload = "${std.json.encode(req)}\n"
+    if (try child.write_all(std.bytes.of_str(payload).view_of())).is_err() {
+        std.sys.IoChild.abort(move child)
+        pending.clear()
+        return (failed_job(request.id, "The import worker stopped unexpectedly. Retry the import."), .None)
+    }
+    let buf = std.bytes.Bytes.new()
+    let progress: u64 = 0
+    let line_opt: Option<str> = .None
+    loop {
+        if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
+            std.sys.IoChild.abort(move child)
+            pending.clear()
+            return (Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }, .None)
+        }
+        if take_line(mut pending) is .Some(line) {
+            line_opt = .Some(move line)
+            break
+        }
+        buf.clear()
+        match (try child.read_stdout_within(mut buf, 2_000_000)) {
+            .Ok(0) => {
+                std.sys.IoChild.abort(move child)
+                pending.clear()
+                return (failed_job(request.id, "The parser stopped before finishing. Check the recording and available disk space."), .None)
+            }
+            .Ok(_) => {
+                pending.push_bytes(buf.view_of())
+                continue
+            }
+            .Err(e) => {
+                if e.kind != .TimedOut && e.kind != .WouldBlock {
+                    std.sys.IoChild.abort(move child)
+                    pending.clear()
+                    return (failed_job(request.id, "The parser stopped before finishing. Check the recording and available disk space."), .None)
+                }
+            }
+        }
+        if deadeye.ingest.read_job(root, request.job) is .Some(report)
+            && report.progress > progress && !report.complete {
+            progress = report.progress
+            let _ = replies.try_send(Receipt { id: request.id, report: report.clone() })
+        }
+    }
+    let .Some(line) = move line_opt else {
+        return (failed_job(request.id, "The parser stopped before finishing."), .Some(move child))
+    }
+    let .Ok(report) = (try std.json.decode<deadeye.ingest.Report>(line)) else {
+        return (failed_job(request.id, "Could not decode the import worker's response."), .Some(move child))
+    }
+    if !report.complete {
+        return (failed_job(request.id, "Import interrupted. Choose the demo again to retry."), .Some(move child))
+    }
+    report.profile.child_spawn_ns = child_spawn_ns
+    report.profile.total_import_ns = std.perf.now_ns() - t_import_start
+    if report.profile.start_ns == 0 { report.profile.start_ns = t_import_start }
+    (Receipt { id: request.id, complete: true, report: move report }, .Some(move child))
+}
+
 fn parse_work(
     root: str,
     imports: std.sync.Channel<Import>,
@@ -769,10 +829,21 @@ fn parse_work(
     c2: std.sync.Atomic<u64>,
     c3: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let worker: Option<std.sys.IoChild> = .None
+    let pending = std.bytes.Bytes.new()
     loop {
         let .Ok(next) = try imports.recv() else { break }
         if imports.is_closed() { break }
-        let _ = receipts.send(import_one(root, next, cancel, c0, c1, c2, c3, receipts))
+        let (receipt, next_worker) = import_one_persistent(root, next, cancel, c0, c1, c2, c3, receipts, move worker, mut pending)
+        worker = move next_worker
+        let _ = receipts.send(move receipt)
+    }
+    if move worker is .Some(w) {
+        w.close_stdin()
+        match (try std.sys.IoChild.wait(move w)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
     }
 }
 

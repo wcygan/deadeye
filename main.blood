@@ -888,6 +888,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let start = std.perf.now_ns()
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--icon" { return app_icon(args[1]) }
+        if args.len() == 2 && args[0] == "--ingest-worker" { return deadeye.ingest.run_worker(args[1]) }
         if args.len() == 4 && args[0] == "--ingest" { return deadeye.ingest.run(args[1], args[2], args[3]) }
         if args.len() == 5 && args[0] == "--rebuild" {
             return deadeye.ingest.run(args[1], args[2], args[3], .Rebuild(args[4].clone()))
