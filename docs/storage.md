@@ -41,6 +41,16 @@ Deadeye identifies its SQLite files with application ID `0x44455945` and tracks 
 | 3 | Store the game build. Zero means unknown. Reimporting refreshes derived metadata. |
 | 4 | Save the player’s display name with new bookmarks. When a review is saved, older bookmarks get any missing names from that recording’s roster. The original identifier remains the key for restoring focus. |
 
+## Planned analytical store (`analytics.duckdb`)
+
+To support cross-match analytics, opponent scouting, and multi-demo rollups without bloating `library.sqlite3` or putting SQL in the 2D/3D playback loop, Deadeye pairs `library.sqlite3` with a sibling DuckDB file (`analytics.duckdb`) inside the same library directory (tracked in `wcygan/deadeye#12`):
+
+- **Strict ownership boundary:** `library.sqlite3` remains the sole durable store for user-authored state (`matches`, `notes`, `settings`, and planned `saved_lineups` / `playbook_labels`). `analytics.duckdb` holds **only** derived, rebuildable Bloodhound Layer-2 columnar tables (`shot_outcomes`, `kill_credits`, `death_responses`, `round_buys`, `drop_edges`, `utility_effects`, `pairwise_matrix`, `spatial_role_features`, `utility_sequences`, `site_timings`).
+- **Zero-lock worker handoff:** `--ingest` child processes never open `analytics.duckdb` or `library.sqlite3`. Each child writes immutable `cache/<fingerprint>.bhc` (BHND v3) and staged per-match columnar output under `staging/<fingerprint>/`. The main process bulk-appends staged data into `analytics.duckdb`, removes the staged files, and records `analytics_schema_ver` in `library.sqlite3`.
+- **Native cross-store joins:** Analytical queries run in DuckDB with `ATTACH 'library.sqlite3' AS catalog (TYPE SQLITE, READ_ONLY)` so user notes, favorites, and playbook labels join directly against derived match tables without app-layer join code.
+- **Backup & recovery:** Backup rules stay unchanged — `library.sqlite3` (with its `-wal`/`-shm` files) is the only database that must be backed up. Like `cache/`, `analytics.duckdb` and `staging/` are disposable and can be deleted or rebuilt from `.bhc` caches / original demos whenever `analytics_schema_ver` advances.
+- **No SQL in the frame loop:** 2D/3D replay scrubbing, fog-of-war playback, and map-sandbox simulations read BHND v3 `CacheView` (`cache/`) and persistent Bloodhound spatial handles directly.
+
 ## Verification
 
 Run [the storage tests](../app/library_tests.blood) from the repository root. The real-demo check needs a complete local recording with a recorded player death. Without that environment variable, the test exercises synthetic worker metadata only.

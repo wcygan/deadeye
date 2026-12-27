@@ -47,6 +47,22 @@ The separate parser process gives imports their own memory lifetime and allows c
 3. The [catalog](app/library.blood) stores small match rows, review positions, settings and notes. A successful reimport updates the location and derived metadata while retaining user data. A note uses a recording key, exact tick, player ID and round. A display name is only a label. See [storage and migrations](docs/storage.md) for the database schema and backup procedure.
 4. The UI keeps a searchable catalog, the active review and at most one comparison review. Opening another review can transiently retain both the previous model and an incoming model. The current match stays usable until a replacement succeeds. Only the current map needs a set of graphics resources.
 
+## Cross-match analytics (planned: SQLite + DuckDB + Bloodhound)
+
+Cross-match analytics, scouting, and multi-demo rollups (tracked in `wcygan/deadeye` `#1`–`#12`) extend Deadeye without merging transactional catalog state, columnar analytics, or real-time playback into one store:
+
+| Store | Role & durability | Owner & concurrency |
+| --- | --- | --- |
+| `library.sqlite3` (`bsqlite`, WAL) | Durable source of truth for human and catalog state (`matches`, `notes`, `settings`, plus planned `saved_lineups`, `playbook_labels`, `rosters`, and `analytics_schema_ver`). Backed up by users; never wiped on Bloodhound upgrades. | Main process writes (WAL safe for concurrent reads/external inspection). |
+| `analytics.duckdb` (narrow `native/` C bridge) | Disposable, rebuildable columnar store (~150–300 MB per 1,000 matches) holding only derived Bloodhound Layer-2 tables (`shot_outcomes`, `kill_credits`, `death_responses`, `round_buys`, `team_round_buys`, `drop_edges`, `utility_effects`, `pairwise_matrix`, `spatial_role_features`, `utility_sequences`, `site_timings`). | Main process owns the sole write connection; attaches `library.sqlite3` read-only (`ATTACH ... TYPE SQLITE, READ_ONLY`) for zero-glue joins between user notes/labels and derived analytics. |
+| `cache/` (BHND v3 `.bhc`, `.pack`, `.blnav`/`.blmesh`/`.blpvs`) | Immutable content-addressed binary replay and spatial caches. | Read directly by Bloodhound / renderers for 60–120 fps playback (`CacheView` `0.091 ms`) and map-level sandbox simulation; never queried through SQL inside a frame loop. |
+
+**Ingest & compaction flow:**
+1. The existing 4-worker `--ingest` child pool (`worker/ingest.blood`) parses each demo once via Bloodhound (bumped to `ad48cc5`+ with BHND v3 and Tier 1–4 primitives) and writes immutable `cache/<fingerprint>.bhc` plus a staged per-match columnar file under `staging/<fingerprint>/` — acquiring zero database locks.
+2. On child success, the main process bulk-appends the staged files into `analytics.duckdb` (ordered by `(map_name, match_mtime, match_fingerprint)` so row-group zonemaps prune scans to 1–5 ms across 1,000 matches and avoid opening thousands of small files), removes the staging directory, and commits the match row (`analytics_schema_ver`) in `library.sqlite3`.
+3. Every derived table is append-only / delete-by-`match_fingerprint`, keyed by `(match_fingerprint, map_name, round_num, tick)`, and stores raw counts/sums rather than pre-averaged percentages. Single-match views filter `WHERE match_fingerprint = ?`; multi-match views `GROUP BY` over the exact same tables; every row links straight back to `(match_fingerprint, round_num, tick)` in the 2D/3D replayer.
+4. When Bloodhound upgrades a schema or calibration curve, Deadeye bumps `analytics_schema_ver` and rebuilds only outdated matches into `analytics.duckdb` from `cache/` or original `.dem` files without risking any user data in `library.sqlite3`.
+
 ## Time and evidence
 
 [Match summaries](app/match.blood) assign stable teams and track side changes from roster observations. A round has a start, freeze end, result and last playable tick. Missing or contradictory evidence can produce a partial result. The UI and worker use the same [metric definitions](docs/metrics.md).

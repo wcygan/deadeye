@@ -155,6 +155,14 @@ Each row used a separate process. macOS `/usr/bin/time -l` reports resident size
 
 **Spatial queries.** Across seven maps and 1,448 moments, per-map p95 values were 1.00–2.33 µs for a sightline, 124–144 µs for a 49-ray field of view, 61–84 µs for a route, 0.79–1.75 ms for vision control and 0.15–0.22 ms for reachability. See [spatial measurements](spatial.md#reference-measurements) and [3D render measurements](perspective.md#reference-measurements) for map details and outliers.
 
+## Bloodhound core telemetry & upstream feedback loop
+
+Bloodhound is Deadeye's core engine for parsing, binary caching, spatial queries, and Layer-2 analytics. Keep end-to-end profiling split cleanly at the engine boundary so regressions and optimization opportunities route to the right codebase immediately:
+
+- **Attribute every hot path by phase:** Record separate timings and memory peaks for Bloodhound engine phases (`prep`, `parse`, `merge`, `stats`, Layer-2 analytics, BHND `.bhc` encode/decode, `.blnav`/`.blmesh`/`.blpvs` load, spatial queries) versus Deadeye host work (child spawn, `staging/` write, DuckDB bulk append/query, SQLite commit, UI layout, Metal/Vulkan GPU pass, audio).
+- **Track the gap to hardware speed limits:** Compare Deadeye's end-to-end numbers against Bloodhound's standalone release baselines on the same machine (cold full-match parse ~11–13 GB/s / ~20–25 ms per 270 MB match on 18-core M5 Max, BHND v3 `CacheView` scan `0.091 ms`, full `MatchData` reload `1.05 ms`, `AllPairsDist` reachability `0.27 ms` / 100 ticks). Large gaps point directly to unnecessary copies, missing `SchemaCache` reuse, redundant serialization, or process-spawn overhead.
+- **Zero-workaround rule:** Never duplicate Bloodhound caches, re-parse whole demos when `ReplayIndex`/`read_range` or `CacheView` fits, or add ad-hoc Deadeye post-passes to work around an engine limitation. Instead, use the `bloodhound-feedback` skill (`.agents/skills/bloodhound-feedback/SKILL.md`) to file an anonymized `perf(...)` or `api(...)` issue on `wcygan/bloodhound` with exact phase timings, input sizes, RSS, and the proposed zero-copy / batch / `_with` / `_into` improvement.
+
 ## Repeat the checks
 
 Follow [the build and test instructions](../TESTING.md#rendering-and-timing). Set `DEADEYE_EXE` to the optimized executable. Use a complete local match, the correct assets and a disposable library. A 3D run needs matching collision geometry.
