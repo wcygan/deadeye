@@ -2,9 +2,22 @@ namespace deadeye.ingest
 
 // Match identity is independent of the source's name, location, timestamp and
 // the parser version. These hashes detect copies, not malicious tampering.
+priv fn format_fingerprint(len: u64, a: u64, b: u64) -> str {
+    "${std.text.fmt_hex_u64(len, 16)}${std.text.fmt_hex_u64(a, 16)}${std.text.fmt_hex_u64(b, 16)}"
+}
+
 priv fn fingerprint(data: [u8]) -> str needs { std.tasks.Tasks } {
     let (a, b) = all { std.hash.xxh64(data, 0), std.hash.wyhash(data, 0) }
-    "${std.text.fmt_hex_u64(data.len(), 16)}${std.text.fmt_hex_u64(a, 16)}${std.text.fmt_hex_u64(b, 16)}"
+    format_fingerprint(data.len(), a, b)
+}
+
+// Identical 48-char match identity computed sequentially on one background
+// thread while parsing runs in parallel, avoiding dual-thread VM page-fault
+// contention and leaving more pool threads free for bh_prep/bh_parse.
+priv fn fingerprint_serial(data: [u8]) -> str {
+    let a = std.hash.xxh64(data, 0)
+    let b = std.hash.wyhash(data, 0)
+    format_fingerprint(data.len(), a, b)
 }
 
 pub fn valid_key(key: str) -> bool {
@@ -56,8 +69,7 @@ priv fn publish(path: str, bytes: [u8], durable: bool) needs { std.sys.Fs } fail
 
 // Hash the immutable BHND body on the pool while this lane stages the
 // same borrowed bytes. Join before writing the trailer checksum and rename.
-priv fn stage_checked(path: str, body: [u8]) -> std.sys.AtomicFile needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let file = std.sys.AtomicFile.create(path, 384)?
+priv fn write_checked_file(move file: std.sys.AtomicFile, body: [u8]) -> std.sys.AtomicFile needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let (written, checksum) = scope {
         let hash = fork { std.hash.xxh64(body, 0) }
         let result = try file.write_all(body)
@@ -76,7 +88,20 @@ priv fn stage_checked(path: str, body: [u8]) -> std.sys.AtomicFile needs { std.s
     move file
 }
 
-priv const REVISION: str = "790b7b4372351542081811e4990ef3b8fd76e5cf"
+priv fn stage_checked(path: str, body: [u8]) -> std.sys.AtomicFile needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    write_checked_file(move file, body)?
+}
+
+priv fn stage_checked_host(path: str, body: [u8], native_fs: bool) -> std.sys.AtomicFile needs { std.sys.Fs, std.tasks.Tasks, WorkerHost } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    if native_fs && body.len() >= 65536 {
+        WorkerHost.preallocate(file.borrow_fd().raw_fd(), body.len() + 8)
+    }
+    write_checked_file(move file, body)?
+}
+
+priv const REVISION: str = "87ac4c86bee30455a8d7c6f942383559793a7160"
 priv const SCHEMA: u32 = 2
 priv const SAMPLE_TICKS: i32 = 4
 pub const DEFAULT_DATASETS: u32 = bloodhound.datasets.DS_ALL
@@ -118,15 +143,18 @@ priv struct WorkerState {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     prefix: str = default_prefix()
     prefix_mask: u32 = DEFAULT_DATASETS
+    cache_ready: bool = false
 }
 
 priv fn encode_body(mut worker: WorkerState, m: bloodhound.datasets.MatchData,
-    key: str, timers: Clocks, datasets: u32 = DEFAULT_DATASETS) -> bloodhound.profile.CacheProfile {
+    key: str, timers: Clocks, datasets: u32 = DEFAULT_DATASETS) -> bloodhound.profile.CacheProfile
+    needs { std.tasks.Tasks }
+{
     if worker.prefix_mask != datasets {
         worker.prefix = stamp("", datasets)
         worker.prefix_mask = datasets
     }
-    let cp = bloodhound.cache.encode_match_into_profiled(m, mut worker.bytes)
+    let cp = bloodhound.cache.encode_match_into_par_profiled(m, mut worker.bytes)
     worker.bytes.push_str(worker.prefix)
     worker.bytes.push_str(key)
     worker.bytes.push_u32_le(timers.round_seconds.to_u32())

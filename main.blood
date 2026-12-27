@@ -323,10 +323,15 @@ fn App.requested(mut s: App, j: Lanes, mut sh: ui.Window, closing: bool) -> bool
 @derive(Copy)
 struct DisplayLoop { active: bool = false }
 
+priv fn DisplayLoop.will_present(display: DisplayLoop, sh: ui.Window, kind: ui.engine.FrameKind, active: bool) -> bool
+    needs { ui.WindowHost } {
+    !(kind is .Idle) || sh.has_pending_submit() || (display.active && !active)
+}
+
 fn DisplayLoop.submit(mut display: DisplayLoop, mut sh: ui.Window, mut w: ui.Scene<Msg>, kind: ui.engine.FrameKind, active: bool) -> bool
     needs { ui.WindowHost } {
     let presented = false
-    if !(kind is .Idle) || sh.has_pending_submit() || (display.active && !active) {
+    if display.will_present(sh, kind, active) {
         presented = sh.present(mut w, kind, active) != 0
     }
     display.active = active
@@ -388,6 +393,13 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
     if !pending { s.navigate(opt.page); s.dialog = opt.dialog }
     let result: u8 = 0
     let session = SessionWriter {}
+    let next_frame_ns: u64 = 0
+    let playback_activity = false
+    let display_period_ns: u64 = if !headless {
+        let p = Desktop.display_period_ns(sh.host_handle())
+        if p >= 4_000_000 && p <= 20_000_000 { p } else { 8_333_333 }
+    } else { 16_666_667 }
+    defer { if playback_activity { Desktop.set_playback_activity(0) } }
     loop {
         // Include foreground work on incoming jobs, even when the last
         // import finishes before we advance the clock for this frame.
@@ -395,7 +407,9 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
         let heap_start = if time_jobs { deadeye.telemetry.ThreadHeap.now() } else { deadeye.telemetry.ThreadHeap {} }
         let cpu_start = if time_jobs { Desktop.thread_cpu_ns() } else { 0 }
         let pump_start = if time_jobs { std.perf.now_ns() } else { 0 }
-        let changed = if !headless { s.drops(j) } else { false }
+        let dropped = if !headless { s.drops(j) } else { false }
+        let redraw = if !headless { Desktop.take_redraw() != 0 } else { false }
+        let changed = dropped || redraw
         if s.requested(j, mut sh, false) { changed = true }
         let foreground_active = !headless && s.replay_interactive(prev_wants_frame, prev_dragging)
         let _ = j.sync_foreground(foreground_active)
@@ -468,6 +482,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                         s.sync_world3d(mut sh, w.vp())
                         s.prepare_scene(mut w, mut sh)
                         let cap_kind = w.step_host(s, mut sh)
+                        if display.will_present(sh, cap_kind, false) { Desktop.prepare_present(sh.host_handle()) }
                         let _ = display.submit(mut sh, mut w, cap_kind, false)
                         if !capture(sh, out.screenshot) {
                             out.ok = false
@@ -532,6 +547,11 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
             prev_wants_frame = w.wants_frame()
             prev_dragging = w.is_dragging()
             let active = s.review.running || s.keys.down != 0 || prev_wants_frame || s.world3d.has_pending_upgrades()
+            if active != playback_activity {
+                Desktop.set_playback_activity(if active { 1 } else { 0 })
+                playback_activity = active
+            }
+            if display.will_present(sh, kind, active) { Desktop.prepare_present(sh.host_handle()) }
             let presented = display.submit(mut sh, mut w, kind, active)
             let t_after_submit = std.perf.now_ns()
             if opening_audio && s.audio.attempted { s.review.last_ns = t_after_submit }
@@ -577,19 +597,61 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                 }
             }
             let into = std.buf.slice_mut(mut events, 0, capacity)
-            let delay: u64 = if active || foreground_active { 1 } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading || s.pack_state.active { 8 } else if s.dev_mode { 16 } else { 80 }
+            if active && !starting {
+                if presented {
+                    let frame_origin = if pump_start > 0 { pump_start } else { t_frame_start }
+                    let target = if next_frame_ns == 0 || frame_origin > next_frame_ns + display_period_ns {
+                        frame_origin + display_period_ns
+                    } else {
+                        next_frame_ns + display_period_ns
+                    }
+                    let floor_ns = t_after_submit + 500_000
+                    next_frame_ns = if target > floor_ns { target } else { floor_ns }
+                } else {
+                    next_frame_ns = 0
+                }
+            } else if !active {
+                next_frame_ns = 0
+            }
+            let delay: u64 = if active || foreground_active {
+                if next_frame_ns > 0 { 0 } else { 1 }
+            } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading || s.pack_state.active { 8 } else if s.dev_mode { 16 } else { 80 }
             if w.quit || !s.poll(mut sh, mut w, delay, mut into) {
                 if opt.pace > 0 { result = s.finish_pace(mut meter, opt, start) }
                 break
             }
+            let quit_during_pace = false
+            if active && !starting && next_frame_ns > 0 {
+                loop {
+                    let t_now = std.perf.now_ns()
+                    if t_now >= next_frame_ns { break }
+                    let rem_ns = next_frame_ns - t_now
+                    if rem_ns > 2_000_000 {
+                        std.time.sleep(std.time.nanos(rem_ns - 1_200_000))
+                        if w.quit || !s.poll(mut sh, mut w, 0, mut into) {
+                            if opt.pace > 0 { result = s.finish_pace(mut meter, opt, start) }
+                            quit_during_pace = true
+                            break
+                        }
+                        // Wake immediately for interactive drag/scrubbing or urgent edits.
+                        if w.is_dragging() || s.scrub_start_ns > 0 { break }
+                    } else if rem_ns > 250_000 {
+                        std.time.sleep(std.time.nanos(150_000))
+                    } else {
+                        break
+                    }
+                }
+            }
+            if quit_during_pace { break }
             if starting {
                 // Start from the selected tick only once the initial window
                 // is interactive. AppKit activation belongs to startup.
+                if !opt.during.is_empty() { s.scan(j, [opt.during.clone()]) }
                 let ready = std.perf.now_ns()
                 s.playback_ready_ns = ready - start
                 meter.previous = ready
                 s.review.last_ns = ready
-                if !opt.during.is_empty() { s.scan(j, [opt.during.clone()]) }
+                next_frame_ns = ready
             }
             continue
         }
@@ -1096,13 +1158,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         defer Desktop.unlock(fd)
         let width = std.num.max(std.tasks.Tasks.width(), 1u64)
-        let requested = std.num.parse_u64(std.sys.Env.var("DEADEYE_WORKERS") ?? "") ?? (width / 4)
+        let requested = std.num.parse_u64(std.sys.Env.var("DEADEYE_WORKERS") ?? "") ?? (width / 3)
         let j = Lanes.new()
         let batch = if opt.batch { discover(opt.paths.view_of(), 1, j.stop) } else { Discovered {} }
         let limit = std.num.clamp(requested, 1u64, std.num.min(width, IMPORT_WORKERS))
         let workers = if opt.batch { batch.concurrency(limit) } else { limit }
         if opt.batch { batch.balance(workers) }
-        let launch = worker_launch(std.sys.Process.self_path() ?? "", (width + workers - 1) / workers)
+        let launch = worker_launch(std.sys.Process.self_path() ?? "", child_threads_for(width, workers))
         j.configure_workers(workers)
         let scans = j.scans
         let staged_lists = j.staged_lists
@@ -1110,10 +1172,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let receipts = j.receipts
         let staged_receipts = j.staged_receipts
         let cancel: view std.sync.Atomic<u64> = j.cancel
-        let c0: view std.sync.Atomic<u64> = j.cancel0
-        let c1: view std.sync.Atomic<u64> = j.cancel1
-        let c2: view std.sync.Atomic<u64> = j.cancel2
-        let c3: view std.sync.Atomic<u64> = j.cancel3
+        let slots: view CancelSlots = j.cancel_slots
         let opens = j.opens
         let loaded = j.loaded
         let pack_reqs = j.pack_reqs
@@ -1127,25 +1186,37 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let code = provide { deadeye.render3d.Metal3 } { scope {
             let scan = fork { if !opt.batch { scan_work(scans, staged_lists, stop) } }
             let parse0 = fork {
-                if opt.batch { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 0u32) }
-                else { parse_work(root, launch, imports, staged_receipts, cancel, c0, c1, c2, c3, 0u32) }
+                if opt.batch { parse_work(root, launch, imports, receipts, cancel, slots, 0u32) }
+                else { parse_work(root, launch, imports, staged_receipts, cancel, slots, 0u32) }
             }
             let parse1 = fork {
                 if workers > 1 {
-                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 1u32) }
-                    else { parse_work(root, launch, imports, staged_receipts, cancel, c0, c1, c2, c3, 1u32) }
+                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, slots, 1u32) }
+                    else { parse_work(root, launch, imports, staged_receipts, cancel, slots, 1u32) }
                 }
             }
             let parse2 = fork {
                 if workers > 2 {
-                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 2u32) }
-                    else { parse_work(root, launch, imports, staged_receipts, cancel, c0, c1, c2, c3, 2u32) }
+                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, slots, 2u32) }
+                    else { parse_work(root, launch, imports, staged_receipts, cancel, slots, 2u32) }
                 }
             }
             let parse3 = fork {
                 if workers > 3 {
-                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 3u32) }
-                    else { parse_work(root, launch, imports, staged_receipts, cancel, c0, c1, c2, c3, 3u32) }
+                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, slots, 3u32) }
+                    else { parse_work(root, launch, imports, staged_receipts, cancel, slots, 3u32) }
+                }
+            }
+            let parse4 = fork {
+                if workers > 4 {
+                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, slots, 4u32) }
+                    else { parse_work(root, launch, imports, staged_receipts, cancel, slots, 4u32) }
+                }
+            }
+            let parse5 = fork {
+                if workers > 5 {
+                    if opt.batch { parse_work(root, launch, imports, receipts, cancel, slots, 5u32) }
+                    else { parse_work(root, launch, imports, staged_receipts, cancel, slots, 5u32) }
                 }
             }
             let open = fork { if !opt.batch { open_work(root, home, opens, loaded) } }
@@ -1159,6 +1230,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.tasks.Task.join_ok(move parse1)
             std.tasks.Task.join_ok(move parse2)
             std.tasks.Task.join_ok(move parse3)
+            std.tasks.Task.join_ok(move parse4)
+            std.tasks.Task.join_ok(move parse5)
             std.tasks.Task.join_ok(move open)
             std.tasks.Task.join_ok(move pack)
             std.tasks.Task.join_ok(move w3d)

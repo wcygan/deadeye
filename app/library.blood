@@ -396,24 +396,52 @@ pub fn Connection.load(mut c: Connection) -> Catalog needs { std.sys.Fs } fails 
     try { snapshot(mut c.db)? } catch { e => fail database_error(e) }
 }
 
-priv fn write_entry(mut db: bsqlite.Database, e: Entry) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
-    db.returning_params("
-        INSERT INTO matches (
+priv fn push_entry_params(mut params: Vec<bsqlite.OwnedVal>, e: Entry) {
+    params.push(text(e.key))
+    params.push(text(e.path))
+    params.push(.Int(e.size.to_i64()))
+    params.push(.Int(e.mtime))
+    params.push(text(e.map))
+    params.push(text(e.left))
+    params.push(text(e.right))
+    params.push(.Int(e.score_left.to_i64()))
+    params.push(.Int(e.score_right.to_i64()))
+    params.push(.Int(e.rounds.to_i64()))
+    params.push(text(e.players))
+    params.push(.Int(e.round_seconds.to_i64()))
+    params.push(.Int(e.bomb_seconds.to_i64()))
+    params.push(flag(e.partial))
+    params.push(flag(e.favorite))
+    params.push(.Int(e.tick.to_i64()))
+    params.push(text("${e.player}"))
+    params.push(.Int(e.build.to_i64()))
+}
+
+priv fn write_entries_chunk(mut db: bsqlite.Database, entries: [Entry]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = entries.len()
+    let sql = "INSERT INTO matches (
             digest, path, bytes, mtime, map, team_a, team_b, score_a, score_b, rounds,
             players, round_seconds, bomb_seconds, partial, favorite, tick, player, build
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(digest) DO UPDATE SET
+        ) VALUES "
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(n * 18)
+    for i in 0..n {
+        if i > 0 { sql.push(", ") }
+        sql.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        push_entry_params(mut params, entries[i])
+    }
+    sql.push(" ON CONFLICT(digest) DO UPDATE SET
             path=excluded.path, bytes=excluded.bytes, mtime=excluded.mtime,
             map=excluded.map, team_a=excluded.team_a, team_b=excluded.team_b,
             score_a=excluded.score_a, score_b=excluded.score_b, rounds=excluded.rounds,
             players=excluded.players, round_seconds=excluded.round_seconds,
             bomb_seconds=excluded.bomb_seconds, partial=excluded.partial, build=excluded.build
-        RETURNING $MATCH_COLUMNS",
-        [text(e.key), text(e.path), .Int(e.size.to_i64()), .Int(e.mtime), text(e.map),
-         text(e.left), text(e.right), .Int(e.score_left.to_i64()), .Int(e.score_right.to_i64()),
-         .Int(e.rounds.to_i64()), text(e.players), .Int(e.round_seconds.to_i64()),
-         .Int(e.bomb_seconds.to_i64()), flag(e.partial), flag(e.favorite),
-         .Int(e.tick.to_i64()), text("${e.player}"), .Int(e.build.to_i64())])?
+        RETURNING ")
+    sql.push(MATCH_COLUMNS)
+    db.returning_params(sql, params.view_of())?
+}
+
+priv fn write_entry(mut db: bsqlite.Database, e: Entry) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    write_entries_chunk(mut db, [e.clone()])?
 }
 
 pub struct ImportBatch {
@@ -436,14 +464,22 @@ pub fn Connection.upsert_batch(mut c: Connection, entries: [Entry]) -> ImportBat
 
 priv fn write_batch(mut db: bsqlite.Database, entries: [Entry]) -> ImportBatch needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
-        let results: Vec<bsqlite.RowSet> = Vec.with_capacity(entries.len())
-        for e in entries { results.push(write_entry(mut tx, e)?) }
+        let results: Vec<bsqlite.RowSet> = []
+        let pos: u64 = 0
+        // Keep parameter count well under SQLite's 999-parameter bound (32 * 18 = 576).
+        while pos < entries.len() {
+            let end = std.num.min(pos + 32u64, entries.len())
+            results.push(write_entries_chunk(mut tx, entries[pos..end])?)
+            pos = end
+        }
         let load_start_ns = std.perf.now_ns()
         let rows: Vec<Entry> = Vec.with_capacity(entries.len())
         for found in results {
-            if found.rows.len() != 1 { fail bsqlite.Error.Corrupt }
-            rows.push(read_match(found.rows[0].vals.view_of())?)
+            for row in found.rows {
+                rows.push(read_match(row.vals.view_of())?)
+            }
         }
+        if rows.len() != entries.len() { fail bsqlite.Error.Corrupt }
         ImportBatch { entries: move rows, load_start_ns, load_ns: std.perf.now_ns() - load_start_ns }
     }?
 }

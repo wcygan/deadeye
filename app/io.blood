@@ -600,6 +600,12 @@ fn App.import_queue(mut s: App, j: Lanes, batch: Discovered)
     needs { std.sys.Fs, std.sys.Process } fails { deadeye.library.Error } {
     let opened = std.perf.now_ns()
     let checked = deadeye.library.CheckedLibrary.open(s.root)?
+    // Pre-create jobs/ and cache/ once after library verification succeeds so
+    // parallel workers do not contend on concurrent mkdir/lstat on startup.
+    // Ignore errors here: a blocked path (e.g. a regular file at cache/) is
+    // surfaced with its actionable worker error during import.
+    if (try std.sys.Fs.make_dir_all(std.path.join(s.root, "jobs"))) is .Err(_) {}
+    if (try std.sys.Fs.make_dir_all(std.path.join(s.root, "cache"))) is .Err(_) {}
     let fresh = checked.empty()
     s.queue.batch = true
     // The first workers need only the files and the private cache. While
@@ -709,8 +715,8 @@ fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window, mut connection: deadeye.lib
     }
     while true {
         let .Ok(res) = j.avatar_done.try_recv() else { break }
-        if !res.path.is_empty() && !s.avatars.contains(res.steam_id) {
-            let img = artwork(mut sh, res.path, 96)
+        if res.w > 0 && res.h > 0 && !res.pixels.is_empty() && !s.avatars.contains(res.steam_id) {
+            let img = sh.upload_image(res.pixels.view_of(), res.w.to_u64(), res.h.to_u64())
             if !img.is_none() {
                 s.avatars.insert(res.steam_id, img)
                 changed = true

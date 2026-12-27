@@ -202,18 +202,22 @@ LANES = {0: "bloodhound", 2: "deadeye.storage", 200: "deadeye.frame", 201: "dead
          202: "deadeye.gpu", 203: "deadeye.composite", 210: "deadeye.startup", 211: "deadeye.review",
          212: "deadeye.radar", 213: "deadeye.spatial", 214: "deadeye.logo",
          215: "deadeye.badges", 216: "deadeye.banners"}
-for i in range(4):
-    LANES[1 + 2 * i] = "deadeye.import.host" + (f".{i}" if i else "")
+MAX_IMPORT_LANES = 6
+for i in range(MAX_IMPORT_LANES):
+    host_tid = (1 + 2 * i) if i < 4 else (40 + i)
+    LANES[host_tid] = "deadeye.import.host" + (f".{i}" if i else "")
     LANES[10 + i] = f"deadeye.hash.{i}"
     LANES[20 + i] = f"deadeye.io.{i}"
     LANES[30 + i] = f"deadeye.summary.{i}"
+
+HOST_TIDS = {(1 + 2 * i) if i < 4 else (40 + i): i for i in range(MAX_IMPORT_LANES)}
 
 
 def lane_label(tid):
     if tid in LANES:
         return LANES[tid]
     lane, worker = divmod(tid - 1000, 1024)
-    require(0 <= lane < 4, "unknown trace lane")
+    require(0 <= lane < MAX_IMPORT_LANES, "unknown trace lane")
     return "bloodhound" + (f".{lane}" if lane else "") + f".worker.{worker}"
 
 
@@ -317,7 +321,8 @@ def validate_workers(trace, parses, summary):
     starts, ends = collections.defaultdict(list), collections.defaultdict(list)
     ids = {}
     for p in parses:
-        lane = (p["tid"] - 1) // 2
+        lane = HOST_TIDS.get(p["tid"])
+        require(lane is not None, "unknown parse host lane")
         start = round(1000 * p["ts"])
         require(not ends[lane] or ends[lane][-1] <= start, "overlapping parses in one child")
         ids[lane, len(starts[lane])] = set()
@@ -397,8 +402,8 @@ def validate_import_times(trace, summary):
     for mapping, fingerprint, prep, scan, parse, merge, unmap, catalog, stats, encode, write in zip(*spans.values()):
         # Lane numbering mirrors encode_chrome_trace in app/telemetry.blood.
         host = mapping["tid"]
-        worker = (host - 1) // 2
-        require(host in (1, 3, 5, 7) and host == prep["tid"] == scan["tid"] == parse["tid"] == merge["tid"] == unmap["tid"] ==
+        worker = HOST_TIDS.get(host)
+        require(worker is not None and host == prep["tid"] == scan["tid"] == parse["tid"] == merge["tid"] == unmap["tid"] ==
                 encode["tid"] and fingerprint["tid"] == 10 + worker and write["tid"] == 20 + worker and
                 catalog["tid"] == stats["tid"] == 30 + worker, "wrong import lane")
         require(end(mapping) <= min(fingerprint["ts"], prep["ts"]) + 0.001 and
@@ -685,6 +690,14 @@ def validate_catalog(home, summary, inputs):
             "replay files disagree with catalog or profile")
 
 
+def max_import_thread_budget(task_threads, active_lanes):
+    """Upper bound on active_lanes * max_child_threads matching child_threads_for()."""
+    if active_lanes <= 1:
+        return task_threads
+    ceil_budget = task_threads + active_lanes - 1
+    return max(task_threads * 4 // 3, ceil_budget) if active_lanes >= 4 else ceil_budget
+
+
 def validate_run(report, trace, mode, camera, scale, demo_size, home, soak=False, inputs=None,
                  require_camera_cut=False):
     validate_profile(report)
@@ -699,7 +712,8 @@ def validate_run(report, trace, mode, camera, scale, demo_size, home, soak=False
         require(n > 0 and a["cached_count"] == 0 and a["wall_ns"] > 0, "expected a fresh library")
         require(a["max_child_peak_rss_bytes"] > 0 and a["import_wrapper_tax"] > 0, "missing import measurements")
         lanes = {e["tid"] for e in trace["traceEvents"] if e["name"] == "bh_parse"}
-        require(len(lanes) == a["active_lanes"] and 0 < len(lanes) * a["max_child_threads"] <= report["task_threads"],
+        max_budget = max_import_thread_budget(report["task_threads"], len(lanes))
+        require(len(lanes) == a["active_lanes"] and 0 < len(lanes) * a["max_child_threads"] <= max_budget,
                 "worker count disagrees with task budget")
         cpu = a["child_cpu_ns"]
         require(cpu["count"] == n and 0 < cpu["max_ns"] <= a["total_child_cpu_ns"] <= n * cpu["max_ns"],

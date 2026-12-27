@@ -6,6 +6,7 @@ pub shareable extern service WorkerHost {
     // joins the last advisory request before the mapping or descriptor closes.
     fn begin_hint(fd: i32, data: [u8]) -> u64 = "deye_mmap_begin"
     fn finish_hint(fd: i32, data: [u8], offset: u64) = "deye_mmap_finish"
+    fn preallocate(fd: i32, length: u64) = "deye_preallocate"
 }
 
 @derive(std.Json)
@@ -104,6 +105,36 @@ priv fn worker_status(r: Report) -> str {
         path: r.path.clone(), pid: r.pid, key: r.key.clone(), message: r.message.clone(),
         progress: r.progress, complete: r.complete, success: r.success, cached: r.cached, rounds: r.rounds,
     })
+}
+
+priv fn publish_stage(out: str, body: str) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if body.is_empty() { return (0u64, 0u64, 0u64) }
+    let started = std.perf.now_ns()
+    publish(out, body, false)?
+    let ended = std.perf.now_ns()
+    (started, ended - started, body.len())
+}
+
+priv fn record_stage_result(
+    mut r: Report,
+    res: Result<(u64, u64, u64), std.sys.IoError>,
+    mut last_stage_ns: u64,
+) fails { bloodhound.error.Error } {
+    match res {
+        .Ok((started, dur, bytes)) => {
+            if bytes > 0 {
+                r.profile.stage_bytes += bytes
+                r.record_write(started, dur)
+                last_stage_ns = started + dur
+            }
+        }
+        .Err(_) => fail .Io { detail: "Cannot write import progress. Check free space and permissions." }
+    }
+}
+
+priv fn read_clocks(data: [u8], header_map: str) -> Clocks fails { bloodhound.error.Error } {
+    let end = signon_end(data)?
+    clocks(data[0..end], header_map)
 }
 
 priv fn stage(mut r: Report, out: str, progress: u64, message: str, mut last_stage_ns: u64) needs { std.sys.Fs } fails { bloodhound.error.Error } {
@@ -315,9 +346,6 @@ priv fn parse_cached(
     datasets: u32 = bloodhound.datasets.DS_ALL,
 ) -> bloodhound.datasets.MatchData needs { std.sys.Fs, std.tasks.Tasks } fails { bloodhound.error.Error } {
     stage(mut r, out, 30, "Indexing demo ticks", mut last_stage_ns)?
-    let timers = clocks(data[0..signon_end(data)?], header_map)
-    r.round_seconds = timers.round_seconds
-    r.bomb_seconds = timers.bomb_seconds
     stage(mut r, out, 45, "Reading rounds, events and player positions", mut last_stage_ns)?
     let mask = bloodhound.datasets.DatasetMask.of(effective_datasets(datasets))
     let parse_alloc0 = std.perf.heap_allocs()
@@ -333,7 +361,15 @@ priv fn parse_cached(
         selective: false,
         fail_fast: false,
     }
-    let (first, schema) = bloodhound.batch.parse_match_cached_profiled_traced(data, mut cache, opts)?
+    let (parse_res, clock_res) = scope {
+        let clock_task = fork { try read_clocks(data, header_map) }
+        let parsed = try bloodhound.batch.parse_match_cached_profiled_traced(data, mut cache, opts)
+        (move parsed, std.tasks.Task.join_ok(move clock_task))
+    }
+    let (first, schema) = parse_res?
+    let timers = clock_res?
+    r.round_seconds = timers.round_seconds
+    r.bomb_seconds = timers.bomb_seconds
     r.profile.schema_cache_hits = schema.schema_cache_hits
     r.profile.schema_cache_misses = schema.schema_cache_misses
     r.profile.schema_compile_ns = schema.schema_compile_ns
@@ -407,19 +443,19 @@ priv struct Fingerprint {
     hint_end_ns: u64 = 0
 }
 
-priv fn timed_fingerprint(data: [u8]) -> Fingerprint needs { std.tasks.Tasks } {
+priv fn timed_fingerprint(data: [u8], serial: bool = false) -> Fingerprint needs { std.tasks.Tasks } {
     let start = std.perf.now_ns()
-    let key = fingerprint(data)
+    let key = if serial { fingerprint_serial(data) } else { fingerprint(data) }
     Fingerprint { key: move key, start_ns: start, elapsed_ns: std.perf.now_ns() - start }
 }
 
-priv fn fingerprint_with_hint(data: [u8], raw_fd: i32, offset: u64) -> Fingerprint
+priv fn fingerprint_with_hint(data: [u8], raw_fd: i32, offset: u64, serial: bool = false) -> Fingerprint
     needs { std.tasks.Tasks, WorkerHost } {
-    if offset == 0 { return timed_fingerprint(data) }
+    if offset == 0 { return timed_fingerprint(data, serial) }
     // A cold file has a head start. Submit the remaining reads alongside
     // the two hashes. A resident file needs no additional task.
     scope {
-        let task = fork { timed_fingerprint(data) }
+        let task = fork { timed_fingerprint(data, serial) }
         WorkerHost.finish_hint(raw_fd, data, offset)
         let stop = std.perf.now_ns()
         let fp = std.tasks.Task.join_ok(move task)
@@ -456,15 +492,43 @@ priv fn read_cached_source(
     mut last_stage_ns: u64,
     absent_bytes: Option<u64>,
     datasets: u32 = bloodhound.datasets.DS_ALL,
-) -> Option<(bloodhound.datasets.MatchData, std.sys.Stat)> needs { std.sys.Fs, std.tasks.Tasks, WorkerHost } fails { bloodhound.error.Error } {
+) -> Option<(bloodhound.datasets.MatchData, std.sys.Stat, bool)> needs { std.sys.Fs, std.tasks.Tasks, WorkerHost } fails { bloodhound.error.Error } {
     r.profile.start_ns = std.perf.now_ns()
-    stage(mut r, out, 1, "Checking recording", mut last_stage_ns)?
+    r.progress = 1
+    r.message = "Checking recording"
+    let s1_body = if !out.is_empty() { worker_status(r) } else { "" }
+    // Overlap stage(1) atomic file write with open, mmap, and parsing so APFS
+    // directory lock contention on startup does not stall the worker. Join
+    // before any subsequent stage write or return.
+    let (stage1_res, source_res) = scope {
+        let s1_task = fork { try publish_stage(out, s1_body) }
+        let body_res = try read_cached_source_body(root, out, mut r, mode, mut cache, mut last_stage_ns, absent_bytes, datasets, !s1_body.is_empty())
+        (std.tasks.Task.join_ok(move s1_task), move body_res)
+    }
+    let outcome = source_res?
+    record_stage_result(mut r, stage1_res, mut last_stage_ns)?
+    move outcome
+}
+
+priv fn read_cached_source_body(
+    root: str,
+    out: str,
+    mut r: Report,
+    mode: Mode,
+    mut cache: bloodhound.batch.SchemaCache,
+    mut last_stage_ns: u64,
+    absent_bytes: Option<u64>,
+    datasets: u32,
+    stage1_in_flight: bool,
+) -> Option<(bloodhound.datasets.MatchData, std.sys.Stat, bool)> needs { std.sys.Fs, std.tasks.Tasks, WorkerHost } fails { bloodhound.error.Error } {
+    let stage_out = if stage1_in_flight { "" } else { out }
     let fd = try { std.sys.Fs.open(r.path, .ReadNonBlock)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => fail .Io { detail: "Demo not found. Select its new location." }
         std.sys.IoError { kind: .Denied, .. } => fail .Io { detail: "Permission denied. Choose a readable copy." }
         std.sys.IoError { .. } => fail .Io { detail: "Cannot open this demo. Check its location and permissions." }
     }
     defer std.sys.Fs.close_quiet(move fd)
+    let native_fs = std.os.target() is .MacOs && std.sys.Fs.native_fd(fd).is_some()
     let stat = try { std.sys.Fs.stat_fd(fd)? } catch {
         std.sys.IoError { .. } => fail .Io { detail: "Cannot inspect this file." }
     }
@@ -480,13 +544,13 @@ priv fn read_cached_source(
     let mapping = map_source(fd)?
     let data = mapping.view_of()
     r.profile.mmap_ns = std.perf.now_ns() - mmap_started
-    let selected = try read_mapped_source(fd, data, root, out, mut r, mode, mut cache, mut last_stage_ns, absent_bytes, datasets)
+    let selected = try read_mapped_source(fd, data, root, stage_out, mut r, mode, mut cache, mut last_stage_ns, absent_bytes, datasets)
     let released = try release_input(move mapping, mut r)
     let input = selected?
     let (header_map, snapshot) = match move input {
         .Parsed(m) => {
             released?
-            return .Some((move m, stat))
+            return .Some((move m, stat, native_fs))
         }
         .Candidate(name, saved) => (move name, move saved)
     }
@@ -498,8 +562,8 @@ priv fn read_cached_source(
     if restored.is_ok() { return .None }
     let mapping = map_source(fd)?
     defer unmap(move mapping)?
-    let parsed = parse_cached(mut r, out, mapping.view_of(), header_map, mut cache, mut last_stage_ns, datasets)?
-    .Some((move parsed, stat))
+    let parsed = parse_cached(mut r, stage_out, mapping.view_of(), header_map, mut cache, mut last_stage_ns, datasets)?
+    .Some((move parsed, stat, native_fs))
 }
 
 priv fn read_mapped_source(
@@ -529,7 +593,7 @@ priv fn read_mapped_source(
     let header = bloodhound.demo.read_file_header(data)?
     r.build = std.num.max(header.build_num, 0)
     stage(mut r, out, 8, "Checking for a duplicate", mut last_stage_ns)?
-    let overlap = mode is .Import && std.tasks.Tasks.width() >= 3 && match absent_bytes {
+    let overlap = mode is .Import && std.tasks.Tasks.width() >= 2 && match absent_bytes {
         .Some(n) => n == data.len()
         .None => !possible_cache(root, data.len())
     }
@@ -544,14 +608,17 @@ priv fn read_mapped_source(
     let (prepared, fp): (Option<Result<bloodhound.datasets.MatchData, bloodhound.error.Error>>, Fingerprint) = if overlap {
         // Both consumers borrow one read-only mapping. Always join the two
         // full-file hashes, including on parser errors, before unmapping.
+        // Run xxh64 then wyhash on one background thread while parsing runs
+        // in parallel so bh_prep/bh_parse keep more threads and avoid dual-thread
+        // VM page-fault contention.
         let (parsed, fp) = scope {
-            let hash = fork { fingerprint_with_hint(data, raw_fd, offset) }
+            let hash = fork { fingerprint_with_hint(data, raw_fd, offset, true) }
             let result = try parse_cached(mut r, out, data, header.map_name, mut cache, mut last_stage_ns, datasets)
             (move result, std.tasks.Task.join_ok(move hash))
         }
         (.Some(move parsed), move fp)
     } else {
-        (.None, fingerprint_with_hint(data, raw_fd, offset))
+        (.None, fingerprint_with_hint(data, raw_fd, offset, false))
     }
     if fp.hint_end_ns > 0 { r.profile.read_ahead_ns = fp.hint_end_ns - r.profile.read_ahead_start_ns }
     r.profile.mapped_rss_bytes = std.perf.rss_bytes() ?? 0
@@ -596,13 +663,17 @@ priv fn process_cached(
     let last_stage_ns: u64 = 0
     let ds = effective_datasets(datasets)
     let parsed = read_cached_source(root, out, mut r, mode, mut worker.schema, mut last_stage_ns, absent_bytes, ds)?
-    let .Some((final_m, stat)) = move parsed else { return }
-    stage(mut r, out, 80, "Building replay cache", mut last_stage_ns)?
+    let .Some((final_m, stat, native_fs)) = move parsed else { return }
+    r.progress = 80
+    r.message = "Building replay cache"
+    let s80_body = if !out.is_empty() { worker_status(r) } else { "" }
     let timers = Clocks { round_seconds: r.round_seconds, bomb_seconds: r.bomb_seconds }
-    // The summary and BHND encoder both borrow the parsed match. Finish
-    // both and validate the catalog fields before opening a replay file.
-    let summary = scope {
+    // The summary, BHND encoder, and stage(80) owner publication all run
+    // concurrently. Join stage(80) before opening the temporary replay file
+    // so SIGKILL cleanup always knows which worker owns the temp .bhc file.
+    let (summary, s80_res) = scope {
         let stats = fork { timed_summary(final_m) }
+        let s80_task = fork { try publish_stage(out, s80_body) }
         let encode_alloc0 = std.perf.heap_allocs()
         r.profile.encode_start_ns = std.perf.now_ns()
         let cp = encode_body(mut worker, final_m, r.key, timers, ds)
@@ -610,15 +681,34 @@ priv fn process_cached(
         r.profile.encode_peak_rss_bytes = std.perf.peak_rss_bytes() ?? 0
         r.profile.bhc_encode_ns = cp.encode_ns
         r.profile.bhc_bytes = cp.total_bytes
-        std.tasks.Task.join_ok(move stats)
+        (std.tasks.Task.join_ok(move stats), std.tasks.Task.join_ok(move s80_task))
     }
+    record_stage_result(mut r, s80_res, mut last_stage_ns)?
     apply_summary(mut r, summary)?
-    stage(mut r, out, 92, "Saving replay", mut last_stage_ns)?
+    r.progress = 92
+    r.message = "Saving replay"
     let write_started = std.perf.now_ns()
     r.profile.write_start_ns = write_started
+    let cache_dir = std.path.join(root, "cache")
+    let target = cache_path(root, r.key)
     let file = try {
-        provision(std.path.join(root, "cache"))?
-        stage_checked(cache_path(root, r.key), worker.bytes.view_of())?
+        if !worker.cache_ready {
+            provision(cache_dir)?
+            worker.cache_ready = true
+        }
+        match (try stage_checked_host(target, worker.bytes.view_of(), native_fs)) {
+            .Ok(f) => move f
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    worker.cache_ready = false
+                    provision(cache_dir)?
+                    worker.cache_ready = true
+                    stage_checked_host(target, worker.bytes.view_of(), native_fs)?
+                } else {
+                    fail e
+                }
+            }
+        }
     } catch {
         std.sys.IoError { .. } => fail .Io { detail: "Cannot save the replay cache. Check free space and permissions." }
     }
@@ -671,7 +761,8 @@ priv fn handle_worker_line(root: str, line: str, mut worker: WorkerState) -> boo
 /// JSON from stdin, keeps one warm `bloodhound.batch.SchemaCache` across demos,
 /// and writes one `Report` JSON line per job to stdout.
 pub fn run_worker(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, WorkerHost } {
-    if root.is_empty() || (try provision(std.path.join(root, "jobs"))).is_err() {
+    let jobs_dir = std.path.join(root, "jobs")
+    if root.is_empty() || (!directory(jobs_dir) && (try provision(jobs_dir)).is_err()) {
         std.sys.Stdio.eprintln("Deadeye could not prepare the persistent import worker.")
         return 2
     }

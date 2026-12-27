@@ -1045,15 +1045,15 @@ test "trade evidence stays with an exact elimination when inspecting a second vi
 test "cancel signals survive out of order completion and reuse the retired slot" {
     let j = Lanes.new()
     defer Lanes.release(move j)
-    for id in [1u64, 5u64, 9u64, 13u64] { j.cancel_job(id) }
-    for id in [1u64, 5u64, 9u64, 13u64] {
-        assert is_job_canceled(id, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+    for id in [1u64, 5u64, 9u64, 13u64, 21u64, 25u64] { j.cancel_job(id) }
+    for id in [1u64, 5u64, 9u64, 13u64, 21u64, 25u64] {
+        assert is_job_canceled(id, j.cancel, j.cancel_slots)
     }
     j.retire_job(5)
     j.cancel_job(17)
-    assert !is_job_canceled(5, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
-    for id in [1u64, 9u64, 13u64, 17u64] {
-        assert is_job_canceled(id, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+    assert !is_job_canceled(5, j.cancel, j.cancel_slots)
+    for id in [1u64, 9u64, 13u64, 17u64, 21u64, 25u64] {
+        assert is_job_canceled(id, j.cancel, j.cancel_slots)
     }
 }
 
@@ -1115,44 +1115,56 @@ test "potential copies wait for a cache without blocking a different size or tru
     assert s.queue.next_waiting() == .Some(4)
 }
 
-test "parallel import queue tracks up to 4 active jobs with independent per-job and batch cancellation" {
+test "parallel import queue tracks up to IMPORT_WORKERS active jobs with independent per-job and batch cancellation" {
     let j = Lanes.new()
     defer Lanes.release(move j)
     let s = App { root: "", resources: "", page: .Imports }
     s.enqueue(["a.dem", "b.dem", "c.dem", "d.dem", "e.dem", "f.dem"], false)
     assert s.queue.rows.len() == 6 && s.queue.pending()
 
-    // Simulate 4 concurrent active workers (rows 0..4, IDs 1..4).
+    // Simulate IMPORT_WORKERS concurrent active workers.
     for i in 0..IMPORT_WORKERS {
         s.queue.active.push(i)
         s.queue.rows[i].status = .Importing
     }
     s.queue.busy = true
-    assert s.queue.active.len() == 4 && s.queue.cursor == 0
+    assert s.queue.active.len() == IMPORT_WORKERS && s.queue.cursor == 0
 
     // Canceling single job ID 2 must NOT cancel sibling active jobs 1, 3, or 4.
     s.cancel_one(j, 2)
     assert s.queue.rows[1].status == .Canceled
     assert s.queue.rows[0].status == .Importing && s.queue.rows[2].status == .Importing && s.queue.rows[3].status == .Importing
-    assert is_job_canceled(2, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
-    assert !is_job_canceled(1, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
-    assert !is_job_canceled(3, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
-    assert !is_job_canceled(4, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+    assert is_job_canceled(2, j.cancel, j.cancel_slots)
+    assert !is_job_canceled(1, j.cancel, j.cancel_slots)
+    assert !is_job_canceled(3, j.cancel, j.cancel_slots)
+    assert !is_job_canceled(4, j.cancel, j.cancel_slots)
 
     // Completing job 1 & canceled job 2 advances cursor cleanly to active job 3 (index 2).
     s.queue.rows[0].status = .Ready
     s.queue.remove_active(0)
     s.queue.remove_active(1)
     s.queue.advance_cursor()
-    assert s.queue.cursor == 2 && s.queue.active.len() == 2 && s.queue.busy
+    assert s.queue.cursor == 2 && s.queue.active.len() == IMPORT_WORKERS - 2 && s.queue.busy
 
     // CancelAll sets batch watermark and marks all remaining active & waiting jobs canceled.
     s.cancel(j, true)
     assert j.cancel.load(.Acquire) == 6
-    assert is_job_canceled(3, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
-    assert is_job_canceled(6, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+    assert is_job_canceled(3, j.cancel, j.cancel_slots)
+    assert is_job_canceled(6, j.cancel, j.cancel_slots)
     for i in 2..6 { assert s.queue.rows[i].status == .Canceled }
     assert s.queue.cursor == 6
+}
+
+test "child_threads_for bounds multi-worker oversubscription and preserves single-worker width" {
+    assert child_threads_for(18, 1) == 18
+    assert child_threads_for(18, 2) == 9
+    assert child_threads_for(18, 3) == 6
+    assert child_threads_for(18, 5) == 4
+    assert child_threads_for(18, 6) == 4
+    assert child_threads_for(16, 5) == 4
+    assert child_threads_for(12, 4) == 4
+    assert child_threads_for(8, 2) == 4
+    assert child_threads_for(4, 1) == 4
 }
 
 test "opening a match from Imports returns to the import page without a Back cycle" {

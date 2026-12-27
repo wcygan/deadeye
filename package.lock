@@ -12,8 +12,8 @@ Lock {
       name: "bloodhound"
       url: "https://github.com/wcygan/bloodhound.git"
       version: "0.1.0"
-      commit: "790b7b4372351542081811e4990ef3b8fd76e5cf"
-      hash: "blake3:0b4ea35d2a8e5ace2ca9328eca4fb4fe42609e029b2f513eaddda90f689cb202"
+      commit: "87ac4c86bee30455a8d7c6f942383559793a7160"
+      hash: "blake3:c300d2885a0c9c73760ac7bdad84199417612166f72480fdedd2eb730ec9427c"
       path: "lib"
       deps: ["snappy"]
       caps: [.Fs, .Scheduler]

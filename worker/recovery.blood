@@ -29,6 +29,14 @@ priv fn discard_file(path: str) -> bool needs { std.sys.Fs } {
     stat.kind == .File && (try std.sys.Fs.remove(path)).is_ok()
 }
 
+/// Fast-path cleanup when the parent already received a validated complete
+/// report over the worker pipe. Skips re-reading and JSON-decoding the receipt.
+pub fn remove_completed_job(root: str, job: str) needs { std.sys.Fs } {
+    let path = report_path(root, job)
+    if path.is_empty() { return }
+    let _ = discard_file(path)
+}
+
 /// Call only once the child exited and the result has been consumed. For
 /// canceled imports, remove only that worker's staging files. A completed cache
 /// may be reused and is never removed because of a late cancellation.

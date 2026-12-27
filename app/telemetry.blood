@@ -1,7 +1,7 @@
 namespace deadeye.telemetry
 
 /// Bloodhound commit pinned in `package.blood` and `worker/cache.blood`.
-pub const BLOODHOUND_REV: str = "790b7b4372351542081811e4990ef3b8fd76e5cf"
+pub const BLOODHOUND_REV: str = "87ac4c86bee30455a8d7c6f942383559793a7160"
 
 /// Explicit caveat emitted in closed JSON telemetry reports.
 /// Never equate wall_ns - cpu_time_ns with scheduler delay.
@@ -1345,7 +1345,7 @@ pub fn encode_chrome_trace(
     // keyframe scanning is inside prep, and hashing can overlap parsing.
     for item in imports {
         let p = item.profile
-        let host = 1u32 + 2u32 * p.lane
+        let host = if p.lane < 4 { 1u32 + 2u32 * p.lane } else { 40u32 + p.lane }
         let hash = 10u32 + p.lane
         let io = 20u32 + p.lane
         let summary = 30u32 + p.lane

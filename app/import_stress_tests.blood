@@ -7,11 +7,11 @@ test "import workers honor repeated Cancel and CancelAll then accept the next jo
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
         let j = Lanes.new()
         defer Lanes.release(move j)
-        assert !is_job_canceled(1, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+        assert !is_job_canceled(1, j.cancel, j.cancel_slots)
         for _ in 0..8 { j.cancel_job(1) }
-        assert j.cancel0.load(.Acquire) == 1 && j.cancel1.load(.Acquire) == 0
+        assert j.cancel_slots.c0.load(.Acquire) == 1 && j.cancel_slots.c1.load(.Acquire) == 0
         j.retire_job(1)
-        assert !is_job_canceled(1, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3)
+        assert !is_job_canceled(1, j.cancel, j.cancel_slots)
         let .Some(program) = std.sys.Env.var("DEADEYE_TEST_WORKER_EXE") else { return }
         let .Some(source) = std.sys.Env.var("DEADEYE_TEST_DEMO") else { assert false; return }
         let dir = std.r#test.TempDir.with_prefix("deadeye-cancel")?
@@ -28,13 +28,10 @@ test "import workers honor repeated Cancel and CancelAll then accept the next jo
         let imports = j.imports
         let receipts = j.receipts
         let cancel: view std.sync.Atomic<u64> = j.cancel
-        let c0: view std.sync.Atomic<u64> = j.cancel0
-        let c1: view std.sync.Atomic<u64> = j.cancel1
-        let c2: view std.sync.Atomic<u64> = j.cancel2
-        let c3: view std.sync.Atomic<u64> = j.cancel3
+        let slots: view CancelSlots = j.cancel_slots
         let launch = worker_launch(program, 2)
         scope {
-            let child = fork { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 0u32) }
+            let child = fork { parse_work(root, launch, imports, receipts, cancel, slots, 0u32) }
             // Wait for progress from the actual child, not a fixed delay.
             while s.queue.pending() {
                 let _ = s.pump_imports(j, true, mut connection)
@@ -48,7 +45,7 @@ test "import workers honor repeated Cancel and CancelAll then accept the next jo
             let clean = s.catalog.entries.is_empty() && s.import_profiles.is_empty()
             // Direct enqueues have unknown lengths. Two lanes can start
             // concurrently. Cancel the first without touching the sibling.
-            let sibling = fork { parse_work(root, launch, imports, receipts, cancel, c0, c1, c2, c3, 1u32) }
+            let sibling = fork { parse_work(root, launch, imports, receipts, cancel, slots, 1u32) }
             j.workers = 2
             s.enqueue([source.clone(), source.clone()], false)
             let concurrent = false

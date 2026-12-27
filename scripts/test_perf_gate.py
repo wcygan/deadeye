@@ -943,5 +943,121 @@ class De19ProfileFieldsTests(unittest.TestCase):
             perf_gate.validate_profile(extra)
 
 
+class ImportWorkerBudgetTests(unittest.TestCase):
+    def _import_fixture(self, task_threads, active_lanes, max_child_threads):
+        report = _base_profile("import")
+        report["task_threads"] = task_threads
+        a = report["import_summary"]
+        a["demo_count"] = active_lanes
+        a["active_lanes"] = active_lanes
+        a["max_child_threads"] = max_child_threads
+        a["max_worker_count"] = max_child_threads
+        a["total_child_cpu_ns"] = active_lanes * 100_000_000
+        a["child_cpu_ns"] = _lat(100_000_000, count=active_lanes)
+        a["worker_segment_count"] = active_lanes
+        a["total_segment_heap_allocs"] = active_lanes * 10
+        a["total_segment_heap_bytes"] = active_lanes * 1000
+        a["total_input_bytes"] = active_lanes * 1_000_000
+        a["total_bhc_bytes"] = active_lanes * 100_000
+        a["wall_ns"] = 200_000_000
+        a["startup_ns"] = 1_000_000
+        a["library_open_ns"] = 500_000
+        a["entry_to_ready_ns"] = 201_000_000
+        a["wall_throughput_gb_s"] = a["total_input_bytes"] / a["wall_ns"]
+        a["bhc_amplification"] = a["total_bhc_bytes"] / a["total_input_bytes"]
+        a["bh_parse_ns"] = _lat(50_000_000, count=active_lanes)
+        a["bh_prep_ns"] = _lat(10_000_000, count=active_lanes)
+        a["bh_keyframe_scan_ns"] = _lat(9_000_000, count=active_lanes)
+        a["bh_merge_ns"] = _lat(2_000_000, count=active_lanes)
+        a["bh_stats_ns"] = _lat(1_000_000, count=active_lanes)
+        a["mmap_ns"] = _lat(1_000_000, count=active_lanes)
+        a["fingerprint_ns"] = _lat(20_000_000, count=active_lanes)
+        a["unmap_ns"] = _lat(1_000_000, count=active_lanes)
+        a["match_summary_ns"] = _lat(2_000_000, count=active_lanes)
+        a["bhc_encode_ns"] = _lat(4_000_000, count=active_lanes)
+        a["bhc_write_ns"] = _lat(5_000_000, count=active_lanes)
+        a["stage_write_ns"] = _lat(1_000_000, count=active_lanes)
+        a["sqlite_commit_ns"] = _lat(1_000_000, count=active_lanes)
+        a["total_import_ns"] = _lat(81_000_000, count=active_lanes)
+        a["per_demo_import_gb_s"] = a["total_input_bytes"] / (active_lanes * 81_000_000)
+        a["bh_parse_gb_s"] = a["total_input_bytes"] / (active_lanes * (10 + 50 + 2 + 1) * 1_000_000)
+        a["import_wrapper_tax"] = (active_lanes * 81_000_000) / (active_lanes * 50_000_000)
+        report["sqlite"] = {
+            "wal_bytes": 4096,
+            "catalog_load_ns": 500_000,
+            "commit_count": 1,
+            "commit_p50_ns": 1_000_000,
+            "commit_p95_ns": 1_000_000,
+            "commit_max_ns": 1_000_000,
+            "busy_retries": 0,
+        }
+        events = []
+
+        def meta(tid):
+            events.append({
+                "name": "thread_name" if tid else "process_name",
+                "ph": "M", "pid": 1, "tid": tid,
+                "args": {"name": perf_gate.lane_label(tid)},
+            })
+
+        def span(name, cat, tid, start_ns, dur_ns, args=None):
+            ev = {
+                "name": name, "cat": cat, "ph": "X", "pid": 1, "tid": tid,
+                "ts": start_ns / 1000.0, "dur": dur_ns / 1000.0,
+            }
+            if args is not None:
+                ev["args"] = args
+            events.append(ev)
+
+        meta(0)
+        meta(2)
+        span("library_open", "storage", 2, 100_000, 500_000)
+        for lane in range(active_lanes):
+            host = (1 + 2 * lane) if lane < 4 else (40 + lane)
+            for tid in (host, 10 + lane, 20 + lane, 30 + lane):
+                meta(tid)
+            for w in range(max_child_threads):
+                meta(1000 + 1024 * lane + w)
+        span("catalog_update", "storage", 2, 90_000_000, 2_000_000)
+        span("sqlite_commit", "storage", 2, 90_000_000, 1_500_000)
+        span("catalog_load", "storage", 2, 90_500_000, 500_000)
+        for lane in range(active_lanes):
+            host = (1 + 2 * lane) if lane < 4 else (40 + lane)
+            span("worker_request", "host", host, 2_000_000, 79_000_000)
+            span("mmap", "host", host, 3_000_000, 1_000_000)
+            span("fingerprint", "host", 10 + lane, 4_000_000, 20_000_000)
+            span("bh_prep", "bloodhound", host, 4_000_000, 10_000_000)
+            span("bh_keyframe_scan", "bloodhound", host, 4_500_000, 9_000_000)
+            span("bh_parse", "bloodhound", host, 14_000_000, 50_000_000)
+            for w in range(max_child_threads):
+                span("bh_worker_seg", "bloodhound.worker", 1000 + 1024 * lane + w,
+                     15_000_000, 10_000_000, {"heap_allocs": 10 if w == 0 else 0, "heap_bytes": 1000 if w == 0 else 0})
+            span("bh_merge", "bloodhound", host, 64_000_000, 2_000_000)
+            span("unmap", "host", host, 66_000_000, 1_000_000)
+            span("match_summary", "host", 30 + lane, 67_000_000, 2_000_000)
+            span("bh_stats", "bloodhound", 30 + lane, 67_500_000, 1_000_000)
+            span("bhc_encode", "bloodhound", host, 67_000_000, 4_000_000)
+            span("bhc_write", "storage", 20 + lane, 72_000_000, 5_000_000)
+            span("stage_write", "storage", 20 + lane, 77_000_000, 1_000_000)
+        a["worker_segment_count"] = active_lanes * max_child_threads
+        return report, {"displayTimeUnit": "ms", "traceEvents": events}
+
+    def test_accepts_ceiling_3_worker_and_6x4_overlap_budgets(self):
+        self.assertEqual(perf_gate.max_import_thread_budget(10, 3), 12)
+        self.assertEqual(perf_gate.max_import_thread_budget(18, 6), 24)
+        self.assertEqual(perf_gate.max_import_thread_budget(18, 1), 18)
+        for task_threads, lanes, child_threads in ((10, 3, 4), (18, 6, 4)):
+            report, trace = self._import_fixture(task_threads, lanes, child_threads)
+            with mock.patch.object(perf_gate, "validate_catalog"):
+                perf_gate.validate_run(report, trace, "import", "", 1, 1_000_000, Path("."), False, {})
+
+    def test_rejects_excessive_worker_thread_budgets(self):
+        for task_threads, lanes, child_threads in ((10, 3, 5), (18, 6, 5), (18, 1, 19)):
+            report, trace = self._import_fixture(task_threads, lanes, child_threads)
+            with mock.patch.object(perf_gate, "validate_catalog"):
+                with self.assertRaises(perf_gate.GateFailure):
+                    perf_gate.validate_run(report, trace, "import", "", 1, 1_000_000, Path("."), False, {})
+
+
 if __name__ == "__main__":
     unittest.main()

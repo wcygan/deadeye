@@ -1,6 +1,6 @@
 namespace deadeye
 
-const IMPORT_WORKERS: u64 = 4
+const IMPORT_WORKERS: u64 = 6
 // Keep one import worker progressing during active replay/scrubbing so imports
 // never starve while freeing the remaining CPU cores for foreground frames.
 const REPLAY_IMPORT_WORKERS: u64 = 1
@@ -19,6 +19,19 @@ const REPLAY_MAX_PACK_DONE_PER_FRAME: u64 = 1
 struct WorkerLaunch {
     program: str
     env: Vec<str>
+}
+
+// Give single-worker imports the full pool. When four or more persistent
+// workers run concurrently, allow up to floor(4/3 * width) total threads
+// across children so parsing workers absorb cores freed by siblings in
+// 1-2 thread phases (bh_prep, bhc_encode, bhc_write, mmap/unmap) and during
+// final-wave tails, without unbounded oversubscription.
+fn child_threads_for(width: u64, workers: u64) -> u64 {
+    let w = std.num.max(1u64, width)
+    if workers <= 1 { return w }
+    let ceil_share = (w + workers - 1) / workers
+    let overlap_share = if workers >= 4 { (w * 4 / 3) / workers } else { ceil_share }
+    std.num.clamp(std.num.max(ceil_share, overlap_share), 1u64, w)
 }
 
 fn worker_launch(program: str, threads: u64) -> WorkerLaunch needs { std.sys.Env } {
@@ -73,7 +86,7 @@ fn Discovered.concurrency(d: Discovered, limit: u64) -> u64 {
 // Estimate how many bytes the busiest child will receive.
 // A free child still takes the next real job, even if the estimate is off.
 priv fn Discovered.last_load(d: Discovered, workers: u64) -> u64 {
-    let load: [u64; 4] = [0; 4]
+    let load: [u64; 6] = [0; 6]
     let last: u64 = 0
     for file in d.files {
         let lane: u64 = 0
@@ -170,17 +183,35 @@ fn failed_job(id: u64, message: str, worker_lost: bool = false) -> Receipt {
     Receipt { id, complete: true, worker_lost, report: deadeye.ingest.Report { complete: true, message: message.clone() } }
 }
 
+struct CancelSlots {
+    c0: std.sync.Atomic<u64>
+    c1: std.sync.Atomic<u64>
+    c2: std.sync.Atomic<u64>
+    c3: std.sync.Atomic<u64>
+    c4: std.sync.Atomic<u64>
+    c5: std.sync.Atomic<u64>
+}
+
+fn CancelSlots.new() -> CancelSlots {
+    CancelSlots {
+        c0: std.sync.Atomic.new(0),
+        c1: std.sync.Atomic.new(0),
+        c2: std.sync.Atomic.new(0),
+        c3: std.sync.Atomic.new(0),
+        c4: std.sync.Atomic.new(0),
+        c5: std.sync.Atomic.new(0),
+    }
+}
+
 fn is_job_canceled(
     id: u64,
     cancel_all: std.sync.Atomic<u64>,
-    c0: std.sync.Atomic<u64>,
-    c1: std.sync.Atomic<u64>,
-    c2: std.sync.Atomic<u64>,
-    c3: std.sync.Atomic<u64>,
+    slots: CancelSlots,
 ) -> bool {
     if cancel_all.load(.Acquire) >= id { return true }
-    c0.load(.Acquire) == id || c1.load(.Acquire) == id ||
-        c2.load(.Acquire) == id || c3.load(.Acquire) == id
+    slots.c0.load(.Acquire) == id || slots.c1.load(.Acquire) == id ||
+        slots.c2.load(.Acquire) == id || slots.c3.load(.Acquire) == id ||
+        slots.c4.load(.Acquire) == id || slots.c5.load(.Acquire) == id
 }
 
 struct OpenRequest {
@@ -257,6 +288,9 @@ struct AvatarRequest {
 struct AvatarResult {
     steam_id: u64
     path: str
+    w: u32 = 0
+    h: u32 = 0
+    pixels: Vec<u8> = []
 }
 
 priv fn push_unique_dir(mut out: Vec<str>, move dir: str) needs { std.sys.Fs } {
@@ -498,10 +532,7 @@ linear struct Lanes {
     avatar_done: std.sync.Channel<AvatarResult>
     staged_avatar_done: std.sync.Channel<AvatarResult>
     cancel: std.sync.Atomic<u64>
-    cancel0: std.sync.Atomic<u64>
-    cancel1: std.sync.Atomic<u64>
-    cancel2: std.sync.Atomic<u64>
-    cancel3: std.sync.Atomic<u64>
+    cancel_slots: CancelSlots
     stop: std.sync.Atomic<u64>
     pack_cancel: std.sync.Atomic<u64>
     foreground_active: std.sync.Atomic<u64>
@@ -520,8 +551,7 @@ fn Lanes.new() -> Lanes {
         avatar_reqs: std.sync.Channel.new(64),
         avatar_done: std.sync.Channel.unbounded(), staged_avatar_done: std.sync.Channel.unbounded()
         cancel: std.sync.Atomic.new(0),
-        cancel0: std.sync.Atomic.new(0), cancel1: std.sync.Atomic.new(0),
-        cancel2: std.sync.Atomic.new(0), cancel3: std.sync.Atomic.new(0),
+        cancel_slots: CancelSlots.new(),
         stop: std.sync.Atomic.new(0),
         pack_cancel: std.sync.Atomic.new(0),
         foreground_active: std.sync.Atomic.new(0),
@@ -634,18 +664,22 @@ fn Lanes.forward_staged(j: Lanes, throttled: bool) -> bool {
 // The UI owns these slots until it drains the terminal receipt. IDs do
 // not identify lanes: job 5 can start while job 1 is still running.
 fn Lanes.cancel_job(j: Lanes, id: u64) {
-    if is_job_canceled(id, j.cancel, j.cancel0, j.cancel1, j.cancel2, j.cancel3) { return }
-    if j.cancel0.load(.Acquire) == 0 { j.cancel0.store(id, .Release) }
-    else if j.cancel1.load(.Acquire) == 0 { j.cancel1.store(id, .Release) }
-    else if j.cancel2.load(.Acquire) == 0 { j.cancel2.store(id, .Release) }
-    else { j.cancel3.store(id, .Release) }
+    if is_job_canceled(id, j.cancel, j.cancel_slots) { return }
+    if j.cancel_slots.c0.load(.Acquire) == 0 { j.cancel_slots.c0.store(id, .Release) }
+    else if j.cancel_slots.c1.load(.Acquire) == 0 { j.cancel_slots.c1.store(id, .Release) }
+    else if j.cancel_slots.c2.load(.Acquire) == 0 { j.cancel_slots.c2.store(id, .Release) }
+    else if j.cancel_slots.c3.load(.Acquire) == 0 { j.cancel_slots.c3.store(id, .Release) }
+    else if j.cancel_slots.c4.load(.Acquire) == 0 { j.cancel_slots.c4.store(id, .Release) }
+    else { j.cancel_slots.c5.store(id, .Release) }
 }
 
 fn Lanes.retire_job(j: Lanes, id: u64) {
-    if j.cancel0.load(.Acquire) == id { j.cancel0.store(0, .Release) }
-    if j.cancel1.load(.Acquire) == id { j.cancel1.store(0, .Release) }
-    if j.cancel2.load(.Acquire) == id { j.cancel2.store(0, .Release) }
-    if j.cancel3.load(.Acquire) == id { j.cancel3.store(0, .Release) }
+    if j.cancel_slots.c0.load(.Acquire) == id { j.cancel_slots.c0.store(0, .Release) }
+    if j.cancel_slots.c1.load(.Acquire) == id { j.cancel_slots.c1.store(0, .Release) }
+    if j.cancel_slots.c2.load(.Acquire) == id { j.cancel_slots.c2.store(0, .Release) }
+    if j.cancel_slots.c3.load(.Acquire) == id { j.cancel_slots.c3.store(0, .Release) }
+    if j.cancel_slots.c4.load(.Acquire) == id { j.cancel_slots.c4.store(0, .Release) }
+    if j.cancel_slots.c5.load(.Acquire) == id { j.cancel_slots.c5.store(0, .Release) }
 }
 
 fn pack_progress_from_event(map: str, ev: deadeye.source2.FetchEvent) -> PackProgress {
@@ -947,9 +981,13 @@ priv fn take_line(mut pending: std.bytes.Bytes) -> Option<str> {
         if data[i] == 10 {
             let end = if i > 0 && data[i - 1] == 13 { i - 1 } else { i }
             let line = std.text.from_utf8_lossy(data[0..end])
-            let rem = std.bytes.Bytes.with_capacity(data.len() - (i + 1))
-            if i + 1 < data.len() { rem.push_bytes(data[i + 1..data.len()]) }
-            pending = move rem
+            if i + 1 < data.len() {
+                let rem = std.bytes.Bytes.with_capacity(data.len() - (i + 1))
+                rem.push_bytes(data[i + 1..data.len()])
+                pending = move rem
+            } else {
+                pending.clear()
+            }
             return .Some(move line)
         }
     }
@@ -961,15 +999,12 @@ fn import_one_persistent(
     launch: WorkerLaunch,
     request: Import,
     cancel: std.sync.Atomic<u64>,
-    c0: std.sync.Atomic<u64>,
-    c1: std.sync.Atomic<u64>,
-    c2: std.sync.Atomic<u64>,
-    c3: std.sync.Atomic<u64>,
+    slots: CancelSlots,
     replies: std.sync.Channel<Receipt>,
     move worker: Option<std.sys.IoChild>,
     mut pending: std.bytes.Bytes,
 ) -> (Receipt, Option<std.sys.IoChild>) needs { std.sys.Fs, std.sys.Process } {
-    if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
+    if is_job_canceled(request.id, cancel, slots) {
         return (Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }, move worker)
     }
     let t_import_start = std.perf.now_ns()
@@ -997,7 +1032,11 @@ fn import_one_persistent(
             move spawned
         }
     }
-    defer deadeye.ingest.cleanup_job(root, request.job)
+    let clean_complete = false
+    defer {
+        if clean_complete { deadeye.ingest.remove_completed_job(root, request.job) }
+        else { deadeye.ingest.cleanup_job(root, request.job) }
+    }
     let req = deadeye.ingest.WorkerRequest {
         job: request.job.clone(),
         path: request.path.clone(),
@@ -1015,7 +1054,7 @@ fn import_one_persistent(
     let line_opt: Option<str> = .None
     let last_progress = t_import_start
     loop {
-        if is_job_canceled(request.id, cancel, c0, c1, c2, c3) {
+        if is_job_canceled(request.id, cancel, slots) {
             std.sys.IoChild.abort(move child)
             pending.clear()
             return (Receipt { id: request.id, complete: true, canceled: true, report: deadeye.ingest.Report {} }, .None)
@@ -1066,6 +1105,7 @@ fn import_one_persistent(
         pending.clear()
         return (failed_job(request.id, "Unexpected response from the import worker."), .None)
     }
+    clean_complete = report.success
     report.profile.spawn_start_ns = spawn_start_ns
     report.profile.child_spawn_ns = child_spawn_ns
     report.profile.total_import_ns = std.perf.now_ns() - t_import_start
@@ -1079,10 +1119,7 @@ fn parse_work(
     imports: std.sync.Channel<Import>,
     receipts: std.sync.Channel<Receipt>,
     cancel: std.sync.Atomic<u64>,
-    c0: std.sync.Atomic<u64>,
-    c1: std.sync.Atomic<u64>,
-    c2: std.sync.Atomic<u64>,
-    c3: std.sync.Atomic<u64>,
+    slots: CancelSlots,
     lane: u32,
 ) needs { std.sys.Fs, std.sys.Process } {
     let worker: Option<std.sys.IoChild> = .None
@@ -1091,14 +1128,14 @@ fn parse_work(
         let .Ok(next) = try imports.recv() else { break }
         if imports.is_closed() { break }
         let started = std.perf.now_ns()
-        let (receipt, next_worker) = import_one_persistent(root, launch, next, cancel, c0, c1, c2, c3, receipts, move worker, mut pending)
+        let (receipt, next_worker) = import_one_persistent(root, launch, next, cancel, slots, receipts, move worker, mut pending)
         worker = move next_worker
         if receipt.worker_lost {
             // The old child has been reaped. A cache it finished before the
             // pipe closed is safe to reopen. No catalog write has occurred.
             // Retry once, honoring cancellation and preserving rebuild checks.
             next.absent_bytes = .Some(0)
-            let (retried, replacement) = import_one_persistent(root, launch, next, cancel, c0, c1, c2, c3, receipts, move worker, mut pending)
+            let (retried, replacement) = import_one_persistent(root, launch, next, cancel, slots, receipts, move worker, mut pending)
             worker = move replacement
             retried.report.profile.start_ns = started
             retried.report.profile.total_import_ns = std.perf.now_ns() - started
@@ -1147,7 +1184,16 @@ fn avatar_work(reqs: std.sync.Channel<AvatarRequest>, done: std.sync.Channel<Ava
         if !valid_steam_id(req.steam_id) { continue }
         if fetch_steam_avatar(req.root, req.steam_id) is .Some(path) {
             if !path.is_empty() && !reqs.is_closed() {
-                let _ = done.send(AvatarResult { steam_id: req.steam_id, path })
+                let pic = thumbnail(path, 96)
+                if pic.w > 0 && pic.h > 0 && !pic.pixels.is_empty() && !reqs.is_closed() {
+                    let _ = done.send(AvatarResult {
+                        steam_id: req.steam_id,
+                        path,
+                        w: pic.w,
+                        h: pic.h,
+                        pixels: move pic.pixels,
+                    })
+                }
             }
         }
     }
@@ -1175,7 +1221,7 @@ fn Lanes.release(move j: Lanes) {
     let Lanes { workers: _, base_workers: _, throttled: _, scans, lists, staged_lists, imports, receipts, staged_receipts, opens, loaded,
         pack_reqs, pack_updates, staged_pack_updates, world3d_reqs, world3d_ready,
         avatar_reqs, avatar_done, staged_avatar_done,
-        cancel: _, cancel0: _, cancel1: _, cancel2: _, cancel3: _, stop: _, pack_cancel: _, foreground_active: _ } = move j
+        cancel: _, cancel_slots: _, stop: _, pack_cancel: _, foreground_active: _ } = move j
     std.sync.Channel.release(move scans)
     std.sync.Channel.release(move lists)
     std.sync.Channel.release(move staged_lists)

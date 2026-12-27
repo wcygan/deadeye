@@ -1,6 +1,8 @@
 // The Blood UI host owns this window, the Metal view and the event loop.
 // AppKit delivers file drops to a registered ancestor of the hit view.
 #import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #include <sys/file.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -127,7 +129,23 @@ void deye_mmap_finish(int32_t fd, const uint8_t *data, size_t length, uint64_t o
     advise_pages(fd, data, offset, length);
 }
 
+// Best-effort APFS extent preallocation for a newly created staging file.
+// Reduces extent-tree lock contention when multiple workers write multi-MB
+// replay caches concurrently; never affects durability or visibility.
+void deye_preallocate(int32_t fd, uint64_t length) {
+    if (fd < 0 || length < 65536u || length > (uint64_t)INT64_MAX) return;
+    fstore_t fs = {
+        .fst_flags = F_ALLOCATEALL,
+        .fst_posmode = F_PEOFPOSMODE,
+        .fst_offset = 0,
+        .fst_length = (off_t)length,
+    };
+    (void)fcntl(fd, F_PREALLOCATE, &fs);
+}
+
 extern void *blood_mac_nswindow(uint64_t host);
+typedef void (*DeyeDesktopPostPass)(void *, void *, void *, void *, uint32_t, uint32_t, float);
+extern void blood_mac_set_post_pass(uint64_t host, DeyeDesktopPostPass fn, void *context);
 
 // Finder may send its first open-documents event during finishLaunching,
 // before the UI host hands the application its window.
@@ -143,18 +161,38 @@ static __weak NSWindow *reviewWindow;
 @end
 @implementation DeadeyeApplication {
     NSUInteger _keyCount;
+    NSUInteger _drainEvents;
+    uint64_t _drainStartNs;
+}
+static uint64_t deye_uptime_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 - (NSEvent *)nextEventMatchingMask:(NSEventMask)mask untilDate:(NSDate *)date
                             inMode:(NSRunLoopMode)mode dequeue:(BOOL)dequeue {
     BOOL draining = dequeue && mask == NSEventMaskAny && [mode isEqualToString:NSDefaultRunLoopMode];
-    if (draining && _keyCount >= 8 && [date isEqualToDate:NSDate.distantPast]) {
-        _keyCount = 0;
-        return nil;
+    BOOL nonblocking = draining && [date isEqualToDate:NSDate.distantPast];
+    if (nonblocking) {
+        if (_keyCount >= 8 || (_drainEvents > 0 && (deye_uptime_ns() - _drainStartNs) >= 4000000ull)) {
+            _keyCount = 0;
+            _drainEvents = 0;
+            _drainStartNs = 0;
+            return nil;
+        }
+        if (_drainEvents == 0) _drainStartNs = deye_uptime_ns();
+    } else if (draining) {
+        _drainEvents = 0;
+        _drainStartNs = 0;
     }
     NSEvent *event = [super nextEventMatchingMask:mask untilDate:date inMode:mode dequeue:dequeue];
     if (draining) {
-        if (!event) _keyCount = 0;
-        else if (event.type == NSEventTypeKeyDown && reviewWindow && event.window == reviewWindow) ++_keyCount;
+        if (!event) {
+            _keyCount = 0;
+            _drainEvents = 0;
+            _drainStartNs = 0;
+        } else {
+            if (nonblocking) ++_drainEvents;
+            if (event.type == NSEventTypeKeyDown && reviewWindow && event.window == reviewWindow) ++_keyCount;
+        }
     }
     return event;
 }
@@ -230,11 +268,124 @@ void deye_start_error(const uint8_t *bytes, size_t length) {
 @end
 
 static __weak DeadeyeDropTarget *target;
+static __weak CAMetalLayer *metalLayer;
+static id occlusionObserver;
+static id closeObserver;
+static id<MTLCommandBuffer> lastUiCommand;
+static uint64_t liveHostHandle;
+static BOOL clearedWhileOccluded;
+static BOOL needsRedraw;
+
+static id gPlaybackActivity = nil;
+
+static void track_ui_command(void *context, void *device, void *command, void *targetTex,
+                             uint32_t width, uint32_t height, float scale) {
+    (void)context; (void)device; (void)targetTex; (void)width; (void)height; (void)scale;
+    lastUiCommand = (__bridge id<MTLCommandBuffer>)command;
+}
+
+static void clear_live_window_hooks(void) {
+    if (occlusionObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:occlusionObserver];
+        occlusionObserver = nil;
+    }
+    if (closeObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:closeObserver];
+        closeObserver = nil;
+    }
+    if (liveHostHandle) {
+        blood_mac_set_post_pass(liveHostHandle, NULL, NULL);
+        liveHostHandle = 0;
+    }
+    lastUiCommand = nil;
+    metalLayer = nil;
+    clearedWhileOccluded = NO;
+    needsRedraw = NO;
+}
+
+static CAMetalLayer *find_metal_layer(NSView *v) {
+    if (!v) return nil;
+    if ([v.layer isKindOfClass:[CAMetalLayer class]]) return (CAMetalLayer *)v.layer;
+    for (CALayer *sl in v.layer.sublayers) {
+        if ([sl isKindOfClass:[CAMetalLayer class]]) return (CAMetalLayer *)sl;
+    }
+    for (NSView *sv in v.subviews) {
+        CAMetalLayer *ml = find_metal_layer(sv);
+        if (ml) return ml;
+    }
+    return nil;
+}
+
+uint64_t deye_display_period_ns(uint64_t host) {
+    @autoreleasepool {
+        NSWindow *window = host ? (__bridge NSWindow *)blood_mac_nswindow(host) : nil;
+        NSScreen *screen = window ? window.screen : nil;
+        if (!screen) screen = [NSScreen mainScreen];
+        NSInteger fps = screen ? screen.maximumFramesPerSecond : 60;
+        if (fps < 60) fps = 60;
+        if (fps > 240) fps = 240;
+        return 1000000000ull / (uint64_t)fps;
+    }
+}
+
+void deye_set_playback_activity(uint64_t active) {
+    @autoreleasepool {
+        if (active) {
+            if (!gPlaybackActivity) {
+                gPlaybackActivity = [[NSProcessInfo processInfo]
+                    beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep |
+                                              NSActivityLatencyCritical)
+                                      reason:@"Deadeye live replay playback"];
+            }
+        } else if (gPlaybackActivity) {
+            [[NSProcessInfo processInfo] endActivity:gPlaybackActivity];
+            gPlaybackActivity = nil;
+            lastUiCommand = nil;
+        }
+    }
+}
+
+uint64_t deye_take_redraw(void) {
+    if (!needsRedraw) return 0;
+    needsRedraw = NO;
+    return 1;
+}
+
+void deye_prepare_present(uint64_t host) {
+    @autoreleasepool {
+        NSWindow *window = reviewWindow;
+        if (!window && host) window = (__bridge NSWindow *)blood_mac_nswindow(host);
+        CAMetalLayer *ml = metalLayer;
+        if (!ml && window) {
+            ml = find_metal_layer(window.contentView);
+            metalLayer = ml;
+        }
+        if (!ml) return;
+        if (ml.displaySyncEnabled) ml.displaySyncEnabled = NO;
+        if (window && !(window.occlusionState & NSWindowOcclusionStateVisible)) {
+            // WindowServer stops draining CAImageQueue when a window transitions
+            // to occluded. Clearing layer.contents detaches pinned IOSurfaces
+            // and draining the prior UI command buffer prevents all 3 drawables
+            // from filling the queue and blocking nextDrawable for 1.0 s.
+            ml.contents = nil;
+            clearedWhileOccluded = YES;
+            id<MTLCommandBuffer> prev = lastUiCommand;
+            if (prev && prev.status != MTLCommandBufferStatusCompleted &&
+                prev.status != MTLCommandBufferStatusError) {
+                [prev waitUntilCompleted];
+            }
+            lastUiCommand = nil;
+        } else {
+            clearedWhileOccluded = NO;
+        }
+    }
+}
 
 uint64_t deye_setup(uint64_t host) {
     @autoreleasepool {
         NSWindow *window = (__bridge NSWindow *)blood_mac_nswindow(host);
         if (!window) return 0;
+        clear_live_window_hooks();
         NSView *original = window.contentView;
         NSResponder *responder = window.firstResponder;
         DeadeyeDropTarget *root = [[DeadeyeDropTarget alloc] initWithFrame:original.frame];
@@ -249,6 +400,44 @@ uint64_t deye_setup(uint64_t host) {
         NSArray *views = original.subviews.copy;
         window.contentView = root;
         for (NSView *view in views) [root addSubview:view];
+        // Deadeye paces frames explicitly to the screen refresh period. Disabling
+        // CAMetalLayer displaySync prevents QuartzCore's nextDrawable scanout wait
+        // (WindowServer still composites tear-free), and detaching layer contents
+        // on occlusion prevents WindowServer's stalled CAImageQueue from blocking
+        // nextDrawable for 1.0 s when covered, hidden, or on another Space.
+        CAMetalLayer *ml = find_metal_layer(root);
+        if (ml) {
+            ml.displaySyncEnabled = NO;
+            metalLayer = ml;
+        }
+        liveHostHandle = host;
+        blood_mac_set_post_pass(host, track_ui_command, NULL);
+        occlusionObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSWindowDidChangeOcclusionStateNotification
+                        object:window
+                         queue:nil
+                    usingBlock:^(NSNotification *n) {
+                        NSWindow *w = (NSWindow *)n.object;
+                        CAMetalLayer *layer = metalLayer;
+                        if (!w || !layer) return;
+                        if (!(w.occlusionState & NSWindowOcclusionStateVisible)) {
+                            if (gPlaybackActivity || lastUiCommand) {
+                                layer.contents = nil;
+                                clearedWhileOccluded = YES;
+                            }
+                        } else if (clearedWhileOccluded) {
+                            clearedWhileOccluded = NO;
+                            needsRedraw = YES;
+                        }
+                    }];
+        closeObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSWindowWillCloseNotification
+                        object:window
+                         queue:nil
+                    usingBlock:^(NSNotification *n) {
+                        (void)n;
+                        clear_live_window_hooks();
+                    }];
         [root registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         [window makeFirstResponder:responder];
         window.tabbingMode = NSWindowTabbingModeDisallowed;

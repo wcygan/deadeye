@@ -893,6 +893,10 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             pp.depthAttachment.loadAction = MTLLoadActionClear;
             if (msaaIdx == 1 && ctx->hizDepth1x) {
                 pp.depthAttachment.resolveTexture = ctx->hizDepth1x;
+                // Reversed-Z (Near=1, Far=0): Pass 4 resolve_msaa4 picks the
+                // nearest sample (max depth) for resolvedNormal; keep Max here
+                // so XeGTAO depth and normal match at MSAA edges. Pass 5 later
+                // resolves Min into hizDepth1x before m3_build_hiz_pyramid.
                 pp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterMax;
                 pp.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
             } else {
@@ -1004,12 +1008,10 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             fp.depthAttachment.loadAction = runPrepass ? MTLLoadActionLoad : MTLLoadActionClear;
             if (hwResolvePass5) {
                 fp.depthAttachment.resolveTexture = ctx->hizDepth1x;
-                fp.depthAttachment.depthResolveFilter = needDepthAfterForward
-                    ? MTLMultisampleDepthResolveFilterMax
-                    : MTLMultisampleDepthResolveFilterMin;
-                fp.depthAttachment.storeAction = runPrepass
-                    ? MTLStoreActionMultisampleResolve
-                    : MTLStoreActionMultisampleResolve;
+                // Reversed-Z (Near=1, Far=0): Min selects the farthest sample across
+                // 4x MSAA so Pass 5->Hi-Z never falsely culls geometry behind edges/A2C.
+                fp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterMin;
+                fp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
             } else {
                 fp.depthAttachment.storeAction = needDepthStore ? MTLStoreActionStore : MTLStoreActionDontCare;
             }

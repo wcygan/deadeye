@@ -114,6 +114,8 @@ test "local match identity covers all file bytes and rejects path-like keys" {
         // Library keys outlive a compiler upgrade. Changes require migration.
         assert key == "000000000000000911c3ff40f70166e15e01bae51f0c4e82"
         assert key == fingerprint(b"same data")
+        assert key == fingerprint_serial(b"same data")
+        assert fingerprint(b"longer sample payload for hash parity") == fingerprint_serial(b"longer sample payload for hash parity")
         assert key != fingerprint(b"same Data")
         assert key != fingerprint(b"same data ")
         assert !valid_key("../other")
