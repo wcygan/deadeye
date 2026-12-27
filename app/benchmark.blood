@@ -331,7 +331,7 @@ fn App.import_duration(s: App, import_only: bool, now: u64) -> u64 {
 }
 
 fn App.finish_pace(mut s: App, mut meter: Pace, opt: Start, start: u64) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, Desktop }
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, Desktop, deadeye.telemetry.TelemetryHost }
 {
     if meter.presented == 0 {
         std.sys.Stdio.eprintln("No frames were presented during playback measurement.")
@@ -346,7 +346,7 @@ fn App.finish_pace(mut s: App, mut meter: Pace, opt: Start, start: u64) -> u8
 }
 
 fn App.emit_telemetry(s: App, opt: Start, mode: str, t0_ns: u64) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, Desktop }
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, Desktop, deadeye.telemetry.TelemetryHost }
 {
     let interrupted = mode == "pace" && s.measured_ticks != opt.pace
     if !opt.telemetry() { return if interrupted { 7 } else { 0 } }
@@ -376,15 +376,20 @@ fn App.emit_telemetry(s: App, opt: Start, mode: str, t0_ns: u64) -> u8
         ),
     }
     let elapsed_ns = if now_ns >= t0_ns { now_ns - t0_ns } else { 0 }
-    // TelemetryHost (deye_resource_snapshot) is ready in app/telemetry.blood;
-    // until main.blood provides TelemetryHost at the root, populate only the
-    // counters available through std.perf here and explicitly report the rest
-    // in counter_scopes and missing_counters.
-    let res_delta = deadeye.telemetry.ResourceDelta {
-        scope: "process",
-        wall_ns: elapsed_ns,
-        max_rss_bytes: report.peak_rss_bytes,
-        valid_mask: if report.peak_rss_bytes > 0 { deadeye.telemetry.RES_MAX_RSS } else { 0 },
+    let res_end = deadeye.telemetry.capture_resource_snapshot()
+    let res_delta = if s.res_start.valid_mask != 0 && res_end.valid_mask != 0 {
+        deadeye.telemetry.ResourceDelta.from_snapshots(s.res_start, res_end, elapsed_ns, "process")
+    } else {
+        deadeye.telemetry.ResourceDelta {
+            scope: "process",
+            wall_ns: elapsed_ns,
+            max_rss_bytes: report.peak_rss_bytes,
+            valid_mask: if report.peak_rss_bytes > 0 { deadeye.telemetry.RES_MAX_RSS } else { 0 },
+        }
+    }
+    if res_delta.max_rss_bytes == 0 && report.peak_rss_bytes > 0 {
+        res_delta.max_rss_bytes = report.peak_rss_bytes
+        res_delta.valid_mask = res_delta.valid_mask | deadeye.telemetry.RES_MAX_RSS
     }
     report.with_contention_metadata(move res_delta)
     if mode == "import" {

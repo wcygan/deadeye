@@ -340,6 +340,7 @@ struct App {
     measured_ticks: u64 = 0
     excluded_seeks: u64 = 0
     camera_subject_changes: u64 = 0
+    res_start: deadeye.telemetry.RawResourceSnapshot = deadeye.telemetry.RawResourceSnapshot {}
     bench_seek_submit: Vec<u64> = []
     bench_seek_complete: Vec<u64> = []
     bench_play_submit: Vec<u64> = []

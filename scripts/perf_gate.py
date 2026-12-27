@@ -102,12 +102,22 @@ HITCH_SCALARS = PHASES + """
 thread_cpu_ns heap_allocs heap_bytes vram_mib hiz_tested hiz_culled hiz_culled_pct dropped_frames tick_delta active_layers frame_ns rss_mib"""
 HEAP = "samples allocating_samples total_allocs total_bytes max_allocs max_bytes"
 SQL = "wal_bytes catalog_load_ns commit_count commit_p50_ns commit_p95_ns commit_max_ns busy_retries"
+SQL_EXT = SQL + " busy_failures busy_retry_scope"
+CPU_SERVICE_FIELDS = "scope cpu_clock wall_ns cpu_time_ns effective_cores matched_interval"
+PROC_RES_FIELDS = ("scope wall_ns cpu_time_ns user_cpu_ns sys_cpu_ns minor_faults major_faults "
+                   "inblock_ops oublock_ops voluntary_ctx_switches involuntary_ctx_switches max_rss_bytes valid_mask")
+COUNTER_SCOPE_FIELDS = "counter unit scope available"
+CONTENTION_CAVEAT = "wall_ns minus cpu_time_ns is not scheduler delay"
+DE19_OPTIONAL_FIELDS = ("cpu_service", "process_resources", "counter_scopes", "missing_counters", "caveat")
+BASE_PROFILE_FIELDS = ("schema_version bloodhound_rev mode cpu_model cpu_cores task_threads peak_rss_bytes "
+                       "import_summary sqlite duckdb_queries frame_summary replay")
 
 
 def validate_profile(report):
     # Closed schemas also reject a new free-form field with an innocuous-looking value.
-    fields(report, "schema_version bloodhound_rev mode cpu_model cpu_cores task_threads peak_rss_bytes import_summary "
-                   "sqlite duckdb_queries frame_summary replay")
+    require(isinstance(report, dict), "unexpected or private telemetry field")
+    allowed = set(BASE_PROFILE_FIELDS.split()) | set(DE19_OPTIONAL_FIELDS)
+    require(set(BASE_PROFILE_FIELDS.split()) <= report.keys() <= allowed, "unexpected or private telemetry field")
     require(report["schema_version"] == 2 and re.fullmatch("[0-9a-f]{40}", report["bloodhound_rev"]))
     require(report["mode"] in ("import", "benchmark", "pace") and report["duckdb_queries"] == [])
     require(re.fullmatch(r"unknown|Apple M[1-9](?: Max| Pro| Ultra)?", report["cpu_model"]))
@@ -119,8 +129,40 @@ def validate_profile(report):
     require(w["view"] in ("", "world", "radar") and w["renderer"] in ("", "pack", "mesh", "radar"))
     require(w["camera"] in ("", "follow", "eyes", "free") and w["quality"] in ("", "low", "medium", "high", "ultra"))
     require(all(type(w[k]) is bool for k in ("xray", "hud", "during_import")))
-    fields(report["sqlite"], SQL)
-    numeric(report["sqlite"], SQL)
+    sq = report["sqlite"]
+    require(isinstance(sq, dict), "unexpected or private telemetry field")
+    if sq.keys() == set(SQL.split()):
+        numeric(sq, SQL)
+    else:
+        fields(sq, SQL_EXT)
+        numeric(sq, SQL + " busy_failures")
+        require(sq["busy_retry_scope"] in ("observed_errors_only", "unavailable"), "invalid sqlite busy_retry_scope")
+    if "cpu_service" in report:
+        cs = report["cpu_service"]
+        fields(cs, CPU_SERVICE_FIELDS)
+        require(isinstance(cs["scope"], str) and isinstance(cs["cpu_clock"], str))
+        numeric(cs, "wall_ns cpu_time_ns")
+        require(type(cs["effective_cores"]) in (int, float) and math.isfinite(cs["effective_cores"]) and cs["effective_cores"] >= 0)
+        require(type(cs["matched_interval"]) is bool)
+    if "process_resources" in report:
+        pr = report["process_resources"]
+        fields(pr, PROC_RES_FIELDS)
+        require(isinstance(pr["scope"], str))
+        numeric(pr, " ".join(PROC_RES_FIELDS.split()[1:]))
+    if "counter_scopes" in report:
+        css = report["counter_scopes"]
+        require(isinstance(css, list))
+        for item in css:
+            fields(item, COUNTER_SCOPE_FIELDS)
+            require(isinstance(item["counter"], str) and re.fullmatch(r"[a-z0-9_]{1,64}", item["counter"]))
+            require(isinstance(item["unit"], str) and re.fullmatch(r"[a-z0-9_/]{1,32}", item["unit"]))
+            require(isinstance(item["scope"], str) and re.fullmatch(r"[a-z0-9_]{1,64}", item["scope"]))
+            require(type(item["available"]) is bool)
+    if "missing_counters" in report:
+        mc = report["missing_counters"]
+        require(isinstance(mc, list) and all(isinstance(k, str) and re.fullmatch(r"[a-z0-9_]{1,64}", k) for k in mc))
+    if "caveat" in report:
+        require(report["caveat"] == CONTENTION_CAVEAT, "unexpected contention caveat")
     stats(report["import_summary"], IMPORT_SCALARS, IMPORT_TIMES)
     a = report["import_summary"]
     scans, retries = a["sequential_scan_count"], a["round_retry_count"]

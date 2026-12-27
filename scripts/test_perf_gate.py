@@ -894,5 +894,54 @@ class TraceCounterReconciliationTests(unittest.TestCase):
         perf_gate.validate_run(report, trace, "pace", "eyes", 1, demo_size, Path("."), soak=False)
 
 
+class De19ProfileFieldsTests(unittest.TestCase):
+    def _with_de19(self):
+        report, _, _ = _replay_fixture(mode="pace", camera="eyes", soak=False)
+        report["sqlite"]["busy_failures"] = 0
+        report["sqlite"]["busy_retry_scope"] = "observed_errors_only"
+        report["cpu_service"] = {
+            "scope": "process",
+            "cpu_clock": "CLOCK_PROCESS_CPUTIME_ID",
+            "wall_ns": 1000,
+            "cpu_time_ns": 500,
+            "effective_cores": 0.5,
+            "matched_interval": True,
+        }
+        report["process_resources"] = {
+            "scope": "process",
+            "wall_ns": 1000,
+            "cpu_time_ns": 500,
+            "user_cpu_ns": 300,
+            "sys_cpu_ns": 200,
+            "minor_faults": 10,
+            "major_faults": 0,
+            "inblock_ops": 0,
+            "oublock_ops": 0,
+            "voluntary_ctx_switches": 1,
+            "involuntary_ctx_switches": 2,
+            "max_rss_bytes": 1024,
+            "valid_mask": 511,
+        }
+        report["counter_scopes"] = [
+            {"counter": "process_cpu_time_ns", "unit": "ns", "scope": "process", "available": True},
+        ]
+        report["missing_counters"] = ["sqlite_internal_busy_retries"]
+        report["caveat"] = perf_gate.CONTENTION_CAVEAT
+        return report
+
+    def test_accepts_live_de19_profile_fields(self):
+        perf_gate.validate_profile(self._with_de19())
+
+    def test_rejects_bad_caveat_and_extra_field(self):
+        bad = self._with_de19()
+        bad["caveat"] = "wrong caveat"
+        with self.assertRaises(perf_gate.GateFailure):
+            perf_gate.validate_profile(bad)
+        extra = self._with_de19()
+        extra["unexpected_field"] = 1
+        with self.assertRaises(perf_gate.GateFailure):
+            perf_gate.validate_profile(extra)
+
+
 if __name__ == "__main__":
     unittest.main()

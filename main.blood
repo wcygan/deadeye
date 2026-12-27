@@ -346,7 +346,7 @@ fn App.replay_interactive(s: App, wants_frame: bool = false, dragging: bool = fa
 }
 
 fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.library.Connection, opt: Start, start: u64, opening: bool) -> u8
-    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, Desktop, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, Desktop, deadeye.telemetry.TelemetryHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
     s.queue.batch = opt.offscreen() && !opt.page.match_view()
     let headless = opt.offscreen()
     let scripted = headless || opt.pace > 0
@@ -646,7 +646,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
 // A CLI import needs the same isolated workers and SQLite owner as the
 // desktop. It can complete without creating a Metal surface or loading art.
 priv fn App.run_import(mut s: App, j: Lanes, opt: Start, batch: Discovered, start: u64) -> u8
-    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, Desktop } {
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, Desktop, deadeye.telemetry.TelemetryHost } {
     if (try s.import_queue(j, batch)) is .Err(e) {
         opt.diagnostic(e.message, "Could not open the import library.")
         return 2
@@ -723,7 +723,7 @@ fn App.open_window(mut s: App, opt: Start) -> ui.Window
 }
 
 fn window(root: str, opt: Start, mut j: Lanes, batch: Discovered, start: u64) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host,
-        Desktop, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
+        Desktop, deadeye.telemetry.TelemetryHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
     let dev_env = (std.sys.Env.var("DEADEYE_DEV") ?? "") == "1"
     let s = App {
         root: root.clone(),
@@ -733,6 +733,7 @@ fn window(root: str, opt: Start, mut j: Lanes, batch: Discovered, start: u64) ->
         cli_xray: opt.xray,
         cli_no_external_packs: opt.no_external_packs,
         dev_mode: opt.dev || dev_env,
+        res_start: deadeye.telemetry.capture_resource_snapshot(),
     }
     for file in batch.files { s.queue.cache_scan.expect(file.size) }
     s.queue.cache_scan.recover(root)
@@ -1063,7 +1064,7 @@ fn cli_dedup_textures(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, std.os.Libc, Desktop, deadeye.ingest.WorkerHost } {
+    provide { std.tasks.PoolTasks, std.os.Libc, Desktop, deadeye.telemetry.TelemetryHost, deadeye.ingest.WorkerHost } {
         let start = std.perf.now_ns()
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--icon" { return app_icon(args[1]) }
@@ -1101,7 +1102,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let limit = std.num.clamp(requested, 1u64, std.num.min(width, IMPORT_WORKERS))
         let workers = if opt.batch { batch.concurrency(limit) } else { limit }
         if opt.batch { batch.balance(workers) }
-        let launch = worker_launch(std.sys.Process.self_path() ?? "", width / workers)
+        let launch = worker_launch(std.sys.Process.self_path() ?? "", (width + workers - 1) / workers)
         j.configure_workers(workers)
         let scans = j.scans
         let staged_lists = j.staged_lists
