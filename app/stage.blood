@@ -145,160 +145,6 @@ priv fn place_tags(s: App, mut v: ui.View<Msg>, layout: Stage, mut boxes: [TagBo
     }
 }
 
-fn phase_label(phase: str) -> str {
-    match phase {
-        "bootstrap" => "Installing DepotDownloader"
-        "index" => "Fetching CS2 manifest"
-        "map_chunks" | "download" => "Downloading CS2 map chunks"
-        "shared_chunks" => "Downloading shared assets"
-        "pack_map" | "pack" => "Packing 3D geometry"
-        "pack_shared" | "shared" => "Packing shared assets"
-        "pack_radar" | "radar" => "Extracting 2D radar"
-        "audio" => "Extracting spatial audio"
-        "verify" => "Verifying assets"
-        "done" => "Complete"
-        _ => "Preparing assets"
-    }
-}
-
-fn pack_bytes_label(ps: PackState) -> str {
-    if ps.bytes_total > 0 {
-        "${file_size(ps.bytes_done)} / ${file_size(ps.bytes_total)}"
-    } else if ps.bytes_done > 0 {
-        file_size(ps.bytes_done)
-    } else {
-        ""
-    }
-}
-
-fn pack_progress_bar(mut v: ui.View<Msg>, key: str, ps: PackState, track_w: f32) {
-    let pct = std.num.min(ps.percent, 100u32)
-    let fill_w = std.f32.clamp(track_w * pct.to_f32() / 100.0, 0.0, track_w)
-    let track_style = v.style(ui.Style { bg: .Some(rgb(LINE)), radius: 3.5 })
-    let fill_style = v.style(ui.Style { bg: .Some(rgb(ACTION)), radius: 3.5 })
-    v.stack(key, ui.Box { w: px(track_w), h: px(7.0), style: track_style }) { mut v =>
-        if fill_w >= 1.0 {
-            v.rect("fill", ui.Box { w: px(fill_w), h: .Fill, style: fill_style })
-        }
-    }
-}
-
-fn status_pill(mut v: ui.View<Msg>, key: str, label: str, tint: u32) {
-    v.row(key, ui.Box { w: .Hug, h: px(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0),
-        style: panel(mut v, RAISED, LINE, 5.0) }) { mut v =>
-        text(mut v, "label", label, 11.0, tint, ui.FACE_SEMIBOLD)
-    }
-}
-
-priv fn App.pack_progress_card(s: App, mut v: ui.View<Msg>, layout: Stage, show_return_radar: bool) {
-    let card_w = std.num.min(460.0, std.f32.max(320.0, layout.center - 28.0))
-    let inner_w = card_w - 44.0
-    let step = if s.pack_state.step == 0 { 1u32 } else { s.pack_state.step }
-    let total = if s.pack_state.total_steps == 0 { 5u32 } else { s.pack_state.total_steps }
-    let pct = std.num.min(s.pack_state.percent, 100u32)
-    let bytes_str = pack_bytes_label(s.pack_state)
-    let detail_str = if s.pack_state.detail.is_empty() { "Working…" } else { s.pack_state.detail }
-    v.col("pack-progress", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.col("card", ui.Box { w: px(card_w), pad: ui.Insets.xy(22.0, 20.0), gap: 10.0,
-            style: panel(mut v, SURFACE, STROKE, 10.0) }) { mut v =>
-            v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                symbol(mut v, "icon", "arrow.down.circle", 20.0, ACTION)
-                cell(mut v, "heading", "Preparing ${map_name(s.pack_state.map)} assets", .Fill, 16.0, INK, ui.FACE_BOLD, .Left)
-            }
-            cell(mut v, "stage", "Step $step of $total   ·   ${phase_label(s.pack_state.phase)}", .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left)
-            pack_progress_bar(mut v, "bar", s.pack_state, inner_w)
-            v.row("stats", ui.Box { h: px(20.0), gap: 10.0, align: .Center }) { mut v =>
-                cell(mut v, "pct", "$pct%", px(48.0), 13.0, ACTION, ui.FACE_TABULAR_MONO, .Left)
-                v.space()
-                if !bytes_str.is_empty() {
-                    cell(mut v, "bytes", bytes_str, px(160.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
-                }
-            }
-            cell(mut v, "detail", detail_str, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
-            v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                action(mut v, "cancel", "Cancel", .Button, .Request(.CancelPack))
-                if show_return_radar {
-                    action(mut v, "radar", "Return to radar", .Bare, .Go(.Radar))
-                }
-            }
-        }
-    }
-}
-
-priv fn App.world_onboarding_card(s: App, mut v: ui.View<Msg>, layout: Stage) {
-    let card_w = std.num.min(460.0, std.f32.max(320.0, layout.center - 28.0))
-    let map = s.review.summary.map
-    let valid = deadeye.spatial.valid_map(map)
-    let needs_tool = s.assets.needs_tool()
-    let shared_ready = s.assets.shared_ready()
-    v.col("onboarding", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.col("card", ui.Box { w: px(card_w), pad: ui.Insets.xy(22.0, 20.0), gap: 9.0,
-            style: panel(mut v, SURFACE, STROKE, 10.0) }) { mut v =>
-            v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                symbol(mut v, "icon", "cube.transparent", 22.0, ACTION)
-                cell(mut v, "heading", "Realistic 3D for ${map_name(map)}", .Fill, 16.0, INK, ui.FACE_BOLD, .Left)
-            }
-            if shared_ready {
-                cell(mut v, "summary", "Downloads ${map_name(map)} 3D geometry and 2D radar.", .Fill, 13.0, SUB, ui.FACE_REGULAR, .Left)
-                cell(mut v, "size", "~900 MB installed   ·   shared agents, weapons, effects ready.", .Fill, 12.0, DIM, ui.FACE_MEDIUM, .Left)
-            } else {
-                cell(mut v, "summary", "Downloads shared agents, weapons, effects, and audio", .Fill, 13.0, SUB, ui.FACE_REGULAR, .Left)
-                cell(mut v, "summary2", "plus ${map_name(map)} 3D geometry and 2D radar.", .Fill, 13.0, SUB, ui.FACE_REGULAR, .Left)
-                cell(mut v, "size", "~1.3 GB installed   ·   local, no Steam login.", .Fill, 12.0, DIM, ui.FACE_MEDIUM, .Left)
-            }
-            if needs_tool {
-                cell(mut v, "prereq", "Uses DepotDownloader 3.4.0 (30.8 MB, SHA-256 verified).", .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
-            }
-            if s.pack_state.last_canceled {
-                cell(mut v, "paused", "Download paused   ·   resume without re-downloading.", .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left)
-            } else if !s.pack_state.last_error.is_empty() {
-                cell(mut v, "error", s.pack_state.last_error, .Fill, 12.0, DANGER, ui.FACE_MEDIUM, .Left)
-            }
-            if valid {
-                v.row("primary-actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    let cta = if needs_tool {
-                        "Install DepotDownloader & Download"
-                    } else if s.pack_state.last_canceled {
-                        "Resume download"
-                    } else {
-                        "Download 3D assets"
-                    }
-                    action(mut v, "download", cta, .Primary, .Request(.FetchPack { map: map.clone(), install_tool: needs_tool }))
-                }
-            }
-            v.row("secondary-actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                action(mut v, "choose-folder", "Choose folder…", .Button, .Request(.ChoosePacks { reset: false }))
-                action(mut v, "return-radar", "Return to radar", .Bare, .Go(.Radar))
-            }
-        }
-    }
-}
-
-priv fn App.radar_empty_card(s: App, mut v: ui.View<Msg>, layout: Stage) {
-    let card_w = std.num.min(460.0, std.f32.max(320.0, layout.center - 28.0))
-    let map = s.review.summary.map
-    let valid = deadeye.spatial.valid_map(map)
-    let needs_tool = s.assets.needs_tool()
-    v.col("radar-empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.col("card", ui.Box { w: px(card_w), pad: ui.Insets.xy(22.0, 20.0), gap: 10.0,
-            style: panel(mut v, SURFACE, STROKE, 10.0) }) { mut v =>
-            v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                symbol(mut v, "icon", "map", 22.0, DIM)
-                cell(mut v, "heading", if s.camera.lower { "Lower radar unavailable" } else { "Radar unavailable" }, .Fill, 16.0, INK, ui.FACE_BOLD, .Left)
-            }
-            cell(mut v, "info", "Download ${map_name(map)} map assets automatically", .Fill, 13.0, SUB, ui.FACE_REGULAR, .Left)
-            cell(mut v, "info2", "or choose a local radar folder in Settings.", .Fill, 13.0, SUB, ui.FACE_REGULAR, .Left)
-            v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                if valid {
-                    action(mut v, "download-radar", "Download map & radar", .Primary,
-                        .Request(.FetchPack { map: map.clone(), install_tool: needs_tool }))
-                }
-                action(mut v, "settings", "Open settings", .Button, .Go(.Settings))
-            }
-        }
-    }
-}
-
 priv fn jt_nav_seg(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center)
@@ -779,13 +625,9 @@ fn App.world_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
             world_player_tags(s, mut v, layout)
         }
         stage_input(mut v, "3D view. Drag to turn the free or follow camera.", [])
-    } else if s.pack_state.active {
-        s.pack_progress_card(mut v, layout, true)
     } else if s.world3d_loading {
         empty_state(mut v, EmptyState { icon: "cube.transparent", heading: "Loading 3D map…",
                 info: "Preparing geometry, materials, and lighting in the background." }, "Return to radar", .Go(.Radar))
-    } else if !s.spatial.has_mesh() && s.pack_path.is_empty() {
-        s.world_onboarding_card(mut v, layout)
     } else if !s.world_loaded && !s.world3d.ready {
         empty_state(mut v, EmptyState { icon: "cube.transparent", heading: "3D view unavailable",
                 info: "The renderer could not start on this device." }, "Return to radar", .Go(.Radar))
@@ -803,6 +645,7 @@ fn App.world_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
 
 fn App.replay(s: App, mut v: ui.View<Msg>) {
     if !s.review.ready() { return }
+    if s.replay_locked() { s.replay_gate(mut v); return }
     if s.page == .World {
         let w = v.width()
         let h = v.height()
@@ -841,14 +684,8 @@ fn App.replay(s: App, mut v: ui.View<Msg>) {
             s.rail(mut v, layout, true)
             v.stack("center", ui.Box { w: px(layout.center), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 if s.radar.id.is_none() {
-                    if s.pack_state.active && !s.radar.images.rejected {
-                        s.pack_progress_card(mut v, layout, false)
-                    } else if s.radar.images.rejected {
-                        empty_state(mut v, EmptyState { icon: "map", heading: if s.camera.lower { "Lower radar unavailable" } else { "Radar unavailable" },
-                            info: "Recorded positions do not fit this radar. Check the map version." }, "Open settings", .Go(.Settings))
-                    } else {
-                        s.radar_empty_card(mut v, layout)
-                    }
+                    empty_state(mut v, EmptyState { icon: "map", heading: "Could not draw the radar",
+                        info: "Recorded positions do not fit this radar. The match may use an older version of the map." }, "Match overview", .Go(.Overview))
                 } else {
                     v.row("stage", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => s.radar_view(mut v, layout) }
                 }

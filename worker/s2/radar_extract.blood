@@ -310,6 +310,7 @@ pub fn radar_vpk_paths(map_name: str) -> Vec<str> {
         "panorama/images/overheadmaps/${map_name}_radar_psd.vtex_c",
         "panorama/images/overheadmaps/${map_name}_radar_tga.vtex_c",
         "panorama/images/overheadmaps/${map_name}_lower_radar_psd.vtex_c",
+        "panorama/images/overheadmaps/${map_name}_lower_radar_tga.vtex_c",
     ]
 }
 

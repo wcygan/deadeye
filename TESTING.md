@@ -42,7 +42,7 @@ plutil -lint dist/Deadeye.app/Contents/Info.plist
 ./deadeye --help
 ```
 
-The [package script](scripts/package.sh) normally checks and builds the executable before assembling the bundle. Use `--no-build` only after building it. Pass `--maps "$HOME/Maps"` to include authorized, per-map radar artwork for personal use. The default bundle contains Deadeye’s own artwork and looks for locally installed [map files](docs/guide.md#map-files). Without the correct map assets a fallback screen is expected. The 3D renderer also needs geometry. The bundle is ad hoc signed. Distribution signing and notarization are separate work.
+The [package script](scripts/package.sh) normally checks and builds the executable before assembling the bundle. Use `--no-build` only after building it. Pass `--maps "$HOME/Maps"` to include authorized, per-map radar artwork for personal use. The default bundle contains Deadeye’s own artwork and looks for locally installed [map files](docs/guide.md#map-files). Without them, 2D and 3D show the setup panel. The 3D renderer also needs geometry. The bundle is ad hoc signed. Distribution signing and notarization are separate work.
 
 Check that [package.blood](package.blood), [package.lock](package.lock) and the revision in [worker/cache.blood](worker/cache.blood) agree. A dependency update needs a cache compatibility decision and a repeat of the real-file and offline checks. Never edit the package cache to fix a dependency.
 
@@ -65,7 +65,7 @@ scripts/test-drop.sh
 scripts/verify-offline.sh "$demo"
 scripts/test-interruption.sh "$demo"
 sandbox-exec -p '(version 1)(allow default)(deny network*)' \
-  env DEADEYE_PACKS_DIR="/path/to/packs" "$DEADEYE_EXE" --fetch-map de_mirage --out "$(mktemp -d)"
+  env DEADEYE_PACKS_DIR="/path/to/packs" "$DEADEYE_EXE" --fetch-maps de_mirage --out "$(mktemp -d)"
 ```
 
 The default suite uses generated fixtures. The opt-in tests exercise the actual parser and cache in private temporary libraries. See the [score example](docs/metrics.md#check-a-recording). The cache bypass matters when changing inputs between runs.
@@ -79,7 +79,7 @@ The default suite uses generated fixtures. The opt-in tests exercise the actual 
 | [Library](app/library_tests.blood) and [filters](app/filter_settings_tests.blood) | Database migrations, interrupted transactions, unknown schemas, Unicode names, stale settings, moved files, edits, clear and rebuild. |
 | [Viewport](app/viewport_tests.blood) and [alignment](app/alignment_tests.blood) | Shared aspect ratio, floor mask, zoom anchor, cropped pixels, missing artwork and rejected transforms. |
 | [Studies](app/study_tests.blood), [spatial queries](app/spatial_tests.blood) and [perspective](app/perspective_tests.blood) | Event provenance, split floors, incomplete trajectories, obstruction, smoke, directed routes, camera conventions, wall occlusion and collision-mesh GPU pixel readbacks. |
-| [Packs](app/pack/pack_tests.blood), [Source 2 worker](worker/s2/s2_tests.blood), [Smoke & Audio](app/smoke_sim.blood) and [Metal 3 renderer](app/render3d_tests.blood) | Postcard & `NADESPK` v5 round-trip and invariant rejection, VPK v2 / VRF v12 / KV3 / LZ4 / meshopt / BC1–BC7 & BC6H / AnimGraph2 / VTEX / physics extraction, shared & compact pack tools, idempotent `DepotDownloader` journal & cancellation, `32³` voxel smoke flood-fill + HE blast holes, spatial audio attenuation/panning, 27 C ABI struct sizes, missing/corrupt fallback, `.m3bin` / `vmidx-*.bin` / `povfin-*.bin` v2 sidecar & VRAM LRU caching, lazy per-weapon `pov-v1.pack` clip loading, and synthetic + real `de_mirage.pack` Metal 3 readbacks (with FP32 Hable tonemap quantization guard). |
+| [Packs](app/pack/pack_tests.blood), [Source 2 worker](worker/s2/s2_tests.blood), [Smoke & Audio](app/smoke_sim.blood) and [Metal 3 renderer](app/render3d_tests.blood) | Postcard & `NADESPK` v5 round-trip and invariant rejection, VPK v2 / VRF v12 / KV3 / LZ4 / meshopt / BC1–BC7 & BC6H / AnimGraph2 / VTEX / physics extraction, shared & compact pack tools, chunk-level depot fetching with cancel and resume, `32³` voxel smoke flood-fill + HE blast holes, spatial audio attenuation/panning, 27 C ABI struct sizes, missing/corrupt fallback, `.m3bin` / `vmidx-*.bin` / `povfin-*.bin` v2 sidecar & VRAM LRU caching, lazy per-weapon `pov-v1.pack` clip loading, and synthetic + real `de_mirage.pack` Metal 3 readbacks (with FP32 Hable tonemap quantization guard). |
 
 [The drop test](scripts/test-drop.m) sends file URLs and a non-file payload through a private pasteboard to the production AppKit bridge on a native window. It checks registration, hit testing and the first responder. It also drains 112 key events inside the test process to check ordering and prevent text input queue overflow. It does not simulate the full Finder gesture. Verify that manually with a disposable copy.
 

@@ -267,7 +267,7 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  deadeye --benchmark N              Measure N timeline clicks and playback steps")
     std.sys.Stdio.eprintln("  deadeye --pace N [--during-import FILE]   Time N tick advances and intervening frames in a window")
     std.sys.Stdio.eprintln("  deadeye --install-depot-downloader [--progress-json]               Install verified DepotDownloader")
-    std.sys.Stdio.eprintln("  deadeye --fetch-map MAP [--out DIR] [--maps-dir DIR] [--depot-dir DIR] [--compact] [--no-external-packs] [--progress-json]")
+    std.sys.Stdio.eprintln("  deadeye --fetch-maps MAP,MAP|all [--out DIR] [--maps-dir DIR] [--depot-dir DIR] [--compact] [--no-external-packs] [--progress-json]")
     std.sys.Stdio.eprintln("  deadeye --pack-map MAP --vpk-dir DIR [--out DIR] [--compact]       Pack a local CS2 map")
     std.sys.Stdio.eprintln("  deadeye --pack-shared --vpk-dir DIR [--out DIR] [--build STR]      Pack shared 3D assets")
     std.sys.Stdio.eprintln("  deadeye --dedup-textures PACKS_DIR [--build STR]                   Deduplicate shared textures")

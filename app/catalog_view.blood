@@ -137,6 +137,7 @@ fn App.library_view(s: App, mut v: ui.View<Msg>) {
     let pad = page_pad(v.width())
     let map_w: f32 = if wide { 204.0 } else { 164.0 }
     v.col("library", ui.Box { h: .Fill, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+        s.setup_strip(mut v)
         if count == 0 && !s.queue.pending() {
             s.first_run(mut v)
         } else {

@@ -256,7 +256,7 @@ priv fn App.measure_pass(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, co
 }
 
 fn App.can_measure(s: App) -> bool {
-    s.review.ready() && ((s.page == .Radar && !s.radar.id.is_none()) || (s.page == .World && s.world_ok))
+    s.review.ready() && !s.replay_locked() && ((s.page == .Radar && !s.radar.id.is_none()) || (s.page == .World && s.world_ok))
 }
 
 fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, start: u64, readback: u64) -> bool

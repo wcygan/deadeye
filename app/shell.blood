@@ -29,7 +29,7 @@ fn shortcuts(mut v: ui.View<Msg>, s: App) {
     if s.page == .Overview {
         v.key(.Space, plain, .Go(.Radar))
     }
-    if !s.page.playback() { return }
+    if !s.page.playback() || s.replay_locked() { return }
     let shift = ui.Mods { shift: true }
     v.key(.Space, plain, .Play)
     v.key(.Char { ch: 'b' }, plain, .Mark)
@@ -68,7 +68,7 @@ fn shortcuts(mut v: ui.View<Msg>, s: App) {
 }
 
 fn App.has_radar_field(s: App) -> bool {
-    s.page == .Radar && s.review.ready() && !s.radar.bars.is_none() && !s.radar.backdrop.is_none()
+    s.page == .Radar && s.review.ready() && !s.replay_locked() && !s.radar.bars.is_none() && !s.radar.backdrop.is_none()
 }
 
 fn App.replay_bar(s: App, mut v: ui.View<Msg>) -> ui.StyleId {
@@ -101,7 +101,7 @@ fn App.header(s: App, mut v: ui.View<Msg>) {
                 seg_button(mut v, "world", "3D", s.page == .World, .Go(.World))
             }
             v.space()
-            if s.page == .Radar { icon_button(mut v, "bookmark", "bookmark", "Bookmark this tick (B)", .Bare, .Mark) }
+            if s.page == .Radar && !s.replay_locked() { icon_button(mut v, "bookmark", "bookmark", "Bookmark this tick (B)", .Bare, .Mark) }
             icon_button(mut v, "keys", "keyboard", "Keyboard shortcuts", .Bare, .Help)
             icon_button(mut v, "settings", "gearshape", "Settings", if s.page == .Settings { .Selected } else { .Bare }, .Go(.Settings))
         } else {
@@ -144,10 +144,11 @@ fn App.overlay(s: App, mut v: ui.View<Msg>) {
 
 impl ui.App<Msg> for App {
     fn draw(s: App, mut v: ui.View<Msg>) {
-        let fullscreen_3d = s.page == .World && s.review.ready()
+        let locked = s.replay_locked()
+        let fullscreen_3d = s.page == .World && s.review.ready() && !locked
         // The radar covers the stage and its bars. A ready world texture
         // also covers the full viewport. Only paint exposed backgrounds.
-        let covered = (fullscreen_3d && s.world_ok) || (s.page == .Radar && s.review.ready())
+        let covered = (fullscreen_3d && s.world_ok) || (s.page == .Radar && s.review.ready() && !locked)
         let bg = if fullscreen_3d { SHADE } else if s.page == .Radar { LENS_BG } else { CANVAS }
         let root = if covered { ui.Box.fill() } else { ui.Box { h: .Fill, style: color_box(mut v, bg) } }
         v.stack("root", root) { mut v =>
@@ -170,7 +171,7 @@ impl ui.App<Msg> for App {
                     .Radar | .World => s.replay(mut v)
                 }
             }
-            if s.hud.enabled && s.page.playback() && s.review.ready() { s.perf_overlay(mut v) }
+            if s.hud.enabled && s.page.playback() && s.review.ready() && !locked { s.perf_overlay(mut v) }
             if s.dropping || !s.loading.is_empty() || s.dialog != .None { s.overlay(mut v) }
             else if s.page == .Radar && s.review.ready() && s.preview.is_some() { s.hover_track(mut v) }
             if !s.notice.is_empty() && !s.dropping && s.loading.is_empty() {

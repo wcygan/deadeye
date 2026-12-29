@@ -121,18 +121,16 @@ test "no-external-packs CLI flag and env var isolate pack discovery from externa
 test "pack_progress_from_event maps and clamps structured FetchEvent fields" {
     let ev = deadeye.source2.FetchEvent {
         phase: "download",
-        step: 2,
-        total_steps: 0,
         percent: 135,
         bytes_done: 50_000_000,
         bytes_total: 100_000_000,
         detail: "Downloading pak01_022.vpk",
         error_kind: "",
     }
-    let p = pack_progress_from_event("de_mirage", ev)
+    let p = pack_progress_from_event(ev)
     assert !p.done && !p.ok && !p.canceled
-    assert p.map == "de_mirage" && p.phase == "download"
-    assert p.step == 2 && p.total_steps == 5 && p.percent == 100
+    assert p.map.is_empty() && p.phase == "download"
+    assert p.percent == 100
     assert p.bytes_done == 50_000_000 && p.bytes_total == 100_000_000
     assert p.detail == "Downloading pak01_022.vpk"
 }
@@ -143,12 +141,12 @@ test "stream_pack_command streams live FetchEvent lines and aborts promptly on c
         defer std.r#test.TempDir.close(move td)?
 
         let ev1 = deadeye.source2.FetchEvent {
-            phase: "download", step: 2, total_steps: 5, percent: 25,
+            phase: "download", percent: 25,
             bytes_done: 50_000_000, bytes_total: 200_000_000,
             detail: "Downloading pak01_001.vpk", error_kind: "",
         }.to_json_line()
         let ev2 = deadeye.source2.FetchEvent {
-            phase: "pack", step: 4, total_steps: 5, percent: 80,
+            phase: "pack", percent: 80,
             bytes_done: 200_000_000, bytes_total: 200_000_000,
             detail: "Packing de_dust2.pack", error_kind: "",
         }.to_json_line()
@@ -163,18 +161,18 @@ test "stream_pack_command streams live FetchEvent lines and aborts promptly on c
         cmd1.args = [ok_script.clone()]
         cmd1.stdout = .Capture
         cmd1.stderr = .Inherit
-        let (ok1, canc1, ek1, ed1) = stream_pack_command("de_dust2", cmd1, cancel1, updates1)
+        let (ok1, canc1, ek1, ed1) = stream_pack_command(cmd1, cancel1, updates1)
         assert ok1 && !canc1 && ek1.is_empty() && ed1.is_empty()
         let got1: Vec<PackProgress> = []
         while updates1.try_recv() is .Ok(u) { got1.push(move u) }
         std.sync.Channel.release(move updates1)
         assert got1.len() == 2
-        assert got1[0].phase == "download" && got1[0].percent == 25 && got1[0].step == 2
+        assert got1[0].phase == "download" && got1[0].percent == 25
         assert got1[1].phase == "pack" && got1[1].percent == 80 && got1[1].detail == "Packing de_dust2.pack"
 
         // 2. Immediate cancellation mid-stream kills sleeping child promptly
         let ev_live = deadeye.source2.FetchEvent {
-            phase: "download", step: 2, total_steps: 5, percent: 15,
+            phase: "download", percent: 15,
             bytes_done: 30_000_000, bytes_total: 200_000_000,
             detail: "Streaming before sleep", error_kind: "",
         }.to_json_line()
@@ -192,7 +190,7 @@ test "stream_pack_command streams live FetchEvent lines and aborts promptly on c
         let u2_bg = updates2
         let c2_bg: view std.sync.Atomic<u64> = cancel2
         let (ok2, canc2, ek2, _) = scope {
-            let worker = fork { stream_pack_command("de_dust2", cmd2, c2_bg, u2_bg) }
+            let worker = fork { stream_pack_command(cmd2, c2_bg, u2_bg) }
             // Wait until the live 15% event arrives BEFORE the child exits!
             let first = try updates2.recv()
             assert first is .Ok(u) && u.percent == 15 && u.detail == "Streaming before sleep"
@@ -206,7 +204,7 @@ test "stream_pack_command streams live FetchEvent lines and aborts promptly on c
 
         // 3. Error event extraction on nonzero exit
         let ev_err = deadeye.source2.FetchEvent {
-            phase: "error", step: 2, total_steps: 5, percent: 0,
+            phase: "error", percent: 0,
             bytes_done: 0, bytes_total: 0,
             detail: "Connection timed out", error_kind: "network",
         }.to_json_line()
@@ -219,13 +217,13 @@ test "stream_pack_command streams live FetchEvent lines and aborts promptly on c
         cmd3.args = [err_script.clone()]
         cmd3.stdout = .Capture
         cmd3.stderr = .Inherit
-        let (ok3, canc3, ek3, ed3) = stream_pack_command("de_dust2", cmd3, cancel3, updates3)
+        let (ok3, canc3, ek3, ed3) = stream_pack_command(cmd3, cancel3, updates3)
         std.sync.Channel.release(move updates3)
         assert !ok3 && !canc3 && ek3 == "network" && ed3 == "Connection timed out"
     }
 }
 
-test "App FetchPack, live progress, CancelPack, hot-reload and DeleteMapPack transitions" {
+test "one download installs every map, unlocks the open match, and pauses and resumes" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
         let td = std.r#test.TempDir.with_prefix("deadeye-onboard-state-")?
         defer std.r#test.TempDir.close(move td)?
@@ -246,101 +244,89 @@ test "App FetchPack, live progress, CancelPack, hot-reload and DeleteMapPack tra
             cli_no_external_packs: true,
         }
         s.read_config()
-        assert s.assets.installed_maps.is_empty() && s.assets.total_pack_bytes == 0
+        s.refresh_assets()
+        s.library.maps = ["de_train", "de_workshop_map", "de_dust2"]
+        assert s.replay_locked() && !s.assets_complete()
 
-        // 1. FetchPack queues PackRequest with maps_dir, install_tool, no_external
-        s.do_request(j, .FetchPack { map: "de_nuke", install_tool: true }, mut sh)?
-        assert s.pack_state.active && s.pack_job == "de_nuke" && s.pack_state.phase == "bootstrap"
+        // The open match comes first, then Active Duty, then other library maps Valve ships.
+        s.do_request(j, .InstallAssets, mut sh)?
+        assert s.pack_state.active && s.pack_state.phase == "connect"
         let .Ok(req) = j.pack_reqs.try_recv() else { assert false; return }
-        assert req.map == "de_nuke" && req.install_tool && req.no_external
-        assert req.out_dir == std.path.join(root, "maps-v1")
-        assert req.maps_dir == std.path.join(root, "maps")
+        assert req.maps[0] == "de_nuke" && req.maps.len() == active_duty_list().len() + 1
+        assert req.maps.contains("de_train") && !req.maps.contains("de_workshop_map")
+        assert req.no_external && req.install_tool == s.assets.needs_tool()
+        assert req.out_dir == std.path.join(root, "maps-v1") && req.maps_dir == std.path.join(root, "maps")
+        // A second request while one runs is ignored.
+        s.do_request(j, .InstallAssets, mut sh)?
+        assert !j.pack_reqs.try_recv().is_ok()
 
-        // 2. Live incremental PackProgress updates PackState
-        let _ = j.pack_updates.try_send(PackProgress {
-            map: "de_nuke", done: false, phase: "download", step: 2, total_steps: 5,
-            percent: 48, bytes_done: 120_000_000, bytes_total: 250_000_000,
-            detail: "Downloading pak01_022.vpk",
-        })
+        // The download helper finishing its own install must not fill the bar.
+        let _ = j.pack_updates.try_send(PackProgress { phase: "bootstrap", percent: 100 })
         assert s.pump(j, mut sh, mut connection)
-        assert s.pack_state.active && s.pack_state.percent == 48 && s.pack_state.step == 2
-        assert s.pack_state.bytes_done == 120_000_000 && s.pack_state.detail == "Downloading pak01_022.vpk"
+        assert s.pack_state.percent == 0 && s.pack_state.phase == "bootstrap"
 
-        // 3. CancelPack signals pack_cancel atomic and canceled completion clears active state
+        // Progress never moves backwards, even when the total is refined.
+        for (percent, total) in [(48u32, 10_000u64), (45u32, 11_000u64)] {
+            let _ = j.pack_updates.try_send(PackProgress { phase: "download", percent, bytes_done: 4_800, bytes_total: total })
+        }
+        assert s.pump(j, mut sh, mut connection)
+        assert s.pack_state.percent == 48 && s.pack_state.bytes_total == 11_000
+
+        // Pausing signals the worker and leaves a resumable state.
         s.do_request(j, .CancelPack, mut sh)?
-        assert j.pack_cancel.load(.Acquire) == 1
-        assert s.pack_state.detail == "Canceling download…"
-        let _ = j.pack_updates.try_send(PackProgress {
-            map: "de_nuke", done: true, ok: false, canceled: true,
-            error_kind: "cancelled", message: "Download canceled. Click Resume to continue.",
-        })
+        assert j.pack_cancel.load(.Acquire) == 1 && s.pack_state.phase == "canceling"
+        let _ = j.pack_updates.try_send(PackProgress { done: true, canceled: true })
         assert s.pump(j, mut sh, mut connection)
-        assert !s.pack_state.active && s.pack_job.is_empty()
-        assert s.pack_state.last_canceled && s.pack_state.last_error.is_empty() && !s.error
+        assert !s.pack_state.active && s.pack_state.last_canceled && s.pack_state.last_error.is_empty() && !s.error
+        s.do_request(j, .InstallAssets, mut sh)?
+        assert s.pack_state.active && !s.pack_state.last_canceled && j.pack_cancel.load(.Acquire) == 0
+        assert j.pack_reqs.try_recv().is_ok()
 
-        // 4. Seamless hot-reload on completion (map pack + 2D radar + shared audio cues)
+        // Install the open match's map and the shared packs, as the worker would.
         let managed = std.path.join(root, "maps-v1")
-        std.sys.Fs.make_dir_all(managed)?
+        let shared = std.path.join(managed, "shared")
+        std.sys.Fs.make_dir_all(shared)?
+        for name in ["players-v1.pack", "viewmodel.pack", "effects.pack", "cues-v2.pack"] {
+            std.sys.write_text(std.path.join(shared, name), "synthetic")?
+        }
         let pack_file = std.path.join(managed, "de_nuke.pack")
         std.sys.write_text(pack_file, "synthetic-map-pack-payload")?
-
-        let bank = deadeye.source2.AudioCueBank {
-            samples: [deadeye.source2.AudioSample { name: "ak47", pcm_i16_le: [0, 0, 100, 0] }],
-            tracks: [],
-        }
-        let _ = deadeye.source2.write_cues_pack(managed, bank)?
-
         let nuke_radar_dir = std.path.join(std.path.join(root, "maps"), "de_nuke")
         std.sys.Fs.make_dir_all(nuke_radar_dir)?
         let radar_img = image.Image { w: 128, h: 128, pixels: Vec.filled(128 * 128 * 4, 200) }
-        let radar_webp = image.webp_encode(radar_img)?
-        std.sys.Fs.write(std.path.join(nuke_radar_dir, "radar_upper.webp"), radar_webp)?
+        std.sys.Fs.write(std.path.join(nuke_radar_dir, "radar_upper.webp"), image.webp_encode(radar_img)?)?
         let manifest_json = "{\"map_name\":\"de_nuke\",\"pos_x\":-3453.0,\"pos_y\":2887.0,\"scale\":7.0,\"radar_ref_px\":1024,\"source\":{\"depot_hash\":\"test\"}}"
         std.sys.write_text(std.path.join(nuke_radar_dir, "manifest.json"), manifest_json)?
 
-        s.pack_job = "de_nuke"
-        s.pack_state.active = true
-        s.pack_state.map = "de_nuke"
         s.audio.attempted = true
         s.world3d_attempted = true
         s.prefs.automatic_maps = true
         s.prefs.maps = ""
         let order_before = s.world3d_order
-
-        let _ = j.pack_updates.try_send(PackProgress {
-            map: "de_nuke", done: true, ok: true,
-            pack_path: pack_file.clone(),
-            shared_dir: std.path.join(managed, "shared"),
-            radar_ready: true, percent: 100,
-            message: "3D assets ready for Nuke.",
-        })
+        let _ = j.pack_updates.try_send(PackProgress { phase: "ready", map: "de_nuke" })
         assert s.pump(j, mut sh, mut connection)
-        assert !s.pack_state.active && s.pack_job.is_empty()
-        assert s.pack_path == pack_file
-        assert s.shared_dir == std.path.join(managed, "shared")
+        // The match opens while the other maps are still downloading.
+        assert s.pack_state.active && !s.replay_locked() && !s.assets_complete()
+        assert s.review.running
+        assert s.pack_path == pack_file && s.shared_dir == shared
         assert s.prefs.maps == std.path.join(root, "maps")
         assert s.radar.images.upper.w == 128 && !s.radar.images.rejected
         assert !s.audio.attempted
         assert !s.world3d_attempted && s.world3d_dirty && s.world3d_order == order_before + 1
-        assert s.assets.has_cues
-        assert s.assets.installed_maps.len() == 1
-        assert s.assets.installed_maps[0].map == "de_nuke" && s.assets.installed_maps[0].has_radar
-        assert s.assets.total_pack_bytes > 0
+        assert s.map_installed("de_nuke") && s.assets.shared_ready() && s.assets.total_pack_bytes > 0
 
-        // 5. DeleteMapPack removes only managed <root>/maps-v1/<map>.pack and clears active pack state
-        let untouched = std.path.join(root, "external_keep.pack")
-        std.sys.write_text(untouched, "keep")?
-        s.do_request(j, .DeleteMapPack { map: "de_nuke" }, mut sh)?
-        assert !(std.sys.Fs.exists(pack_file) ?? true)
-        assert std.sys.Fs.exists(untouched) ?? false
-        assert s.pack_path.is_empty() && s.world3d_dirty && !s.world3d_attempted
-        assert s.assets.installed_maps.is_empty()
+        // One map failing is remembered and does not stop the rest.
+        let _ = j.pack_updates.try_send(PackProgress { phase: "failed", map: "de_train", detail: "Valve does not ship this map." })
+        let _ = j.pack_updates.try_send(PackProgress { done: true, message: "The connection to Valve was lost." })
+        assert s.pump(j, mut sh, mut connection)
+        assert !s.pack_state.active && s.error && !s.pack_state.last_error.is_empty()
+        assert s.pack_state.failed.contains("de_train") && !s.replay_locked()
 
         j.finish()
     }
 }
 
-test "guided 3D onboarding, live progress bar and Settings CS2 Assets pass layout and clicks at 1080x700 and 1440x900" {
+test "setup panel gates 2D and 3D, shows live progress, and fits at 1080x700 and 1440x900" {
     provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
         defer w.close()
@@ -349,90 +335,70 @@ test "guided 3D onboarding, live progress bar and Settings CS2 Assets pass layou
         defer sh.close()
 
         for (width, height) in [(1080.0f32, 700.0f32), (1440.0, 900.0)] {
-            // A. Guided 3D onboarding card on fullscreen World view: tool missing
             let s = App { root: "", resources: "", page: .World, review: onboarding_review() }
+            s.assets.checked = true
             w.input(mut s, .Resize { width, height })
-            onboarding_assert_layout(mut w, mut s, mut sh, "world-onboarding-no-tool-${width}")
-            let card = onboarding_content_id().child("world-fullscreen").child("onboarding").child("card")
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, card.child("primary-actions").child("download"))
-            assert s.tasks.len() == 1
-            let .FetchPack { map, install_tool } = s.tasks[0] else { assert false; return }
-            assert map == "de_nuke" && install_tool
+            for page in [Page.World, Page.Radar] {
+                s.pack_state = PackState {}
+                s.navigate(page)
+                assert s.replay_locked() && !s.review.running
+                onboarding_assert_layout(mut w, mut s, mut sh, "gate-idle-${width}")
+                let actions = onboarding_content_id().child("replay-gate").child("setup").child("actions")
+                s.tasks.clear()
+                onboarding_click(mut w, mut s, actions.child("install"))
+                assert s.tasks.len() == 1 && (s.tasks[0] is .InstallAssets)
 
-            // B. Guided 3D onboarding card: tool ready + shared ready + canceled notice
-            s.assets.depot_available = true
+                s.pack_state = PackState { active: true, phase: "download", percent: 48,
+                    bytes_done: 4_800_000_000, bytes_total: 10_180_000_000, rate: 25_000_000.0 }
+                onboarding_assert_layout(mut w, mut s, mut sh, "gate-progress-${width}")
+                s.tasks.clear()
+                onboarding_click(mut w, mut s, actions.child("pause"))
+                assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
+
+                s.pack_state = PackState { last_error: "There is not enough free disk space. Free up 22 GB and try again." }
+                onboarding_assert_layout(mut w, mut s, mut sh, "gate-error-${width}")
+                onboarding_click(mut w, mut s, actions.child("overview"))
+                assert s.page == .Overview
+            }
+
+            // A map Valve does not ship explains itself instead of offering a download.
+            s.pack_state = PackState {}
+            s.pack_state.failed.insert("de_nuke", "Valve does not ship this map.")
+            s.navigate(.Radar)
+            onboarding_assert_layout(mut w, mut s, mut sh, "gate-unavailable-${width}")
+            assert w.rect_of(onboarding_content_id().child("replay-gate").child("setup")).is_none()
+            s.pack_state = PackState {}
+
+            // The library stays usable, with the same action and progress in one strip.
+            s.navigate(.Library)
+            onboarding_assert_layout(mut w, mut s, mut sh, "strip-idle-${width}")
+            let line = onboarding_content_id().child("library").child("setup-strip").child("line")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, line.child("install"))
+            assert s.tasks.len() == 1 && (s.tasks[0] is .InstallAssets)
+            s.pack_state = PackState { active: true, phase: "pack", map: "de_cache", percent: 97,
+                bytes_done: 10_180_000_000, bytes_total: 10_180_000_000 }
+            onboarding_assert_layout(mut w, mut s, mut sh, "strip-progress-${width}")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, line.child("pause"))
+            assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
+
+            s.navigate(.Settings)
+            onboarding_assert_layout(mut w, mut s, mut sh, "settings-progress-${width}")
+
+            // Everything installed: the strip disappears and Settings reports completion.
+            s.pack_state = PackState {}
             s.assets.has_players = true
             s.assets.has_viewmodel = true
             s.assets.has_effects = true
             s.assets.has_cues = true
-            s.pack_state.last_canceled = true
-            onboarding_assert_layout(mut w, mut s, mut sh, "world-onboarding-ready-${width}")
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, card.child("primary-actions").child("download"))
-            assert s.tasks.len() == 1
-            let .FetchPack { map: m2, install_tool: it2 } = s.tasks[0] else { assert false; return }
-            assert m2 == "de_nuke" && !it2
-
-            // C. Live download progress bar card on fullscreen 3D view (48%, Step 2 of 5)
-            s.pack_state = PackState {
-                active: true,
-                map: "de_nuke",
-                phase: "map_chunks",
-                step: 2,
-                total_steps: 5,
-                percent: 48,
-                bytes_done: 120_000_000,
-                bytes_total: 250_000_000,
-                detail: "Downloading pak01_022.vpk",
-            }
-            onboarding_assert_layout(mut w, mut s, mut sh, "world-progress-${width}")
-            let pcard = onboarding_content_id().child("world-fullscreen").child("pack-progress").child("card")
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, pcard.child("actions").child("cancel"))
-            assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
-
-            // D. 2D Radar empty state + active download progress card
-            s.navigate(.Radar)
-            s.pack_state.active = false
-            onboarding_assert_layout(mut w, mut s, mut sh, "radar-empty-${width}")
-            let rcard = onboarding_content_id().child("arena").child("stage").child("center").child("radar-empty").child("card")
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, rcard.child("actions").child("download-radar"))
-            assert s.tasks.len() == 1
-            let .FetchPack { map: rm, .. } = s.tasks[0] else { assert false; return }
-            assert rm == "de_nuke"
-
-            s.pack_state.active = true
-            onboarding_assert_layout(mut w, mut s, mut sh, "radar-progress-${width}")
-
-            // E. Settings all-or-nothing CS2 Assets card: idle (partial Active Duty incl. Cache) and active progress
-            s.pack_state.active = false
-            s.assets.depot_available = false
-            s.assets.installed_maps = [
-                InstalledMap { map: "de_dust2", bytes: 327_500_000, has_radar: true },
-                InstalledMap { map: "de_cache", bytes: 210_000_000, has_radar: false },
-            ]
-            s.assets.total_pack_bytes = 537_500_000
-            s.navigate(.Settings)
-            onboarding_assert_layout(mut w, mut s, mut sh, "settings-assets-idle-${width}")
-            let card_set = onboarding_content_id().child("settings").child("list").child("assets-card")
-            assert w.rect_of(card_set.child("assets-3d-head")).is_some()
-            assert w.rect_of(card_set.child("shared-summary")).is_some()
-            assert w.rect_of(card_set.child("map-chips").child("chip-de_cache")).is_some()
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, card_set.child("assets-cta").child("fetch-all"))
-            assert s.tasks.len() == 1
-            let .FetchAllAssets { install_tool: dl_it } = s.tasks[0] else { assert false; return }
-            assert dl_it
-
-            s.pack_state.active = true
-            s.pack_state.map = "de_mirage"
-            onboarding_assert_layout(mut w, mut s, mut sh, "settings-assets-active-${width}")
-            let canc_id = card_set.child("assets-live").child("top").child("cancel")
-            s.tasks.clear()
-            onboarding_click(mut w, mut s, canc_id)
-            assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
+            s.assets.installed_maps = [InstalledMap { map: m.clone(), bytes: 1_000_000_000, has_radar: true } for m in active_duty_list()]
+            s.assets.total_pack_bytes = 8_100_000_000
+            assert s.assets_complete()
+            onboarding_assert_layout(mut w, mut s, mut sh, "settings-complete-${width}")
+            s.navigate(.Library)
+            onboarding_assert_layout(mut w, mut s, mut sh, "strip-gone-${width}")
+            assert w.rect_of(line).is_none()
         }
     }
 }

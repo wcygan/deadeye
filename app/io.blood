@@ -46,6 +46,11 @@ fn AssetStatus.locate_tools(mut status: AssetStatus, root: str) needs { std.sys.
     status.local_cs2 = deadeye.source2.discover_local_cs2().is_some()
 }
 
+priv fn pack_present(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
+    st.kind == .File && st.len > 0
+}
+
 fn App.refresh_assets(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     let status = AssetStatus { checked: true }
     status.locate_tools(s.root)
@@ -61,23 +66,13 @@ fn App.refresh_assets(mut s: App) needs { std.sys.Env, std.sys.Fs } {
         push_shared_candidate(mut shared_dirs, std.path.join(s.prefs.discovered_packs, "shared"))
     }
 
+    // Installed packs were verified before being moved into place, so presence is enough here.
     for sd in shared_dirs {
-        if !(std.sys.Fs.exists(sd) ?? false) { continue }
-        if !status.has_players && deadeye.source2.verify_players_pack(std.path.join(sd, "players-v1.pack")) {
-            status.has_players = true
-        }
-        if !status.has_viewmodel && deadeye.source2.verify_viewmodel_pack(std.path.join(sd, "viewmodel.pack")) {
-            status.has_viewmodel = true
-        }
-        if !status.has_effects && deadeye.source2.verify_effects_pack(std.path.join(sd, "effects.pack")) {
-            status.has_effects = true
-        }
-        if !status.has_cues {
-            if deadeye.source2.verify_cues_pack(std.path.join(sd, "cues-v2.pack"))
-                || deadeye.source2.verify_cues_pack(std.path.join(sd, "cues-v1.pack")) {
-                status.has_cues = true
-            }
-        }
+        status.has_players = status.has_players || pack_present(std.path.join(sd, "players-v1.pack"))
+        status.has_viewmodel = status.has_viewmodel || pack_present(std.path.join(sd, "viewmodel.pack"))
+        status.has_effects = status.has_effects || pack_present(std.path.join(sd, "effects.pack"))
+        status.has_cues = status.has_cues || pack_present(std.path.join(sd, "cues-v2.pack"))
+            || pack_present(std.path.join(sd, "cues-v1.pack"))
     }
 
     if !s.root.is_empty() {
@@ -109,6 +104,17 @@ fn App.refresh_assets(mut s: App) needs { std.sys.Env, std.sys.Fs } {
         }
     }
 
+    // Packs shared with another application count as installed when their radar is available.
+    for dir in [s.prefs.packs.clone(), s.prefs.discovered_packs.clone()] {
+        if dir.is_empty() { continue }
+        for map in active_duty_maps(s.library.maps.view_of()) {
+            if status.find_map(map).is_some() || !deadeye.spatial.valid_map(map) { continue }
+            if !pack_present(deadeye.pack.map_pack_path(dir, map)) { continue }
+            let has_radar = deadeye.source2.verify_radar_dir(s.prefs.maps, map)
+                || deadeye.source2.verify_radar_dir(std.path.join(s.root, "maps"), map)
+            status.installed_maps.push(InstalledMap { map: map.clone(), bytes: 0, has_radar })
+        }
+    }
     s.assets = move status
 }
 
@@ -140,7 +146,7 @@ priv fn App.catalog_refreshed(mut s: App, load_ns: u64, changed: bool) needs { s
     if s.saved_offset >= s.catalog.notes.len() { s.saved_offset = 0 }
 }
 
-priv fn active_duty_list() -> Vec<str> {
+fn active_duty_list() -> Vec<str> {
     [
         "de_dust2",
         "de_mirage",
@@ -253,11 +259,30 @@ fn App.persist(mut s: App) needs { std.sys.Fs } fails { deadeye.library.Error } 
     }
 }
 
+// Deadeye updates can change the cache format. The demo is still here, so replace the cache and
+// continue to where the user was going. A match is tried once, so a bad demo cannot loop.
+priv fn App.rebuild_and_reopen(mut s: App, key: str) -> bool {
+    if !s.repair_outdated || s.queue.rebuilding(key) { return false }
+    for row in s.queue.rows { if row.reopen && row.rebuilding == key { return false } }
+    let .Some(i) = s.catalog.find(key) else { return false }
+    let path = s.catalog.entries[i].path.clone()
+    let q = s.queue.rows.len()
+    s.enqueue([path], true)
+    if s.queue.rows.len() == q { return false }
+    s.queue.rows[q].rebuilding = key.clone()
+    s.queue.rows[q].reopen = true
+    s.queue.rows[q].reopen_page = s.destination
+    s.queue.rows[q].reopen_note = s.target_note
+    s.post("Updating this match for the new version of Deadeye.", false)
+    true
+}
+
 fn App.show_loaded(mut s: App, move result: Loaded, mut sh: ui.Window)
     needs { std.sys.Env, std.sys.Fs, ui.WindowHost, deadeye.perspective.Metal } {
     if result.order != s.order { return }
     s.loading = ""
     if !result.error.is_empty() {
+        if result.outdated && !result.compare && s.rebuild_and_reopen(result.key) { return }
         s.post(result.error, true)
         s.inspect_match(result.key)
         return
@@ -587,6 +612,12 @@ priv fn App.finish_import(mut s: App, j: Lanes, i: u64, entry: deadeye.library.E
     s.queue.rows[i].details = label.clone()
     if rebuilding && entry.key == s.review.key { s.stale = entry.key.clone() }
     if rebuilding && entry.key == s.comparison.key { s.reset_comparison() }
+    if s.queue.rows[i].reopen {
+        if !s.page.match_view() && s.dialog == .None && s.loading.is_empty() {
+            s.start_open(j, entry.key, s.queue.rows[i].reopen_page, s.queue.rows[i].reopen_note, false)
+        }
+        return
+    }
     if s.queue.rows[i].auto_open && (s.page == .Library || s.page == .Imports) && s.dialog == .None && s.loading.is_empty() {
         if (try s.persist()) is .Err(e) { s.post(e.message, true); return }
         s.start_open(j, entry.key, .Overview, 0, false)
@@ -742,83 +773,89 @@ fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window, mut connection: deadeye.lib
     while true {
         let .Ok(upd) = j.pack_updates.try_recv() else { break }
         changed = true
-        if !upd.done {
-            s.pack_state.active = true
-            if !upd.map.is_empty() { s.pack_state.map = upd.map.clone() }
-            if !upd.phase.is_empty() { s.pack_state.phase = upd.phase.clone() }
-            if upd.step > 0 { s.pack_state.step = upd.step }
-            if upd.total_steps > 0 { s.pack_state.total_steps = upd.total_steps }
-            s.pack_state.percent = std.num.min(upd.percent, 100u32)
-            if upd.bytes_done > 0 || upd.bytes_total > 0 {
-                s.pack_state.bytes_done = upd.bytes_done
-                s.pack_state.bytes_total = upd.bytes_total
-            }
-            if !upd.detail.is_empty() { s.pack_state.detail = upd.detail.clone() }
-            if !upd.error_kind.is_empty() { s.pack_state.last_error_kind = upd.error_kind.clone() }
-            continue
-        }
-        if s.pack_job == upd.map || s.pack_state.map == upd.map {
-            s.pack_job = ""
-            s.pack_state.active = false
-        }
-        s.pack_state.last_canceled = upd.canceled
-        s.pack_state.last_error_kind = upd.error_kind.clone()
-        s.pack_state.last_error = if !upd.ok && !upd.canceled { upd.message.clone() } else { "" }
-        if upd.ok {
-            s.pack_state.percent = 100
-            s.pack_state.phase = "done"
-            s.pack_state.detail = upd.message.clone()
-        }
-        if upd.ok && s.review.ready() && s.review.summary.map == upd.map {
-            if !upd.pack_path.is_empty() {
-                s.pack_path = upd.pack_path.clone()
-                s.shared_dir = upd.shared_dir.clone()
-                s.audio.attempted = false
-                if !s.spatial.has_mesh() {
-                    if (try deadeye.pack.Pack.open(s.pack_path)) is .Ok(pack) {
-                        defer deadeye.pack.Pack.close(move pack)
-                        if (try pack.collider_mesh()) is .Ok(mesh) {
-                            s.spatial.set_pack_collider(move mesh, "Map pack collider")
-                            s.spatial.check_positions(s.review.data)
-                        }
-                    }
-                }
-            }
-            if !s.root.is_empty() && (upd.radar_ready || s.radar.id.is_none()) {
-                let maps_dir = std.path.join(s.root, "maps")
-                if s.prefs.automatic_maps && s.prefs.maps.is_empty() && (std.sys.Fs.exists(maps_dir) ?? false) {
-                    s.prefs.maps = maps_dir.clone()
-                }
-                let art = read_radar(maps_dir, upd.map, false)
-                if art.upper.w > 0 {
-                    art.validate(s.review.data)
-                    s.radar.release(mut sh)
-                    s.radar = Radar { images: move art }
-                    s.camera = Camera2D { manual_floor: !s.prefs.auto_floor }
-                    s.selection_dirty = true
-                }
-            }
-            s.audio.attempted = false
-            s.world3d_attempted = false
-            s.world3d_dirty = true
-            s.world3d_order += 1
-            s.review.changed = true
-        }
-        if upd.ok && !s.root.is_empty() {
-            let maps_dir = std.path.join(s.root, "maps")
-            if s.prefs.automatic_maps && s.prefs.maps.is_empty() && (std.sys.Fs.exists(maps_dir) ?? false) {
-                s.prefs.maps = maps_dir.clone()
-            }
-            if s.library.badges.lookup(upd.map) is .Some(id) && !id.is_none() { sh.release_image(id) }
-            let _ = s.library.badges.remove(upd.map)
-            if s.library.map_banners.lookup(upd.map) is .Some(id) && !id.is_none() { sh.release_image(id) }
-            let _ = s.library.map_banners.remove(upd.map)
-            s.load_badges(mut sh)
-        }
-        s.refresh_assets()
-        if !upd.message.is_empty() { s.post(upd.message, !upd.ok && !upd.canceled) }
+        s.pack_update(upd, mut sh)
     }
     changed
+}
+
+fn App.pack_update(mut s: App, upd: PackProgress, mut sh: ui.Window)
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost } {
+    if upd.done {
+        s.pack_state.active = false
+        s.pack_state.phase = ""
+        s.pack_state.map = ""
+        s.pack_state.last_canceled = upd.canceled
+        s.pack_state.last_error = if upd.ok || upd.canceled { "" } else { upd.message.clone() }
+        s.refresh_assets()
+        if upd.ok && s.assets_complete() { s.post("All CS2 maps are ready.", false) }
+        else if !s.pack_state.last_error.is_empty() { s.post(s.pack_state.last_error.clone(), true) }
+        return
+    }
+    match upd.phase {
+        "ready" => { let _ = s.pack_state.failed.remove(upd.map); s.map_ready(upd.map, mut sh) }
+        "failed" => s.pack_state.failed.insert(upd.map.clone(), upd.detail.clone())
+        _ => {
+            if s.pack_state.phase != "canceling" { s.pack_state.phase = upd.phase.clone() }
+            s.pack_state.map = upd.map.clone()
+            // Installing the download helper reports its own 0 to 100, which is not map progress.
+            let maps_phase = upd.phase == "download" || upd.phase == "pack" || upd.phase == "connect"
+            if maps_phase { s.pack_state.percent = std.num.max(s.pack_state.percent, upd.percent) }
+            if upd.phase == "download" { s.pack_state.track(upd.bytes_done, upd.bytes_total, std.perf.now_ns()) }
+        }
+    }
+}
+
+// A map finished installing. Load its artwork, and unlock the open match if it uses this map.
+priv fn App.map_ready(mut s: App, map: str, mut sh: ui.Window)
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost } {
+    let maps_dir = std.path.join(s.root, "maps")
+    if s.prefs.automatic_maps && s.prefs.maps.is_empty() && (std.sys.Fs.exists(maps_dir) ?? false) {
+        s.prefs.maps = maps_dir.clone()
+    }
+    s.refresh_assets()
+    if s.review.ready() && s.review.summary.map == map {
+        let locked = s.replay_locked()
+        let (pack_path, shared_dir) = resolve_map_pack(PackLookup {
+            map: map.clone(), packs_dir: s.prefs.packs.clone(), root: s.root.clone(),
+            home: std.sys.home_dir() ?? "", resources: s.resources.clone(), no_external: s.no_external_packs(),
+        })
+        s.pack_path = move pack_path
+        s.shared_dir = move shared_dir
+        if !s.spatial.has_mesh() && !s.pack_path.is_empty() {
+            if (try deadeye.pack.Pack.open(s.pack_path)) is .Ok(pack) {
+                defer deadeye.pack.Pack.close(move pack)
+                if (try pack.collider_mesh()) is .Ok(mesh) {
+                    s.spatial.set_pack_collider(move mesh, "Map pack collider")
+                    s.spatial.check_positions(s.review.data)
+                }
+            }
+        }
+        if s.radar.images.upper.w == 0 {
+            let art = read_radar(maps_dir, map, false)
+            if art.upper.w > 0 {
+                art.validate(s.review.data)
+                s.radar.release(mut sh)
+                s.radar = Radar { images: move art }
+                s.camera = Camera2D { manual_floor: !s.prefs.auto_floor }
+                s.selection_dirty = true
+            }
+        }
+        s.audio.attempted = false
+        s.world3d_attempted = false
+        s.world3d_dirty = true
+        s.world3d_order += 1
+        s.review.changed = true
+        // Start playing, as opening the page would have done.
+        if locked && !s.replay_locked() && s.page.playback() {
+            s.review.running = true
+            s.review.last_ns = 0
+        }
+    }
+    if s.library.badges.lookup(map) is .Some(id) && !id.is_none() { sh.release_image(id) }
+    let _ = s.library.badges.remove(map)
+    if s.library.map_banners.lookup(map) is .Some(id) && !id.is_none() { sh.release_image(id) }
+    let _ = s.library.map_banners.remove(map)
+    s.load_badges(mut sh)
 }
 
 fn bool_pref(v: bool) -> str { if v { "on" } else { "off" } }
@@ -982,70 +1019,27 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
         .Reveal { path } => if (try ui.desktop.reveal_file(path)).is_err() { s.post("The location is unavailable.", true) }
         .ChoosePath { spatial, reset } => s.path_setting(spatial, reset, mut sh)?
         .ChoosePacks { reset } => s.packs_setting(reset, mut sh)?
-        .FetchPack { map, install_tool } => {
-            if !s.pack_job.is_empty() || s.pack_state.active {
-                s.post("Already preparing 3D assets for ${map_name(s.pack_job)}.", false)
-                return
-            }
-            if !deadeye.spatial.valid_map(map) {
-                s.post("Invalid map name.", true)
-                return
-            }
+        .InstallAssets => {
+            if s.pack_state.active { return }
             j.pack_cancel.store(0, .Release)
-            let out_dir = std.path.join(s.root, "maps-v1")
-            let maps_dir = std.path.join(s.root, "maps")
-            let no_external = !external_packs_enabled(s.cli_no_external_packs)
-            let req = PackRequest { map: map.clone(), out_dir, maps_dir, install_tool, no_external }
+            let req = PackRequest {
+                maps: s.wanted_maps(),
+                out_dir: std.path.join(s.root, "maps-v1"),
+                maps_dir: std.path.join(s.root, "maps"),
+                install_tool: s.assets.needs_tool(),
+                no_external: s.no_external_packs(),
+            }
             if j.pack_reqs.try_send(move req).is_ok() {
-                s.pack_job = map.clone()
-                s.pack_state = PackState {
-                    active: true,
-                    map: map.clone(),
-                    phase: if install_tool { "bootstrap" } else { "index" },
-                    step: 1,
-                    total_steps: 5,
-                    percent: 0,
-                    detail: if install_tool {
-                        "Installing DepotDownloader ${deadeye.source2.DEPOT_DOWNLOADER_VERSION}…"
-                    } else {
-                        "Starting download…"
-                    },
-                }
+                s.pack_state = PackState { active: true, phase: "connect" }
             } else {
-                s.post("Map pack worker is busy. Try again in a moment.", true)
+                s.post("The previous download is still stopping. Try again in a moment.", true)
             }
         }
         .CancelPack => {
-            if s.pack_state.active || !s.pack_job.is_empty() {
+            if s.pack_state.active {
                 j.pack_cancel.store(1, .Release)
-                s.pack_state.detail = "Canceling download…"
+                s.pack_state.phase = "canceling"
             }
-        }
-        .DeleteMapPack { map } => {
-            if !deadeye.spatial.valid_map(map) { return }
-            if s.pack_state.active && s.pack_state.map == map {
-                s.post("Cancel the active download for ${map_name(map)} before deleting it.", true)
-                return
-            }
-            let managed_dir = std.path.join(s.root, "maps-v1")
-            let target = deadeye.pack.map_pack_path(managed_dir, map)
-            match (try std.sys.Fs.remove(target)) {
-                .Ok(_) => {}
-                .Err(e) => if e.kind != .NotFound {
-                    s.post("Could not delete ${map_name(map)} map pack. Check folder permissions.", true)
-                    return
-                }
-            }
-            if s.review.ready() && s.review.summary.map == map && s.pack_path == target {
-                s.pack_path = ""
-                s.world3d_dirty = true
-                s.world3d_attempted = false
-                s.world_ok = false
-                s.world3d_active = false
-                s.review.changed = true
-            }
-            s.refresh_assets()
-            s.post("Deleted 3D map pack for ${map_name(map)}.", false)
         }
         .RefreshAssets => s.refresh_assets()
         .Settings => {
@@ -1066,23 +1060,6 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
                 deadeye.library.set(s.root, "quality", qname)?
                 s.catalog.settings.insert("quality", move qname)
             }
-        }
-        .FetchAllAssets { install_tool } => {
-            s.refresh_assets()
-            let target = ""
-            if s.review.ready() && deadeye.spatial.valid_map(s.review.summary.map) && s.assets.find_map(s.review.summary.map).is_none() {
-                target = s.review.summary.map.clone()
-            }
-            if target.is_empty() {
-                for m in active_duty_list() {
-                    if s.assets.find_map(m).is_none() {
-                        target = m.clone()
-                        break
-                    }
-                }
-            }
-            if target.is_empty() { target = "de_dust2" }
-            s.tasks.push(.FetchPack { map: move target, install_tool })
         }
         .FetchAvatars { ids } => {
             for steam_id in ids {

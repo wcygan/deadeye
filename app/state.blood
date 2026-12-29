@@ -21,6 +21,10 @@ struct Row {
     file: str
     source_bytes: u64 = 0
     auto_open: bool = false
+    /// Set when opening this match found an outdated cache: open it here once rebuilt.
+    reopen: bool = false
+    reopen_page: Page = .Overview
+    reopen_note: i64 = 0
     rebuilding: str = ""
     status: Status = .Waiting
     key: str = ""
@@ -46,11 +50,9 @@ enum Request {
     Reveal { path: str }
     ChoosePath { spatial: bool, reset: bool = false }
     ChoosePacks { reset: bool = false }
-    FetchPack { map: str, install_tool: bool = false }
-    FetchAllAssets { install_tool: bool = false }
+    InstallAssets
     FetchAvatars { ids: Vec<u64> }
     CancelPack
-    DeleteMapPack { map: str }
     RefreshAssets
     Settings
     Checkpoint
@@ -215,18 +217,22 @@ fn AssetStatus.find_map(a: AssetStatus, map: str) -> Option<u64> {
     .None
 }
 
+// One download installs every wanted map, so there is one state for all of them.
 struct PackState {
     active: bool = false
-    map: str = ""
     phase: str = ""
-    step: u32 = 0
-    total_steps: u32 = 5
+    /// Map being built, while `phase` is "pack".
+    map: str = ""
     percent: u32 = 0
     bytes_done: u64 = 0
     bytes_total: u64 = 0
-    detail: str = ""
+    /// Smoothed bytes per second.
+    rate: f64 = 0.0
+    mark_ns: u64 = 0
+    mark_bytes: u64 = 0
+    /// Maps that cannot be installed, with the reason.
+    failed: Map<str, str> = Map.new()
     last_error: str = ""
-    last_error_kind: str = ""
     last_canceled: bool = false
 }
 
@@ -255,6 +261,8 @@ struct App {
     queue: Queue = Queue {}
     tasks: Vec<Request> = []
     confirming: bool = false
+    /// Rebuild an outdated replay cache when its match is opened. Off for command-line captures.
+    repair_outdated: bool = false
     stale: str = ""
     notice_since: u64 = 0
     notice: str = ""
@@ -286,7 +294,6 @@ struct App {
     cli_xray: bool = false
     pack_path: str = ""
     shared_dir: str = ""
-    pack_job: str = ""
     pack_state: PackState = PackState {}
     assets: AssetStatus = AssetStatus {}
     world3d: deadeye.render3d.World = deadeye.render3d.World.empty()
@@ -387,7 +394,7 @@ fn App.navigate(mut s: App, page: Page) {
         if !page.playback() {
             s.review.pause()
             s.checkpoint()
-        } else if !s.page.playback() {
+        } else if !s.page.playback() && !s.replay_locked() {
             // Auto-play whenever entering 2D Replay or 3D View from Overview, Library, or Settings.
             s.review.running = true
             s.review.last_ns = 0

@@ -70,10 +70,12 @@ pub fn default_surface_property_names() -> Map<u32, str> {
     m
 }
 
+pub const SURFACE_PROPERTIES_PATH: str = "surfaceproperties/surfaceproperties.vsurf_c"
+
 /// Reads `surfaceproperties/surfaceproperties.vsurf_c` from `pak01_dir.vpk` merged with built-in names.
 pub fn load_surface_property_names(pak: Vpk) -> Map<u32, str> needs { std.sys.Fs } {
     let m = default_surface_property_names()
-    let entry = "surfaceproperties/surfaceproperties.vsurf_c"
+    let entry = SURFACE_PROPERTIES_PATH
     if !pak.has_local_entry(entry) { return m }
     let .Ok(bytes) = try pak.read_checked(entry) else { return m }
     let .Ok(res) = try Resource.parse(bytes.view_of()) else { return m }

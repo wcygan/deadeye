@@ -1,0 +1,366 @@
+namespace deadeye.source2
+
+// Steam depot manifests list every file in a depot and the ~1 MB chunks it is made of.
+// CS2 spreads small assets over hundreds of ~100 MB archives, so fetching whole archives
+// costs tens of gigabytes. Deadeye reads the full manifest, keeps only the chunks that hold
+// the bytes it needs, and hands DepotDownloader the trimmed manifest.
+
+priv const MANIFEST_PAYLOAD: u32 = 0x71F6_17D0
+priv const MANIFEST_METADATA: u32 = 0x1F48_12BE
+priv const MANIFEST_SIGNATURE: u32 = 0x1B81_B817
+priv const MANIFEST_END: u32 = 0x32C4_15AB
+
+/// One content chunk of a depot file.
+pub struct DepotChunk {
+    /// Lowercase hex SHA-1, as printed by `DepotDownloader -debug`.
+    pub sha: str
+    pub offset: u64
+    pub size: u64
+    /// Bytes transferred over the network.
+    pub compressed: u64
+    priv raw_start: u64
+    priv raw_end: u64
+}
+
+pub struct DepotFile {
+    /// Depot path with forward slashes.
+    pub name: str
+    pub size: u64
+    pub chunks: Vec<DepotChunk>
+    priv raw_start: u64
+    priv raw_end: u64
+}
+
+pub struct DepotManifest {
+    pub id: str
+    pub files: Vec<DepotFile>
+    priv bytes: Vec<u8>
+    priv by_name: Map<str, u64>
+}
+
+/// Identifies one chunk of one file inside a `DepotManifest`.
+@derive(Copy, Eq, Hash)
+pub struct DepotPart {
+    pub file: u32
+    pub chunk: u32
+}
+
+@derive(Copy)
+priv struct ProtoField {
+    number: u64
+    wire: u64
+    /// Varint value, or fixed-width value.
+    value: u64
+    /// Payload range for length-delimited fields.
+    start: u64
+    end: u64
+    /// Offset of the following field.
+    next: u64
+}
+
+priv fn read_varint(b: [u8], at: u64, end: u64) -> (u64, u64) fails { Error } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let i = at
+    while i < end && shift < 64 {
+        let c = b[i]
+        i += 1
+        value = value | ((c & 0x7F).to_u64() << shift)
+        if (c & 0x80) == 0 { return (value, i) }
+        shift += 7
+    }
+    fail .Corrupt { message: "bad number in depot manifest" }
+}
+
+priv fn read_field(b: [u8], at: u64, end: u64) -> ProtoField fails { Error } {
+    let (tag, body) = read_varint(b, at, end)?
+    let number = tag >> 3
+    let wire = tag & 7
+    match wire {
+        0 => {
+            let (v, n) = read_varint(b, body, end)?
+            ProtoField { number, wire, value: v, start: body, end: n, next: n }
+        }
+        2 => {
+            let (len, start) = read_varint(b, body, end)?
+            if len > end - start { fail .Truncated { context: "depot manifest field" } }
+            ProtoField { number, wire, value: 0, start, end: start + len, next: start + len }
+        }
+        1 | 5 => {
+            let width: u64 = if wire == 1 { 8 } else { 4 }
+            if width > end - body { fail .Truncated { context: "depot manifest field" } }
+            ProtoField { number, wire, value: 0, start: body, end: body + width, next: body + width }
+        }
+        _ => fail .Corrupt { message: "unknown field type in depot manifest" }
+    }
+}
+
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push_byte(((v & 0x7F) | 0x80).to_u8())
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn hex_lower(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for x in b {
+        out.push_byte(digits.byte((x >> 4).to_u64()))
+        out.push_byte(digits.byte((x & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_chunk(b: [u8], start: u64, end: u64) -> DepotChunk fails { Error } {
+    let c = DepotChunk { sha: "", offset: 0, size: 0, compressed: 0, raw_start: start, raw_end: end }
+    let i = start
+    while i < end {
+        let f = read_field(b, i, end)?
+        i = f.next
+        match f.number {
+            1 => c.sha = hex_lower(b[f.start..f.end])
+            3 => c.offset = f.value
+            4 => c.size = f.value
+            5 => c.compressed = f.value
+            _ => {}
+        }
+    }
+    c
+}
+
+priv fn parse_file(b: [u8], start: u64, end: u64) -> DepotFile fails { Error } {
+    let out = DepotFile { name: "", size: 0, chunks: [], raw_start: start, raw_end: end }
+    let i = start
+    while i < end {
+        let f = read_field(b, i, end)?
+        i = f.next
+        match f.number {
+            1 => out.name = std.text.from_utf8_lossy(b[f.start..f.end]).replace("\\", "/")
+            2 => out.size = f.value
+            6 => out.chunks.push(parse_chunk(b, f.start, f.end)?)
+            _ => {}
+        }
+    }
+    out.chunks.sort_by { x, y =>
+        if x.offset < y.offset { .Less } else if x.offset > y.offset { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn DepotManifest.empty() -> DepotManifest {
+    DepotManifest { id: "", files: [], bytes: [], by_name: Map.new<str, u64>() }
+}
+
+/// Parses the uncompressed manifest DepotDownloader stores in `.DepotDownloader/`.
+pub fn DepotManifest.parse(id: str, move bytes: Vec<u8>) -> DepotManifest fails { Error } {
+    let files: Vec<DepotFile> = []
+    let by_name = Map.new<str, u64>()
+    let b = bytes.view_of()
+    let at: u64 = 0
+    let ended = false
+    while at + 4 <= b.len() {
+        let magic = std.bytes.load_u32_le(b, at)
+        if magic == MANIFEST_END { ended = true; break }
+        if magic != MANIFEST_PAYLOAD && magic != MANIFEST_METADATA && magic != MANIFEST_SIGNATURE {
+            fail .InvalidMagic { context: "depot manifest" }
+        }
+        if at + 8 > b.len() { break }
+        let start = at + 8
+        let len = std.bytes.load_u32_le(b, at + 4).to_u64()
+        if len > b.len() - start { fail .Truncated { context: "depot manifest" } }
+        let end = start + len
+        if magic == MANIFEST_PAYLOAD {
+            let i = start
+            while i < end {
+                let f = read_field(b, i, end)?
+                i = f.next
+                if f.number != 1 || f.wire != 2 { continue }
+                let file = parse_file(b, f.start, f.end)?
+                by_name.insert(file.name.clone(), files.len())
+                files.push(move file)
+            }
+        }
+        at = end
+    }
+    if !ended || files.is_empty() { fail .Truncated { context: "depot manifest" } }
+    DepotManifest { id: id.clone(), files: move files, bytes: move bytes, by_name: move by_name }
+}
+
+pub fn DepotManifest.file_index(m: DepotManifest, name: str) -> Option<u64> {
+    m.by_name.lookup(name)
+}
+
+/// Appends the parts of file `index` that overlap `[offset, offset + len)`.
+pub fn DepotManifest.parts_in_range(m: DepotManifest, index: u64, offset: u64, len: u64, mut out: Vec<DepotPart>) {
+    if len == 0 { return }
+    let chunks = m.files[index].chunks.view_of()
+    // First chunk ending after `offset`.
+    let lo: u64 = 0
+    let hi = chunks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if chunks[mid].offset + chunks[mid].size <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < chunks.len() && chunks[lo].offset < offset + len {
+        out.push(DepotPart { file: index.to_u32(), chunk: lo.to_u32() })
+        lo += 1
+    }
+}
+
+/// Encodes a manifest listing only `parts`, with files in first-use order.
+/// DepotDownloader fetches files in that order, so callers put urgent files first.
+pub fn DepotManifest.encode_subset(m: DepotManifest, parts: Vec<DepotPart>) -> Vec<u8> fails { Error } {
+    let b = m.bytes.view_of()
+    let order: Vec<u32> = []
+    let groups = Map.new<u32, Vec<u32>>()
+    for p in parts {
+        if groups.remove(p.file) is .Some(g) {
+            g.push(p.chunk)
+            groups.insert(p.file, move g)
+        } else {
+            order.push(p.file)
+            groups.insert(p.file, [p.chunk])
+        }
+    }
+    let payload = std.bytes.Bytes.new()
+    for fi in order {
+        let file = m.files[fi.to_u64()]
+        let body = std.bytes.Bytes.new()
+        let i = file.raw_start
+        while i < file.raw_end {
+            let f = read_field(b, i, file.raw_end)?
+            if f.number != 6 { body.push_bytes(b[i..f.next]) }
+            i = f.next
+        }
+        if groups.get_view(fi) is .Some(chunks) {
+            for c in chunks {
+                let ch = file.chunks[c.to_u64()]
+                push_varint(mut body, (6 << 3) | 2)
+                push_varint(mut body, ch.raw_end - ch.raw_start)
+                body.push_bytes(b[ch.raw_start..ch.raw_end])
+            }
+        }
+        push_varint(mut payload, (1 << 3) | 2)
+        push_varint(mut payload, body.len())
+        payload.push_bytes(body.view_of())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 512)
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        let magic = std.bytes.load_u32_le(b, at)
+        if magic == MANIFEST_END { break }
+        let end = at + 8 + std.bytes.load_u32_le(b, at + 4).to_u64()
+        if magic == MANIFEST_PAYLOAD {
+            out.push_u32_le(magic)
+            out.push_u32_le(payload.len().to_u32())
+            out.push_bytes(payload.view_of())
+        } else {
+            out.push_bytes(b[at..end])
+        }
+        at = end
+    }
+    out.push_u32_le(MANIFEST_END)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A file for `encode_test_manifest`.
+priv struct ManifestFixture {
+    name: str
+    size: u64
+    /// Chunk length used to split the file.
+    chunk: u64
+}
+
+/// Builds a small well-formed manifest for tests. Chunk SHA-1s are derived from name and offset.
+priv fn encode_test_manifest(files: Vec<ManifestFixture>) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    for f in files {
+        let body = std.bytes.Bytes.new()
+        let name = f.name.replace("/", "\\")
+        push_varint(mut body, 10)
+        push_varint(mut body, name.len())
+        body.push_str(name)
+        push_varint(mut body, 16)
+        push_varint(mut body, f.size)
+        let at: u64 = 0
+        while at < f.size {
+            let len = std.num.min(f.chunk, f.size - at)
+            let c = std.bytes.Bytes.new()
+            c.push_byte(10)
+            c.push_byte(20)
+            let sha = std.crypto.sha1(std.bytes.of_str("$name@$at").view_of())
+            c.push_bytes(sha)
+            c.push_byte(24)
+            push_varint(mut c, at)
+            c.push_byte(32)
+            push_varint(mut c, len)
+            c.push_byte(40)
+            push_varint(mut c, (len + 1) / 2)
+            push_varint(mut body, 50)
+            push_varint(mut body, c.len())
+            body.push_bytes(c.view_of())
+            at += len
+        }
+        payload.push_byte(10)
+        push_varint(mut payload, body.len())
+        payload.push_bytes(body.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(MANIFEST_PAYLOAD)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload.view_of())
+    out.push_u32_le(MANIFEST_METADATA)
+    out.push_u32_le(2)
+    out.push_byte(8)
+    out.push_byte(1)
+    out.push_u32_le(MANIFEST_END)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "depot manifest parses and trims to the needed chunks" {
+    let raw = encode_test_manifest([
+        ManifestFixture { name: "game/csgo/a.vpk", size: 2500, chunk: 1000 },
+        ManifestFixture { name: "game/csgo/b.vpk", size: 300, chunk: 1000 },
+    ])
+    let m = DepotManifest.parse("42", move raw)?
+    assert m.files.len() == 2
+    let a = m.file_index("game/csgo/a.vpk") ?? 99
+    let b = m.file_index("game/csgo/b.vpk") ?? 99
+    assert a == 0 && b == 1
+    assert m.files[0].chunks.len() == 3
+    assert m.files[0].chunks[2].size == 500
+
+    let parts: Vec<DepotPart> = []
+    m.parts_in_range(1, 10, 5, mut parts)
+    m.parts_in_range(0, 999, 2, mut parts)
+    assert parts.len() == 3
+    m.parts_in_range(0, 1000, 0, mut parts)
+    m.parts_in_range(0, 2500, 10, mut parts)
+    assert parts.len() == 3
+
+    let t = DepotManifest.parse("42", m.encode_subset(parts)?)?
+    assert t.files.len() == 2
+    // First-use order, original full sizes, only the chosen chunks.
+    assert t.files[0].name == "game/csgo/b.vpk"
+    assert t.files[1].name == "game/csgo/a.vpk"
+    assert t.files[1].size == 2500
+    assert t.files[1].chunks.len() == 2
+    assert t.files[1].chunks[1].offset == 1000
+    assert t.files[1].chunks[1].sha == m.files[0].chunks[1].sha
+}
+
+test "depot manifest rejects damaged data without trapping" {
+    let raw = encode_test_manifest([ManifestFixture { name: "game/x", size: 2500, chunk: 1000 }])
+    for n in 0..raw.len() {
+        assert (try DepotManifest.parse("1", raw.slice(0, n))).is_err()
+    }
+    for i in 0..raw.len() {
+        let bad = raw.clone()
+        bad[i] = bad[i] ^ 0xFF
+        let _ = try DepotManifest.parse("1", move bad)
+    }
+}

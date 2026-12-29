@@ -13,25 +13,21 @@ pub const DEPOT_DOWNLOADER_ARCHIVE_BYTES: u64 = 32245964
 @derive(Eq)
 pub struct FetchEvent {
     pub phase: str
-    pub step: u32
-    pub total_steps: u32
     pub percent: u32
     pub bytes_done: u64
     pub bytes_total: u64
     pub detail: str
     pub error_kind: str
+    /// Map this event is about, when it concerns one map.
+    pub map: str = ""
 }
 
 /// Serializes `ev` as one compact JSON line containing `"deadeye_progress":true`
-/// and all 8 fields, with RFC 8259 string escaping (never containing raw newlines).
+/// and all fields, with RFC 8259 string escaping (never containing raw newlines).
 pub fn FetchEvent.to_json_line(ev: FetchEvent) -> str {
     let out = std.bytes.Bytes.with_capacity(192)
     out.push_str("{\"deadeye_progress\":true,\"phase\":")
     std.json.push_str(mut out, ev.phase)
-    out.push_str(",\"step\":")
-    out.push_u64(ev.step.to_u64())
-    out.push_str(",\"total_steps\":")
-    out.push_u64(ev.total_steps.to_u64())
     out.push_str(",\"percent\":")
     out.push_u64(ev.percent.to_u64())
     out.push_str(",\"bytes_done\":")
@@ -42,6 +38,8 @@ pub fn FetchEvent.to_json_line(ev: FetchEvent) -> str {
     std.json.push_str(mut out, ev.detail)
     out.push_str(",\"error_kind\":")
     std.json.push_str(mut out, ev.error_kind)
+    out.push_str(",\"map\":")
+    std.json.push_str(mut out, ev.map)
     out.push_byte(125)
     std.text.from_utf8_lossy(out.view_of())
 }
@@ -75,65 +73,27 @@ pub fn FetchEvent.parse_json_line(line: str) -> Option<FetchEvent> {
     if flag_node.as_bool() != .Some(true) { return .None }
 
     let .Some(phase) = parse_doc_str_field(root, "phase") else { return .None }
-    let .Some(step) = parse_doc_u32_field(root, "step") else { return .None }
-    let .Some(total_steps) = parse_doc_u32_field(root, "total_steps") else { return .None }
     let .Some(percent) = parse_doc_u32_field(root, "percent") else { return .None }
     let .Some(bytes_done) = parse_doc_u64_field(root, "bytes_done") else { return .None }
     let .Some(bytes_total) = parse_doc_u64_field(root, "bytes_total") else { return .None }
     let .Some(detail) = parse_doc_str_field(root, "detail") else { return .None }
     let .Some(error_kind) = parse_doc_str_field(root, "error_kind") else { return .None }
+    let .Some(map) = parse_doc_str_field(root, "map") else { return .None }
 
     .Some(FetchEvent {
         phase: move phase,
-        step: step,
-        total_steps: total_steps,
         percent: percent,
         bytes_done: bytes_done,
         bytes_total: bytes_total,
         detail: move detail,
         error_kind: move error_kind,
+        map: move map,
     })
 }
 
 // ============================================================================
-// 2. DepotDownloader Stdout Line Parser & Error Classifier
+// 2. Error Classifier
 // ============================================================================
-
-/// Incremental progress update parsed from one `DepotDownloader` stdout line.
-@derive(Eq)
-pub struct DepotLineUpdate {
-    pub percent: Option<u32>
-    pub current_file: str
-    pub bytes_downloaded: Option<u64>
-    pub manifest: str
-    pub detail: str
-}
-
-priv fn is_ascii_digits_str(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b < 48 || b > 57 { return false }
-    }
-    true
-}
-
-priv fn basename_of(path: str) -> str {
-    let t = path.trim()
-    if t.is_empty() { return "" }
-    let last_sep: Option<u64> = .None
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        if b == 47 || b == 92 {
-            last_sep = .Some(i)
-        }
-    }
-    if last_sep is .Some(idx) {
-        if idx + 1 < t.len() { t[idx + 1..t.len()].clone() } else { "" }
-    } else {
-        t
-    }
-}
 
 priv fn format_scaled_tenth(bytes: u64, unit: u64, suffix: str) -> str {
     let whole = bytes / unit
@@ -161,146 +121,6 @@ priv fn format_bytes_human(bytes: u64) -> str {
     }
 }
 
-priv fn parse_percent_line(trimmed: str) -> Option<DepotLineUpdate> {
-    let .Ok(pct_pos) = try trimmed.find("%") else { return .None }
-    if pct_pos == 0 || pct_pos > 8 { return .None }
-    let num_str = trimmed[0..pct_pos].trim()
-    if num_str.is_empty() { return .None }
-
-    let whole_str = if (try num_str.find(".")) is .Ok(dot_pos) {
-        let w = num_str[0..dot_pos].clone()
-        let f = num_str[dot_pos + 1..num_str.len()].clone()
-        if !is_ascii_digits_str(f) { return .None }
-        move w
-    } else {
-        num_str.clone()
-    }
-    if !is_ascii_digits_str(whole_str) { return .None }
-    let pct_opt: Option<u64> = try std.num.parse_u64(whole_str)
-    let .Some(pct_u64) = pct_opt else { return .None }
-    if pct_u64 > 100 { return .None }
-
-    let rest = trimmed[pct_pos + 1..trimmed.len()].trim()
-    let file = basename_of(rest)
-    let pct = pct_u64.to_u32()
-    let detail = if pct >= 100 {
-        if file.is_empty() { "Downloaded" } else { "Downloaded $file" }
-    } else {
-        if file.is_empty() { "Downloading" } else { "Downloading $file" }
-    }
-    .Some(DepotLineUpdate {
-        percent: .Some(pct),
-        current_file: move file,
-        bytes_downloaded: .None,
-        manifest: "",
-        detail: move detail,
-    })
-}
-
-/// Parses a single `DepotDownloader` 3.4.0 stdout line into a structured progress update.
-pub fn parse_depot_stdout_line(line: str) -> Option<DepotLineUpdate> {
-    let trimmed = line.trim()
-    if trimmed.is_empty() { return .None }
-
-    if trimmed.starts_with("Connecting to Steam3") {
-        return .Some(DepotLineUpdate {
-            percent: .None,
-            current_file: "",
-            bytes_downloaded: .None,
-            manifest: "",
-            detail: "Connecting to Steam…",
-        })
-    }
-
-    if trimmed.starts_with("Logging anonymously into Steam3") {
-        return .Some(DepotLineUpdate {
-            percent: .None,
-            current_file: "",
-            bytes_downloaded: .None,
-            manifest: "",
-            detail: "Signing into Steam anonymously…",
-        })
-    }
-
-    if trimmed.starts_with("Downloading depot ") && trimmed.contains("manifest") {
-        return .Some(DepotLineUpdate {
-            percent: .None,
-            current_file: "",
-            bytes_downloaded: .None,
-            manifest: "",
-            detail: "Fetching CS2 depot manifest…",
-        })
-    }
-
-    if trimmed.starts_with("Manifest ") {
-        let after = trimmed[9..trimmed.len()].trim()
-        let end: u64 = 0
-        while end < after.len() {
-            let b = after.byte(end)
-            if b >= 48 && b <= 57 {
-                end += 1
-            } else {
-                break
-            }
-        }
-        if end > 0 {
-            let id = after[0..end].clone()
-            return .Some(DepotLineUpdate {
-                percent: .None,
-                current_file: "",
-                bytes_downloaded: .None,
-                manifest: id.clone(),
-                detail: "Manifest $id",
-            })
-        }
-    }
-
-    if trimmed.starts_with("Pre-allocating ") {
-        let file = basename_of(trimmed[15..trimmed.len()].clone())
-        if !file.is_empty() {
-            return .Some(DepotLineUpdate {
-                percent: .None,
-                current_file: file.clone(),
-                bytes_downloaded: .None,
-                manifest: "",
-                detail: "Preparing $file",
-            })
-        }
-    }
-
-    if parse_percent_line(trimmed) is .Some(upd) {
-        return .Some(move upd)
-    }
-
-    if (try trimmed.find("Downloaded ")) is .Ok(dl_pos) {
-        let after = trimmed[dl_pos + 11..trimmed.len()].clone()
-        let end: u64 = 0
-        while end < after.len() {
-            let b = after.byte(end)
-            if b >= 48 && b <= 57 {
-                end += 1
-            } else {
-                break
-            }
-        }
-        if end > 0 && after[end..after.len()].starts_with(" bytes") {
-            let digits = after[0..end].clone()
-            let n_opt: Option<u64> = try std.num.parse_u64(digits)
-            if n_opt is .Some(n) {
-                return .Some(DepotLineUpdate {
-                    percent: .None,
-                    current_file: "",
-                    bytes_downloaded: .Some(n),
-                    manifest: "",
-                    detail: "Downloaded ${format_bytes_human(n)}",
-                })
-            }
-        }
-    }
-
-    .None
-}
-
 /// Classifies a `DepotDownloader` or bootstrap error string into a stable UI category.
 pub fn classify_depot_error(text: str) -> str {
     let lower = ascii_lower(text)
@@ -315,6 +135,7 @@ pub fn classify_depot_error(text: str) -> str {
         return "checksum"
     }
     if lower.contains("no space left")
+        || lower.contains("free disk space")
         || lower.contains("enospc")
         || lower.contains("disk full")
     {
@@ -462,8 +283,6 @@ priv fn bootstrap_event(
 ) -> FetchEvent {
     FetchEvent {
         phase: "bootstrap",
-        step: 1,
-        total_steps: 1,
         percent: percent,
         bytes_done: bytes_done,
         bytes_total: bytes_total,
@@ -840,8 +659,6 @@ test "bootstrap pinned constants and manual help" {
 test "bootstrap fetch event json line roundtrip escaping and rejection" {
     let ev = FetchEvent {
         phase: "download",
-        step: 2,
-        total_steps: 5,
         percent: 48,
         bytes_done: 123456789,
         bytes_total: 256000000,
@@ -858,8 +675,6 @@ test "bootstrap fetch event json line roundtrip escaping and rejection" {
 
     let err_ev = FetchEvent {
         phase: "error",
-        step: 1,
-        total_steps: 4,
         percent: 0,
         bytes_done: 0,
         bytes_total: 0,
@@ -877,56 +692,9 @@ test "bootstrap fetch event json line roundtrip escaping and rejection" {
     assert FetchEvent.parse_json_line("{\"deadeye_progress\":\"true\",\"phase\":\"download\"}") == .None
     assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"phase\":") == .None
     assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"percent\":\"48\"}") == .None
-    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"step\":-1}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"bytes_done\":-1}") == .None
     assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"percent\":5000000000}") == .None
     assert FetchEvent.parse_json_line("{\"deadeye_progress\":true} trailing") == .None
-}
-
-test "bootstrap parse depot stdout lines" {
-    let c = parse_depot_stdout_line("Connecting to Steam3... Done!")
-    assert c is .Some(u) && u.detail == "Connecting to Steam…" && u.percent == .None
-
-    let l = parse_depot_stdout_line("Logging anonymously into Steam3... Done!")
-    assert l is .Some(u) && u.detail == "Signing into Steam anonymously…"
-
-    let dm = parse_depot_stdout_line("Downloading depot 2347770 manifest")
-    assert dm is .Some(u) && u.detail == "Fetching CS2 depot manifest…"
-
-    let mf = parse_depot_stdout_line("Manifest 2937179926468589707 (12/17/2026 01:23:36)")
-    assert mf is .Some(u) && u.manifest == "2937179926468589707" && u.detail == "Manifest 2937179926468589707"
-
-    let pre = parse_depot_stdout_line("Pre-allocating /path/to/game/csgo/pak01_022.vpk")
-    assert pre is .Some(u) && u.current_file == "pak01_022.vpk" && u.detail == "Preparing pak01_022.vpk"
-
-    let p48 = parse_depot_stdout_line(" 48.14% /path/to/game/csgo/pak01_022.vpk")
-    assert p48 is .Some(u)
-        && u.percent == .Some(48)
-        && u.current_file == "pak01_022.vpk"
-        && u.detail == "Downloading pak01_022.vpk"
-
-    let p100 = parse_depot_stdout_line("100.00% /path/to/game/csgo/pak01_188.vpk")
-    assert p100 is .Some(u)
-        && u.percent == .Some(100)
-        && u.current_file == "pak01_188.vpk"
-        && u.detail == "Downloaded pak01_188.vpk"
-
-    let p0 = parse_depot_stdout_line("  0.00% C:\\cs2\\game\\csgo\\pak01_000.vpk")
-    assert p0 is .Some(u)
-        && u.percent == .Some(0)
-        && u.current_file == "pak01_000.vpk"
-        && u.detail == "Downloading pak01_000.vpk"
-
-    let dl = parse_depot_stdout_line("Depot 2347770 - Downloaded 210844528 bytes (235042139 bytes uncompressed)")
-    assert dl is .Some(u)
-        && u.bytes_downloaded == .Some(210844528)
-        && u.detail == "Downloaded 201.1 MB"
-
-    // Unrecognized / blank lines return .None
-    assert parse_depot_stdout_line("") == .None
-    assert parse_depot_stdout_line("   ") == .None
-    assert parse_depot_stdout_line("Using app branch: 'public'.") == .None
-    assert parse_depot_stdout_line("Got depot key for 2347770 result: OK") == .None
-    assert parse_depot_stdout_line("150.00% /bad/percent.vpk") == .None
 }
 
 test "bootstrap classify depot errors" {

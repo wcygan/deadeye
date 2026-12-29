@@ -356,7 +356,8 @@ test "radar_extract parses de_dust2 and de_nuke overview txt with comments and v
     assert (try parse_overview_txt(missing_y, "de_bad")).is_err()
 
     let paths = radar_vpk_paths("de_nuke")
-    assert paths.len() == 4
+    assert paths.len() == 5
+    assert paths[4] == "panorama/images/overheadmaps/de_nuke_lower_radar_tga.vtex_c"
     assert paths[0] == "resource/overviews/de_nuke.txt"
     assert paths[1] == "panorama/images/overheadmaps/de_nuke_radar_psd.vtex_c"
     assert paths[2] == "panorama/images/overheadmaps/de_nuke_radar_tga.vtex_c"

@@ -16,6 +16,7 @@ Usage: scripts/ctl.sh <command> [args...]
   state                                      Print live state (falls back to session.json if stopped)
   go <library|saved|overview|radar|world|settings> [--match KEY]
   review player|death|bookmark N             Click a visible 1-based row in the current view
+  review install|pause                       Press the CS2 map download buttons in 2D, 3D or Settings
   review lead|event|switch|mark|save         Use replay shortcuts or Return in a new note
   review note TEXT                           Type into the focused new bookmark field
   seek [--round N] [--tick T] [--player ID] [--slot 1-10] [--camera eyes|follow|free]
@@ -124,7 +125,7 @@ case "$ACTION" in
     SLOT=0; TEXT=""
     case "$CONTROL" in
       player|death|bookmark) [[ $# == 1 && "$1" =~ ^[1-9][0-9]{0,4}$ ]] || usage; SLOT="$1" ;;
-      lead|event|switch|mark|save) (( $# == 0 )) || usage ;;
+      install|pause|lead|event|switch|mark|save) (( $# == 0 )) || usage ;;
       note) (( $# == 1 )) || usage; TEXT="$1" ;;
       *) usage ;;
     esac

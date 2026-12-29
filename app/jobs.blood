@@ -231,6 +231,8 @@ struct Loaded {
     order: u64
     key: str
     error: str = ""
+    /// The cache cannot be read, but the original demo can replace it.
+    outdated: bool = false
     review: Review = Review {}
     radar: MapPixels = MapPixels {}
     spatial: deadeye.spatial.Assets = deadeye.spatial.Assets.empty()
@@ -240,29 +242,25 @@ struct Loaded {
 }
 
 struct PackRequest {
-    map: str
+    maps: Vec<str>
     out_dir: str
-    maps_dir: str = ""
+    maps_dir: str
     install_tool: bool = false
     no_external: bool = false
 }
 
 struct PackProgress {
-    map: str
-    done: bool = false
-    ok: bool = false
-    canceled: bool = false
-    pack_path: str = ""
-    shared_dir: str = ""
-    radar_ready: bool = false
     phase: str = ""
-    step: u32 = 0
-    total_steps: u32 = 5
+    /// Map this update concerns: being built, "ready" or "failed".
+    map: str = ""
     percent: u32 = 0
     bytes_done: u64 = 0
     bytes_total: u64 = 0
     detail: str = ""
-    error_kind: str = ""
+    /// Terminal update for the whole download.
+    done: bool = false
+    ok: bool = false
+    canceled: bool = false
     message: str = ""
 }
 
@@ -410,6 +408,7 @@ priv fn load_recording(root: str, req: OpenRequest) -> Loaded needs { std.sys.Fs
     let verify = std.perf.now_ns()
     let .Ok((data, decode)) = try deadeye.ingest.load_profiled(root, e.key) else {
         result.error = "The replay cache is missing, damaged or out of date. Rebuild it from the original demo."
+        result.outdated = std.sys.Fs.exists(e.path) ?? false
         return result
     }
     result.timing.verify = deadeye.telemetry.StageSpan { start_ns: verify, dur_ns: decode.start_ns - verify }
@@ -682,27 +681,18 @@ fn Lanes.retire_job(j: Lanes, id: u64) {
     if j.cancel_slots.c5.load(.Acquire) == id { j.cancel_slots.c5.store(0, .Release) }
 }
 
-fn pack_progress_from_event(map: str, ev: deadeye.source2.FetchEvent) -> PackProgress {
-    let total = if ev.total_steps == 0 { 5u32 } else { ev.total_steps }
-    let pct = if ev.percent > 100 { 100u32 } else { ev.percent }
+fn pack_progress_from_event(ev: deadeye.source2.FetchEvent) -> PackProgress {
     PackProgress {
-        map: map.clone(),
-        done: false,
-        ok: false,
-        canceled: false,
         phase: ev.phase.clone(),
-        step: ev.step,
-        total_steps: total,
-        percent: pct,
+        map: ev.map.clone(),
+        percent: std.num.min(ev.percent, 100u32),
         bytes_done: ev.bytes_done,
         bytes_total: ev.bytes_total,
         detail: ev.detail.clone(),
-        error_kind: ev.error_kind.clone(),
     }
 }
 
 priv fn dispatch_pack_line(
-    map: str,
     line: str,
     updates: std.sync.Channel<PackProgress>,
     mut last_err_kind: str,
@@ -716,12 +706,15 @@ priv fn dispatch_pack_line(
             deadeye.source2.classify_depot_error(ev.detail)
         }
         if !ev.detail.is_empty() { last_err_detail = ev.detail.clone() }
+        return
     }
-    let _ = updates.try_send(pack_progress_from_event(map, ev))
+    let update = pack_progress_from_event(ev)
+    // Byte counts can be skipped when the interface is busy. A finished map cannot.
+    if ev.phase == "ready" || ev.phase == "failed" { let _ = updates.send(move update) }
+    else { let _ = updates.try_send(move update) }
 }
 
 priv fn process_pack_lines(
-    map: str,
     mut pending: std.bytes.Bytes,
     flush: bool,
     updates: std.sync.Channel<PackProgress>,
@@ -734,14 +727,14 @@ priv fn process_pack_lines(
         if data[i] == 10 {
             let end = if i > start && data[i - 1] == 13 { i - 1 } else { i }
             let line = std.text.from_utf8_lossy(data[start..end])
-            dispatch_pack_line(map, line, updates, mut last_err_kind, mut last_err_detail)
+            dispatch_pack_line(line, updates, mut last_err_kind, mut last_err_detail)
             start = i + 1
         }
     }
     if flush && start < data.len() {
         let end = if data[data.len() - 1] == 13 { data.len() - 1 } else { data.len() }
         let line = std.text.from_utf8_lossy(data[start..end])
-        dispatch_pack_line(map, line, updates, mut last_err_kind, mut last_err_detail)
+        dispatch_pack_line(line, updates, mut last_err_kind, mut last_err_detail)
         start = data.len()
     }
     if start > 0 {
@@ -752,7 +745,6 @@ priv fn process_pack_lines(
 }
 
 fn stream_pack_command(
-    map: str,
     cmd: std.sys.Command,
     cancel: std.sync.Atomic<u64>,
     updates: std.sync.Channel<PackProgress>,
@@ -785,17 +777,17 @@ fn stream_pack_command(
             match (try child.read_stdout_within(mut buf, 40_000_000)) {
                 .Ok(0) => {
                     eof = true
-                    process_pack_lines(map, mut pending, true, updates, mut last_err_kind, mut last_err_detail)
+                    process_pack_lines(mut pending, true, updates, mut last_err_kind, mut last_err_detail)
                 }
                 .Ok(_) => {
                     pending.push_bytes(buf.view_of())
-                    process_pack_lines(map, mut pending, false, updates, mut last_err_kind, mut last_err_detail)
+                    process_pack_lines(mut pending, false, updates, mut last_err_kind, mut last_err_detail)
                     continue
                 }
                 .Err(e) => {
                     if e.kind != .TimedOut && e.kind != .WouldBlock {
                         eof = true
-                        process_pack_lines(map, mut pending, true, updates, mut last_err_kind, mut last_err_detail)
+                        process_pack_lines(mut pending, true, updates, mut last_err_kind, mut last_err_detail)
                     }
                 }
             }
@@ -817,7 +809,7 @@ fn stream_pack_command(
                     .Err(_) => { eof = true }
                 }
             }
-            process_pack_lines(map, mut pending, true, updates, mut last_err_kind, mut last_err_detail)
+            process_pack_lines(mut pending, true, updates, mut last_err_kind, mut last_err_detail)
             break
         }
         if eof {
@@ -829,129 +821,51 @@ fn stream_pack_command(
     (ok, false, move last_err_kind, move last_err_detail)
 }
 
-priv fn pack_canceled(map: str) -> PackProgress {
-    PackProgress {
-        map: map.clone(),
-        done: true,
-        ok: false,
-        canceled: true,
-        error_kind: "cancelled",
-        message: "Download canceled. Click Resume to continue.",
-    }
+priv fn pack_canceled() -> PackProgress {
+    PackProgress { done: true, canceled: true }
 }
 
-priv fn pack_error_message(map: str, error_kind: str, detail: str, installing_tool: bool) -> str {
-    if !detail.is_empty() { return detail.clone() }
-    match error_kind {
-        "missing_tool" => "DepotDownloader is not installed. Click Install DepotDownloader & Download to set it up."
-        "network" => if installing_tool {
-            "Network error while installing DepotDownloader. Check your connection and retry."
-        } else {
-            "Network error while downloading ${map_name(map)}. Check your connection and retry."
-        }
-        "checksum" => "DepotDownloader SHA-256 verification failed. Retry or install manually."
-        "disk_space" => "Not enough free disk space to build 3D assets for ${map_name(map)}."
-        "cancelled" => "Download canceled. Click Resume to continue."
-        _ => if installing_tool {
-            "Could not install DepotDownloader. Check your connection and try again."
-        } else {
-            "Could not fetch or pack ${map_name(map)}."
-        }
+fn pack_failed(error_kind: str, detail: str) -> PackProgress {
+    let message = match error_kind {
+        "network" => "The connection to Valve was lost. Check your internet connection and try again."
+        "checksum" => "A downloaded file was damaged. Try again to fetch it once more."
+        "disk_space" => if detail.starts_with("Not enough") { detail.clone() }
+            else { "Your disk is full. Free some space, then continue the download." }
+        "missing_tool" => "The download helper is missing. Try again to install it."
+        _ => if detail.is_empty() { "The download stopped unexpectedly. Try again to continue." } else { detail.clone() }
     }
+    PackProgress { done: true, message: move message }
 }
 
-fn fetch_pack_one(
+fn install_assets(
     root: str,
     req: PackRequest,
     cancel: std.sync.Atomic<u64>,
     updates: std.sync.Channel<PackProgress>,
 ) -> PackProgress needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !deadeye.spatial.valid_map(req.map) {
-        return PackProgress { map: req.map.clone(), done: true, ok: false, error_kind: "other", message: "Invalid map name." }
+    let maps = std.text.join([m.clone() for m in req.maps if deadeye.spatial.valid_map(m)], ",")
+    if maps.is_empty() { return pack_failed("other", "No valid maps to install.") }
+    if cancel.load(.Acquire) != 0 { return pack_canceled() }
+    let .Ok(program) = try std.sys.Process.self_path() else { return pack_failed("other", "Cannot locate Deadeye.") }
+    if req.install_tool && !deadeye.source2.is_executable_file(deadeye.source2.managed_depot_downloader_path(root)) {
+        let _ = updates.try_send(PackProgress { phase: "bootstrap" })
+        let install = std.sys.command(program.clone())
+        install.args = ["--install-depot-downloader", "--progress-json"]
+        install.stdout = .Capture
+        install.stderr = .Inherit
+        let (ok, canceled, kind, detail) = stream_pack_command(install, cancel, updates)
+        if canceled { return pack_canceled() }
+        if !ok { return pack_failed(if kind.is_empty() { "network" } else { kind }, detail) }
     }
-    if cancel.load(.Acquire) != 0 { return pack_canceled(req.map) }
-    let .Ok(program) = try std.sys.Process.self_path() else {
-        return PackProgress { map: req.map.clone(), done: true, ok: false, error_kind: "other", message: "Cannot locate Deadeye." }
-    }
-    let managed_tool = deadeye.source2.managed_depot_downloader_path(root)
-    if req.install_tool && !deadeye.source2.is_executable_file(managed_tool) {
-        let _ = updates.try_send(PackProgress {
-            map: req.map.clone(),
-            phase: "bootstrap",
-            step: 1,
-            total_steps: 5,
-            percent: 0,
-            detail: "Installing DepotDownloader ${deadeye.source2.DEPOT_DOWNLOADER_VERSION}…",
-        })
-        let install_cmd = std.sys.command(program.clone())
-        install_cmd.args = ["--install-depot-downloader", "--progress-json"]
-        install_cmd.stdout = .Capture
-        install_cmd.stderr = .Inherit
-        let (ok_tool, canceled_tool, err_kind, err_detail) = stream_pack_command(req.map, install_cmd, cancel, updates)
-        if canceled_tool { return pack_canceled(req.map) }
-        if !ok_tool {
-            let ek = if err_kind.is_empty() { "network" } else { err_kind }
-            let msg = pack_error_message(req.map, ek, err_detail, true)
-            return PackProgress {
-                map: req.map.clone(),
-                done: true,
-                ok: false,
-                canceled: false,
-                error_kind: move ek,
-                detail: move err_detail,
-                message: move msg,
-            }
-        }
-    }
-    if cancel.load(.Acquire) != 0 { return pack_canceled(req.map) }
-    let no_ext = req.no_external
     let cmd = std.sys.command(program)
-    cmd.args = ["--fetch-map", req.map.clone(), "--out", req.out_dir.clone(), "--progress-json"]
-    if !req.maps_dir.is_empty() {
-        cmd.args.push("--maps-dir")
-        cmd.args.push(req.maps_dir.clone())
-    }
-    if no_ext { cmd.args.push("--no-external-packs") }
+    cmd.args = ["--fetch-maps", move maps, "--out", req.out_dir.clone(), "--maps-dir", req.maps_dir.clone(), "--progress-json"]
+    if req.no_external { cmd.args.push("--no-external-packs") }
     cmd.stdout = .Capture
     cmd.stderr = .Inherit
-    let (ok, canceled, err_kind, err_detail) = stream_pack_command(req.map, cmd, cancel, updates)
-    if canceled { return pack_canceled(req.map) }
-    if !ok {
-        let ek = if err_kind.is_empty() { "other" } else { err_kind }
-        let msg = pack_error_message(req.map, ek, err_detail, false)
-        return PackProgress {
-            map: req.map.clone(),
-            done: true,
-            ok: false,
-            canceled: false,
-            error_kind: move ek,
-            detail: move err_detail,
-            message: move msg,
-        }
-    }
-    let (pack_path, shared_dir) = resolve_map_pack(PackLookup {
-        map: req.map.clone(),
-        packs_dir: req.out_dir.clone(),
-        root: root.clone(),
-        no_external: no_ext,
-    })
-    let radar_ready = !req.maps_dir.is_empty() && deadeye.source2.verify_radar_dir(req.maps_dir, req.map)
-    let final_ok = !pack_path.is_empty()
-    PackProgress {
-        map: req.map.clone(),
-        done: true,
-        ok: final_ok,
-        canceled: false,
-        pack_path: move pack_path,
-        shared_dir: move shared_dir,
-        radar_ready,
-        phase: if final_ok { "done" } else { "error" },
-        step: 5,
-        total_steps: 5,
-        percent: if final_ok { 100 } else { 0 },
-        message: if final_ok { "3D assets ready for ${map_name(req.map)}." }
-            else { "3D map pack for ${map_name(req.map)} was not found after download." },
-    }
+    let (ok, canceled, kind, detail) = stream_pack_command(cmd, cancel, updates)
+    if canceled { return pack_canceled() }
+    if !ok { return pack_failed(kind, detail) }
+    PackProgress { done: true, ok: true, phase: "done", percent: 100 }
 }
 
 fn pack_work(root: str, reqs: std.sync.Channel<PackRequest>, updates: std.sync.Channel<PackProgress>, cancel: std.sync.Atomic<u64>)
@@ -959,7 +873,7 @@ fn pack_work(root: str, reqs: std.sync.Channel<PackRequest>, updates: std.sync.C
     loop {
         let .Ok(req) = try reqs.recv() else { break }
         if reqs.is_closed() { break }
-        let _ = updates.send(fetch_pack_one(root, req, cancel, updates))
+        let _ = updates.send(install_assets(root, req, cancel, updates))
     }
 }
 

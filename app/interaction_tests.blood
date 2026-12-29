@@ -1389,6 +1389,39 @@ test "one pump commits ready receipts together and ignores progress, canceled an
     }
 }
 
+test "opening a match with an outdated cache rebuilds it once and continues to the same place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-outdated")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let connection = deadeye.library.Connection.open(dir.path())?
+        defer deadeye.library.Connection.close(move connection)
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef"
+        let report = deadeye.ingest.Report { complete: true, progress: 100, success: true, key: key.clone(),
+            path: "match.dem", rounds: 2, map: "de_nuke" }
+        let s = App { root: dir.path().clone(), resources: "", page: .Library, repair_outdated: true }
+        let _ = s.catalog.apply_batch(connection.upsert_batch([deadeye.library.Entry.from_report(report)])?)
+
+        s.start_open(j, key, .Radar, 7, false)
+        assert j.opens.try_recv().is_ok()
+        s.show_loaded(Loaded { order: s.order, key: key.clone(), error: "outdated", outdated: true }, mut sh)
+        assert !s.error && s.queue.rows.len() == 1 && s.queue.rows[0].rebuilding == key
+        s.queue.active.push(0)
+        s.queue.rows[0].status = .Importing
+        assert j.receipts.try_send(Receipt { id: 1, complete: true, report }).is_ok()
+        assert s.pump(j, mut sh, mut connection)
+        assert s.loading == key && s.destination == .Radar && s.target_note == 7
+        assert j.opens.try_recv().is_ok()
+
+        // A demo that still cannot be read shows the error instead of rebuilding forever.
+        s.show_loaded(Loaded { order: s.order, key: key.clone(), error: "outdated", outdated: true }, mut sh)
+        assert s.error && s.queue.rows.len() == 1
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn run_visual_ticks(mut review: Review) {
     for i in 1..=64u64 {
