@@ -223,7 +223,6 @@ struct OpenRequest {
     resources: str = ""
     discover_radar: bool = false
     compare: bool = false
-    no_external: bool = false
 }
 
 struct Loaded {
@@ -245,8 +244,8 @@ struct PackRequest {
     maps: Vec<str>
     out_dir: str
     maps_dir: str
-    install_tool: bool = false
-    no_external: bool = false
+    /// A pack folder the user chose. Maps found there are not downloaded again.
+    packs: str = ""
 }
 
 struct PackProgress {
@@ -296,39 +295,7 @@ priv fn push_unique_dir(mut out: Vec<str>, move dir: str) needs { std.sys.Fs } {
     if !out.contains(dir) { out.push(move dir) }
 }
 
-// Read-only discovery of external local 3D pack directories (e.g. Striker).
-// Uses only home-relative standard paths with zero hardcoded usernames.
-fn discover_external_pack_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    if home.is_empty() { return out }
-    let settings_files = [
-        std.path.join(home, "Library/Application Support/Striker/settings.json"),
-        std.path.join(home, ".config/striker/settings.json"),
-        std.path.join(home, ".local/share/striker/settings.json"),
-    ]
-    for path in settings_files {
-        if !(std.sys.Fs.exists(path) ?? false) { continue }
-        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, 262144) else { continue }
-        let .Ok(dir) = (try { std.json.Cursor.new(bytes.view_of()).field("packs")?.as_str()? }) else { continue }
-        push_unique_dir(mut out, move dir)
-    }
-    for rel in [
-        "Library/Application Support/Striker/maps-v1",
-        "Library/Application Support/Striker/packs",
-        ".local/share/striker/maps-v1",
-        ".local/share/striker/packs",
-    ] {
-        push_unique_dir(mut out, std.path.join(home, rel))
-    }
-    out
-}
-
-fn external_packs_enabled(no_external_flag: bool) -> bool needs { std.sys.Env } {
-    if no_external_flag { return false }
-    std.sys.Env.var("DEADEYE_NO_EXTERNAL_PACKS") != .Some("1")
-}
-
-fn discover_default_pack_dir(root: str, home: str, resources: str, no_external: bool = false) -> str needs { std.sys.Fs } {
+fn discover_default_pack_dir(root: str, resources: str) -> str needs { std.sys.Fs } {
     if !root.is_empty() {
         let managed = std.path.join(root, "maps-v1")
         if std.sys.Fs.exists(managed) ?? false { return move managed }
@@ -337,11 +304,6 @@ fn discover_default_pack_dir(root: str, home: str, resources: str, no_external: 
         let bundled = std.path.join(resources, "maps-v1")
         if std.sys.Fs.exists(bundled) ?? false { return move bundled }
     }
-    if !no_external {
-        for dir in discover_external_pack_dirs(home) {
-            return dir.clone()
-        }
-    }
     ""
 }
 
@@ -349,16 +311,13 @@ struct PackLookup {
     map: str
     packs_dir: str = ""
     root: str = ""
-    home: str = ""
     resources: str = ""
-    no_external: bool = false
 }
 
 // Strictly read-only pack discovery:
 // - When `packs_dir` is explicitly configured (--packs / DEADEYE_PACKS_DIR / Settings "packs"),
-//   search only `packs_dir` and `<root>/maps-v1/` (preserving strict test isolation).
-// - Otherwise search `<root>/maps-v1/`, `<resources>/maps-v1/`, and standard local Striker paths
-//   unless `no_external` is set.
+//   search `packs_dir`, then `<root>/maps-v1/`.
+// - Otherwise search `<root>/maps-v1/`, then `<resources>/maps-v1/`.
 fn resolve_map_pack(q: PackLookup) -> (str, str) needs { std.sys.Fs } {
     if !deadeye.spatial.valid_map(q.map) { return ("", "") }
     let default_dir = if !q.root.is_empty() { std.path.join(q.root, "maps-v1") } else { "" }
@@ -371,11 +330,6 @@ fn resolve_map_pack(q: PackLookup) -> (str, str) needs { std.sys.Fs } {
         if !q.resources.is_empty() {
             let bundled = std.path.join(q.resources, "maps-v1")
             if !candidates.contains(bundled) { candidates.push(move bundled) }
-        }
-        if !q.no_external {
-            for ext in discover_external_pack_dirs(q.home) {
-                if !candidates.contains(ext) { candidates.push(ext.clone()) }
-            }
         }
     }
     for dir in candidates {
@@ -486,9 +440,7 @@ fn load_review(root: str, home: str, req: OpenRequest) -> Loaded needs { std.sys
             map: map.clone(),
             packs_dir: req.packs.clone(),
             root: root.clone(),
-            home: home.clone(),
             resources: req.resources.clone(),
-            no_external: req.no_external,
         })
     }
     if !result.error.is_empty() { return result }
@@ -700,11 +652,7 @@ priv fn dispatch_pack_line(
 ) {
     let .Some(ev) = deadeye.source2.FetchEvent.parse_json_line(line) else { return }
     if !ev.error_kind.is_empty() || ev.phase == "error" {
-        last_err_kind = if !ev.error_kind.is_empty() {
-            ev.error_kind.clone()
-        } else {
-            deadeye.source2.classify_depot_error(ev.detail)
-        }
+        last_err_kind = if ev.error_kind.is_empty() { "other" } else { ev.error_kind.clone() }
         if !ev.detail.is_empty() { last_err_detail = ev.detail.clone() }
         return
     }
@@ -831,35 +779,23 @@ fn pack_failed(error_kind: str, detail: str) -> PackProgress {
         "checksum" => "A downloaded file was damaged. Try again to fetch it once more."
         "disk_space" => if detail.starts_with("Not enough") { detail.clone() }
             else { "Your disk is full. Free some space, then continue the download." }
-        "missing_tool" => "The download helper is missing. Try again to install it."
         _ => if detail.is_empty() { "The download stopped unexpectedly. Try again to continue." } else { detail.clone() }
     }
     PackProgress { done: true, message: move message }
 }
 
 fn install_assets(
-    root: str,
     req: PackRequest,
     cancel: std.sync.Atomic<u64>,
     updates: std.sync.Channel<PackProgress>,
-) -> PackProgress needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> PackProgress needs { std.sys.Process, std.sys.Clock } {
     let maps = std.text.join([m.clone() for m in req.maps if deadeye.spatial.valid_map(m)], ",")
     if maps.is_empty() { return pack_failed("other", "No valid maps to install.") }
     if cancel.load(.Acquire) != 0 { return pack_canceled() }
     let .Ok(program) = try std.sys.Process.self_path() else { return pack_failed("other", "Cannot locate Deadeye.") }
-    if req.install_tool && !deadeye.source2.is_executable_file(deadeye.source2.managed_depot_downloader_path(root)) {
-        let _ = updates.try_send(PackProgress { phase: "bootstrap" })
-        let install = std.sys.command(program.clone())
-        install.args = ["--install-depot-downloader", "--progress-json"]
-        install.stdout = .Capture
-        install.stderr = .Inherit
-        let (ok, canceled, kind, detail) = stream_pack_command(install, cancel, updates)
-        if canceled { return pack_canceled() }
-        if !ok { return pack_failed(if kind.is_empty() { "network" } else { kind }, detail) }
-    }
     let cmd = std.sys.command(program)
     cmd.args = ["--fetch-maps", move maps, "--out", req.out_dir.clone(), "--maps-dir", req.maps_dir.clone(), "--progress-json"]
-    if req.no_external { cmd.args.push("--no-external-packs") }
+    if !req.packs.is_empty() { cmd.args.push("--packs"); cmd.args.push(req.packs.clone()) }
     cmd.stdout = .Capture
     cmd.stderr = .Inherit
     let (ok, canceled, kind, detail) = stream_pack_command(cmd, cancel, updates)
@@ -868,12 +804,12 @@ fn install_assets(
     PackProgress { done: true, ok: true, phase: "done", percent: 100 }
 }
 
-fn pack_work(root: str, reqs: std.sync.Channel<PackRequest>, updates: std.sync.Channel<PackProgress>, cancel: std.sync.Atomic<u64>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn pack_work(reqs: std.sync.Channel<PackRequest>, updates: std.sync.Channel<PackProgress>, cancel: std.sync.Atomic<u64>)
+    needs { std.sys.Process, std.sys.Clock } {
     loop {
         let .Ok(req) = try reqs.recv() else { break }
         if reqs.is_closed() { break }
-        let _ = updates.send(install_assets(root, req, cancel, updates))
+        let _ = updates.send(install_assets(req, cancel, updates))
     }
 }
 

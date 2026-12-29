@@ -156,6 +156,8 @@ struct LibraryView {
     selected: str = ""
     badges: Map<str, ui.ImageId> = Map.new()
     map_banners: Map<str, ui.ImageId> = Map.new()
+    /// Team logos by the name used in recordings. `none` marks a team without one.
+    team_logos: Map<str, ui.ImageId> = Map.new()
 }
 
 struct Queue {
@@ -192,8 +194,6 @@ struct InstalledMap {
 
 struct AssetStatus {
     checked: bool = false
-    depot_available: bool = false
-    local_cs2: bool = false
     has_players: bool = false
     has_viewmodel: bool = false
     has_effects: bool = false
@@ -204,10 +204,6 @@ struct AssetStatus {
 
 fn AssetStatus.shared_ready(a: AssetStatus) -> bool {
     a.has_players && a.has_viewmodel && a.has_effects && a.has_cues
-}
-
-fn AssetStatus.needs_tool(a: AssetStatus) -> bool {
-    !a.depot_available && !a.local_cs2
 }
 
 fn AssetStatus.find_map(a: AssetStatus, map: str) -> Option<u64> {
@@ -288,8 +284,6 @@ struct App {
     world_w: u32 = 0
     world_h: u32 = 0
     cli_packs: str = ""
-    cli_no_external_packs: bool = false
-    env_no_external_packs: bool = false
     cli_quality: Option<u32> = .None
     cli_xray: bool = false
     pack_path: str = ""
@@ -362,7 +356,6 @@ fn LibraryView.refresh(mut l: LibraryView, c: deadeye.library.Catalog) {
     if l.offset >= l.rows.len() { l.offset = 0 }
 }
 
-fn App.no_external_packs(s: App) -> bool { s.cli_no_external_packs || s.env_no_external_packs }
 
 fn App.filters(mut s: App) {
     s.library.offset = 0

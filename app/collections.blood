@@ -132,7 +132,7 @@ priv fn packs_setting_view(mut v: ui.View<Msg>, value: str, discovered: str) {
     } else if !discovered.is_empty() {
         "Automatic  ·  $discovered"
     } else {
-        "Automatic local discovery (maps-v1)"
+        "Deadeye's own folder"
     }
     v.row("3d-packs", ui.Box { h: px(64.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: color_box(mut v, SURFACE) }) { mut v =>
         folder_icon_well(mut v, "folder.fill", 0x261B1D, 0x4A262B, ACTION)

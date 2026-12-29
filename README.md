@@ -28,12 +28,12 @@ The script builds the optimized executable, creates the icon from the original m
 2D and 3D replay are drawn from Valve's own maps, players, weapons and sounds, which this repository does not contain. Neither view opens until the match's map is installed.
 
 1. Click **Download CS2 maps** in the library, on a locked 2D or 3D page, or in **Settings**. Nothing is downloaded until you do.
-2. Deadeye installs a pinned, SHA-256 verified copy of [DepotDownloader](https://github.com/SteamRE/DepotDownloader), then fetches the needed parts of CS2 from Valve's servers. No Steam account is needed.
+2. Deadeye fetches the needed parts of CS2 straight from Valve's public servers with [depotfetch](https://github.com/wcygan/depotfetch), which is built in. Steam does not have to be installed or running, and no account is needed. Every part is checked against Valve's SHA-1.
 3. The bar shows progress for the whole download. **Pause** stops it and **Resume download** continues from the data already on disk.
 
 All seven Active Duty maps take about 10 GB of download and 9 GB of disk. Installing needs about 20 GB free, because temporary files are deleted at the end. The open match's map comes first, and its replay opens as soon as that map is ready. If CS2 is installed on the same computer, Deadeye reads its files and skips the download.
 
-From the command line, `--fetch-maps all` or `--fetch-maps de_mirage,de_nuke` does the same. Existing `NADESPK` v5 pack folders still work through `--packs`, `DEADEYE_PACKS_DIR` or **Settings**. Pass `--no-external-packs` to ignore them. See [supported file layouts](docs/guide.md#map-files).
+From the command line, `--fetch-maps all` or `--fetch-maps de_mirage,de_nuke` does the same. Existing `NADESPK` v5 pack folders still work through `--packs`, `DEADEYE_PACKS_DIR` or **Settings**. Maps found there are not downloaded again. See [supported file layouts](docs/guide.md#map-files).
 
 To include an existing, authorized directory of per-map overview artwork in a personal build, pass its parent directory to the packager.
 

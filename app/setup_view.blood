@@ -4,7 +4,7 @@ namespace deadeye
 // map is installed. Every map is installed by one download, started from the match, the library
 // or Settings. Sizes below were measured from Valve's servers on 2026-12-29.
 
-const SETUP_SIZES: str = "10 GB download   ·   9 GB on disk   ·   No Steam account needed"
+const SETUP_SIZES: str = "10 GB download   ·   9 GB on disk   ·   Steam is not needed"
 
 /// Maps Valve ships that can appear in a competitive demo but are not in the Active Duty pool.
 priv fn is_reserve_map(map: str) -> bool {
@@ -81,8 +81,7 @@ priv fn PackState.time_label(p: PackState) -> str {
 
 priv fn PackState.stage_label(p: PackState) -> str {
     match p.phase {
-        "bootstrap" => "Installing Valve's download helper"
-        "connect" => "Connecting to Steam"
+        "connect" => "Connecting to Valve"
         "pack" => if p.map.is_empty() { "Building players and weapons" } else { "Building ${map_name(p.map)}" }
         "canceling" => "Pausing"
         _ => "Downloading from Valve"

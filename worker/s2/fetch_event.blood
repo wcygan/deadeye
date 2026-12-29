@@ -1,0 +1,128 @@
+namespace deadeye.source2
+
+// ============================================================================
+// Structured JSON-Line Fetch Progress Protocol
+// ============================================================================
+
+/// Structured single-line progress event exchanged between fetch workers and UI.
+@derive(Eq)
+pub struct FetchEvent {
+    pub phase: str
+    pub percent: u32
+    pub bytes_done: u64
+    pub bytes_total: u64
+    pub detail: str
+    pub error_kind: str
+    /// Map this event is about, when it concerns one map.
+    pub map: str = ""
+}
+
+/// Serializes `ev` as one compact JSON line containing `"deadeye_progress":true`
+/// and all fields, with RFC 8259 string escaping (never containing raw newlines).
+pub fn FetchEvent.to_json_line(ev: FetchEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"deadeye_progress\":true,\"phase\":")
+    std.json.push_str(mut out, ev.phase)
+    out.push_str(",\"percent\":")
+    out.push_u64(ev.percent.to_u64())
+    out.push_str(",\"bytes_done\":")
+    out.push_u64(ev.bytes_done)
+    out.push_str(",\"bytes_total\":")
+    out.push_u64(ev.bytes_total)
+    out.push_str(",\"detail\":")
+    std.json.push_str(mut out, ev.detail)
+    out.push_str(",\"error_kind\":")
+    std.json.push_str(mut out, ev.error_kind)
+    out.push_str(",\"map\":")
+    std.json.push_str(mut out, ev.map)
+    out.push_byte(125)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_doc_str_field(root: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(node) = root.get(key) else { return .Some("") }
+    node.as_str()
+}
+
+priv fn parse_doc_u32_field(root: std.json.DocNode, key: str) -> Option<u32> {
+    let .Some(node) = root.get(key) else { return .Some(0) }
+    let .Some(v) = node.as_u64() else { return .None }
+    if v > std.u32.MAX.to_u64() { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn parse_doc_u64_field(root: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(node) = root.get(key) else { return .Some(0) }
+    node.as_u64()
+}
+
+/// Parses a single JSON line into a `FetchEvent` only when `"deadeye_progress"` is `true`.
+/// Returns `.None` for non-progress lines, wrong field types, or malformed JSON (never panics).
+pub fn FetchEvent.parse_json_line(line: str) -> Option<FetchEvent> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") { return .None }
+    let .Ok(doc) = try std.json.Doc.parse(trimmed) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(flag_node) = root.get("deadeye_progress") else { return .None }
+    if flag_node.as_bool() != .Some(true) { return .None }
+
+    let .Some(phase) = parse_doc_str_field(root, "phase") else { return .None }
+    let .Some(percent) = parse_doc_u32_field(root, "percent") else { return .None }
+    let .Some(bytes_done) = parse_doc_u64_field(root, "bytes_done") else { return .None }
+    let .Some(bytes_total) = parse_doc_u64_field(root, "bytes_total") else { return .None }
+    let .Some(detail) = parse_doc_str_field(root, "detail") else { return .None }
+    let .Some(error_kind) = parse_doc_str_field(root, "error_kind") else { return .None }
+    let .Some(map) = parse_doc_str_field(root, "map") else { return .None }
+
+    .Some(FetchEvent {
+        phase: move phase,
+        percent: percent,
+        bytes_done: bytes_done,
+        bytes_total: bytes_total,
+        detail: move detail,
+        error_kind: move error_kind,
+        map: move map,
+    })
+}
+
+test "fetch event json line roundtrip escaping and rejection" {
+    let ev = FetchEvent {
+        phase: "download",
+        percent: 48,
+        bytes_done: 123456789,
+        bytes_total: 256000000,
+        detail: "Downloading \"pak01_022.vpk\"\nline2\\tab\t…",
+        error_kind: "",
+    }
+    let line = ev.to_json_line()
+    assert line.contains("\"deadeye_progress\":true")
+    assert !line.contains("\n")
+    assert !line.contains("\r")
+
+    let parsed = FetchEvent.parse_json_line(line)
+    assert parsed == .Some(ev)
+
+    let err_ev = FetchEvent {
+        phase: "error",
+        percent: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        detail: "Checksum mismatch",
+        error_kind: "checksum",
+    }
+    assert FetchEvent.parse_json_line("  ${err_ev.to_json_line()}  ") == .Some(err_ev)
+
+    // Non-progress lines, false flag, malformed JSON, wrong types, u32 overflow -> .None
+    assert FetchEvent.parse_json_line("") == .None
+    assert FetchEvent.parse_json_line("Connecting to Steam3... Done!") == .None
+    assert FetchEvent.parse_json_line("[]") == .None
+    assert FetchEvent.parse_json_line("{\"phase\":\"download\"}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":false,\"phase\":\"download\"}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":\"true\",\"phase\":\"download\"}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"phase\":") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"percent\":\"48\"}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"bytes_done\":-1}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true,\"percent\":5000000000}") == .None
+    assert FetchEvent.parse_json_line("{\"deadeye_progress\":true} trailing") == .None
+}

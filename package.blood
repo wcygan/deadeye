@@ -41,9 +41,17 @@ Package {
     }
     deps: [
         Dep { name: "bloodhound", source: .Git { url: "https://github.com/wcygan/bloodhound.git", rev: "6cba0fa63fd9845cd987d5c258497d90c379999b", path: "lib" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "depotfetch", source: .Git { url: "https://github.com/wcygan/depotfetch.git", rev: "2ea9818f67298623866bf143811b40649c63c3d0", path: "lib" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

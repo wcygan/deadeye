@@ -45,7 +45,7 @@ expect_drawn() {
 }
 
 mkdir "$scratch/home"
-open -n --env DEADEYE_HOME="$scratch/home" "$app" --args --no-external-packs --no-restore
+open -n --env DEADEYE_HOME="$scratch/home" "$app" --args --no-restore
 sleep 3
 pid=$(pgrep -n -f "$app/Contents/MacOS/Deadeye")
 expect_drawn "after launch"

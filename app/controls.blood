@@ -162,6 +162,18 @@ fn badge(mut v: ui.View<Msg>, s: App, map: str, size: f32) {
     }
 }
 
+/// A team's logo, or its initials.
+fn team_logo(mut v: ui.View<Msg>, key: str, s: App, team: str, size: f32) {
+    if s.library.team_logos.lookup(team) is .Some(id) && !id.is_none() {
+        v.image(key, ui.Size { w: size, h: size }, id)
+    } else {
+        v.row(key, ui.Box { w: px(size), h: px(size), align: .Center, justify: .Center,
+            style: panel(mut v, WASH, LINE, 5.0) }) { mut v =>
+            text(mut v, "initials", initials_for(team), std.f32.max(9.0, size * 0.4), DIM, ui.FACE_BOLD)
+        }
+    }
+}
+
 fn slot_color(side: u8) -> u32 { if side == 3 { CT } else if side == 2 { T } else { DIM } }
 
 fn slot(mut v: ui.View<Msg>, side: u8, number: u64, alive: bool) {

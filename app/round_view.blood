@@ -194,6 +194,7 @@ fn App.banner_view(s: App, mut v: ui.View<Msg>, h: f32) {
                 }
             }
             cell(mut v, "left", m.teams[0], .Fill, font, if m.scores[0] >= m.scores[1] { INK } else { SUB }, ui.FACE_SEMIBOLD, .Right)
+            team_logo(mut v, "logo-a", s, m.teams[0], if tight { 32.0 } else { 42.0 })
             v.row("score", ui.Box { w: .Hug, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
                 cell(mut v, "a", "${m.scores[0]}", px(48.0), 30.0, CT, ui.FACE_BOLD, .Right)
                 v.col("pill", ui.Box { w: .Hug, align: .Center, justify: .Center, gap: 3.0,
@@ -203,6 +204,7 @@ fn App.banner_view(s: App, mut v: ui.View<Msg>, h: f32) {
                 }
                 cell(mut v, "b", "${m.scores[1]}", px(48.0), 30.0, T, ui.FACE_BOLD, .Left)
             }
+            team_logo(mut v, "logo-b", s, m.teams[1], if tight { 32.0 } else { 42.0 })
             cell(mut v, "right", m.teams[1], .Fill, font, if m.scores[1] >= m.scores[0] { INK } else { SUB }, ui.FACE_SEMIBOLD, .Left)
             v.row("actions", ui.Box { w: px(end), align: .Center, justify: .End }) { mut v =>
                 action(mut v, "play", "Open Replay →", .Primary, .Go(.Radar))

@@ -1168,7 +1168,7 @@ test "s2 steam libraryfolders vdf discovery read-only" {
 // ============================================================================
 
 test "s2 installed packs skip downloading and survive a failed rebuild" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FixtureValve("") } {
         let td = std.r#test.TempDir.with_prefix("deadeye-s2-installed-")?
         defer std.r#test.TempDir.close(move td)?
         let map_name = "de_testbox"
@@ -1182,17 +1182,16 @@ test "s2 installed packs skip downloading and survive a failed rebuild" {
         assert (std.sys.Fs.lstat(packed_ro.pack_path)?.mode & 0o777) == 0o600
 
         let cancel = std.sync.Atomic.new(0u64)
-        // The downloader does not exist, so any attempt to use it fails.
+        // There are no files to serve, so any attempt to download fails.
         let cfg = FetchConfig {
             maps: [map_name.clone()],
             out_dir: out_dir.clone(),
             staging_root: std.path.join(td.path(), "staging"),
             read_only_dirs: [ro_dir.clone()],
-            depot_bin: "/nonexistent/depot",
             allow_local_steam: false,
         }
         let external = run_fetch_assets(cfg, cancel, { _ => {} })?
-        assert external.already.len() == 1 && external.installed.is_empty() && external.depot_invocations == 0
+        assert external.already.len() == 1 && external.installed.is_empty() && external.downloads == 0
 
         let packed_out = run_pack_map(map_name, vpk_dir, out_dir)?
         let original = std.sys.Fs.read(packed_out.pack_path)?
@@ -1212,7 +1211,7 @@ test "s2 installed packs skip downloading and survive a failed rebuild" {
 // ============================================================================
 
 test "s2 cancellation check stops pack and fetch cleanly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FixtureValve("") } {
         let td = std.r#test.TempDir.with_prefix("deadeye-s2-cancel-")?
         defer std.r#test.TempDir.close(move td)?
 
@@ -1232,7 +1231,6 @@ test "s2 cancellation check stops pack and fetch cleanly" {
             out_dir: td.path(),
             staging_root: td.path(),
             read_only_dirs: [],
-            depot_bin: "/nonexistent/depot",
             allow_local_steam: false,
         }
         assert (try run_fetch_assets(fcfg, cancelled, { _ => {} })).is_err()
@@ -2119,7 +2117,7 @@ test "s2 shared textures pack deduplication compact vpk mode and key mismatch re
 // ============================================================================
 
 test "s2 local CS2 files build maps and only the missing shared packs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FixtureValve("") } {
         let td = std.r#test.TempDir.with_prefix("deadeye-s2-fetch-shared-")?
         defer std.r#test.TempDir.close(move td)?
 
@@ -2148,12 +2146,11 @@ test "s2 local CS2 files build maps and only the missing shared packs" {
             out_dir: out_dir.clone(),
             staging_root: stage_root.clone(),
             read_only_dirs: [],
-            depot_bin: "",
             local_cs2_override: cs2_dir.clone(),
             include_shared: true,
         }
         let r1 = run_fetch_assets(cfg1, cancel, { _ => {} })?
-        assert r1.installed.len() == 1 && r1.depot_invocations == 0
+        assert r1.installed.len() == 1 && r1.downloads == 0
         assert verify_players_pack(shared_pack_file(out_dir, "players-v1.pack"))
         assert verify_viewmodel_pack(shared_pack_file(out_dir, "viewmodel.pack"))
         assert verify_effects_pack(shared_pack_file(out_dir, "effects.pack"))
@@ -2170,13 +2167,12 @@ test "s2 local CS2 files build maps and only the missing shared packs" {
             out_dir: out_dir.clone(),
             staging_root: stage_root.clone(),
             read_only_dirs: [],
-            depot_bin: "",
             local_cs2_override: cs2_dir.clone(),
             compact: true,
             include_shared: true,
         }
         let r2 = run_fetch_assets(cfg2, cancel, { _ => {} })?
-        assert r2.installed.len() == 1 && r2.depot_invocations == 0
+        assert r2.installed.len() == 1 && r2.downloads == 0
         let p2 = deadeye.pack.Pack.open(deadeye.pack.map_pack_path(out_dir, "de_beta"))?
         defer p2.close()
         assert is_compact_pack(p2.contents)
@@ -2234,66 +2230,49 @@ test "s2 cues-v2 pack roundtrip sorted wire format fallback and legacy v1" {
 // 19. Chunk-Level Depot Fetching, Resume and Combined Installation
 // ============================================================================
 
-priv fn list_fixture_files(root: str, rel: str, mut out: Vec<ManifestFixture>) needs { std.sys.Fs } fails { Error } {
-    let .Ok(entries) = try std.sys.Fs.list(std.path.join(root, rel)) else { fail .Io { message: "cannot list $rel" } }
-    for e in entries {
+priv fn list_fixture_files(root: str, rel: str, mut out: Vec<depotfetch.DepotFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(std.path.join(root, rel))? {
         let path = std.path.join(rel, e.name)
-        if e.kind == .Dir {
-            list_fixture_files(root, path, mut out)?
-        } else {
-            out.push(ManifestFixture { name: move path, size: file_len(std.path.join(root, std.path.join(rel, e.name))), chunk: 256 })
+        if e.kind == .Dir { list_fixture_files(root, path, mut out)?; continue }
+        let bytes = std.sys.Fs.read(std.path.join(root, path))?
+        let chunks: Vec<depotfetch.Chunk> = []
+        let at: u64 = 0
+        while at < bytes.len() {
+            let size = std.num.min(256, bytes.len() - at)
+            chunks.push(depotfetch.Chunk { sha: std.crypto.sha1(bytes[at..at + size]), offset: at, size, download: (size + 1) / 2 })
+            at += size
         }
+        out.push(depotfetch.DepotFile { path: move path, size: bytes.len(), executable: false, chunks })
     }
 }
 
-/// Writes a stand-in for DepotDownloader that serves `fixture_dir`. Like the real tool it reads
-/// its cached manifest. It stalls once `stall_flag` exists, after reporting some progress.
-priv fn make_fixture_depot(
-    script_path: str,
-    fixture_dir: str,
-    log_path: str,
-    stall_flag: str,
-) needs { std.sys.Fs, std.sys.Process } fails { Error } {
-    let files: Vec<ManifestFixture> = []
-    list_fixture_files(fixture_dir, "game", mut files)?
-    write_staged("$fixture_dir.manifest", encode_test_manifest(files).view_of())?
-    let lines: Vec<str> = [
-        "#!/bin/sh",
-        "printf '%s\\n' \"$$*\" >> \"$log_path\"",
-        "DIR=\"\"; LIST=\"\"; ONLY=\"\"",
-        "while [ $$# -gt 0 ]; do",
-        "  case \"$$1\" in",
-        "    -dir) DIR=\"$$2\"; shift 2 ;;",
-        "    -filelist) LIST=\"$$2\"; shift 2 ;;",
-        "    -manifest-only) ONLY=1; shift ;;",
-        "    *) shift ;;",
-        "  esac",
-        "done",
-        "printf 'Connecting to Steam3... Done!\\n'",
-        "if [ -n \"$$ONLY\" ]; then",
-        "  mkdir -p \"$$DIR/.DepotDownloader\"",
-        "  cp \"$fixture_dir.manifest\" \"$$DIR/.DepotDownloader/2347770_999002.manifest\"",
-        "  exit 0",
-        "fi",
-        "[ -f \"$$DIR/.DepotDownloader/2347770_999002.manifest.sha\" ] || exit 3",
-        "[ -s \"$$LIST\" ] || exit 4",
-        "while IFS= read -r rel; do",
-        "  mkdir -p \"$$DIR/$$(dirname \"$$rel\")\"",
-        "  cp \"$fixture_dir/$$rel\" \"$$DIR/$$rel\" || exit 2",
-        "  printf ' 50.00%% %s/%s\\n' \"$$DIR\" \"$$rel\"",
-        "  if [ -f \"$stall_flag\" ]; then sleep 30; exit 1; fi",
-        "done < \"$$LIST\"",
-        "exit 0",
-        "",
-    ]
-    write_staged(script_path, std.bytes.of_str(std.text.join(lines, "\n")).view_of())?
-    let chmod_cmd = std.sys.Command {
-        program: "/bin/chmod", args: ["+x", script_path.clone()], cwd: "",
-        stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+/// Stands in for Valve and serves the files under `dir`, one 256-byte part at a time.
+priv layer FixtureValve(dir: str): depotfetch.Valve needs { std.sys.Fs } {
+    fn open(source: depotfetch.Source) -> depotfetch.Depot fails { depotfetch.Error } {
+        assert source.app == CS2_APP_ID && source.depot == CS2_DEPOT_ID
+        let files: Vec<depotfetch.DepotFile> = []
+        try { list_fixture_files(dir, "game", mut files)? } catch { e => fail .Disk { detail: "$e" } }
+        depotfetch.Depot.from_files(source.depot, 999002, files)
     }
-    let _ = try { std.sys.Process.run(chmod_cmd)? } catch {
-        std.sys.IoError { .. } => fail .Depot { message: "chmod io failed" }
-        std.sys.Nonzero { .. } => fail .Depot { message: "chmod exited nonzero" }
+    fn run(depot: depotfetch.Depot, plan: depotfetch.Plan, workers: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ()) fails { depotfetch.Error } {
+        let received: u64 = 0
+        for part in plan.missing_parts() {
+            if cancel.load(.Acquire) != 0 { fail .Cancelled }
+            let file = depot.files[part.file.to_u64()]
+            let chunk = file.chunks[part.chunk.to_u64()]
+            let to = std.path.join(plan.dir, file.path)
+            try {
+                let source = std.sys.Fs.read(std.path.join(dir, file.path))?
+                std.sys.Fs.make_dir_all(std.path.parent(to) ?? plan.dir.clone())?
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .ReadWriteCreateNoFollow, 0o600)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.truncate(fd, file.size)?
+                let _ = std.sys.Fs.write_at(fd, chunk.offset, source[chunk.offset..chunk.offset + chunk.size])?
+            } catch { e => fail .Disk { detail: "$e" } }
+            // Repeated parts travel once.
+            received = std.num.min(received + chunk.download, plan.missing)
+            on_progress(received)
+        }
     }
 }
 
@@ -2447,7 +2426,7 @@ priv fn build_map_vpk_with_rerl(map_name: str) -> Vec<SyntheticVpkFile> {
 }
 
 test "s2 shared assets fetch only their own chunks and are skipped when valid" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("deadeye-s2-fetch-shared-chunks-")?
         defer std.r#test.TempDir.close(move td)?
 
@@ -2459,22 +2438,14 @@ test "s2 shared assets fetch only their own chunks and are skipped when valid" {
 
         write_synthetic_vpk_tree(std.path.join(fixture_csgo, "pak01_dir.vpk"), build_chunked_shared_pak_files())?
 
-        let fake_bin = std.path.join(td.path(), "fake_depot.sh")
-        let call_log = std.path.join(td.path(), "calls.log")
-        make_fixture_depot(fake_bin, fixture_dir, call_log, std.path.join(td.path(), "stall"))?
-
+        provide { FixtureValve(fixture_dir.clone()) } {
         let cancel = std.sync.Atomic.new(0u64)
-        let df = DepotFetcher.new(fake_bin, stage_dir)
+        let df = DepotFetcher.open(stage_dir)?
         let seen: Vec<DepotProgress> = []
-        df.fetch_assets([], out_dir, "shared", cancel, { p => seen.push(p.clone()) })?
+        df.fetch_assets(AssetWants { shared_out: out_dir.clone() }, "shared", cancel, { p => seen.push(p.clone()) })?
         assert df.manifest_id() == "999002"
         assert !seen.is_empty()
         assert df.bytes_done > 0 && df.bytes_done == df.bytes_known
-
-        // The trimmed manifest never lists the whole of an archive that is only partly needed.
-        let last = std.sys.Fs.read(std.path.join(stage_dir, ".DepotDownloader/2347770_999002.manifest"))?
-        let trimmed = DepotManifest.parse("999002", move last)?
-        assert trimmed.files.len() < df.catalog.files.len()
 
         // All 7 needed numbered chunks (001..007) must be fetched; excluded clip archive 099 must NOT be fetched!
         for idx in 1..=7u16 {
@@ -2510,17 +2481,16 @@ test "s2 shared assets fetch only their own chunks and are skipped when valid" {
         }
         assert saw_draw && saw_shoot && saw_reload && saw_silencer && !saw_lookat
 
-        // With all shared packs valid, nothing runs and nothing is staged.
-        let unused = std.path.join(td.path(), "stage_unused")
-        let df2 = DepotFetcher.new(fake_bin, unused)
-        df2.fetch_assets([], out_dir, "shared", cancel, { _ => {} })?
-        assert df2.invocations == 0
-        assert (try std.sys.Fs.lstat(unused)).is_err()
+        // With all shared packs valid, nothing is downloaded.
+        let again = DepotFetcher.open(std.path.join(td.path(), "stage_unused"))?
+        again.fetch_assets(AssetWants { shared_out: out_dir.clone() }, "shared", cancel, { _ => {} })?
+        assert again.downloads == 0 && again.bytes_done == 0
+        }
     }
 }
 
 test "s2 combined install builds every map, resumes after cancel and then does nothing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("deadeye-s2-fetch-events-")?
         defer std.r#test.TempDir.close(move td)?
 
@@ -2568,26 +2538,19 @@ test "s2 combined install builds every map, resumes after cancel and then does n
 
         write_synthetic_vpk_tree(std.path.join(fixture_csgo, "pak01_dir.vpk"), pak_files)?
 
-        let fake_bin = std.path.join(td.path(), "fake_depot.sh")
-        let call_log = std.path.join(td.path(), "calls.log")
-        let stall = std.path.join(td.path(), "stall")
-        make_fixture_depot(fake_bin, fixture_dir, call_log, stall)?
-
+        provide { FixtureValve(fixture_dir.clone()) } {
         let cancel = std.sync.Atomic.new(0u64)
         let cfg = FetchConfig {
             maps: [map_name.clone(), "de_beta", "de_workshop"],
             out_dir: out_dir.clone(),
             staging_root: staging_root.clone(),
             read_only_dirs: [],
-            depot_bin: fake_bin.clone(),
             allow_local_steam: false,
             maps_dir: radar_root.clone(),
             include_shared: true,
         }
 
-        // Cancel during the first batch. The stand-in would otherwise sleep for 30 seconds.
-        std.sys.Fs.write(stall, [1])?
-        let t0 = std.sys.Clock.now()
+        // Cancel during the first batch.
         let first = try run_fetch_assets(cfg, cancel, { ev =>
             if ev.phase == "download" { cancel.store(1, .Release) }
         })
@@ -2595,9 +2558,7 @@ test "s2 combined install builds every map, resumes after cancel and then does n
             .Err(.Cancelled) => {}
             _ => assert false
         }
-        assert std.sys.Clock.now() - t0 < 10_000_000_000
         assert std.sys.Fs.exists(staging_dir_for(staging_root))?
-        std.sys.Fs.remove(stall)?
         cancel.store(0, .Release)
 
         let events: Vec<FetchEvent> = []
@@ -2626,13 +2587,21 @@ test "s2 combined install builds every map, resumes after cancel and then does n
 
         // Nothing is downloaded again, and a fully successful run removes the staged files.
         cfg.maps = [map_name.clone(), "de_beta"]
-        let calls = file_len(call_log)
         let again = run_fetch_assets(cfg, cancel, { _ => {} })?
-        assert again.already.len() == 2 && again.depot_invocations == 0
-        assert file_len(call_log) == calls
+        assert again.already.len() == 2 && again.downloads == 0
         std.sys.Fs.remove(deadeye.pack.map_pack_path(out_dir, "de_beta"))?
         let repaired = run_fetch_assets(cfg, cancel, { _ => {} })?
         assert repaired.installed == ["de_beta"]
         assert (try std.sys.Fs.lstat(staging_dir_for(staging_root))).is_err()
+
+        // A map whose pack sits in a folder the user chose only needs its 2D picture.
+        cfg.read_only_dirs = [out_dir.clone()]
+        cfg.out_dir = std.path.join(td.path(), "elsewhere")
+        std.sys.Fs.remove_tree(std.path.join(radar_root, "de_beta"))?
+        let pictures = run_fetch_assets(cfg, cancel, { _ => {} })?
+        assert pictures.installed == ["de_beta"] && verify_radar_dir(radar_root, "de_beta")
+        assert pictures.bytes_downloaded * 2 < repaired.bytes_downloaded
+        assert !std.sys.Fs.exists(deadeye.pack.map_pack_path(cfg.out_dir, "de_beta"))?
+        }
     }
 }

@@ -26,7 +26,6 @@ struct Start {
     camera: deadeye.perspective.Mode = .Eyes
     camera_set: bool = false
     packs: str = ""
-    no_external_packs: bool = false
     quality: u32 = deadeye.render3d.QUALITY_HIGH
     quality_set: bool = false
     xray: bool = false
@@ -94,7 +93,6 @@ priv fn parse_start(args: [str]) -> Start needs { Desktop } {
         if arg == "--follow" { opt.follow = true; continue }
         if arg == "--import" { opt.batch = true; continue }
         if arg == "--xray" { opt.xray = true; continue }
-        if arg == "--no-external-packs" { opt.no_external_packs = true; continue }
         if arg == "--dev" { opt.dev = true; continue }
         if arg == "--no-restore" { opt.no_restore = true; continue }
         if arg == "--perf-hud" { opt.perf_hud = true; continue }
@@ -266,8 +264,7 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  deadeye --capture NEW.png          Render a native offscreen frame")
     std.sys.Stdio.eprintln("  deadeye --benchmark N              Measure N timeline clicks and playback steps")
     std.sys.Stdio.eprintln("  deadeye --pace N [--during-import FILE]   Time N tick advances and intervening frames in a window")
-    std.sys.Stdio.eprintln("  deadeye --install-depot-downloader [--progress-json]               Install verified DepotDownloader")
-    std.sys.Stdio.eprintln("  deadeye --fetch-maps MAP,MAP|all [--out DIR] [--maps-dir DIR] [--depot-dir DIR] [--compact] [--no-external-packs] [--progress-json]")
+    std.sys.Stdio.eprintln("  deadeye --fetch-maps MAP,MAP|all [--out DIR] [--maps-dir DIR] [--depot-dir DIR] [--packs DIR] [--compact] [--progress-json]")
     std.sys.Stdio.eprintln("  deadeye --pack-map MAP --vpk-dir DIR [--out DIR] [--compact]       Pack a local CS2 map")
     std.sys.Stdio.eprintln("  deadeye --pack-shared --vpk-dir DIR [--out DIR] [--build STR]      Pack shared 3D assets")
     std.sys.Stdio.eprintln("  deadeye --dedup-textures PACKS_DIR [--build STR]                   Deduplicate shared textures")
@@ -275,7 +272,7 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --match KEY   --round N   --player N   --death N   --tick T   --follow")
     std.sys.Stdio.eprintln("  --layer sight|trades|vision|reach|trails|opening|deaths|duels|smokes")
     std.sys.Stdio.eprintln("  --compare KEY   --other-round N   --camera follow|eyes|free   --xray")
-    std.sys.Stdio.eprintln("  --packs DIR   --no-external-packs   --quality low|medium|high|ultra")
+    std.sys.Stdio.eprintln("  --packs DIR   --quality low|medium|high|ultra")
     std.sys.Stdio.eprintln("  --perf-hud      Show playback performance (P to toggle)")
     std.sys.Stdio.eprintln("  --profile-json   --trace FILE.json   --compare-baseline BASELINE.json")
     std.sys.Stdio.eprintln("  --dev (enable live dev control bridge)   --no-restore (skip session.json restore)")

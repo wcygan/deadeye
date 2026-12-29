@@ -16,6 +16,7 @@ pub enum Error {
     Cancelled
     Pack { message: str }
     Depot { message: str }
+    Network { message: str }
     DiskSpace { needed: u64, free: u64 }
 }
 
@@ -32,7 +33,24 @@ pub fn Error.describe(e: Error) -> str {
         .Cancelled => "operation cancelled"
         .Pack { message } => "pack error: $message"
         .DiskSpace { needed, free } => "Not enough free disk space. Installing needs about ${needed / 1_000_000_000 + 1} GB and ${free / 1_000_000_000} GB is free."
-        .Depot { message } => "depot error: $message"
+        .Depot { message } => "Valve's servers: $message"
+        .Network { message } => "cannot reach Valve's servers: $message"
+    }
+}
+
+/// A stable name for what went wrong, for the interface: `cancelled`, `checksum`, `disk_space`,
+/// `network` or `other`.
+pub fn Error.kind(e: Error) -> str {
+    match e {
+        .Cancelled => "cancelled"
+        .CrcMismatch { .. } => "checksum"
+        .DiskSpace { .. } => "disk_space"
+        .Network { .. } => "network"
+        _ => {
+            let text = ascii_lower(e.describe())
+            if text.contains("no space left") || text.contains("enospc") || text.contains("disk full") { "disk_space" }
+            else { "other" }
+        }
     }
 }
 

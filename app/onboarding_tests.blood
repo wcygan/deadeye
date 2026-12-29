@@ -72,52 +72,6 @@ priv fn write_test_script(path: str, body: str) needs { std.sys.Fs } fails { std
     std.sys.AtomicFile.commit_durable(move af, .Ordered)?
 }
 
-test "no-external-packs CLI flag and env var isolate pack discovery from external folders" {
-    provide { Desktop } {
-        assert !start_options([]).no_external_packs
-        assert start_options(["--no-external-packs"]).no_external_packs
-        assert start_options(["--no-external-packs", "--page", "world"]).page == .World
-    }
-
-    let env_default = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
-    provide { std.sys.Env.Fixed(move env_default) } {
-        assert external_packs_enabled(false)
-        assert !external_packs_enabled(true)
-    }
-
-    let env_disabled = std.sys.EnvMap.from([("DEADEYE_NO_EXTERNAL_PACKS", "1")])?
-    provide { std.sys.Env.Fixed(move env_disabled) } {
-        assert !external_packs_enabled(false)
-        assert !external_packs_enabled(true)
-    }
-
-    provide { std.sys.MemFs } {
-        let home = "/home"
-        let root = "/root"
-        let ext_packs = "/ext/packs"
-        let settings_dir = "/home/Library/Application Support/Striker"
-        std.sys.Fs.make_dir_all(settings_dir)?
-        std.sys.Fs.make_dir_all("$ext_packs/shared")?
-        std.sys.write_text("$ext_packs/de_dust2.pack", "ext")?
-        std.sys.write_text("$settings_dir/settings.json", "{\"packs\":\"$ext_packs\"}")?
-
-        let (p_ext, _) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), home: home.clone(), no_external: false })
-        assert p_ext == "$ext_packs/de_dust2.pack"
-        assert discover_default_pack_dir(root, home, "", false) == ext_packs
-
-        let (p_iso, s_iso) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), home: home.clone(), no_external: true })
-        assert p_iso.is_empty() && s_iso.is_empty()
-        assert discover_default_pack_dir(root, home, "", true).is_empty()
-
-        std.sys.Fs.make_dir_all("$root/maps-v1/shared")?
-        std.sys.write_text("$root/maps-v1/de_dust2.pack", "managed")?
-        let (p_man, s_man) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), home: home.clone(), no_external: true })
-        assert p_man == "$root/maps-v1/de_dust2.pack"
-        assert s_man == "$root/maps-v1/shared"
-        assert discover_default_pack_dir(root, home, "", true) == "$root/maps-v1"
-    }
-}
-
 test "pack_progress_from_event maps and clamps structured FetchEvent fields" {
     let ev = deadeye.source2.FetchEvent {
         phase: "download",
@@ -241,7 +195,6 @@ test "one download installs every map, unlocks the open match, and pauses and re
             resources: root.clone(),
             page: .World,
             review: onboarding_review(),
-            cli_no_external_packs: true,
         }
         s.read_config()
         s.refresh_assets()
@@ -254,16 +207,11 @@ test "one download installs every map, unlocks the open match, and pauses and re
         let .Ok(req) = j.pack_reqs.try_recv() else { assert false; return }
         assert req.maps[0] == "de_nuke" && req.maps.len() == active_duty_list().len() + 1
         assert req.maps.contains("de_train") && !req.maps.contains("de_workshop_map")
-        assert req.no_external && req.install_tool == s.assets.needs_tool()
+        assert req.packs.is_empty()
         assert req.out_dir == std.path.join(root, "maps-v1") && req.maps_dir == std.path.join(root, "maps")
         // A second request while one runs is ignored.
         s.do_request(j, .InstallAssets, mut sh)?
         assert !j.pack_reqs.try_recv().is_ok()
-
-        // The download helper finishing its own install must not fill the bar.
-        let _ = j.pack_updates.try_send(PackProgress { phase: "bootstrap", percent: 100 })
-        assert s.pump(j, mut sh, mut connection)
-        assert s.pack_state.percent == 0 && s.pack_state.phase == "bootstrap"
 
         // Progress never moves backwards, even when the total is refined.
         for (percent, total) in [(48u32, 10_000u64), (45u32, 11_000u64)] {

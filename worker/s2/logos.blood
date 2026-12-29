@@ -1,0 +1,221 @@
+/// Valve's own map and team logos, drawn once at install time as small square pictures.
+namespace deadeye.source2
+
+priv const LOGO_PX: u64 = 128
+priv const TEAM_LOGO_DIR: str = "panorama/images/tournaments/teams/"
+priv const TEAM_TAGS_PATH: str = "scripts/items/items_game.txt"
+priv const TEAM_NAMES_PATH: str = "resource/csgo_english.txt"
+
+/// A team Valve knows, with the short tag that names its logo file.
+@derive(Eq)
+pub struct TeamName {
+    pub tag: str
+    pub name: str
+}
+
+priv fn map_logo_path(map: str) -> str { "panorama/images/map_icons/map_icon_$map.vsvg_c" }
+
+/// Where installed team logos live: `<tag>.webp` files and the `names.txt` that explains them.
+pub fn team_logo_dir(packs: str) -> str { std.path.join(packs, "shared/teams") }
+
+priv fn team_logos_ready(packs: str) -> bool needs { std.sys.Fs } {
+    file_exists_nonempty(std.path.join(team_logo_dir(packs), "names.txt"))
+}
+
+priv fn seed_team_logos(pak: Vpk, mut wanted: Set<str>) {
+    let _ = wanted.insert(TEAM_TAGS_PATH.clone())
+    let _ = wanted.insert(TEAM_NAMES_PATH.clone())
+    for e in pak.directory.entries {
+        if e.path.starts_with(TEAM_LOGO_DIR) && e.path.ends_with(".vsvg_c") { let _ = wanted.insert(e.path.clone()) }
+    }
+}
+
+/// Draws the SVG inside a compiled `vsvg_c` resource, centered on a transparent square.
+fn draw_logo(resource: [u8]) -> Option<image.Image> {
+    let text = std.text.from_utf8_lossy(resource)
+    let .Ok(start) = try text.find("<svg") else { return .None }
+    let .Ok(last) = try text.find_from("</svg>", start) else { return .None }
+    let end = last
+    while (try text.find_from("</svg>", end + 6)) is .Ok(next) { end = next }
+    let doc = std.bytes.of_str(text[start..end + 6])
+    let .Ok(art) = try svg.render(doc, LOGO_PX, 0) else { return .None }
+    if art.height > LOGO_PX {
+        let .Ok(tall) = try svg.render(doc, 0, LOGO_PX) else { return .None }
+        art = move tall
+    }
+    if art.width == 0 || art.height == 0 || art.width > LOGO_PX || art.height > LOGO_PX { return .None }
+    let left = (LOGO_PX - art.width) / 2
+    let top = (LOGO_PX - art.height) / 2
+    let pixels = Vec.with_capacity<u8>(LOGO_PX * LOGO_PX * 4)
+    let ink: u64 = 0
+    for y in 0..LOGO_PX {
+        for x in 0..LOGO_PX {
+            let inside = x >= left && x < left + art.width && y >= top && y < top + art.height
+            let at = if inside { ((y - top) * art.width + x - left) * 4 } else { 0u64 }
+            for c in 0..4u64 { pixels.push(if inside { art.pixels[at + c] } else { 0u8 }) }
+            if inside && art.pixels[at + 3] > 0 { ink += 1 }
+        }
+    }
+    // An empty picture is worse than none, because the app then shows initials.
+    if ink * 50 < LOGO_PX * LOGO_PX { return .None }
+    .Some(image.Image { w: LOGO_PX.to_u32(), h: LOGO_PX.to_u32(), pixels: move pixels })
+}
+
+priv fn save_logo(pak: Vpk, entry: str, to: str) -> bool needs { std.sys.Fs } {
+    if !pak.has_local_entry(entry) { return false }
+    let .Ok(raw) = try pak.read_checked(entry) else { return false }
+    let .Some(pic) = draw_logo(raw.view_of()) else { return false }
+    let .Ok(webp) = try image.webp_encode(pic) else { return false }
+    (try publish_atomic_0600(to, webp.view_of())).is_ok()
+}
+
+/// The text between the next pair of quotes at or after `from`, and where it ends.
+priv fn next_quoted(text: str, from: u64) -> Option<(str, u64)> {
+    let .Ok(open) = try text.find_from("\"", from) else { return .None }
+    let .Ok(close) = try text.find_from("\"", open + 1) else { return .None }
+    .Some((text[open + 1..close].clone(), close + 1))
+}
+
+/// Joins Valve's team tags (`items_game.txt`) with their names (`csgo_english.txt`).
+fn parse_team_names(tags: str, names: str) -> Vec<TeamName> {
+    let out: Vec<TeamName> = []
+    let by_id: Map<str, str> = Map.new()
+    let marker = "CSGO_TeamID_"
+    let at: u64 = 0
+    while (try names.find_from(marker, at)) is .Ok(hit) {
+        at = hit + marker.len()
+        let .Ok(close) = try names.find_from("\"", at) else { break }
+        let id = names[at..close].clone()
+        let .Some((name, next)) = next_quoted(names, close + 1) else { break }
+        if is_ascii_digits(id) { by_id.insert(move id, move name) }
+        at = next
+    }
+    let .Ok(block) = try tags.find("\"pro_teams\"") else { return out }
+    let pos = block + 11
+    // `"12" { "tag" "NAVI" "geo" "UA" }`, until the block's own closing brace.
+    let depth: u64 = 0
+    let id = ""
+    while pos < tags.len() {
+        let b = tags.byte(pos)
+        if b == 123 { depth += 1; pos += 1; continue }
+        if b == 125 {
+            if depth <= 1 { break }
+            depth -= 1
+            pos += 1
+            continue
+        }
+        if b != 34 { pos += 1; continue }
+        let .Some((word, next)) = next_quoted(tags, pos) else { break }
+        pos = next
+        if depth == 1 { id = move word; continue }
+        if word != "tag" { continue }
+        let .Some((tag, after)) = next_quoted(tags, pos) else { break }
+        pos = after
+        let lower = ascii_lower(tag)
+        if by_id.lookup(id) is .Some(name) && validate_map_id(lower) { out.push(TeamName { tag: move lower, name: move name }) }
+    }
+    out
+}
+
+/// Installs every team logo found in the archive. Teams without one are simply left out.
+priv fn install_team_logos(pak: Vpk, packs: str) needs { std.sys.Fs } fails { Error } {
+    if team_logos_ready(packs) { return }
+    let dir = team_logo_dir(packs)
+    let index = "deadeye team logos 1\n"
+    if pak.has_local_entry(TEAM_TAGS_PATH) && pak.has_local_entry(TEAM_NAMES_PATH) {
+        let tags = std.text.from_utf8_lossy(pak.read_checked(TEAM_TAGS_PATH)?.view_of())
+        let names = std.text.from_utf8_lossy(pak.read_checked(TEAM_NAMES_PATH)?.view_of())
+        for t in parse_team_names(tags, names) {
+            if save_logo(pak, "$TEAM_LOGO_DIR${t.tag}.vsvg_c", std.path.join(dir, "${t.tag}.webp")) {
+                index.push("${t.tag}\t${t.name}\n")
+            }
+        }
+    }
+    // Written last, so an interrupted run starts over.
+    publish_atomic_0600(std.path.join(dir, "names.txt"), std.bytes.of_str(index).view_of())?
+}
+
+/// Reads the teams whose logos are installed under `packs`.
+pub fn installed_team_logos(packs: str) -> Vec<TeamName> needs { std.sys.Fs } {
+    let out: Vec<TeamName> = []
+    let text_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(team_logo_dir(packs), "names.txt"))
+    let .Some(text) = text_opt else { return out }
+    for line in text.lines() {
+        let cols = line.split("\t")
+        if cols.len() == 2 { out.push(TeamName { tag: cols[0].clone(), name: cols[1].clone() }) }
+    }
+    out
+}
+
+/// Lowercase words, without the ones that come and go: "Team Vitality" and "Vitality" are one team.
+priv fn team_words(name: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let lower = ascii_lower(name)
+    let start: u64 = 0
+    for i in 0..lower.len() + 1 {
+        if i < lower.len() {
+            let b = lower.byte(i)
+            // Bytes above 127 belong to letters outside ASCII.
+            if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b >= 128 { continue }
+        }
+        if i > start {
+            match lower[start..i] {
+                "team" | "gaming" | "esports" | "clan" | "club" => {}
+                word => words.push(word.clone())
+            }
+        }
+        start = i + 1
+    }
+    words
+}
+
+/// The logo tag for a team as a recording names it. A sponsor after the name is fine:
+/// "9z Globant" is "9z Team". Where Valve lists a name twice, the newer entry wins.
+pub fn find_team_tag(known: [TeamName], name: str) -> Option<str> {
+    // Matchmaking sites name teams after a player, such as "team_big".
+    if ascii_lower(name).starts_with("team_") { return .None }
+    let words = team_words(name)
+    if words.is_empty() { return .None }
+    let best: Option<str> = .None
+    let best_len: u64 = 0
+    for t in known {
+        let theirs = team_words(t.name)
+        let n = theirs.len()
+        let same = n > 0 && n <= words.len() && words.view_of()[0..n] == theirs.view_of()
+        if same && n >= best_len {
+            best = .Some(t.tag.clone())
+            best_len = n
+        }
+    }
+    if best.is_none() && words.len() == 1 {
+        for t in known { if t.tag == words[0] { best = .Some(t.tag.clone()) } }
+    }
+    best
+}
+
+test "team logos match names as recordings write them" {
+    let tags = "\"items_game\" { \"pro_teams\" { \"12\" { \"tag\" \"NAVI\" \"geo\" \"UA\" } \"17\" { \"tag\" \"nine\" } \"89\" { \"tag\" \"VITA\" } \"3\" { \"tag\" \"../x\" } } \"other\" { \"4\" { \"tag\" \"NO\" } } }"
+    let names = "\"CSGO_TeamID_12\"  \"Natus Vincere\"\n\"CSGO_TeamID_17\"\t\"9z Team\"\n\"CSGO_TeamID_89\" \"Vitality\"\n\"CSGO_TeamID_3\" \"Bad\"\n\"CSGO_TeamID_4\" \"No\""
+    let known = parse_team_names(tags, names)
+    assert [t.tag.clone() for t in known] == ["navi", "nine", "vita"]
+    let check: [(str, Option<str>); 8] = [
+        ("Natus Vincere", .Some("navi")), ("NAVI", .Some("navi")), ("9z Globant", .Some("nine")),
+        ("Team Vitality", .Some("vita")), ("Vitality", .Some("vita")), ("team_vitality", .None),
+        ("Nobody", .None), ("", .None),
+    ]
+    for (name, want) in check { assert find_team_tag(known, name) == want }
+    assert parse_team_names("\"pro_teams\" { \"1\" { \"tag\"", "\"CSGO_TeamID_").is_empty()
+}
+
+test "a logo keeps its shape on a transparent square" {
+    let wide = "junk<svg viewBox=\"0 0 200 100\"><rect width=\"200\" height=\"100\" fill=\"#ff0000\"/></svg>\0junk"
+    let .Some(pic) = draw_logo(std.bytes.of_str(wide)) else { assert false; return }
+    assert pic.w == 128 && pic.h == 128
+    let middle = (64 * 128 + 64) * 4
+    assert pic.pixels[middle] == 255 && pic.pixels[middle + 3] == 255 && pic.pixels[3] == 0
+    let tall = "<svg viewBox=\"0 0 10 40\"><rect width=\"10\" height=\"40\" fill=\"#00ff00\"/></svg>"
+    let .Some(high) = draw_logo(std.bytes.of_str(tall)) else { assert false; return }
+    assert high.pixels[(5 * 128 + 64) * 4 + 3] == 255 && high.pixels[(64 * 128 + 5) * 4 + 3] == 0
+    assert draw_logo(std.bytes.of_str("<svg viewBox=\"0 0 9 9\"></svg>")).is_none()
+    assert draw_logo(std.bytes.of_str("no picture")).is_none()
+}

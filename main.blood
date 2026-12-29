@@ -741,7 +741,7 @@ priv fn App.run_import(mut s: App, j: Lanes, opt: Start, batch: Discovered, star
 // opens, workers decode independent files. Temporary pixels are released
 // before the event loop starts.
 fn App.open_window(mut s: App, opt: Start) -> ui.Window
-    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, Desktop } {
+    needs { std.sys.Fs, std.tasks.Tasks, ui.WindowHost, Desktop } {
     let prefs: view Preferences = s.prefs
     let known: view Map<str, ui.ImageId> = s.library.badges
     let covers: view Map<str, ui.ImageId> = s.library.map_banners
@@ -784,6 +784,7 @@ fn App.open_window(mut s: App, opt: Start) -> ui.Window
     let art = std.perf.now_ns()
     s.logo = upload_artwork(mut sh, mark)
     s.install_badges(mut sh, move icons, move images)
+    s.load_team_logos(mut sh)
     s.replay_open.art = deadeye.telemetry.StageSpan.since(art)
     move sh
 }
@@ -797,7 +798,6 @@ fn window(root: str, opt: Start, mut j: Lanes, batch: Discovered, start: u64) ->
         cli_packs: opt.packs.clone(),
         cli_quality: if opt.quality_set { .Some(opt.quality) } else { .None },
         cli_xray: opt.xray,
-        cli_no_external_packs: opt.no_external_packs,
         dev_mode: opt.dev || dev_env,
         res_start: deadeye.telemetry.capture_resource_snapshot(),
     }
@@ -861,64 +861,9 @@ priv fn emit_progress_json(ev: deadeye.source2.FetchEvent) -> bool needs { std.s
     (try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())).is_ok()
 }
 
-fn cli_install_depot_downloader(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
-    let progress_json = false
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        i += 1
-        match a {
-            "--progress-json" => progress_json = true
-            _ => {
-                std.sys.Stdio.eprintln("Usage: deadeye --install-depot-downloader [--progress-json]")
-                return 2
-            }
-        }
-    }
-    let root = app_root()
-    if root.is_empty() {
-        let msg = "Cannot resolve Deadeye data directory."
-        if progress_json {
-            let _ = emit_progress_json(deadeye.source2.FetchEvent {
-                phase: "error", percent: 0,
-                bytes_done: 0, bytes_total: 0, detail: msg.clone(), error_kind: "other",
-            })
-        }
-        std.sys.Stdio.eprintln(msg)
-        return 1
-    }
-    let no_cancel = std.sync.Atomic.new(0u64)
-    let res = try deadeye.source2.install_depot_downloader(root, no_cancel, { ev =>
-        if progress_json {
-            let _ = emit_progress_json(ev)
-        } else if !ev.detail.is_empty() {
-            std.sys.Stdio.eprintln("[${ev.percent}%] ${ev.detail}")
-        }
-    })
-    match res {
-        .Ok(path) => {
-            std.sys.Stdio.eprintln("DepotDownloader ${deadeye.source2.DEPOT_DOWNLOADER_VERSION} ready at $path")
-            0
-        }
-        .Err(e) => {
-            let desc = e.describe()
-            let kind = deadeye.source2.classify_depot_error(desc)
-            if progress_json {
-                let _ = emit_progress_json(deadeye.source2.FetchEvent {
-                    phase: "error", percent: 0,
-                    bytes_done: 0, bytes_total: 0, detail: desc.clone(), error_kind: move kind,
-                })
-            }
-            std.sys.Stdio.eprintln("Failed to install DepotDownloader: $desc")
-            std.sys.Stdio.eprintln(deadeye.source2.manual_depot_install_help(root))
-            1
-        }
-    }
-}
-
-fn cli_fetch_maps(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
+fn cli_fetch_maps(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, Desktop } {
     if args.len() < 2 || args[1].starts_with("--") {
-        std.sys.Stdio.eprintln("Usage: deadeye --fetch-maps <map,map,...|all> [--out <dir>] [--maps-dir <dir>] [--depot-dir <dir>] [--compact] [--keep-staging] [--no-local-cs2] [--no-external-packs] [--progress-json]")
+        std.sys.Stdio.eprintln("Usage: deadeye --fetch-maps <map,map,...|all> [--out <dir>] [--maps-dir <dir>] [--depot-dir <dir>] [--compact] [--keep-staging] [--packs <dir>] [--no-local-cs2] [--progress-json]")
         return 2
     }
     let maps = if args[1] == "all" { active_duty_list() } else { args[1].split(",") }
@@ -927,9 +872,10 @@ fn cli_fetch_maps(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
     let maps_dir = if !root.is_empty() { std.path.join(root, "maps") } else { "" }
     let depot_dir = if !root.is_empty() { std.path.join(root, "depot-staging") } else { std.path.join(current_dir(), "depot-staging") }
     let compact = false
+    let ro_dirs: Vec<str> = []
+    if std.sys.Env.var("DEADEYE_PACKS_DIR") is .Some(p) && !p.is_empty() { ro_dirs.push(move p) }
     let keep_staging = false
     let progress_json = false
-    let no_external = false
     let no_local = false
     let i: u64 = 2
     while i < args.len() {
@@ -939,31 +885,21 @@ fn cli_fetch_maps(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
         if a == "--keep-staging" { keep_staging = true; continue }
         if a == "--progress-json" { progress_json = true; continue }
         if a == "--no-local-cs2" { no_local = true; continue }
-        if a == "--no-external-packs" { no_external = true; continue }
         if i >= args.len() { std.sys.Stdio.eprintln("Missing value after $a."); return 2 }
         let v = args[i]; i += 1
         match a {
             "--out" => out_dir = path_from(current_dir(), v)
             "--maps-dir" => maps_dir = path_from(current_dir(), v)
+            "--packs" => ro_dirs = [path_from(current_dir(), v)]
             "--depot-dir" => depot_dir = path_from(current_dir(), v)
             _ => { std.sys.Stdio.eprintln("Unknown --fetch-maps option $a."); return 2 }
         }
     }
-    let ro_dirs: Vec<str> = []
-    if std.sys.Env.var("DEADEYE_PACKS_DIR") is .Some(p) && !p.is_empty() {
-        ro_dirs.push(move p)
-    } else if external_packs_enabled(no_external) {
-        for ext in discover_external_pack_dirs(std.sys.home_dir() ?? "") {
-            ro_dirs.push(ext.clone())
-        }
-    }
-    let depot_bin = deadeye.source2.resolve_depot_downloader(root) ?? ""
     let cfg = deadeye.source2.FetchConfig {
         maps: move maps,
         out_dir: move out_dir,
         staging_root: move depot_dir,
         read_only_dirs: move ro_dirs,
-        depot_bin: move depot_bin,
         clean_staging: !keep_staging,
         allow_local_steam: !no_local,
         compact,
@@ -971,38 +907,37 @@ fn cli_fetch_maps(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
         include_shared: true,
     }
     let cancel = std.sync.Atomic.new(0u64)
-    let res = try deadeye.source2.run_fetch_assets(cfg, cancel, { ev =>
-        if progress_json {
-            // The app closed or crashed. Nobody can cancel this download any more, so stop it.
-            if !emit_progress_json(ev) { cancel.store(1, .Release) }
-        } else {
-            let about = if ev.map.is_empty() { "" } else { "${ev.map}  " }
-            let size = if ev.phase == "download" && ev.bytes_total > 0 {
-                "  ${ev.bytes_done / 1_000_000} of ${ev.bytes_total / 1_000_000} MB"
-            } else { "" }
-            std.sys.Stdio.eprintln("[${ev.percent}%] $about${ev.phase}  ${ev.detail}$size")
-        }
-    })
+    // Only this command goes online, so only it is given the network.
+    let res = provide { http.DnsLookup, http.Client.Reactor(depotfetch.CONNECTIONS), depotfetch.Valve.OverHttp } {
+        try deadeye.source2.run_fetch_assets(cfg, cancel, { ev =>
+            if progress_json {
+                // The app closed or crashed. Nobody can cancel this download any more, so stop it.
+                if !emit_progress_json(ev) { cancel.store(1, .Release) }
+            } else {
+                let about = if ev.map.is_empty() { "" } else { "${ev.map}  " }
+                let size = if ev.phase == "download" && ev.bytes_total > 0 {
+                    "  ${ev.bytes_done / 1_000_000} of ${ev.bytes_total / 1_000_000} MB"
+                } else { "" }
+                std.sys.Stdio.eprintln("[${ev.percent}%] $about${ev.phase}  ${ev.detail}$size")
+            }
+        })
+    }
     match res {
         .Ok(o) => {
             for f in o.failed { std.sys.Stdio.eprintln("Failed to install ${f.map}: ${f.message}") }
-            std.sys.Stdio.eprintln("Installed ${o.installed.len()}, already installed ${o.already.len()}, failed ${o.failed.len()} (downloaded ${o.bytes_downloaded} bytes, ${o.depot_invocations} DepotDownloader runs)")
+            std.sys.Stdio.eprintln("Installed ${o.installed.len()}, already installed ${o.already.len()}, failed ${o.failed.len()} (downloaded ${o.bytes_downloaded / 1_000_000} MB)")
             // With JSON progress, each failure was already reported as its own event.
             if o.failed.is_empty() || progress_json { 0 } else { 1 }
         }
         .Err(e) => {
             let desc = e.describe()
-            let kind = deadeye.source2.classify_depot_error(desc)
             if progress_json {
                 let _ = emit_progress_json(deadeye.source2.FetchEvent {
                     phase: "error", percent: 0,
-                    bytes_done: 0, bytes_total: 0, detail: desc.clone(), error_kind: kind.clone(),
+                    bytes_done: 0, bytes_total: 0, detail: desc.clone(), error_kind: e.kind(),
                 })
             }
             std.sys.Stdio.eprintln("Failed to install map assets: $desc")
-            if kind == "missing_tool" {
-                std.sys.Stdio.eprintln(deadeye.source2.manual_depot_install_help(root))
-            }
             1
         }
     }
@@ -1138,7 +1073,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
         if args.len() == 5 && args[0] == "--rebuild" {
             return deadeye.ingest.run(args[1], args[2], args[3], .Rebuild(args[4].clone()))
         }
-        if !args.is_empty() && args[0] == "--install-depot-downloader" { return cli_install_depot_downloader(args.view_of()) }
         if !args.is_empty() && args[0] == "--fetch-maps" { return cli_fetch_maps(args.view_of()) }
         if !args.is_empty() && args[0] == "--pack-map" { return cli_pack_map(args.view_of()) }
         if !args.is_empty() && args[0] == "--pack-shared" { return cli_pack_shared(args.view_of()) }
@@ -1223,7 +1157,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 }
             }
             let open = fork { if !opt.batch { open_work(root, home, opens, loaded) } }
-            let pack = fork { if !opt.batch { pack_work(root, pack_reqs, staged_pack_updates, pack_cancel) } }
+            let pack = fork { if !opt.batch { pack_work(pack_reqs, staged_pack_updates, pack_cancel) } }
             let w3d = fork { if !opt.batch { world3d_work(w3d_reqs, w3d_ready) } }
             let avatar = fork { if !opt.batch { avatar_work(avatar_reqs, staged_avatar_done) } }
             let ret = provide { ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, deadeye.perspective.Metal, deadeye.audio.Audio } { window(root, opt, mut j, batch, start) }

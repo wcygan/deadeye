@@ -22,9 +22,8 @@ fn App.read_preferences(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     } else {
         std.sys.Env.var("DEADEYE_PACKS_DIR") ?? values.lookup("packs") ?? ""
     }
-    s.env_no_external_packs = !external_packs_enabled(false)
     s.prefs.discovered_packs = if s.prefs.packs.is_empty() {
-        discover_default_pack_dir(s.root, std.sys.home_dir() ?? "", s.resources, s.no_external_packs())
+        discover_default_pack_dir(s.root, s.resources)
     } else { "" }
     let saved_q = deadeye.render3d.parse_quality(values.lookup("quality") ?? "high") ?? deadeye.render3d.QUALITY_HIGH
     s.prefs.quality = s.cli_quality ?? saved_q
@@ -41,19 +40,13 @@ priv fn push_shared_candidate(mut dirs: Vec<str>, move dir: str) {
     dirs.push(move dir)
 }
 
-fn AssetStatus.locate_tools(mut status: AssetStatus, root: str) needs { std.sys.Env, std.sys.Fs } {
-    status.depot_available = deadeye.source2.resolve_depot_downloader(root).is_some()
-    status.local_cs2 = deadeye.source2.discover_local_cs2().is_some()
-}
-
 priv fn pack_present(path: str) -> bool needs { std.sys.Fs } {
     let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
     st.kind == .File && st.len > 0
 }
 
-fn App.refresh_assets(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+fn App.refresh_assets(mut s: App) needs { std.sys.Fs } {
     let status = AssetStatus { checked: true }
-    status.locate_tools(s.root)
     let shared_dirs: Vec<str> = []
     push_shared_candidate(mut shared_dirs, s.shared_dir.clone())
     if !s.root.is_empty() {
@@ -179,10 +172,40 @@ fn map_art(dir: str, maps: [str], existing: Map<str, ui.ImageId>, banner: bool) 
         if !deadeye.spatial.valid_map(map) || existing.contains(map) { continue }
         // Bound both dimensions while the pixels wait for the window.
         let pic = if banner { thumbnail("$dir/$map/banner.webp", 384, 1024) }
-            else { thumbnail("$dir/$map/badge.webp", 104, 1024) }
+            else { map_badge("$dir/$map") }
         art.push(MapArt { map: map.clone(), pic: move pic })
     }
     art
+}
+
+// Valve's own logo, or a small radar for maps that have none.
+priv fn map_badge(dir: str) -> image.Image needs { std.sys.Fs } {
+    let logo = thumbnail("$dir/logo.webp", 128, 1024)
+    if logo.w > 0 { return move logo }
+    thumbnail("$dir/badge.webp", 104, 1024)
+}
+
+/// Loads logos for the teams in the library that have not been looked up yet.
+fn App.load_team_logos(mut s: App, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+    let packs = std.path.join(s.root, "maps-v1")
+    let known = deadeye.source2.installed_team_logos(packs)
+    if known.is_empty() { return }
+    let shown: u64 = 0
+    for key in s.library.team_logos.keys_view() {
+        if s.library.team_logos.lookup(key) is .Some(id) && !id.is_none() { shown += 1 }
+    }
+    for e in s.catalog.entries {
+        for name in [e.left.clone(), e.right.clone()] {
+            if shown >= 64 { return }
+            if s.library.team_logos.contains(name) { continue }
+            let id = ui.ImageId.none()
+            if deadeye.source2.find_team_tag(known, name) is .Some(tag) {
+                id = artwork(mut sh, std.path.join(deadeye.source2.team_logo_dir(packs), "$tag.webp"), 128)
+                shown += 1
+            }
+            s.library.team_logos.insert(name.clone(), id)
+        }
+    }
 }
 
 fn App.install_badges(mut s: App, mut sh: ui.Window, move badges: Vec<MapArt>, move banners: Vec<MapArt>) needs { ui.WindowHost } {
@@ -195,6 +218,7 @@ fn App.install_badges(mut s: App, mut sh: ui.Window, move badges: Vec<MapArt>, m
 }
 
 fn App.load_badges(mut s: App, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+    s.load_team_logos(mut sh)
     if s.prefs.maps.is_empty() { return }
     let maps = active_duty_maps(s.library.maps.view_of())
     let badges = map_art(s.prefs.maps, maps.view_of(), s.library.badges, false)
@@ -278,7 +302,7 @@ priv fn App.rebuild_and_reopen(mut s: App, key: str) -> bool {
 }
 
 fn App.show_loaded(mut s: App, move result: Loaded, mut sh: ui.Window)
-    needs { std.sys.Env, std.sys.Fs, ui.WindowHost, deadeye.perspective.Metal } {
+    needs { std.sys.Fs, ui.WindowHost, deadeye.perspective.Metal } {
     if result.order != s.order { return }
     s.loading = ""
     if !result.error.is_empty() {
@@ -392,7 +416,7 @@ fn App.start_open(mut s: App, j: Lanes, key: str, page: Page, bookmark: i64, com
     s.dialog = .None
     let request = OpenRequest { order: s.order, entry: s.catalog.entries[i].clone(), maps: s.prefs.maps.clone(),
         spatial: s.prefs.geometry.clone(), packs: s.prefs.packs.clone(), resources: s.resources.clone(),
-        discover_radar: s.prefs.automatic_maps, compare, no_external: s.no_external_packs() }
+        discover_radar: s.prefs.automatic_maps, compare }
     if j.opens.try_send(move request).is_err() { s.loading = ""; s.post("Finishing the last review. Try again in a moment.", true) }
 }
 
@@ -715,7 +739,7 @@ priv fn App.dispatch_imports(mut s: App, j: Lanes) -> bool needs { std.sys.Proce
 }
 
 fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window, mut connection: deadeye.library.Connection) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, deadeye.perspective.Metal } {
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, deadeye.perspective.Metal } {
     let changed = false
     while true {
         let .Ok(result) = j.lists.try_recv() else { break }
@@ -779,7 +803,7 @@ fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window, mut connection: deadeye.lib
 }
 
 fn App.pack_update(mut s: App, upd: PackProgress, mut sh: ui.Window)
-    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost } {
+    needs { std.sys.Fs, std.tasks.Tasks, ui.WindowHost } {
     if upd.done {
         s.pack_state.active = false
         s.pack_state.phase = ""
@@ -797,9 +821,7 @@ fn App.pack_update(mut s: App, upd: PackProgress, mut sh: ui.Window)
         _ => {
             if s.pack_state.phase != "canceling" { s.pack_state.phase = upd.phase.clone() }
             s.pack_state.map = upd.map.clone()
-            // Installing the download helper reports its own 0 to 100, which is not map progress.
-            let maps_phase = upd.phase == "download" || upd.phase == "pack" || upd.phase == "connect"
-            if maps_phase { s.pack_state.percent = std.num.max(s.pack_state.percent, upd.percent) }
+            s.pack_state.percent = std.num.max(s.pack_state.percent, upd.percent)
             if upd.phase == "download" { s.pack_state.track(upd.bytes_done, upd.bytes_total, std.perf.now_ns()) }
         }
     }
@@ -807,7 +829,7 @@ fn App.pack_update(mut s: App, upd: PackProgress, mut sh: ui.Window)
 
 // A map finished installing. Load its artwork, and unlock the open match if it uses this map.
 priv fn App.map_ready(mut s: App, map: str, mut sh: ui.Window)
-    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost } {
+    needs { std.sys.Fs, std.tasks.Tasks, ui.WindowHost } {
     let maps_dir = std.path.join(s.root, "maps")
     if s.prefs.automatic_maps && s.prefs.maps.is_empty() && (std.sys.Fs.exists(maps_dir) ?? false) {
         s.prefs.maps = maps_dir.clone()
@@ -817,7 +839,7 @@ priv fn App.map_ready(mut s: App, map: str, mut sh: ui.Window)
         let locked = s.replay_locked()
         let (pack_path, shared_dir) = resolve_map_pack(PackLookup {
             map: map.clone(), packs_dir: s.prefs.packs.clone(), root: s.root.clone(),
-            home: std.sys.home_dir() ?? "", resources: s.resources.clone(), no_external: s.no_external_packs(),
+            resources: s.resources.clone(),
         })
         s.pack_path = move pack_path
         s.shared_dir = move shared_dir
@@ -1026,8 +1048,7 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
                 maps: s.wanted_maps(),
                 out_dir: std.path.join(s.root, "maps-v1"),
                 maps_dir: std.path.join(s.root, "maps"),
-                install_tool: s.assets.needs_tool(),
-                no_external: s.no_external_packs(),
+                packs: s.prefs.packs.clone(),
             }
             if j.pack_reqs.try_send(move req).is_ok() {
                 s.pack_state = PackState { active: true, phase: "connect" }

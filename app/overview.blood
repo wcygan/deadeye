@@ -74,6 +74,8 @@ fn App.team_table(s: App, mut v: ui.View<Msg>, team: u64, row_h: f32, wide: bool
             style: color_box(mut v, RAISED) }) { mut v =>
             v.rect("side", ui.Box { w: px(8.0), h: px(8.0), style: mark })
             v.spacer("gap", px(8.0), px(1.0))
+            team_logo(mut v, "logo", s, m.teams[team], 20.0)
+            v.spacer("logo-gap", px(8.0), px(1.0))
             cell(mut v, "team", m.teams[team], .Fill, 14.0, color, ui.FACE_BOLD, .Left)
             columns(mut v, wide, .None, true)
             v.spacer("act", px(36.0), px(1.0))

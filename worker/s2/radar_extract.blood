@@ -429,7 +429,7 @@ pub fn extract_map_radar_from_vpk(
     let upper_webp = encode_image_webp(upper_img, "$map_name radar_upper")?
     publish_atomic_0600(std.path.join(map_dir, "radar_upper.webp"), upper_webp.view_of())?
 
-    // Best-effort 104x104 map badge thumbnail.
+    // Best-effort 104x104 map badge thumbnail, for maps without a logo.
     if (try image.resample(upper_img, BADGE_PX, BADGE_PX, .Lanczos)) is .Ok(badge_img) {
         if (try image.webp_encode(badge_img)) is .Ok(badge_webp) {
             let badge_path = std.path.join(map_dir, "badge.webp")

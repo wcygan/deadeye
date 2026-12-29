@@ -1236,38 +1236,24 @@ test "world3d loading state and sub-tick smooth playback advance cleanly" {
     }
 }
 
-test "resolve_map_pack auto-discovers Striker packs read-only and honors explicit overrides" {
+test "packs come from Deadeye's own folder or one the user chose, and nowhere else" {
     provide { std.sys.MemFs } {
-        let home = "/home"
         let root = "/root"
-        let ext_packs = "/ext/packs"
-        let ext_shared = "/ext/packs/shared"
-        let managed = "/root/maps-v1"
-        let managed_shared = "/root/maps-v1/shared"
-        let settings_dir = "/home/Library/Application Support/Striker"
+        let chosen = "/chosen"
+        std.sys.Fs.make_dir_all("$chosen/shared")?
+        std.sys.write_text("$chosen/de_dust2.pack", "chosen")?
 
-        std.sys.Fs.make_dir_all(settings_dir)?
-        std.sys.Fs.make_dir_all(ext_shared)?
-        std.sys.write_text("$ext_packs/de_dust2.pack", "ext")?
-        std.sys.write_text("$settings_dir/settings.json", "{\"packs\":\"$ext_packs\"}")?
+        let (p0, s0) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone() })
+        assert p0.is_empty() && s0.is_empty()
+        assert discover_default_pack_dir(root, "").is_empty()
+        let (p1, s1) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), packs_dir: chosen.clone() })
+        assert p1 == "$chosen/de_dust2.pack" && s1 == "$chosen/shared"
 
-        // 1. Auto-discovery finds Striker's configured packs dir and shared dir.
-        let (p1, s1) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), home: home.clone() })
-        assert p1 == "$ext_packs/de_dust2.pack"
-        assert s1 == ext_shared
-        assert discover_default_pack_dir(root, home, "") == ext_packs
-
-        // 2. Managed <root>/maps-v1 takes priority over external Striker packs when both exist.
-        std.sys.Fs.make_dir_all(managed_shared)?
-        std.sys.write_text("$managed/de_dust2.pack", "managed")?
-        let (p2, s2) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone(), home: home.clone() })
-        assert p2 == "$managed/de_dust2.pack"
-        assert s2 == managed_shared
-        assert discover_default_pack_dir(root, home, "") == managed
-
-        // 3. Explicit override does NOT leak into external home discovery.
-        let (p3, s3) = resolve_map_pack(PackLookup { map: "de_dust2", packs_dir: "/explicit/empty", root: "/empty-root", home: home.clone() })
-        assert p3.is_empty() && s3.is_empty()
+        std.sys.Fs.make_dir_all("$root/maps-v1/shared")?
+        std.sys.write_text("$root/maps-v1/de_dust2.pack", "managed")?
+        let (p2, s2) = resolve_map_pack(PackLookup { map: "de_dust2", root: root.clone() })
+        assert p2 == "$root/maps-v1/de_dust2.pack" && s2 == "$root/maps-v1/shared"
+        assert discover_default_pack_dir(root, "") == "$root/maps-v1"
     }
 }
 

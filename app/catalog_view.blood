@@ -108,12 +108,14 @@ priv fn App.library_row(s: App, mut v: ui.View<Msg>, i: u64, wide: bool) {
             }
             cell(mut v, "a", e.left, .Fill, 15.0, if left_win { INK } else { SUB },
                 if left_win { ui.FACE_BOLD } else { ui.FACE_MEDIUM }, .Right)
+            team_logo(mut v, "logo-a", s, e.left, 28.0)
             v.row("score", ui.Box { w: px(88.0), h: px(32.0), gap: 5.0, align: .Center, justify: .Center,
                 style: panel(mut v, RAIL, LINE, 6.0) }) { mut v =>
                 cell(mut v, "a", "${e.score_left}", px(28.0), 15.0, if left_win { INK } else { DIM }, ui.FACE_TABULAR_MONO, .Right)
                 text(mut v, "dash", "–", 13.0, DIM, ui.FACE_MEDIUM)
                 cell(mut v, "b", "${e.score_right}", px(28.0), 15.0, if right_win { INK } else { DIM }, ui.FACE_TABULAR_MONO, .Left)
             }
+            team_logo(mut v, "logo-b", s, e.right, 28.0)
             cell(mut v, "b", e.right, .Fill, 15.0, if right_win { INK } else { SUB },
                 if right_win { ui.FACE_BOLD } else { ui.FACE_MEDIUM }, .Left)
             if wide { figure(mut v, "size", file_size(e.size), 86.0, DIM) }
