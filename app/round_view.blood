@@ -115,7 +115,7 @@ fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
         // The UI also invalidates memo regions on window or size changes.
         let stamp = ui.key(r.key).index(s.order).index(r.round).index(n)
             .index(first).index(shown).index(width.to_bits().to_u64()).hash()
-        v.memo("round-buttons", stamp) { mut v =>
+        if v.begin_memo("round-buttons", stamp) is .Some(memo) {
             for i in first..(first + shown) {
                 let rnd = r.summary.rounds[i]
                 let active = i == r.round
@@ -146,6 +146,7 @@ fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
                     }
                 }
             }
+            v.end_memo(move memo)
         }
         if needs_nav {
             icon_button(mut v, "next", "chevron.right", "Next round", .Quiet, .ChangeRound(1))

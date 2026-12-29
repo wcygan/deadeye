@@ -1,6 +1,6 @@
 # Verify Deadeye
 
-Run from the repository root on an Apple Silicon Mac with a Metal device, Xcode Command Line Tools and Blood 0.0.19. The native tests need a graphical session even in headless mode. The initial dependency fetch needs network access unless the packages are cached. Tests of actual recordings use local files you have permission to review.
+Run from the repository root on an Apple Silicon Mac with a Metal device, Xcode Command Line Tools and Blood 0.0.25. The native tests need a graphical session even in headless mode. The initial dependency fetch needs network access unless the packages are cached. Tests of actual recordings use local files you have permission to review.
 
 ## Verification of the performance changes
 

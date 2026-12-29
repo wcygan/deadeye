@@ -144,28 +144,30 @@ fn MarkerLayout.entries(m: MarkerLayout) -> [PlayerLabel] {
 fn App.utility(s: App, mut v: ui.View<Msg>, side: f32, mut occupied: MarkerLayout) {
     let view = s.radar.view
     let r = s.review
-    v.col("utility", ui.Box.fill()) { mut v =>
-        for e in r.frame.utility {
-            if view.transform.lower(e.z) != s.camera.lower { continue }
-            let p = view.xy(e.x, e.y, side)
-            if !e.path.is_empty() {
-                let color = if e.kind == "flashbang" { INK } else if e.kind == "hegrenade" { DANGER } else { T }
-                bordered(mut v, around(p, 4.0), 4.0, rgb(color), 1.4, rgb(LENS_BG))
-                continue
-            }
-            let smoke = e.kind == "smoke"
-            let radius = view.radius(if smoke { deadeye.spatial.SMOKE_RADIUS } else { deadeye.spatial.FIRE_RADIUS }, side)
-            if !view.visible(p, side, radius) { continue }
-            let color: u32 = if smoke { 0xC5D0D7 } else { 0xFF7237 }
-            bordered(mut v, around(p, radius), radius, ui.Color.from_rgb(color, if smoke { 0.44 } else { 0.40 }), 1.25, rgb(color))
-            let left = std.f64.ceil((e.end - r.tick).to_f64() / r.summary.rate).to_i32()
-            if left > 0 && radius >= 12.0 {
-                let timer = ui.Rect { x: p.x - 12.0, y: p.y - 8.0, w: 24.0, h: 16.0 }
-                occupied.add(timer)
-                mark_text(mut v, "${left}s", timer.x, timer.y, timer.w, timer.h, 11.0, if smoke { RAIL } else { INK })
-            }
+    // A drag probe skips closure bodies beside its target. Open this container
+    // explicitly so timers still reserve space for the clickable names.
+    let group = v.open_col("utility", ui.Box.fill())
+    for e in r.frame.utility {
+        if view.transform.lower(e.z) != s.camera.lower { continue }
+        let p = view.xy(e.x, e.y, side)
+        if !e.path.is_empty() {
+            let color = if e.kind == "flashbang" { INK } else if e.kind == "hegrenade" { DANGER } else { T }
+            bordered(mut v, around(p, 4.0), 4.0, rgb(color), 1.4, rgb(LENS_BG))
+            continue
+        }
+        let smoke = e.kind == "smoke"
+        let radius = view.radius(if smoke { deadeye.spatial.SMOKE_RADIUS } else { deadeye.spatial.FIRE_RADIUS }, side)
+        if !view.visible(p, side, radius) { continue }
+        let color: u32 = if smoke { 0xC5D0D7 } else { 0xFF7237 }
+        bordered(mut v, around(p, radius), radius, ui.Color.from_rgb(color, if smoke { 0.44 } else { 0.40 }), 1.25, rgb(color))
+        let left = std.f64.ceil((e.end - r.tick).to_f64() / r.summary.rate).to_i32()
+        if left > 0 && radius >= 12.0 {
+            let timer = ui.Rect { x: p.x - 12.0, y: p.y - 8.0, w: 24.0, h: 16.0 }
+            occupied.add(timer)
+            mark_text(mut v, "${left}s", timer.x, timer.y, timer.w, timer.h, 11.0, if smoke { RAIL } else { INK })
         }
     }
+    v.end(move group)
 }
 
 fn MapView.label_rect(m: MapView, p: ui.canvas.Pt, radius: f32, width: f32, side: f32, occupied: [PlayerLabel]) -> Option<ui.Rect> {
@@ -320,7 +322,10 @@ fn App.radar_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
         let occupied = MarkerLayout {}
         s.utility(mut v, side, mut occupied)
         v.canvas("facing", size) { mut c, _ => s.direction(mut c, side, radius) }
-        v.stack("markers", ui.Box.fill()) { mut v => s.markers(mut v, side, radius, mut occupied) }
+        // Input needs the name rectangles, so this body must run on a drag probe too.
+        let markers = v.open_stack("markers", ui.Box.fill())
+        s.markers(mut v, side, radius, mut occupied)
+        v.end(move markers)
         if s.layer.aggregate() { s.group_pin(mut v, side) }
         stage_input(mut v, "Radar. Select a marker or name, or drag to pan.", occupied.entries())
     }

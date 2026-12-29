@@ -12,7 +12,7 @@ Review a Counter-Strike 2 match offline. Pick a death, press Space and watch the
 
 Deadeye 0.1.0 is a native Blood application for Apple Silicon. Open `dist/Deadeye.app` if you already have a local build. Drag an uncompressed `.dem` onto the window or press **⌘O** to choose files and folders. A single import opens the match overview from Library or Imports. Review works without launching CS2, creating an account or connecting to the network.
 
-For a new build, install Blood 0.0.19 and Xcode Command Line Tools. Run from the repository root. The first dependency fetch needs network access.
+For a new build, install Blood 0.0.25 and Xcode Command Line Tools. Run from the repository root. The first dependency fetch needs network access.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -66,7 +66,7 @@ blood build --opt 3 --lto thin -o ./deadeye
 
 [Testing](TESTING.md) includes real recordings, screenshots, offline verification, interruption tests and measurements. [Architecture](ARCHITECTURE.md) explains the worker, SQLite library, replay clock and Metal renderer.
 
-[package.blood](package.blood) pins the [Bloodhound library](https://github.com/wcygan/bloodhound/tree/7c81bba306a2623f00f946efa74e04d62940cc0c/lib) by commit. Keep [package.lock](package.lock) with it. A build has no dependency on local checkouts outside this repository.
+[package.blood](package.blood) pins the [Bloodhound library](https://github.com/wcygan/bloodhound/tree/6cba0fa63fd9845cd987d5c258497d90c379999b/lib) by commit. Keep [package.lock](package.lock) with it. A build has no dependency on local checkouts outside this repository.
 
 [Product spec](SPEC.md) · [User stories](STORIES.md) · [Interface guide](design/README.md) · [Original interactive study](design/review.html) · [Implementation plan](PLAN.md)
 

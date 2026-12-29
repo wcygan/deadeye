@@ -1,7 +1,7 @@
 namespace deadeye.telemetry
 
 /// Bloodhound commit pinned in `package.blood` and `worker/cache.blood`.
-pub const BLOODHOUND_REV: str = "87ac4c86bee30455a8d7c6f942383559793a7160"
+pub const BLOODHOUND_REV: str = "6cba0fa63fd9845cd987d5c258497d90c379999b"
 
 /// Explicit caveat emitted in closed JSON telemetry reports.
 /// Never equate wall_ns - cpu_time_ns with scheduler delay.

@@ -101,7 +101,7 @@ priv fn stage_checked_host(path: str, body: [u8], native_fs: bool) -> std.sys.At
     write_checked_file(move file, body)?
 }
 
-priv const REVISION: str = "87ac4c86bee30455a8d7c6f942383559793a7160"
+priv const REVISION: str = "6cba0fa63fd9845cd987d5c258497d90c379999b"
 priv const SCHEMA: u32 = 2
 priv const SAMPLE_TICKS: i32 = 4
 pub const DEFAULT_DATASETS: u32 = bloodhound.datasets.DS_ALL
