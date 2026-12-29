@@ -61,6 +61,7 @@ BLOOD_NO_VERDICT_CACHE=1 DEADEYE_PACKS_DIR="/path/to/packs" \
   blood test --show-output -k render3d
 BLOOD_NO_VERDICT_CACHE=1 DEADEYE_LIBRARY_BENCH=10000 \
   blood test --release --show-output --timeout 120 -k 'library scale'
+scripts/test-window.sh
 scripts/test-drop.sh
 scripts/verify-offline.sh "$demo"
 scripts/test-interruption.sh "$demo"

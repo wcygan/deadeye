@@ -186,7 +186,8 @@ priv fn App.jt_nav_pill(s: App, mut v: ui.View<Msg>) {
         bg: .Some(rgba(0x000000, 0.35))
         radius: 6.0
     })
-    v.col("jt-nav", ui.Box { h: .Fill, align: .Start, justify: .Start, pad: ui.Insets { left: 14.0, top: 12.0 } }) { mut v =>
+    // The macOS window buttons float over the top-left corner of the full-window view.
+    v.col("jt-nav", ui.Box { h: .Fill, align: .Start, justify: .Start, pad: ui.Insets { left: 84.0, top: 12.0 } }) { mut v =>
         v.row("pill", ui.Box { w: .Hug, h: px(32.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(5.0, 3.0), style: pill_style }) { mut v =>
             jt_nav_icon(mut v, "library", "chevron.left", "Back to Match library", false, .Go(.Library))
             v.row("mode-seg", ui.Box { w: .Hug, h: px(26.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(2.0, 2.0), style: seg_style }) { mut v =>

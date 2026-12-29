@@ -144,8 +144,6 @@ void deye_preallocate(int32_t fd, uint64_t length) {
 }
 
 extern void *blood_mac_nswindow(uint64_t host);
-typedef void (*DeyeDesktopPostPass)(void *, void *, void *, void *, uint32_t, uint32_t, float);
-extern void blood_mac_set_post_pass(uint64_t host, DeyeDesktopPostPass fn, void *context);
 
 // Finder may send its first open-documents event during finishLaunching,
 // before the UI host hands the application its window.
@@ -271,18 +269,10 @@ static __weak DeadeyeDropTarget *target;
 static __weak CAMetalLayer *metalLayer;
 static id occlusionObserver;
 static id closeObserver;
-static id<MTLCommandBuffer> lastUiCommand;
-static uint64_t liveHostHandle;
-static BOOL clearedWhileOccluded;
+static BOOL skippedWhileHidden;
 static BOOL needsRedraw;
 
 static id gPlaybackActivity = nil;
-
-static void track_ui_command(void *context, void *device, void *command, void *targetTex,
-                             uint32_t width, uint32_t height, float scale) {
-    (void)context; (void)device; (void)targetTex; (void)width; (void)height; (void)scale;
-    lastUiCommand = (__bridge id<MTLCommandBuffer>)command;
-}
 
 static void clear_live_window_hooks(void) {
     if (occlusionObserver) {
@@ -293,13 +283,8 @@ static void clear_live_window_hooks(void) {
         [NSNotificationCenter.defaultCenter removeObserver:closeObserver];
         closeObserver = nil;
     }
-    if (liveHostHandle) {
-        blood_mac_set_post_pass(liveHostHandle, NULL, NULL);
-        liveHostHandle = 0;
-    }
-    lastUiCommand = nil;
     metalLayer = nil;
-    clearedWhileOccluded = NO;
+    skippedWhileHidden = NO;
     needsRedraw = NO;
 }
 
@@ -340,7 +325,6 @@ void deye_set_playback_activity(uint64_t active) {
         } else if (gPlaybackActivity) {
             [[NSProcessInfo processInfo] endActivity:gPlaybackActivity];
             gPlaybackActivity = nil;
-            lastUiCommand = nil;
         }
     }
 }
@@ -351,33 +335,20 @@ uint64_t deye_take_redraw(void) {
     return 1;
 }
 
-void deye_prepare_present(uint64_t host) {
+// Returns 0 while the window is hidden, so the caller skips that frame. WindowServer stops
+// taking frames from a hidden window and nextDrawable would block for a second. Never clear the
+// layer's contents instead: that detaches it from the compositor and the window stays blank.
+uint64_t deye_prepare_present(uint64_t host) {
     @autoreleasepool {
         NSWindow *window = reviewWindow;
         if (!window && host) window = (__bridge NSWindow *)blood_mac_nswindow(host);
-        CAMetalLayer *ml = metalLayer;
-        if (!ml && window) {
-            ml = find_metal_layer(window.contentView);
-            metalLayer = ml;
-        }
-        if (!ml) return;
-        if (ml.displaySyncEnabled) ml.displaySyncEnabled = NO;
+        if (!metalLayer && window) metalLayer = find_metal_layer(window.contentView);
+        if (metalLayer.displaySyncEnabled) metalLayer.displaySyncEnabled = NO;
         if (window && !(window.occlusionState & NSWindowOcclusionStateVisible)) {
-            // WindowServer stops draining CAImageQueue when a window transitions
-            // to occluded. Clearing layer.contents detaches pinned IOSurfaces
-            // and draining the prior UI command buffer prevents all 3 drawables
-            // from filling the queue and blocking nextDrawable for 1.0 s.
-            ml.contents = nil;
-            clearedWhileOccluded = YES;
-            id<MTLCommandBuffer> prev = lastUiCommand;
-            if (prev && prev.status != MTLCommandBufferStatusCompleted &&
-                prev.status != MTLCommandBufferStatusError) {
-                [prev waitUntilCompleted];
-            }
-            lastUiCommand = nil;
-        } else {
-            clearedWhileOccluded = NO;
+            skippedWhileHidden = YES;
+            return 0;
         }
+        return 1;
     }
 }
 
@@ -402,31 +373,20 @@ uint64_t deye_setup(uint64_t host) {
         for (NSView *view in views) [root addSubview:view];
         // Deadeye paces frames explicitly to the screen refresh period. Disabling
         // CAMetalLayer displaySync prevents QuartzCore's nextDrawable scanout wait
-        // (WindowServer still composites tear-free), and detaching layer contents
-        // on occlusion prevents WindowServer's stalled CAImageQueue from blocking
-        // nextDrawable for 1.0 s when covered, hidden, or on another Space.
+        // (WindowServer still composites tear-free).
         CAMetalLayer *ml = find_metal_layer(root);
         if (ml) {
             ml.displaySyncEnabled = NO;
             metalLayer = ml;
         }
-        liveHostHandle = host;
-        blood_mac_set_post_pass(host, track_ui_command, NULL);
         occlusionObserver = [NSNotificationCenter.defaultCenter
             addObserverForName:NSWindowDidChangeOcclusionStateNotification
                         object:window
                          queue:nil
                     usingBlock:^(NSNotification *n) {
                         NSWindow *w = (NSWindow *)n.object;
-                        CAMetalLayer *layer = metalLayer;
-                        if (!w || !layer) return;
-                        if (!(w.occlusionState & NSWindowOcclusionStateVisible)) {
-                            if (gPlaybackActivity || lastUiCommand) {
-                                layer.contents = nil;
-                                clearedWhileOccluded = YES;
-                            }
-                        } else if (clearedWhileOccluded) {
-                            clearedWhileOccluded = NO;
+                        if (skippedWhileHidden && (w.occlusionState & NSWindowOcclusionStateVisible)) {
+                            skippedWhileHidden = NO;
                             needsRedraw = YES;
                         }
                     }];

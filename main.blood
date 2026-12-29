@@ -484,7 +484,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                         s.sync_world3d(mut sh, w.vp())
                         s.prepare_scene(mut w, mut sh)
                         let cap_kind = w.step_host(s, mut sh)
-                        if display.will_present(sh, cap_kind, false) { Desktop.prepare_present(sh.host_handle()) }
+                        if display.will_present(sh, cap_kind, false) { let _ = Desktop.prepare_present(sh.host_handle()) }
                         let _ = display.submit(mut sh, mut w, cap_kind, false)
                         if !capture(sh, out.screenshot) {
                             out.ok = false
@@ -553,8 +553,10 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                 Desktop.set_playback_activity(if active { 1 } else { 0 })
                 playback_activity = active
             }
-            if display.will_present(sh, kind, active) { Desktop.prepare_present(sh.host_handle()) }
-            let presented = display.submit(mut sh, mut w, kind, active)
+            // A hidden window takes no frames. Becoming visible requests a full redraw. Timed runs
+            // always submit, so a covered window shows up as a failed measurement.
+            let hidden = display.will_present(sh, kind, active) && Desktop.prepare_present(sh.host_handle()) == 0
+            let presented = if hidden && !paced { false } else { display.submit(mut sh, mut w, kind, active) }
             let t_after_submit = std.perf.now_ns()
             if opening_audio && s.audio.attempted { s.review.last_ns = t_after_submit }
             let starting = paced && meter.previous == 0
@@ -615,7 +617,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
             } else if !active {
                 next_frame_ns = 0
             }
-            let delay: u64 = if active || foreground_active {
+            let delay: u64 = if hidden && !paced { 33 } else if active || foreground_active {
                 if next_frame_ns > 0 { 0 } else { 1 }
             } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading || s.pack_state.active { 8 } else if s.dev_mode { 16 } else { 80 }
             if w.quit || !s.poll(mut sh, mut w, delay, mut into) {
