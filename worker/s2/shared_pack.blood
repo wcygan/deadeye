@@ -687,6 +687,7 @@ pub fn run_pack_shared(
     vpk_dir: str,
     out_dir: str,
     game_build: str,
+    trimmed: Set<str> = Set.new(),
 ) -> SharedPackOutcome needs { std.sys.Fs } fails { Error } {
     let outcome = SharedPackOutcome.empty(out_dir)
 
@@ -708,6 +709,7 @@ pub fn run_pack_shared(
     }
     let pak = Vpk.open(pak_path)?
     defer Vpk.close(move pak)
+    pak.trimmed = trimmed.clone()
 
     let build_str = if game_build.is_empty() { "local" } else { game_build.clone() }
 

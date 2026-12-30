@@ -31,7 +31,7 @@ Visible window checks included the macOS picker with one and multiple files, lau
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
-blood pkg fetch --frozen
+blood pkg fetch
 blood check
 BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching
 blood lint

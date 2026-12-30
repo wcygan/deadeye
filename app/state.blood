@@ -1,7 +1,7 @@
 namespace deadeye
 
 @derive(Copy, Eq)
-enum Page { Library, Saved, Imports, Settings, Overview, Radar, World }
+enum Page { Welcome, Library, Saved, Imports, Settings, Overview, Radar, World }
 
 @derive(Copy, Eq)
 enum Dialog { None, Moments, Note, Shortcuts, Storage, DeleteNote, Remove, Clear, Assets, Metrics, Economy, Log, Compare, Maps, Sort }
@@ -137,6 +137,8 @@ struct Preferences {
     xray: bool = false
     audio_muted: bool = false
     audio_volume: f32 = 0.85
+    /// The Welcome page was left once, so it no longer opens by itself.
+    welcomed: bool = false
     maps: str = ""
     automatic_maps: bool = false
     geometry: str = ""
@@ -200,6 +202,10 @@ struct AssetStatus {
     has_cues: bool = false
     installed_maps: Vec<InstalledMap> = []
     total_pack_bytes: u64 = 0
+    /// An earlier download stopped before every map was installed.
+    unfinished: bool = false
+    /// Active Duty maps without a photo from Valve.
+    photos_missing: u64 = 0
 }
 
 fn AssetStatus.shared_ready(a: AssetStatus) -> bool {
@@ -226,6 +232,11 @@ struct PackState {
     rate: f64 = 0.0
     mark_ns: u64 = 0
     mark_bytes: u64 = 0
+    /// When progress was last reported, and when it last included new data.
+    seen_ns: u64 = 0
+    moved_ns: u64 = 0
+    /// Nothing has arrived for a few seconds, usually because the connection dropped.
+    stalled: bool = false
     /// Maps that cannot be installed, with the reason.
     failed: Map<str, str> = Map.new()
     last_error: str = ""
@@ -289,6 +300,9 @@ struct App {
     pack_path: str = ""
     shared_dir: str = ""
     pack_state: PackState = PackState {}
+    motion: SetupMotion = SetupMotion {}
+    /// The macOS Reduce Motion setting.
+    reduce_motion: bool = false
     assets: AssetStatus = AssetStatus {}
     world3d: deadeye.render3d.World = deadeye.render3d.World.empty()
     overlay: deadeye.render3d.RenderOverlay = deadeye.render3d.RenderOverlay {}
@@ -376,6 +390,7 @@ fn App.navigate(mut s: App, page: Page) {
     if page.match_view() && !s.review.ready() { return }
     if page != s.page {
         if (page == .Settings || page == .Imports) && s.page != .Settings && s.page != .Imports { s.prior = s.page }
+        if s.page == .Welcome && !s.prefs.welcomed { s.prefs.welcomed = true; s.tasks.push(.Settings) }
         if s.page == .Library || s.page == .Saved { s.origin = s.page }
         if page.playback() && !s.page.playback() && s.page != .Settings && s.page != .Imports {
             s.return_to = s.page
@@ -403,6 +418,7 @@ fn App.navigate(mut s: App, page: Page) {
             if !s.world_loaded { s.world_attempted = false }
             if !s.world3d.ready && !s.world3d_loading { s.world3d_attempted = false }
         }
+        s.motion.look = true
         if page == .Settings { s.tasks.push(.Storage); s.tasks.push(.RefreshAssets) }
         s.page = page
         s.keys = CameraKeys {}

@@ -40,8 +40,8 @@ Lock {
       name: "depotfetch"
       url: "https://github.com/wcygan/depotfetch.git"
       version: "0.1.0"
-      commit: "2ea9818f67298623866bf143811b40649c63c3d0"
-      hash: "blake3:2243037f03e8d565962fa11756a3598c8998f299342d4899f0ce0f54ac922f17"
+      commit: "205b50ceea495f0d404d75eb6a375b52f9ed779a"
+      hash: "blake3:4591936b1a1a2332c9869717c1fe6a6a129290ad83e2e44b0600e57a749d7951"
       path: "lib"
       deps: ["http", "proto", "zip"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]

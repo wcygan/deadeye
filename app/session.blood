@@ -56,7 +56,7 @@ struct DevAck {
 
 fn page_slug(p: Page) -> str {
     match p {
-        .Library | .Imports => "library"
+        .Library | .Imports | .Welcome => "library"
         .Saved => "saved"
         .Settings => "settings"
         .Overview => "overview"
@@ -68,6 +68,7 @@ fn page_slug(p: Page) -> str {
 fn parse_page_slug(raw: str) -> Option<Page> {
     match raw {
         "library" => .Some(.Library)
+        "welcome" => .Some(.Welcome)
         "saved" | "bookmarks" => .Some(.Saved)
         "settings" => .Some(.Settings)
         "overview" => .Some(.Overview)

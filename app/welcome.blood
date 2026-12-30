@@ -1,0 +1,332 @@
+namespace deadeye
+
+// First launch. Deadeye needs Valve's map files before it can replay anything, so this page gets
+// them and shows Valve's map photos meanwhile. It appears until the user leaves it once.
+
+/// The Valve photo of one map: a small one for tiles, and a large one while the Welcome page is open.
+@derive(Copy)
+struct MapPhoto {
+    tile: ui.ImageId = ui.ImageId.none()
+    hero: ui.ImageId = ui.ImageId.none()
+}
+
+struct PhotoRequest {
+    map: str
+    paths: Vec<str>
+    hero: bool
+}
+
+struct PhotoResult {
+    map: str
+    tile: image.Image
+    hero: image.Image
+}
+
+/// What moves on the setup pages.
+struct SetupMotion {
+    /// Advances only while something should move.
+    seconds: f64 = 0.0
+    last_ns: u64 = 0
+    moving: bool = false
+    /// Fraction the bar shows. It follows the real one smoothly.
+    shown: f32 = 0.0
+    photos: Map<str, MapPhoto> = Map.new()
+    /// Maps already asked for, and whether the large photo was included.
+    asked: Map<str, bool> = Map.new()
+    /// Photo files may have changed since they were last looked for.
+    look: bool = true
+    slide: str = ""
+    before: str = ""
+    slide_at: f64 = 0.0
+}
+
+priv const SLIDE_S: f64 = 7.0
+priv const FADE_S: f64 = 1.2
+priv const TILE_PX: u32 = 384
+
+fn photo_work(reqs: std.sync.Channel<PhotoRequest>, done: std.sync.Channel<PhotoResult>) needs { std.sys.Fs } {
+    loop {
+        let .Ok(req) = try reqs.recv() else { break }
+        if reqs.is_closed() { break }
+        for path in req.paths {
+            let hero = read_image(path)
+            if hero.w == 0 || hero.h == 0 { continue }
+            let small = std.num.max(1u32, (hero.h.to_u64() * TILE_PX.to_u64() / hero.w.to_u64()).to_u32())
+            let .Ok(tile) = try image.resample(hero, TILE_PX, small, .Lanczos) else { continue }
+            if !req.hero { hero = empty_image() }
+            let _ = done.send(PhotoResult { map: req.map.clone(), tile: move tile, hero: move hero })
+            break
+        }
+    }
+}
+
+/// True on pages that show the photo tiles.
+priv fn App.shows_photos(s: App) -> bool {
+    s.page == .Welcome || s.page == .Settings || (s.page.playback() && s.replay_locked())
+}
+
+priv fn App.ask_photos(mut s: App, j: Lanes) needs { std.sys.Fs } {
+    let large = s.page == .Welcome
+    for map in active_duty_list() {
+        if s.motion.asked.lookup(map) is .Some(had_large) && (had_large || !large) { continue }
+        let paths: Vec<str> = []
+        for dir in [std.path.join(s.root, "maps"), s.prefs.maps.clone()] {
+            if dir.is_empty() { continue }
+            let path = deadeye.source2.map_photo_file(dir, map)
+            if !paths.contains(path) && pack_present(path) { paths.push(move path) }
+        }
+        if paths.is_empty() { continue }
+        if j.photo_reqs.try_send(PhotoRequest { map: map.clone(), paths: move paths, hero: large }).is_ok() {
+            s.motion.asked.insert(map.clone(), large)
+        }
+    }
+}
+
+fn App.take_photos(mut s: App, j: Lanes, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = false
+    while true {
+        let .Ok(res) = j.photo_done.try_recv() else { break }
+        let photo = s.motion.photos.lookup(res.map) ?? MapPhoto {}
+        if photo.tile.is_none() { photo.tile = upload_artwork(mut sh, res.tile) }
+        if photo.hero.is_none() && s.page == .Welcome { photo.hero = upload_artwork(mut sh, res.hero) }
+        s.motion.photos.insert(res.map.clone(), photo)
+        changed = true
+    }
+    changed
+}
+
+/// Large photos take about 4 MB each and only the Welcome page shows them.
+priv fn App.drop_large_photos(mut s: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    for map in active_duty_list() {
+        let .Some(photo) = s.motion.photos.lookup(map) else { continue }
+        if photo.hero.is_none() { continue }
+        sh.release_image(photo.hero)
+        s.motion.photos.insert(map.clone(), MapPhoto { tile: photo.tile })
+        s.motion.asked.insert(map.clone(), false)
+    }
+    s.motion.slide = ""
+    s.motion.before = ""
+}
+
+fn SetupMotion.has_hero(m: SetupMotion, map: str) -> bool {
+    if m.photos.lookup(map) is .Some(photo) { return !photo.hero.is_none() }
+    false
+}
+
+/// Moves to the next photo when the current one has been shown long enough.
+priv fn SetupMotion.advance_slide(mut m: SetupMotion) {
+    if !m.slide.is_empty() && m.seconds - m.slide_at < SLIDE_S { return }
+    let maps = active_duty_list()
+    let start: u64 = 0
+    for i in 0..maps.len() { if maps[i] == m.slide { start = i + 1 } }
+    for k in 0..maps.len() {
+        let map = maps[(start + k) % maps.len()]
+        if map == m.slide || !m.has_hero(map) { continue }
+        m.before = std.mem.replace(mut m.slide, map.clone())
+        m.slide_at = m.seconds
+        return
+    }
+}
+
+/// Fraction of the whole installation, finer than the whole percent the downloader reports.
+fn PackState.fraction(p: PackState) -> f32 {
+    let bytes = if p.bytes_total == 0 { 0.0 } else { p.bytes_done.to_f64() / p.bytes_total.to_f64() * 0.96 }
+    std.f32.clamp(std.f32.max(p.percent.to_f32() / 100.0, bytes.to_f32()), 0.0, 1.0)
+}
+
+/// Advances the cog, the liquid and the photos. Returns true when the window should be redrawn.
+fn App.move_setup(mut s: App, j: Lanes, mut sh: ui.Window, now: u64) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let changed = s.take_photos(j, mut sh)
+    if s.page != .Welcome && !s.motion.slide.is_empty() { s.drop_large_photos(mut sh) }
+    let photos = s.shows_photos()
+    if photos && s.motion.look {
+        s.motion.look = false
+        s.ask_photos(j)
+    }
+    let working = s.pack_state.active && (photos || s.page == .Library || s.page == .Imports)
+    s.motion.moving = working || (s.page == .Welcome && s.motion.photos.len() > 0)
+    if !s.motion.moving {
+        s.motion.last_ns = 0
+        s.motion.shown = s.pack_state.fraction()
+        return changed
+    }
+    if s.motion.last_ns == 0 { s.motion.last_ns = now; return true }
+    // About 60 pictures a second, whatever the display offers.
+    let gone = now - s.motion.last_ns
+    if gone < 14_000_000 { return changed }
+    s.motion.last_ns = now
+    s.motion.step(std.f64.min(gone.to_f64() / 1e9, 0.1), s.pack_state.fraction(), s.pack_state.active && !s.pack_state.stalled)
+    if s.page == .Welcome { s.motion.advance_slide() }
+    true
+}
+
+fn SetupMotion.step(mut m: SetupMotion, dt: f64, target: f32, flowing: bool) {
+    m.seconds += dt
+    if target < m.shown || !flowing { m.shown = target; return }
+    m.shown += (target - m.shown) * std.f32.min(1.0, dt.to_f32() * 2.5)
+}
+
+/// Time for the drawings. It stands still for Reduce Motion and while nothing arrives.
+fn App.drawing_seconds(s: App) -> f32 {
+    if s.reduce_motion || !s.pack_state.active || s.pack_state.stalled { return 0.6 }
+    // Keep precision after hours without a visible jump in the drawings.
+    (s.motion.seconds % 3600.0).to_f32()
+}
+
+/// Photo tiles for every map: dim until installed, outlined while being built.
+fn App.photo_tiles(s: App, mut v: ui.View<Msg>, width: f32, gap: f32) {
+    let maps = active_duty_list()
+    let count = maps.len().to_f32()
+    let w = (width - gap * (count - 1.0)) / count
+    let h = std.f32.round(w * 9.0 / 16.0)
+    let size: f32 = if w < 100.0 { 11.0 } else { 13.0 }
+    v.row("maps", ui.Box { gap }) { mut v =>
+        for m in maps {
+            let ready = s.assets.shared_ready() && s.map_installed(m)
+            let busy = s.pack_state.active && s.pack_state.phase == "pack" && s.pack_state.map == m
+            let name = map_name(m)
+            v.col("map-$m", ui.Box { w: px(w), gap: 5.0 }) { mut v =>
+                v.describe(0, if ready { "$name, ready" } else if busy { "$name, being built" } else { "$name, waiting" })
+                let frame = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 6.0, clip_children: true })
+                v.stack("frame", ui.Box { h: px(h), style: frame }) { mut v =>
+                    let photo = s.motion.photos.lookup(m) ?? MapPhoto {}
+                    if !photo.tile.is_none() {
+                        let style = v.style(ui.Style { opacity: if ready || busy { 1.0 } else { 0.16 }, fade_enter: true })
+                        v.image_styled("photo", ui.Size { w, h }, photo.tile, style)
+                    } else {
+                        v.row("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => badge(mut v, s, m, std.f32.round(h * 0.55)) }
+                    }
+                    let edge = if busy { rgb(ACTION) } else if ready { rgba(GOOD, 0.55) } else { rgba(INK, 0.10) }
+                    v.rect("edge", ui.Box { h: .Fill, style: v.style(ui.Style { border: .Some(edge), border_w: if busy { 2.0 } else { 1.0 }, radius: 6.0 }) })
+                }
+                cell(mut v, "name", name, .Fill, size, if ready { GOOD } else if busy { INK } else { SUB }, ui.FACE_SEMIBOLD, .Center)
+            }
+        }
+    }
+}
+
+priv fn SetupMotion.hero_layer(m: SetupMotion, mut v: ui.View<Msg>, key: str, map: str, age: f64, opacity: f32, still: bool) {
+    let .Some(photo) = m.photos.lookup(map) else { return }
+    if photo.hero.is_none() { return }
+    let w = v.width()
+    let h = v.height()
+    // Lay the 16:9 photo out inside the window, then scale it up until it covers the window.
+    let fit_w = std.f32.min(w, h * 16.0 / 9.0)
+    let fit_h = fit_w * 9.0 / 16.0
+    let zoom = if still { 1.0 } else { 1.0 + 0.06 * (age / (SLIDE_S + FADE_S)).to_f32() }
+    let style = v.style(ui.Style { opacity, scale: std.f32.max(w / fit_w, h / fit_h) * zoom })
+    v.col(key, ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.image_styled("photo", ui.Size { w: fit_w, h: fit_h }, photo.hero, style)
+    }
+}
+
+priv fn App.welcome_photos(s: App, mut v: ui.View<Msg>) {
+    let m: view SetupMotion = s.motion
+    let clip = v.style(ui.Style { bg: .Some(rgb(RAIL)), clip_children: true })
+    v.stack("photos", ui.Box { h: .Fill, style: clip }) { mut v =>
+        let age = m.seconds - m.slide_at
+        let fade = std.f64.clamp(age / FADE_S, 0.0, 1.0).to_f32()
+        if fade < 1.0 && !m.before.is_empty() { m.hero_layer(mut v, "before", m.before, SLIDE_S + age, 1.0, s.reduce_motion) }
+        if !m.slide.is_empty() { m.hero_layer(mut v, "slide", m.slide, age, fade, s.reduce_motion) }
+        let h = v.height()
+        let top = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgba(RAIL, 0.72), to: rgba(RAIL, 0.0), vertical: true }) })
+        let mid = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgba(RAIL, 0.0), to: rgba(RAIL, 0.86), vertical: true }) })
+        let low = v.style(ui.Style { gradient: .Some(ui.Gradient { from: rgba(RAIL, 0.86), to: rgba(RAIL, 0.99), vertical: true }) })
+        let floor = v.style(ui.Style { bg: .Some(rgba(RAIL, 0.99)) })
+        v.col("shade", ui.Box.fill()) { mut v =>
+            v.rect("top", ui.Box { h: px(110.0), style: top })
+            v.space()
+            // The page's text always covers about the same height, so the shade does too.
+            v.rect("mid", ui.Box { h: px(std.f32.min(230.0, h * 0.32)), style: mid })
+            v.rect("low", ui.Box { h: px(110.0), style: low })
+            v.rect("floor", ui.Box { h: px(230.0), style: floor })
+        }
+    }
+}
+
+priv fn App.welcome_words(s: App, complete: bool) -> (str, str) {
+    let p: view PackState = s.pack_state
+    if complete { return ("You're ready", "Every map, player, weapon and sound is installed. Replays now work offline.") }
+    if p.active { return ("Getting your CS2 maps", "Deadeye builds its 2D and 3D replays from Valve's own files. This happens once.") }
+    if !p.last_error.is_empty() { return ("The download stopped", p.last_error.clone()) }
+    if p.last_canceled { return ("Download paused", "Resume continues where it stopped.") }
+    if s.assets.unfinished { return ("Welcome back", UNFINISHED.clone()) }
+    ("Welcome to Deadeye", "Review CS2 demos in 2D and 3D, offline. First, get the maps, players, weapons and sounds from Valve.")
+}
+
+/// Before the first download there are no photos to show, so the page is only a greeting.
+priv fn App.welcome_greeting(s: App, mut v: ui.View<Msg>) {
+    let (heading, words) = s.welcome_words(false)
+    v.col("page", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+        if !s.logo.is_none() { v.image("mark", ui.Size { w: 216.0, h: 72.0 }, s.logo) }
+        v.spacer("a", px(1.0), px(10.0))
+        text(mut v, "heading", heading, 34.0, INK, ui.FACE_BOLD)
+        text(mut v, "words", words, 15.0, if s.pack_state.last_error.is_empty() { SUB } else { DANGER }, ui.FACE_MEDIUM)
+        v.spacer("b", px(1.0), px(6.0))
+        v.row("actions", ui.Box { w: .Hug, h: px(36.0), gap: 10.0, align: .Center }) { mut v =>
+            action(mut v, "install", s.setup_button(), .Primary, .Request(.InstallAssets))
+            action(mut v, "library", "Not now", .Bare, .Go(.Library))
+        }
+        text(mut v, "sizes", SETUP_SIZES, 12.0, DIM, ui.FACE_MEDIUM)
+    }
+}
+
+fn App.welcome_view(s: App, mut v: ui.View<Msg>) {
+    let p: view PackState = s.pack_state
+    let complete = s.assets_complete()
+    let side = page_pad(v.width()) + 24.0
+    let width = v.width() - 2.0 * side
+    let seconds = s.drawing_seconds()
+    let (heading, words) = s.welcome_words(complete)
+    let started = p.active || p.percent > 0
+    if !started && !complete && s.motion.photos.is_empty() {
+        v.stack("welcome", ui.Box { h: .Fill, style: color_box(mut v, RAIL) }) { mut v => s.welcome_greeting(mut v) }
+        return
+    }
+    v.stack("welcome", ui.Box { h: .Fill }) { mut v =>
+        s.welcome_photos(mut v)
+        v.col("page", ui.Box { h: .Fill, pad: ui.Insets { left: side, right: side, top: 0.0, bottom: 34.0 } }) { mut v =>
+            v.row("top", ui.Box { h: px(HEADER_H), align: .Center, justify: .End }) { mut v =>
+                if !s.logo.is_none() { v.image("mark", ui.Size { w: 96.0, h: 32.0 }, s.logo) }
+            }
+            v.space()
+            v.row("title", ui.Box { h: px(46.0), align: .End, gap: 16.0 }) { mut v =>
+                cell(mut v, "heading", heading, .Fill, 34.0, INK, ui.FACE_BOLD, .Left)
+                if p.active { cell(mut v, "percent", "${p.percent}%", px(110.0), 34.0, INK, ui.FACE_TABULAR_MONO, .Right) }
+            }
+            v.spacer("a", px(1.0), px(6.0))
+            cell(mut v, "words", words, .Fill, 15.0, if !p.active && !p.last_error.is_empty() { 0xFF9BA2 } else { 0xD5D9E0 }, ui.FACE_MEDIUM, .Left)
+            v.spacer("b", px(1.0), px(18.0))
+            if started && !complete {
+                liquid_bar(mut v, "bar", s.motion.shown, width, 20.0, seconds)
+                v.row("numbers", ui.Box { h: px(34.0), align: .End, gap: 9.0 }) { mut v =>
+                    if p.active {
+                        cog(mut v, "cog", 20.0, if p.stalled { T } else { ACTION }, seconds)
+                        let time = p.time_label()
+                        cell(mut v, "stage", if time.is_empty() { p.stage_label() } else { "${p.stage_label()}   ·   $time" }, .Fill, 13.0, INK, ui.FACE_MEDIUM, .Left)
+                    } else { cell(mut v, "stage", "Paused at ${p.percent}%", .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left) }
+                    cell(mut v, "size", p.size_label(), px(190.0), 13.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+                }
+                v.spacer("c", px(1.0), px(18.0))
+            }
+            s.photo_tiles(mut v, width, 12.0)
+            v.spacer("d", px(1.0), px(20.0))
+            v.row("actions", ui.Box { h: px(36.0), gap: 10.0, align: .Center }) { mut v =>
+                if complete {
+                    action(mut v, "import", "Import a demo", .Primary, .Request(.Browse))
+                    action(mut v, "library", "Open library", .Button, .Go(.Library))
+                } else if p.active {
+                    action(mut v, "pause", "Pause", .Button, .Request(.CancelPack))
+                    action(mut v, "library", "Continue to library", .Bare, .Go(.Library))
+                    v.space()
+                    text(mut v, "hint", "The download continues in the library.", 12.0, SUB, ui.FACE_REGULAR)
+                } else {
+                    action(mut v, "install", s.setup_button(), .Primary, .Request(.InstallAssets))
+                    action(mut v, "library", "Not now", .Bare, .Go(.Library))
+                    v.space()
+                    text(mut v, "hint", SETUP_SIZES, 12.0, SUB, ui.FACE_REGULAR)
+                }
+            }
+        }
+    }
+}

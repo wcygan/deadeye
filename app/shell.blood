@@ -162,8 +162,9 @@ impl ui.App<Msg> for App {
                 }
             }
             v.col("content", ui.Box.fill()) { mut v =>
-                if !fullscreen_3d { s.header(mut v) }
+                if !fullscreen_3d && s.page != .Welcome { s.header(mut v) }
                 match s.page {
+                    .Welcome => s.welcome_view(mut v)
                     .Library | .Imports => s.library_view(mut v)
                     .Saved => s.bookmarks_view(mut v)
                     .Settings => s.settings_view(mut v)

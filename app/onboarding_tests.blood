@@ -13,10 +13,15 @@ priv fn onboarding_assert_layout(mut w: ui.Scene<Msg>, mut s: App, mut sh: ui.Wi
     w.invalidate()
     onboarding_show(mut w, mut s, mut sh)
     let findings = ui.lint_layout(w, ui.LayoutLintConfig { check_text_below_6pt: true })
+    let problems: u64 = 0
     for f in findings {
+        // Background photos deliberately zoom past the window's edges.
+        if s.page == .Welcome && f.rule.slug() == "clip_violation" && f.detail.starts_with("image:")
+            && f.rect.x <= 0.0 && f.rect.y <= 0.0 && f.rect.w >= w.vp().w && f.rect.h >= w.vp().h { continue }
+        problems += 1
         std.sys.Stdio.eprintln("$label   ${f.rule.slug()}   ${f.detail}   ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}")
     }
-    assert findings.is_empty()
+    assert problems == 0
 }
 
 priv fn onboarding_click(mut w: ui.Scene<Msg>, mut s: App, id: ui.Id) {
@@ -291,13 +296,16 @@ test "setup panel gates 2D and 3D, shows live progress, and fits at 1080x700 and
                 s.navigate(page)
                 assert s.replay_locked() && !s.review.running
                 onboarding_assert_layout(mut w, mut s, mut sh, "gate-idle-${width}")
+                s.assets.unfinished = true
+                onboarding_assert_layout(mut w, mut s, mut sh, "gate-unfinished-${width}")
+                s.assets.unfinished = false
                 let actions = onboarding_content_id().child("replay-gate").child("setup").child("actions")
                 s.tasks.clear()
                 onboarding_click(mut w, mut s, actions.child("install"))
                 assert s.tasks.len() == 1 && (s.tasks[0] is .InstallAssets)
 
                 s.pack_state = PackState { active: true, phase: "download", percent: 48,
-                    bytes_done: 4_800_000_000, bytes_total: 10_180_000_000, rate: 25_000_000.0 }
+                    bytes_done: 3_340_000_000, bytes_total: 6_960_000_000, rate: 25_000_000.0 }
                 onboarding_assert_layout(mut w, mut s, mut sh, "gate-progress-${width}")
                 s.tasks.clear()
                 onboarding_click(mut w, mut s, actions.child("pause"))
@@ -325,7 +333,7 @@ test "setup panel gates 2D and 3D, shows live progress, and fits at 1080x700 and
             onboarding_click(mut w, mut s, line.child("install"))
             assert s.tasks.len() == 1 && (s.tasks[0] is .InstallAssets)
             s.pack_state = PackState { active: true, phase: "pack", map: "de_cache", percent: 97,
-                bytes_done: 10_180_000_000, bytes_total: 10_180_000_000 }
+                bytes_done: 6_960_000_000, bytes_total: 6_960_000_000 }
             onboarding_assert_layout(mut w, mut s, mut sh, "strip-progress-${width}")
             s.tasks.clear()
             onboarding_click(mut w, mut s, line.child("pause"))
@@ -390,4 +398,159 @@ test "parallel artwork preparation preserves the map picker and checks missing a
         s.show_loaded(Loaded { order: s.order, key: "without", review: onboarding_review() }, mut sh)
         assert s.assets.checked
     }
+}
+
+test "a download that stops receiving data says so instead of estimating hours" {
+    let p = PackState { active: true, phase: "download" }
+    let second: u64 = 1_000_000_000
+    let now = 100 * second
+    for i in 0..30u64 {
+        now += second / 10
+        p.track(i * 2_500_000, 10_000_000_000, now)
+    }
+    assert !p.stalled && p.time_label().contains("left")
+    for _i in 0..50u64 {
+        now += second / 10
+        p.track(29 * 2_500_000, 10_000_000_000, now)
+    }
+    assert p.stalled && p.time_label().is_empty()
+    assert p.stage_label() == "Waiting for the connection"
+    now += second / 10
+    p.track(75_000_000, 10_000_000_000, now)
+    assert !p.stalled && p.stage_label() == "Downloading from Valve"
+    // Building a map sends no download reports for a while.
+    now += 60 * second
+    p.track(75_000_000, 10_000_000_000, now)
+    assert !p.stalled
+}
+
+test "an unfinished download is offered as a resume after a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-unfinished")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = App { root: dir.path().clone(), resources: "" }
+        s.refresh_assets()
+        assert !s.assets.unfinished && s.setup_button() == "Download CS2 maps"
+        let staging = deadeye.source2.staging_dir_for(std.path.join(s.root, "depot-staging"))
+        std.sys.Fs.make_dir_all(staging)?
+        s.refresh_assets()
+        assert !s.assets.unfinished
+        std.sys.write_text(std.path.join(staging, "part"), "x")?
+        s.refresh_assets()
+        assert s.assets.unfinished && s.setup_button() == "Resume download"
+        s.pack_state.last_error = "The connection to Valve was lost."
+        assert s.setup_button() == "Try again"
+    }
+}
+
+test "the Welcome page opens until it is left once and fits in every state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-welcome-")?
+        defer std.r#test.TempDir.close(move td)?
+        let connection = deadeye.library.Connection.open(td.path())?
+        defer deadeye.library.Connection.close(move connection)
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        // Photos need a window that keeps images.
+        let sh = ui.Window.open(1080.0, 700.0, "Deadeye", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+        let page = onboarding_content_id().child("welcome").child("page")
+
+        for (width, height) in [(1080.0f32, 700.0f32), (1440.0, 900.0)] {
+            let s = App { root: td.path().clone(), resources: "", page: .Welcome }
+            s.assets.checked = true
+            assert s.should_welcome(Start {})
+            assert !s.should_welcome(Start { page_set: true }) && !s.should_welcome(Start { pace: 5 })
+            w.input(mut s, .Resize { width, height })
+            onboarding_assert_layout(mut w, mut s, mut sh, "welcome-idle-${width}")
+            onboarding_click(mut w, mut s, page.child("actions").child("install"))
+            assert s.tasks.len() == 1 && (s.tasks[0] is .InstallAssets)
+
+            // Connecting comes before the photos do.
+            s.pack_state = PackState { active: true, phase: "connect" }
+            onboarding_assert_layout(mut w, mut s, mut sh, "welcome-connect-${width}")
+            let pic = image.Image { w: 64, h: 36, pixels: Vec.filled(64 * 36 * 4, 200) }
+            for m in active_duty_list() {
+                let _ = j.photo_done.try_send(PhotoResult { map: m.clone(), tile: pic.clone(), hero: pic.clone() })
+            }
+            s.motion.shown = 0.48
+            s.pack_state = PackState { active: true, phase: "download", percent: 48,
+                bytes_done: 3_340_000_000, bytes_total: 6_960_000_000, rate: 25_000_000.0 }
+            assert s.move_setup(j, mut sh, 1_000_000_000)
+            assert s.move_setup(j, mut sh, 1_020_000_000)
+            assert s.motion.photos.len() == 7 && s.motion.slide == "de_dust2"
+            onboarding_assert_layout(mut w, mut s, mut sh, "welcome-progress-${width}")
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, page.child("actions").child("pause"))
+            assert s.tasks.len() == 1 && (s.tasks[0] is .CancelPack)
+
+            // Photos change by themselves, one at a time.
+            let now: u64 = 1_020_000_000
+            for _i in 0..80u64 { now += 100_000_000; let _ = s.move_setup(j, mut sh, now) }
+            assert s.motion.slide == "de_mirage" && s.motion.before == "de_dust2"
+            onboarding_assert_layout(mut w, mut s, mut sh, "welcome-next-photo-${width}")
+
+            s.pack_state = PackState { last_canceled: true, percent: 48, bytes_done: 3_340_000_000, bytes_total: 6_960_000_000 }
+            onboarding_assert_layout(mut w, mut s, mut sh, "welcome-paused-${width}")
+            s.pack_state = PackState { last_error: "There is not enough free disk space. Free up 22 GB and try again." }
+            onboarding_assert_layout(mut w, mut s, mut sh, "welcome-error-${width}")
+
+            s.pack_state = PackState {}
+            s.assets.has_players = true
+            s.assets.has_viewmodel = true
+            s.assets.has_effects = true
+            s.assets.has_cues = true
+            s.assets.installed_maps = [InstalledMap { map: m.clone(), bytes: 1, has_radar: true } for m in active_duty_list()]
+            assert !s.should_welcome(Start {})
+            onboarding_assert_layout(mut w, mut s, mut sh, "welcome-ready-${width}")
+
+            // Leaving is remembered, and the large photos are released.
+            s.tasks.clear()
+            onboarding_click(mut w, mut s, page.child("actions").child("library"))
+            assert s.page == .Library && s.prefs.welcomed && (s.tasks[0] is .Settings)
+            s.do_request(j, .Settings, mut sh)?
+            let _ = s.move_setup(j, mut sh, now + 100_000_000)
+            for m in active_duty_list() { assert !s.motion.has_hero(m) }
+            assert !s.motion.moving
+            s.prefs.welcomed = false
+            s.refresh_catalog()?
+            s.read_preferences()
+            assert s.prefs.welcomed
+            s.assets.installed_maps.clear()
+            assert !s.should_welcome(Start {})
+        }
+        j.finish()
+    }
+}
+
+test "a demo dropped on the Welcome page goes to the library" {
+    let s = App { root: "", resources: "", page: .Welcome }
+    s.enqueue(["/tmp/one.dem"], true)
+    assert s.page == .Library && s.prefs.welcomed && s.queue.rows[0].auto_open
+}
+
+test "setup motion follows progress smoothly and stands still when it should" {
+    let m = SetupMotion {}
+    for _i in 0..30u64 { m.step(0.016, 0.5, true) }
+    assert m.shown > 0.2 && m.shown < 0.5
+    for _i in 0..600u64 { m.step(0.016, 0.5, true) }
+    assert std.f32.abs(m.shown - 0.5) < 0.001
+    // A new download starts from the beginning at once.
+    m.step(0.016, 0.0, true)
+    assert m.shown == 0.0
+
+    let s = App { root: "", resources: "" }
+    s.motion.seconds = 42.0
+    s.pack_state = PackState { active: true, phase: "download" }
+    assert s.drawing_seconds() == 42.0
+    s.pack_state.stalled = true
+    let still = s.drawing_seconds()
+    s.motion.seconds = 43.0
+    assert s.drawing_seconds() == still
+    s.pack_state.stalled = false
+    s.reduce_motion = true
+    assert s.drawing_seconds() == still
 }

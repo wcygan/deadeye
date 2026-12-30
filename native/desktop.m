@@ -408,6 +408,10 @@ uint64_t deye_setup(uint64_t host) {
     }
 }
 
+uint64_t deye_reduce_motion(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0;
+}
+
 uint64_t deye_hovering(void) { return target.hovering; }
 
 uint64_t deye_drop(uint8_t *out, size_t capacity) {

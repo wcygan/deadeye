@@ -368,6 +368,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
         }
         deadeye.render3d.warmup(if !s.root.is_empty() { std.path.join(s.root, "shaders") } else { "" })
         s.drop_supported = Desktop.setup(sh.host_handle()) != 0
+        s.reduce_motion = Desktop.reduce_motion() != 0
         if opening {
             // Deliver window activation and resize events before a cache hit
             // can enter the playing state in the very first turn.
@@ -461,6 +462,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
             s.world_dock_shown = false; s.world_dock_until_ns = 0; changed = true
         }
         if s.steer(now) { changed = true }
+        if s.move_setup(j, mut sh, now) { changed = true }
         let (advanced, visual_changed) = s.review.advance_visual(now, s.prefs.freeze)
         if advanced || visual_changed { changed = true }
         if paced && (advanced || meter.previous == 0) && !s.measure_pose() {
@@ -619,7 +621,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
             }
             let delay: u64 = if hidden && !paced { 33 } else if active || foreground_active {
                 if next_frame_ns > 0 { 0 } else { 1 }
-            } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading || s.pack_state.active { 8 } else if s.dev_mode { 16 } else { 80 }
+            } else if s.queue.pending() || !s.loading.is_empty() || s.world3d_loading || s.pack_state.active || s.motion.moving { 8 } else if s.dev_mode { 16 } else { 80 }
             if w.quit || !s.poll(mut sh, mut w, delay, mut into) {
                 if opt.pace > 0 { result = s.finish_pace(mut meter, opt, start) }
                 break
@@ -844,6 +846,7 @@ fn window(root: str, opt: Start, mut j: Lanes, batch: Discovered, start: u64) ->
     // Explicit input files still go through discovery and import first.
     let opening = launch_opt.page.match_view() && launch_opt.paths.is_empty() && !s.catalog.entries.is_empty()
     if opening { s.open_initial(j, launch_opt) }
+    if !opening && s.should_welcome(launch_opt) { launch_opt.page = .Welcome }
     let sh = s.open_window(launch_opt)
     if !sh.is_open() { return launch_opt.failed("Deadeye could not open a Metal window.") }
     defer sh.close()
@@ -1118,6 +1121,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let w3d_ready = j.world3d_ready
         let avatar_reqs = j.avatar_reqs
         let staged_avatar_done = j.staged_avatar_done
+        let photo_reqs = j.photo_reqs
+        let photo_done = j.photo_done
         let pack_cancel: view std.sync.Atomic<u64> = j.pack_cancel
         let stop: view std.sync.Atomic<u64> = j.stop
         let code = provide { deadeye.render3d.Metal3 } { scope {
@@ -1160,6 +1165,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let pack = fork { if !opt.batch { pack_work(pack_reqs, staged_pack_updates, pack_cancel) } }
             let w3d = fork { if !opt.batch { world3d_work(w3d_reqs, w3d_ready) } }
             let avatar = fork { if !opt.batch { avatar_work(avatar_reqs, staged_avatar_done) } }
+            let photo = fork { if !opt.batch { photo_work(photo_reqs, photo_done) } }
             let ret = provide { ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, deadeye.perspective.Metal, deadeye.audio.Audio } { window(root, opt, mut j, batch, start) }
             j.finish()
             std.tasks.Task.join_ok(move scan)
@@ -1173,6 +1179,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.tasks.Task.join_ok(move pack)
             std.tasks.Task.join_ok(move w3d)
             std.tasks.Task.join_ok(move avatar)
+            std.tasks.Task.join_ok(move photo)
             ret
         } }
         Lanes.release(move j)

@@ -985,6 +985,18 @@ pub fn fill_material_slot(
     mat.shading = move shading
 }
 
+/// Largest size at which skies, light data and cubemaps are packed.
+pub const FULL_TEX_SIZE: u32 = 8192
+
+/// Every texture a map takes from the material at `path`, with the largest size it is packed at.
+pub fn VmatParams.packed_textures(v: VmatParams, path: str) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    if v.sky_texture() is .Some(sky) { out.push((move sky, FULL_TEX_SIZE)) }
+    if v.is_skipped_tool(path) { return out }
+    for w in describe_vmat("", v, [1.0, 1.0, 1.0, 1.0]).wants { out.push((w.path.clone(), w.max_size)) }
+    out
+}
+
 /// Reads an asset from optional unpacked disk folder, `map_vpk`, or optional `pak` (strictly read-only).
 pub fn read_asset_bytes(
     unpacked_dir: str,

@@ -12,11 +12,20 @@ Review a Counter-Strike 2 match offline. Pick a death, press Space and watch the
 
 Deadeye 0.1.0 is a native Blood application for Apple Silicon. Open `dist/Deadeye.app` if you already have a local build. Drag an uncompressed `.dem` onto the window or press **⌘O** to choose files and folders. A single import opens the match overview from Library or Imports. Importing and the match overview work right away. 2D and 3D replay need a one-time map download, described below. After that, Deadeye works offline, without CS2 or an account.
 
-For a new build, install Blood 0.0.25 and Xcode Command Line Tools. Run from the repository root. The first dependency fetch needs network access.
+A new build needs Apple's Command Line Tools, which `xcode-select --install` adds, and Blood 0.0.25. Blood's [installer](https://github.com/anomalyco/blood/blob/HEAD/tools/install/install.sh) checks its download and writes only to `~/.blood`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install-blood.sh
+sh install-blood.sh --version 0.0.25
+```
+
+Then get Deadeye and build it. The first build downloads its packages and takes a minute or two.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood pkg fetch --frozen
+git clone https://github.com/wcygan/deadeye.git
+cd deadeye
+blood pkg fetch
 scripts/package.sh
 open dist/Deadeye.app
 ```
@@ -27,11 +36,11 @@ The script builds the optimized executable, creates the icon from the original m
 
 2D and 3D replay are drawn from Valve's own maps, players, weapons and sounds, which this repository does not contain. Neither view opens until the match's map is installed.
 
-1. Click **Download CS2 maps** in the library, on a locked 2D or 3D page, or in **Settings**. Nothing is downloaded until you do.
+1. Click **Download CS2 maps** on the Welcome page, in the library, on a locked 2D or 3D page, or in **Settings**. Nothing is downloaded until you do.
 2. Deadeye fetches the needed parts of CS2 straight from Valve's public servers with [depotfetch](https://github.com/wcygan/depotfetch), which is built in. Steam does not have to be installed or running, and no account is needed. Every part is checked against Valve's SHA-1.
 3. The bar shows progress for the whole download. **Pause** stops it and **Resume download** continues from the data already on disk.
 
-All seven Active Duty maps take about 10 GB of download and 9 GB of disk. Installing needs about 20 GB free, because temporary files are deleted at the end. The open match's map comes first, and its replay opens as soon as that map is ready. If CS2 is installed on the same computer, Deadeye reads its files and skips the download.
+All seven Active Duty maps take about 7 GB of download and 9 GB of disk. Installing needs about 16 GB free, because temporary files are deleted at the end. The open match's map comes first, and its replay opens as soon as that map is ready. If CS2 is installed on the same computer, Deadeye reads its files and skips the download.
 
 From the command line, `--fetch-maps all` or `--fetch-maps de_mirage,de_nuke` does the same. Existing `NADESPK` v5 pack folders still work through `--packs`, `DEADEYE_PACKS_DIR` or **Settings**. Maps found there are not downloaded again. See [supported file layouts](docs/guide.md#map-files).
 

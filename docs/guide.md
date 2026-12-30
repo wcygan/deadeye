@@ -38,19 +38,21 @@ Press **⌘F** to search by map, team, player, or filename, and press **Return**
 
 ## Map files
 
-2D and 3D replay need Valve's CS2 files. Until a match's map is installed, both pages show the setup panel. Importing, the library and the match overview keep working. The same panel is in **Settings**, and the library shows a one-line version.
+2D and 3D replay need Valve's CS2 files. The first launch opens the **Welcome** page, which gets them. It returns at each launch until you leave it or the maps are installed. Until a match's map is installed, both pages show the setup panel. Importing, the library and the match overview keep working. The same panel is in **Settings**, and the library shows a one-line version.
 
 One download covers every map: the open match's map first, then the rest of the Active Duty pool, then other maps in your library that Valve still ships. Deadeye never starts it by itself.
 
 | State | What you see |
 | --- | --- |
 | Not installed | **Download CS2 maps**, with the download and disk sizes. |
-| Downloading | One progress bar, bytes done and total, speed and time left. Each map turns green when it is ready, and the open match starts playing as soon as its map is installed. |
-| Paused or interrupted | **Resume download**. Data already on disk is checked and kept. |
+| Downloading | Valve's photo of each map within seconds, then one progress bar, bytes done and total, speed and time left. With macOS Reduce Motion on, nothing moves except the progress. Each map turns green when it is ready, and the open match starts playing as soon as its map is installed. |
+| Paused, interrupted or quit | **Resume download**, also after reopening Deadeye. Data already on disk is checked and kept. |
 | Failed | The reason, such as a lost connection or too little disk space, and **Try again**. |
 | Map not shipped by Valve | Workshop and retired maps have no replay. The match overview still works. |
 
-The download is about 10 GB for seven maps. Installed files take about 9 GB in `<data_dir>/maps-v1/` and `<data_dir>/maps/`. Temporary files in `<data_dir>/depot-staging/` are removed when it finishes. Deadeye checks for enough free space, about 20 GB for a full install, before it starts.
+If the maps were installed by an older version without photos, **Settings** offers **Download map photos**, about 20 MB.
+
+The download is about 7 GB for seven maps. Installed files take about 9 GB in `<data_dir>/maps-v1/` and `<data_dir>/maps/`. Temporary files in `<data_dir>/depot-staging/` are removed when it finishes. Deadeye checks for enough free space, about 16 GB for a full install, before it starts.
 
 A personal build can also include local radar artwork. Otherwise, Deadeye looks for a `maps` directory in its data folder, then in the app, and can discover existing AWPy releases under `~/.awpy/`. For realistic 3D, Deadeye checks read-only in order: `--packs <dir>`, `DEADEYE_PACKS_DIR`, **Settings → 3D map packs (.pack)**, and `<data_dir>/maps-v1/` (resolving shared packs from `<pack_dir>/shared/` with fallback to `<data_dir>/maps-v1/shared/`). It never looks in other applications' folders. When an external `.mesh` is absent, Deadeye loads the `.pack`’s embedded collider automatically for Follow camera clearance, sightlines and voxel smoke flood-fill. Compact VPK-linked packs (`--compact`) resolve shared textures directly from a local CS2 install at load time. CLI equivalents: `deadeye --fetch-maps <map,map|all> [--maps-dir <dir>] [--packs <dir>] [--no-local-cs2] [--progress-json]`, `deadeye --pack-map <map> --vpk-dir <dir> [--compact]`, `deadeye --pack-shared --vpk-dir <dir>`, and `deadeye --dedup-textures <packs_dir>`. In **Settings**, choose the root containing the files in the table. Changing a path closes the current review. Reopen the match to load the new files. **Reset** returns to discovery.
 

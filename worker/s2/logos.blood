@@ -1,4 +1,4 @@
-/// Valve's own map and team logos, drawn once at install time as small square pictures.
+/// Valve's own map photos, map logos and team logos, saved once at install time.
 namespace deadeye.source2
 
 priv const LOGO_PX: u64 = 128
@@ -14,6 +14,54 @@ pub struct TeamName {
 }
 
 priv fn map_logo_path(map: str) -> str { "panorama/images/map_icons/map_icon_$map.vsvg_c" }
+
+priv fn map_photo_path(map: str) -> str { "panorama/images/map_icons/screenshots/720p/${map}_png.vtex_c" }
+
+/// The wide photo of `map`, shown while maps download and behind the match overview.
+pub fn map_photo_file(maps_dir: str, map: str) -> str { std.path.join(std.path.join(maps_dir, map), "banner.webp") }
+
+/// True when at least one map has no photo yet. Maps without a usable photo hold an empty file.
+priv fn photos_missing(maps_dir: str, maps: [str]) -> bool needs { std.sys.Fs } {
+    if maps_dir.is_empty() { return false }
+    for m in maps {
+        if !file_exists_any(map_photo_file(maps_dir, m)) { return true }
+    }
+    false
+}
+
+priv const PNG_MARK: [u8; 4] = [0x89, 0x50, 0x4E, 0x47]
+
+/// Reads a map photo. Valve stores these as a whole PNG file after the texture header.
+priv fn read_map_photo(pak: Vpk, entry: str) -> image.Image needs { std.sys.Fs } fails { Error } {
+    let raw = pak.read_checked(entry)?
+    let at: u64 = 0
+    while at + 8 <= raw.len() && at < 4096 {
+        if raw[at] == PNG_MARK[0] && raw[at + 1] == PNG_MARK[1] && raw[at + 2] == PNG_MARK[2] && raw[at + 3] == PNG_MARK[3] {
+            return try { image.decode(raw[at..raw.len()], image.Caps { max_pixels: 16_777_216 })? } catch {
+                e => fail .Corrupt { message: "cannot read $entry: ${std.text.show(e)}" }
+            }
+        }
+        at += 1
+    }
+    decode_vtex_to_image(pak, entry)?
+}
+
+/// An empty file keeps the same photo from being asked for again.
+priv fn mark_no_photo(to: str) needs { std.sys.Fs } { let _ = (try publish_atomic_0600(to, [])).is_ok() }
+
+/// Saves the photo of `map`. Photos are decoration, so a problem never stops an installation.
+priv fn save_map_photo(pak: Vpk, map: str, maps_dir: str) -> bool needs { std.sys.Fs } {
+    let to = map_photo_file(maps_dir, map)
+    if file_exists_any(to) { return true }
+    let entry = map_photo_path(map)
+    if !pak.has_local_entry(entry) {
+        if !pak.has_entry(entry) { mark_no_photo(to) }
+        return false
+    }
+    let .Ok(pic) = try read_map_photo(pak, entry) else { mark_no_photo(to); return false }
+    let .Ok(webp) = try encode_image_webp(pic, "$map photo") else { return false }
+    (try publish_atomic_0600(to, webp.view_of())).is_ok()
+}
 
 /// Where installed team logos live: `<tag>.webp` files and the `names.txt` that explains them.
 pub fn team_logo_dir(packs: str) -> str { std.path.join(packs, "shared/teams") }

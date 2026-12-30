@@ -250,7 +250,7 @@ struct PackRequest {
 
 struct PackProgress {
     phase: str = ""
-    /// Map this update concerns: being built, "ready" or "failed".
+    /// Map this update concerns: being built, "ready", "failed" or its "photo".
     map: str = ""
     percent: u32 = 0
     bytes_done: u64 = 0
@@ -482,6 +482,8 @@ linear struct Lanes {
     avatar_reqs: std.sync.Channel<AvatarRequest>
     avatar_done: std.sync.Channel<AvatarResult>
     staged_avatar_done: std.sync.Channel<AvatarResult>
+    photo_reqs: std.sync.Channel<PhotoRequest>
+    photo_done: std.sync.Channel<PhotoResult>
     cancel: std.sync.Atomic<u64>
     cancel_slots: CancelSlots
     stop: std.sync.Atomic<u64>
@@ -501,6 +503,7 @@ fn Lanes.new() -> Lanes {
         world3d_reqs: std.sync.Channel.new(1), world3d_ready: std.sync.Channel.new(1)
         avatar_reqs: std.sync.Channel.new(64),
         avatar_done: std.sync.Channel.unbounded(), staged_avatar_done: std.sync.Channel.unbounded()
+        photo_reqs: std.sync.Channel.new(16), photo_done: std.sync.Channel.unbounded()
         cancel: std.sync.Atomic.new(0),
         cancel_slots: CancelSlots.new(),
         stop: std.sync.Atomic.new(0),
@@ -658,7 +661,7 @@ priv fn dispatch_pack_line(
     }
     let update = pack_progress_from_event(ev)
     // Byte counts can be skipped when the interface is busy. A finished map cannot.
-    if ev.phase == "ready" || ev.phase == "failed" { let _ = updates.send(move update) }
+    if ev.phase == "ready" || ev.phase == "failed" || ev.phase == "photo" { let _ = updates.send(move update) }
     else { let _ = updates.try_send(move update) }
 }
 
@@ -1065,12 +1068,14 @@ fn Lanes.finish(j: Lanes) {
     std.sync.Channel.close(j.avatar_reqs)
     std.sync.Channel.close(j.avatar_done)
     std.sync.Channel.close(j.staged_avatar_done)
+    std.sync.Channel.close(j.photo_reqs)
+    std.sync.Channel.close(j.photo_done)
 }
 
 fn Lanes.release(move j: Lanes) {
     let Lanes { workers: _, base_workers: _, throttled: _, scans, lists, staged_lists, imports, receipts, staged_receipts, opens, loaded,
         pack_reqs, pack_updates, staged_pack_updates, world3d_reqs, world3d_ready,
-        avatar_reqs, avatar_done, staged_avatar_done,
+        avatar_reqs, avatar_done, staged_avatar_done, photo_reqs, photo_done,
         cancel: _, cancel_slots: _, stop: _, pack_cancel: _, foreground_active: _ } = move j
     std.sync.Channel.release(move scans)
     std.sync.Channel.release(move lists)
@@ -1088,4 +1093,6 @@ fn Lanes.release(move j: Lanes) {
     std.sync.Channel.release(move avatar_reqs)
     std.sync.Channel.release(move avatar_done)
     std.sync.Channel.release(move staged_avatar_done)
+    std.sync.Channel.release(move photo_reqs)
+    std.sync.Channel.release(move photo_done)
 }

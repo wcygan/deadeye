@@ -14,6 +14,8 @@ pub struct PackConfig {
     /// Compact VPK-linked mode: omits duplicated `pak01_dir.vpk` surface texture blobs
     /// (`TextureStorage.Shared { key }`) and prefixes `export_hash` with `"striker-vpk1-"`.
     pub compact: bool
+    /// Textures in `pak01_dir.vpk` staged without their largest mips. See `Vpk.trimmed`.
+    pub trimmed: Set<str> = Set.new()
 }
 
 /// Summary returned after packing and verifying `<out_dir>/<map>.pack`.
@@ -146,11 +148,11 @@ priv fn load_lightmaps_from_vpk(
     sun_ch: Option<u8>,
 ) -> Option<deadeye.pack.Lightmaps> needs { std.sys.Fs } {
     let irr_path = "maps/$map_prefix/lightmaps/irradiance.vtex_c"
-    let .Some((irr_idx, _, _)) = load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, irr_path, .Irradiance, false, 8192, "") else {
+    let .Some((irr_idx, _, _)) = load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, irr_path, .Irradiance, false, FULL_TEX_SIZE, "") else {
         return .None
     }
     let dir_path = "maps/$map_prefix/lightmaps/directional_irradiance.vtex_c"
-    let dir_idx: Option<u32> = if load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, dir_path, .IrradianceDirection, false, 8192, "") is .Some((d, _, _)) {
+    let dir_idx: Option<u32> = if load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, dir_path, .IrradianceDirection, false, FULL_TEX_SIZE, "") is .Some((d, _, _)) {
         .Some(d)
     } else {
         .None
@@ -158,7 +160,7 @@ priv fn load_lightmaps_from_vpk(
     let shd_path = "maps/$map_prefix/lightmaps/direct_light_shadows.vtex_c"
     let shd_idx: Option<u32> = .None
     let valid_sun_ch: Option<u8> = .None
-    if load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, shd_path, .Shadows, false, 8192, "") is .Some((s, fmt, _)) {
+    if load_and_pack_vtex(unpacked_dir, map_vpk, pak, mut tb, shd_path, .Shadows, false, FULL_TEX_SIZE, "") is .Some((s, fmt, _)) {
         shd_idx = .Some(s)
         if sun_ch is .Some(sc) {
             if deadeye.pack.shadow_channels(fmt) is .Some(ch) && sc < ch {
@@ -194,6 +196,7 @@ pub fn run_pack_map_with_hooks(
     if pak_path_opt is .Some(pp) {
         let pak = Vpk.open(pp)?
         defer Vpk.close(move pak)
+        pak.trimmed = cfg.trimmed.clone()
         run_pack_with_open_vpks(cfg, map_vpk, maps_dir, .Some(pak), cancel, on_progress)?
     } else {
         run_pack_with_open_vpks(cfg, map_vpk, maps_dir, .None, cancel, on_progress)?
@@ -288,7 +291,7 @@ priv fn run_pack_with_open_vpks(
         }
         if sky_vmat_opt is .Some(sv) {
             if sv.sky_texture() is .Some(stex_path) {
-                if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, stex_path, .Sky, false, 8192, "g_tSkyTexture") is .Some((tidx, fmt, _)) {
+                if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, stex_path, .Sky, false, FULL_TEX_SIZE, "g_tSkyTexture") is .Some((tidx, fmt, _)) {
                     if fmt == .Bc6h {
                         sky = .Some(deadeye.pack.Sky {
                             texture: tidx,
@@ -303,7 +306,7 @@ priv fn run_pack_with_open_vpks(
 
     let env_maps: Option<deadeye.pack.EnvMaps> = .None
     if extract_env_map_texture(map_entities) is .Some(em_path) {
-        if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, em_path, .EnvMap, false, 8192, "") is .Some((tidx, fmt, sh)) {
+        if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, em_path, .EnvMap, false, FULL_TEX_SIZE, "") is .Some((tidx, fmt, sh)) {
             if fmt == .Bc6h {
                 let cube_count = st.tex.textures[tidx.to_u64()].cube_count()
                 if cube_count > 0 {
@@ -316,7 +319,7 @@ priv fn run_pack_with_open_vpks(
 
     let probes: Option<deadeye.pack.Probes> = .None
     let probe_irr_path = "maps/${cfg.map_name}/lightmaps/env_light_probe_volume_atlas.vtex_c"
-    if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, probe_irr_path, .ProbeIrradiance, false, 8192, "") is .Some((pidx, pfmt, _)) {
+    if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, probe_irr_path, .ProbeIrradiance, false, FULL_TEX_SIZE, "") is .Some((pidx, pfmt, _)) {
         let p_vol = st.tex.textures[pidx.to_u64()].volume
         let p_layers = st.tex.textures[pidx.to_u64()].layers
         let p_w = st.tex.textures[pidx.to_u64()].width
@@ -325,7 +328,7 @@ priv fn run_pack_with_open_vpks(
             let atlas: [f32; 3] = [p_w.to_f32(), p_h.to_f32(), (p_layers / 6).to_f32()]
             let pshd: Option<u32> = .None
             let pshd_path = "maps/${cfg.map_name}/lightmaps/env_light_probe_volume_dli.vtex_c"
-            if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, pshd_path, .ProbeShadows, false, 8192, "") is .Some((sidx, sfmt, _)) {
+            if load_and_pack_vtex(cfg.unpacked_dir, map_vpk, pak_opt, mut st.tex, pshd_path, .ProbeShadows, false, FULL_TEX_SIZE, "") is .Some((sidx, sfmt, _)) {
                 let s_vol = st.tex.textures[sidx.to_u64()].volume
                 let s_layers = st.tex.textures[sidx.to_u64()].layers
                 if s_vol && deadeye.pack.shadow_channels(sfmt).is_some() && s_layers * 6 == p_layers {

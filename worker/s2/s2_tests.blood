@@ -2489,6 +2489,65 @@ test "s2 shared assets fetch only their own chunks and are skipped when valid" {
     }
 }
 
+test "s2 a texture staged without its largest mip decodes like the whole texture" {
+    provide { std.sys.Host } {
+        let whole = build_synthetic_vtex_bc7(1024, 1024, 3, false, false)
+        let need = texture_bytes_needed(whole.view_of()[0..65_536], whole.len(), 512)
+        // Mip 0 holds 1024 x 1024 bytes and comes last.
+        assert need == whole.len() - 1_048_576
+        assert texture_bytes_needed(whole.view_of()[0..65_536], whole.len(), 1024) == whole.len()
+        // A start that cannot be read never shortens the download.
+        assert texture_bytes_needed(whole.view_of()[0..8], whole.len(), 512) == whole.len()
+
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-trimmed-")?
+        defer std.r#test.TempDir.close(move td)?
+        let dir_path = std.path.join(td.path(), "pak01_dir.vpk")
+        let path = "materials/big.vtex_c"
+        write_synthetic_vpk_tree(dir_path, [syn_vpk_file(path, whole.clone(), 1, 0)])?
+        let staged = whole.clone()
+        for i in need..staged.len() { staged[i] = 0 }
+        std.sys.Fs.write(vpk_archive_path(dir_path, 1), staged)?
+
+        let pak = Vpk.open(dir_path)?
+        defer Vpk.close(move pak)
+        assert (try pak.read_checked(path)) is .Err(.CrcMismatch { .. })
+        pak.trimmed.insert(path.clone())
+        let (w, h, pixels) = decode_vtex_rgba8_fitting(pak.read_checked(path)?.view_of(), 512)?
+        let (_, _, expected) = decode_vtex_rgba8_fitting(whole.view_of(), 512)?
+        assert w == 512 && h == 512 && pixels == expected
+        assert pak.read_start(path, 100)?.view_of() == whole.view_of()[0..100]
+    }
+}
+
+test "s2 map archives leave data the builder never reads on the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("deadeye-s2-levels-")?
+        defer std.r#test.TempDir.close(move td)?
+        let fixture_dir = std.path.join(td.path(), "fixture")
+        std.sys.Fs.make_dir_all(std.path.join(fixture_dir, "game/csgo/maps"))?
+        let files = build_map_vpk_with_rerl("de_alpha")
+        let unused = Vec.with_capacity<u8>(8_388_608)
+        for i in 0..8_388_608u64 { unused.push(((i * 31 + (i >> 9)) & 0xFF).to_u8()) }
+        files.push(syn_vpk_file("maps/de_alpha/world_visibility.vvis_c", move unused, VPK_IN_DIRECTORY, 0))
+        let (bytes, _) = build_synthetic_vpk(files)
+        std.sys.Fs.write(std.path.join(fixture_dir, "game/csgo/maps/de_alpha.vpk"), bytes)?
+
+        provide { FixtureValve(fixture_dir.clone()) } {
+            let stage_dir = std.path.join(td.path(), "stage")
+            let df = DepotFetcher.open(stage_dir)?
+            let parts: Vec<depotfetch.Part> = []
+            df.fetch_levels(["game/csgo/maps/de_alpha.vpk"], mut parts, "maps", std.sync.Atomic.new(0u64), { _ => {} })?
+            assert df.bytes_done > 0 && df.bytes_done < 6_000_000
+            let level = Vpk.open(std.path.join(df.stage_dir, "game/csgo/maps/de_alpha.vpk"))?
+            defer Vpk.close(move level)
+            for e in level.directory.entries {
+                assert is_level_entry_used(e.path) != (e.path == "maps/de_alpha/world_visibility.vvis_c")
+                if is_level_entry_used(e.path) { let _ = level.read_checked(e.path)? }
+            }
+        }
+    }
+}
+
 test "s2 combined install builds every map, resumes after cancel and then does nothing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("deadeye-s2-fetch-events-")?
@@ -2531,6 +2590,7 @@ test "s2 combined install builds every map, resumes after cancel and then does n
         let radar_px = Vec.with_capacity<u8>(32 * 32 * 4)
         for _ in 0..1024u64 { radar_px.push(40); radar_px.push(90); radar_px.push(140); radar_px.push(255) }
         let radar_vtex = build_raw_vtex_1mip(4, 32, 32, 1, 0, radar_px.view_of(), .None, false)
+        pak_files.push(syn_vpk_file(map_photo_path(map_name), radar_vtex.clone(), 10, 0))
         pak_files.push(syn_vpk_file("resource/overviews/de_beta.txt", std.bytes.of_str(alpha_ov.replace("alpha", "beta")), 9, 0))
         pak_files.push(syn_vpk_file("panorama/images/overheadmaps/de_beta_radar_psd.vtex_c", radar_vtex.clone(), 9, 0))
         pak_files.push(syn_vpk_file("resource/overviews/$map_name.txt", std.bytes.of_str(alpha_ov), 9, 0))
@@ -2583,6 +2643,12 @@ test "s2 combined install builds every map, resumes after cancel and then does n
             if ev.phase == "ready" { ready.push(ev.map.clone()) }
         }
         assert ready == ["de_alpha", "de_beta"]
+        // Photos come before the first map. A map without one is not asked for again.
+        let photos = [i for i in 0..events.len() if events[i].phase == "photo"]
+        assert photos.len() == 1 && events[photos[0]].map == map_name
+        for i in 0..photos[0] { assert events[i].phase != "pack" && events[i].phase != "ready" }
+        assert file_exists_nonempty(map_photo_file(radar_root, map_name))
+        assert file_len(map_photo_file(radar_root, "de_beta")) == 0 && !photos_missing(radar_root, ["de_beta"])
         assert events[events.len() - 1].phase == "done" && pct == 100
 
         // Nothing is downloaded again, and a fully successful run removes the staged files.

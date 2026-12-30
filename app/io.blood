@@ -12,6 +12,7 @@ fn App.read_preferences(mut s: App) needs { std.sys.Env, std.sys.Fs } {
     s.prefs.arcs = values.lookup("arcs") != .Some("off")
     s.prefs.auto_floor = values.lookup("auto-floor") != .Some("off")
     s.prefs.xray = s.cli_xray || values.lookup("xray") == .Some("on")
+    s.prefs.welcomed = values.lookup("welcomed") == .Some("on")
     s.prefs.audio_muted = values.lookup("audio-muted") == .Some("on")
     let vol_pct = std.num.parse_u64(values.lookup("audio-volume") ?? "85") ?? 85
     s.prefs.audio_volume = std.f32.clamp(vol_pct.to_f32() / 100.0, 0.0, 1.0)
@@ -69,6 +70,9 @@ fn App.refresh_assets(mut s: App) needs { std.sys.Fs } {
     }
 
     if !s.root.is_empty() {
+        // The downloader keeps its temporary files until every map is installed.
+        let staging = deadeye.source2.staging_dir_for(std.path.join(s.root, "depot-staging"))
+        if (try std.sys.Fs.list(staging)) is .Ok(entries) { status.unfinished = !entries.is_empty() }
         let managed_dir = std.path.join(s.root, "maps-v1")
         let maps_dir = std.path.join(s.root, "maps")
         if (try std.sys.Fs.list(managed_dir)) is .Ok(entries) {
@@ -83,6 +87,9 @@ fn App.refresh_assets(mut s: App) needs { std.sys.Fs } {
                 let has_radar = deadeye.source2.verify_radar_dir(maps_dir, map)
                 status.installed_maps.push(InstalledMap { map: move map, bytes: st.len, has_radar })
             }
+        }
+        for map in active_duty_list() {
+            if !(std.sys.Fs.exists(deadeye.source2.map_photo_file(maps_dir, map)) ?? false) { status.photos_missing += 1 }
         }
         status.installed_maps.sort_by { a, b => a.map.cmp(b.map) }
         let managed_shared = std.path.join(managed_dir, "shared")
@@ -440,6 +447,7 @@ fn App.enqueue_files(mut s: App, files: [ImportSource], auto: bool) {
     }
     if s.queue.cursor >= first { s.imports_offset = page_start(first) }
     s.notice = ""
+    if s.page == .Welcome { s.navigate(.Library) }
     if files.len() > 1 && s.page == .Library { s.navigate(.Imports) }
 }
 
@@ -811,12 +819,14 @@ fn App.pack_update(mut s: App, upd: PackProgress, mut sh: ui.Window)
         s.pack_state.last_canceled = upd.canceled
         s.pack_state.last_error = if upd.ok || upd.canceled { "" } else { upd.message.clone() }
         s.refresh_assets()
+        if s.page == .Welcome { return }
         if upd.ok && s.assets_complete() { s.post("All CS2 maps are ready.", false) }
         else if !s.pack_state.last_error.is_empty() { s.post(s.pack_state.last_error.clone(), true) }
         return
     }
     match upd.phase {
         "ready" => { let _ = s.pack_state.failed.remove(upd.map); s.map_ready(upd.map, mut sh) }
+        "photo" => s.motion.look = true
         "failed" => s.pack_state.failed.insert(upd.map.clone(), upd.detail.clone())
         _ => {
             if s.pack_state.phase != "canceling" { s.pack_state.phase = upd.phase.clone() }
@@ -1064,7 +1074,7 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
         }
         .RefreshAssets => s.refresh_assets()
         .Settings => {
-            for (name, setting) in [("names", s.prefs.names), ("freeze", s.prefs.freeze), ("arcs", s.prefs.arcs), ("auto-floor", s.prefs.auto_floor), ("xray", s.prefs.xray), ("audio-muted", s.prefs.audio_muted)] {
+            for (name, setting) in [("names", s.prefs.names), ("freeze", s.prefs.freeze), ("arcs", s.prefs.arcs), ("auto-floor", s.prefs.auto_floor), ("xray", s.prefs.xray), ("audio-muted", s.prefs.audio_muted), ("welcomed", s.prefs.welcomed)] {
                 let value = bool_pref(setting)
                 if s.catalog.settings.lookup(name) != .Some(value.clone()) {
                     deadeye.library.set(s.root, name, value)?

@@ -163,6 +163,8 @@ pub struct DepotFetcher {
     priv depot: depotfetch.Depot
     /// Parts already requested in this session.
     priv have: Set<depotfetch.Part>
+    /// Textures staged without the largest mips, which no pack uses. See `Vpk.trimmed`.
+    pub trimmed: Set<str>
 }
 
 /// Connects to Valve anonymously and reads the list of CS2's current files.
@@ -173,7 +175,7 @@ pub fn DepotFetcher.open(stage_dir: str) -> DepotFetcher needs { std.sys.Fs, dep
     }
     DepotFetcher {
         stage_dir: move dir, downloads: 0, bytes_done: 0, bytes_known: 0, bytes_expected: 0,
-        depot: move depot, have: Set.new<depotfetch.Part>(),
+        depot: move depot, have: Set.new<depotfetch.Part>(), trimmed: Set.new(),
     }
 }
 
@@ -245,9 +247,9 @@ fn parse_df_free(text: str) -> Option<u64> {
     .None
 }
 
-// Peak disk use per compressed byte: 1.3 staged plus 0.8 installed, less the map archives
-// removed as their maps finish.
-priv const DISK_PERCENT_OF_DOWNLOAD: u64 = 190
+// Peak disk use per compressed byte, measured at 218 during a full install: 1.4 staged plus 1.2
+// installed, less the map archives removed as their maps finish.
+priv const DISK_PERCENT_OF_DOWNLOAD: u64 = 230
 
 priv fn DepotFetcher.check_disk_space(df: DepotFetcher) needs { std.sys.Process } fails { Error } {
     let whole = df.bytes_expected / 100 * DISK_PERCENT_OF_DOWNLOAD
@@ -265,12 +267,70 @@ pub fn DepotFetcher.want_file(df: DepotFetcher, name: str, mut parts: Vec<depotf
 
 /// Appends the parts holding `path` from CS2's main archive set.
 priv fn DepotFetcher.want_entry(df: DepotFetcher, pak: Vpk, path: str, mut parts: Vec<depotfetch.Part>) fails { Error } {
+    df.want_start(pak, path, std.u64.MAX, mut parts)?
+}
+
+/// Appends the parts holding the first `len` bytes of `path` from CS2's main archive set.
+priv fn DepotFetcher.want_start(df: DepotFetcher, pak: Vpk, path: str, len: u64, mut parts: Vec<depotfetch.Part>) fails { Error } {
     let .Some(idx) = pak.directory.find_index(path) else { return }
     let e = pak.directory.entries[idx]
-    if e.archive == VPK_IN_DIRECTORY || e.length == 0 { return }
+    if e.archive == VPK_IN_DIRECTORY || len <= e.preload_len { return }
+    let wanted = std.num.min(len - e.preload_len, e.length.to_u64())
+    if wanted == 0 { return }
     let name = "game/csgo/pak01_${format_archive_index(e.archive)}.vpk"
-    let .Some(i) = df.depot.file_index(name) else { fail .Missing { path: name } }
-    df.depot.parts_in_range(i, e.offset.to_u64(), e.length.to_u64(), mut parts)
+    df.want_range(name, e.offset.to_u64(), wanted, mut parts)?
+}
+
+/// Appends the parts holding `len` bytes from `offset` in depot file `name`.
+priv fn DepotFetcher.want_range(df: DepotFetcher, name: str, offset: u64, len: u64, mut parts: Vec<depotfetch.Part>) fails { Error } {
+    let .Some(i) = df.depot.file_index(name) else { fail .Missing { path: name.clone() } }
+    df.depot.parts_in_range(i, offset, len, mut parts)
+}
+
+/// Whether the map builder reads `path` from a level archive. Everything else in there, such as
+/// occlusion, navigation and light baking data, stays on Valve's servers.
+fn is_level_entry_used(path: str) -> bool {
+    path.ends_with(".vwrld_c") || path.ends_with(".vwnod_c") || path.ends_with(".vents_c")
+        || path.ends_with(".vmdl_c") || path.ends_with(".vmesh_c") || path.ends_with(".vmat_c")
+        || path.ends_with(".vtex_c") || path.ends_with(".vpost_c")
+}
+
+/// Length of the header and file list at the start of a staged VPK.
+priv fn vpk_list_len(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let head = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, 0, VPK_HEADER_LEN)?
+    } catch { _ => fail .Io { message: "cannot read $path" } }
+    VPK_HEADER_LEN + std.bytes.load_u32_le(head.view_of(), 8).to_u64()
+}
+
+/// Downloads the used parts of the level archives `names`. `parts` travel with the first batch.
+fn DepotFetcher.fetch_levels(
+    mut df: DepotFetcher,
+    names: Vec<str>,
+    mut parts: Vec<depotfetch.Part>,
+    label: str,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |DepotProgress| -> (),
+) needs { std.sys.Fs, std.tasks.Tasks, depotfetch.Valve } fails { Error } {
+    for n in names { df.want_range(n, 0, VPK_HEADER_LEN, mut parts)? }
+    df.fetch(label, parts, cancel, on_progress)?
+    parts.clear()
+    for n in names { df.want_range(n, 0, vpk_list_len(std.path.join(df.stage_dir, n))?, mut parts)? }
+    df.fetch(label, parts, cancel, on_progress)?
+    parts.clear()
+    for n in names {
+        let level = Vpk.open(std.path.join(df.stage_dir, n))?
+        defer Vpk.close(move level)
+        for e in level.directory.entries {
+            if e.length == 0 || !is_level_entry_used(e.path) { continue }
+            if e.archive != VPK_IN_DIRECTORY { fail .Corrupt { message: "$n keeps ${e.path} in another archive" } }
+            df.want_range(n, level.directory.data_start + e.offset.to_u64(), e.length.to_u64(), mut parts)?
+        }
+    }
+    df.fetch(label, parts, cancel, on_progress)?
+    parts.clear()
 }
 
 /// Downloads whatever part of `parts` is not staged yet, in one parallel batch. Parts kept from an
@@ -307,19 +367,18 @@ pub fn DepotFetcher.fetch(
 // 3. Dependency Discovery
 // ============================================================================
 
-/// Returns `true` if `path` has a Source 2 resource extension walked during depot discovery.
+/// Resources the map builder reaches through references. Textures are not among them: a material
+/// refers to many that are never drawn, so they come from `VmatParams.packed_textures`.
 priv fn is_walked_rerl_ext(path: str) -> bool {
     path.ends_with(".vmdl") || path.ends_with(".vmesh") || path.ends_with(".vmat")
-        || path.ends_with(".vtex") || path.ends_with(".vpost") || path.ends_with(".vskel")
-        || path.ends_with(".vphys") || path.ends_with(".vnmskel")
 }
 
 priv fn is_traversable_compiled_ext(path: str) -> bool {
     path.ends_with(".vmdl_c") || path.ends_with(".vmesh_c") || path.ends_with(".vmat_c")
-        || path.ends_with(".vpost_c") || path.ends_with(".vnmclip_c")
+        || path.ends_with(".vnmclip_c")
 }
 
-/// Extracts `RERL` external references from a compiled resource into `wanted` (never failing on non-resources).
+/// Extracts the models, meshes and materials a compiled resource refers to into `wanted` (never failing on non-resources).
 pub fn collect_rerl_references(bytes: [u8], mut wanted: Set<str>) {
     let .Ok(res) = try Resource.parse(bytes) else { return }
     let .Ok(refs) = try res.external_references(bytes) else { return }
@@ -330,11 +389,17 @@ pub fn collect_rerl_references(bytes: [u8], mut wanted: Set<str>) {
     }
 }
 
+/// Adds the textures a map packs from the material `bytes` at `path`.
+priv fn collect_map_textures(path: str, bytes: [u8], mut textures: Vec<(str, u32)>) {
+    let .Ok(v) = try VmatParams.from_vmat_bytes(bytes) else { return }
+    for (tex, max_size) in v.packed_textures(path) { textures.push((compiled_asset_path(tex), max_size)) }
+}
+
 /// Extracts only the minimal `RERL` / material base-color references actually read by
 /// `build_players_from_vpk`, `build_viewmodels_from_vpk`, and `build_effects_from_vpk`.
 /// Skips `.vagrp`, `.vphys`, `.vskel`, `.vsnd`, and normal/roughness/AO textures to avoid pulling
 /// unrelated multi-gigabyte CS2 chunks.
-priv fn collect_shared_rerl_references(path: str, bytes: [u8], mut wanted: Set<str>) {
+priv fn collect_shared_rerl_references(path: str, bytes: [u8], mut wanted: Set<str>, mut textures: Vec<(str, u32)>) {
     let .Ok(res) = try Resource.parse(bytes) else { return }
     if path.ends_with(".vmat_c") {
         if (try res.decode_data(bytes)) is .Ok(mdata) {
@@ -345,7 +410,7 @@ priv fn collect_shared_rerl_references(path: str, bytes: [u8], mut wanted: Set<s
                     for i in 0..params.len() {
                         if params[i].get_str("m_name") is .Some(pn) && pn == wname {
                             if params[i].get_str("m_pValue") is .Some(tp) && !tp.is_empty() {
-                                let _ = wanted.insert(compiled_asset_path(tp))
+                                textures.push((compiled_asset_path(tp), VIEWMODEL_TEXELS))
                                 return
                             }
                         }
@@ -442,13 +507,26 @@ priv fn seed_shared_assets(pak: Vpk, out_dir: str, mut wanted: Set<str>) needs {
 priv struct DependencyWalk {
     wanted: Set<str>
     seen: Set<str>
+    /// Textures found, with the largest size each is packed at.
+    textures: Vec<(str, u32)>
+    /// Largest size already asked for, by texture.
+    sized: Map<str, u32>
+    /// Textures whose start is on its way. The start says where each mip lies.
+    starts: Vec<(str, u32)>
+    /// How much of each texture is needed.
+    ranges: Vec<(str, u64)>
     /// Follow only the references read by the shared-pack builders.
     shared: bool
 }
 
 priv fn DependencyWalk.new(shared: bool) -> DependencyWalk {
-    DependencyWalk { wanted: Set.new<str>(), seen: Set.new<str>(), shared }
+    DependencyWalk {
+        wanted: Set.new<str>(), seen: Set.new<str>(), textures: [], sized: Map.new(), starts: [], ranges: [], shared,
+    }
 }
+
+/// Enough to hold any texture's header.
+priv const TEXTURE_START_BYTES: u64 = 65_536
 
 /// Moves unseen assets out of `wanted` and appends the chunks they live in.
 priv fn DependencyWalk.take_batch(
@@ -464,19 +542,46 @@ priv fn DependencyWalk.take_batch(
         batch.push(p.clone())
     }
     w.wanted = Set.new<str>()
+    for (path, len) in w.ranges { df.want_start(pak, path, len, mut parts)? }
+    w.ranges.clear()
+    for (path, max_size) in w.textures {
+        if !pak.has_entry(path) || (w.sized.lookup(path) ?? 0) >= max_size { continue }
+        w.sized.insert(path.clone(), max_size)
+        df.want_start(pak, path, TEXTURE_START_BYTES, mut parts)?
+        w.starts.push((path.clone(), max_size))
+    }
+    w.textures.clear()
     batch
 }
 
-priv fn DependencyWalk.follow(mut w: DependencyWalk, pak: Vpk, batch: Vec<str>) needs { std.sys.Fs } fails { Error } {
+/// Bytes from the start of a texture to the end of the largest mip that fits `max_size`. Valve
+/// stores the smallest mip first, so that is all a pack needs.
+pub fn texture_bytes_needed(start: [u8], whole: u64, max_size: u32) -> u64 {
+    let .Ok(t) = try parse_vtex(start) else { return whole }
+    let .Ok((at, len)) = try t.mip_range(first_fitting_mip(t.width, t.height, t.mips, max_size)) else { return whole }
+    std.num.min(at + len, whole)
+}
+
+priv fn DependencyWalk.follow(mut w: DependencyWalk, mut df: DepotFetcher, pak: Vpk, batch: Vec<str>) needs { std.sys.Fs } fails { Error } {
     for p in batch {
         if !is_traversable_compiled_ext(p) { continue }
         let bytes = pak.read_checked(p)?
         if w.shared {
-            collect_shared_rerl_references(p, bytes.view_of(), mut w.wanted)
+            collect_shared_rerl_references(p, bytes.view_of(), mut w.wanted, mut w.textures)
+        } else if p.ends_with(".vmat_c") {
+            collect_map_textures(p, bytes.view_of(), mut w.textures)
         } else {
             collect_rerl_references(bytes.view_of(), mut w.wanted)
         }
     }
+    for (path, max_size) in w.starts {
+        let .Some(e) = pak.directory.entry(path) else { continue }
+        let start = pak.read_start(path, TEXTURE_START_BYTES)?
+        let len = texture_bytes_needed(start.view_of(), e.size(), max_size)
+        if len < e.size() { let _ = df.trimmed.insert(path.clone()) }
+        w.ranges.push((path.clone(), len))
+    }
+    w.starts.clear()
 }
 
 priv struct SkyboxPrefab {
@@ -493,13 +598,21 @@ priv fn read_level_entities(level: Vpk, name: str) -> Vec<Entity> needs { std.sy
     ents
 }
 
-/// Adds every external reference from a level archive.
-priv fn seed_level_references(level: Vpk, mut wanted: Set<str>) needs { std.sys.Fs } {
+/// Adds everything a level archive draws from CS2's main archives.
+priv fn seed_level_references(level: Vpk, entities: Vec<Entity>, mut walk: DependencyWalk) needs { std.sys.Fs } {
     for i in 0..level.directory.entries.len() {
-        if level.directory.entries[i].path.ends_with(".vtex_c") { continue }
-        if (try level.read_entry_by_index(i)) is .Ok(raw) {
-            collect_rerl_references(raw.view_of(), mut wanted)
+        let path = level.directory.entries[i].path.clone()
+        let material = path.ends_with(".vmat_c")
+        if !material && !path.ends_with(".vwnod_c") && !path.ends_with(".vmdl_c") && !path.ends_with(".vmesh_c") { continue }
+        let .Ok(raw) = try level.read_entry_by_index(i) else { continue }
+        if material {
+            collect_map_textures(path, raw.view_of(), mut walk.textures)
+        } else {
+            collect_rerl_references(raw.view_of(), mut walk.wanted)
         }
+    }
+    for e in entities {
+        if renderable_entity_model(e) is .Some(model) { let _ = walk.wanted.insert(compiled_asset_path(model)) }
     }
 }
 
@@ -516,22 +629,22 @@ priv fn seed_map_assets(
     stage_dir: str,
     map_name: str,
     pak: Vpk,
-    mut wanted: Set<str>,
+    mut walk: DependencyWalk,
 ) -> Option<SkyboxPrefab> needs { std.sys.Fs } fails { Error } {
-    seed_radar(pak, map_name, mut wanted)
-    let _ = wanted.insert(SURFACE_PROPERTIES_PATH.clone())
+    seed_radar(pak, map_name, mut walk.wanted)
+    let _ = walk.wanted.insert(SURFACE_PROPERTIES_PATH.clone())
     let level = Vpk.open(std.path.join(stage_dir, map_depot_file(map_name)))?
     defer Vpk.close(move level)
-    seed_level_references(level, mut wanted)
     let ents = read_level_entities(level, map_name)
+    seed_level_references(level, ents, mut walk)
     let (_, fog_sky) = extract_cubemap_fog(ents, 0.0)
     if fog_sky is .Some(material) {
-        let _ = wanted.insert(compiled_asset_path(material))
+        let _ = walk.wanted.insert(compiled_asset_path(material))
     }
     for e in ents {
         if e.classname() == "post_processing_volume" {
             if e.get("postprocessing") is .Some(vp) && vp.ends_with(".vpost") {
-                let _ = wanted.insert(compiled_asset_path(vp))
+                let _ = walk.wanted.insert(compiled_asset_path(vp))
             }
         }
     }
@@ -540,18 +653,18 @@ priv fn seed_map_assets(
     }
     let no_prefab: Vec<Entity> = []
     if extract_sky_meta(no_prefab, ents) is .Some(sky) {
-        let _ = wanted.insert(compiled_asset_path(sky.material))
+        let _ = walk.wanted.insert(compiled_asset_path(sky.material))
     }
     .None
 }
 
-priv fn seed_skybox_assets(stage_dir: str, sb: SkyboxPrefab, mut wanted: Set<str>) needs { std.sys.Fs } fails { Error } {
+priv fn seed_skybox_assets(stage_dir: str, sb: SkyboxPrefab, mut walk: DependencyWalk) needs { std.sys.Fs } fails { Error } {
     let level = Vpk.open(std.path.join(stage_dir, sb.file))?
     defer Vpk.close(move level)
-    seed_level_references(level, mut wanted)
     let ents = read_level_entities(level, sb.name)
+    seed_level_references(level, ents, mut walk)
     if extract_sky_meta(ents, sb.map_entities) is .Some(sky) {
-        let _ = wanted.insert(compiled_asset_path(sky.material))
+        let _ = walk.wanted.insert(compiled_asset_path(sky.material))
     }
 }
 
@@ -585,9 +698,8 @@ pub fn DepotFetcher.fetch_assets(
     df.want_file(CS2_PAK_INDEX, mut parts)?
     for m in wants.maps {
         if !validate_map_id(m) { fail .Corrupt { message: "invalid map id '$m'" } }
-        df.want_file(map_depot_file(m), mut parts)?
     }
-    df.fetch(label, parts, cancel, on_progress)?
+    df.fetch_levels([map_depot_file(m) for m in wants.maps], mut parts, label, cancel, on_progress)?
 
     let pak = Vpk.open(std.path.join(df.stage_dir, CS2_PAK_INDEX))?
     defer Vpk.close(move pak)
@@ -596,33 +708,29 @@ pub fn DepotFetcher.fetch_assets(
     let skyboxes: Vec<SkyboxPrefab> = []
     if need_shared { seed_shared_assets(pak, wants.shared_out, mut shared_walk.wanted) }
     for m in wants.maps {
-        if seed_map_assets(df.stage_dir, m, pak, mut map_walk.wanted)? is .Some(sb) {
+        if seed_map_assets(df.stage_dir, m, pak, mut map_walk)? is .Some(sb) {
             skyboxes.push(move sb)
         }
     }
     for m in wants.radars { seed_radar(pak, m, mut map_walk.wanted) }
     if wants.team_logos { seed_team_logos(pak, mut map_walk.wanted) }
+    df.fetch_levels([sb.file.clone() for sb in skyboxes], mut parts, label, cancel, on_progress)?
+    for sb in skyboxes { seed_skybox_assets(df.stage_dir, sb, mut map_walk)? }
 
-    for hop in 0..MAX_RERL_HOPS {
+    for _hop in 0..MAX_RERL_HOPS {
         check_cancelled(cancel)?
         parts.clear()
-        if hop == 0 {
-            for sb in skyboxes { df.want_file(sb.file, mut parts)? }
-        }
         let shared_batch = shared_walk.take_batch(df, pak, mut parts)?
         let map_batch = map_walk.take_batch(df, pak, mut parts)?
         if shared_batch.is_empty() && map_batch.is_empty() && parts.is_empty() { return }
         df.fetch(label, parts, cancel, on_progress)?
-        shared_walk.follow(pak, shared_batch)?
-        map_walk.follow(pak, map_batch)?
-        if hop == 0 {
-            for sb in skyboxes { seed_skybox_assets(df.stage_dir, sb, mut map_walk.wanted)? }
-        }
+        shared_walk.follow(mut df, pak, shared_batch)?
+        map_walk.follow(mut df, pak, map_batch)?
     }
     parts.clear()
     let shared_left = shared_walk.take_batch(df, pak, mut parts)?
     let map_left = map_walk.take_batch(df, pak, mut parts)?
-    if !shared_left.is_empty() || !map_left.is_empty() {
+    if !shared_left.is_empty() || !map_left.is_empty() || !parts.is_empty() {
         fail .Depot { message: "exceeded $MAX_RERL_HOPS dependency steps" }
     }
 }
@@ -672,20 +780,21 @@ pub struct FetchOutcome {
     pub bytes_downloaded: u64
 }
 
-// Compressed sizes measured on 2026-12-29. They only shape the progress bar until dependency
-// discovery finishes, when the exact total is known.
-priv const EXPECTED_SHARED_BYTES: u64 = 1_240_000_000
+// Compressed bytes one full install received on 2026-12-29, split by what asked for them first.
+// They only shape the progress bar and the free space check until dependency discovery finishes,
+// when the exact total is known.
+priv const EXPECTED_SHARED_BYTES: u64 = 365_000_000
 
-priv fn expected_dependency_bytes(map: str) -> u64 {
+priv fn expected_map_bytes(map: str) -> u64 {
     match map {
-        "de_dust2" => 650_000_000
-        "de_mirage" => 300_000_000
-        "de_inferno" => 1_600_000_000
-        "de_nuke" => 420_000_000
-        "de_ancient" => 930_000_000
-        "de_anubis" => 230_000_000
-        "de_cache" => 2_850_000_000
-        _ => 900_000_000
+        "de_dust2" => 815_000_000
+        "de_mirage" => 421_000_000
+        "de_inferno" => 1_605_000_000
+        "de_nuke" => 561_000_000
+        "de_ancient" => 1_150_000_000
+        "de_anubis" => 424_000_000
+        "de_cache" => 1_625_000_000
+        _ => 950_000_000
     }
 }
 
@@ -746,6 +855,45 @@ priv fn build_team_logos(cfg: FetchConfig, game_dir: str) needs { std.sys.Fs } {
     let _ = try install_team_logos(pak, cfg.out_dir)
 }
 
+/// Saves the map photos found in a local CS2 installation.
+priv fn copy_local_photos(cfg: FetchConfig, game_dir: str, mut report: FetchReporter, on_event: |FetchEvent| -> ()) needs { std.sys.Fs } {
+    if !photos_missing(cfg.maps_dir, cfg.maps) { return }
+    let .Some(pak_path) = resolve_pak01_path(game_dir) else { return }
+    let .Ok(pak) = try Vpk.open(pak_path) else { return }
+    defer Vpk.close(move pak)
+    for m in cfg.maps {
+        if save_map_photo(pak, m, cfg.maps_dir) { on_event(report.event("photo", 0, m, "")) }
+    }
+}
+
+/// Downloads the map photos before anything else, about 10 MB in all, so there is something to
+/// look at while the rest arrives.
+priv fn fetch_photos(
+    cfg: FetchConfig,
+    mut df: DepotFetcher,
+    mut report: FetchReporter,
+    cancel: std.sync.Atomic<u64>,
+    on_event: |FetchEvent| -> (),
+) needs { std.sys.Fs, std.tasks.Tasks, depotfetch.Valve } fails { Error } {
+    let maps = [m.clone() for m in cfg.maps if df.depot.file_index(map_depot_file(m)).is_some()]
+    if !photos_missing(cfg.maps_dir, maps) { return }
+    let label = "Map photos"
+    let parts: Vec<depotfetch.Part> = []
+    df.want_file(CS2_PAK_INDEX, mut parts)?
+    df.fetch(label, parts, cancel, { p => on_event(report.download(p)) })?
+    let pak = Vpk.open(std.path.join(df.stage_dir, CS2_PAK_INDEX))?
+    defer Vpk.close(move pak)
+    parts.clear()
+    for m in maps {
+        if !file_exists_any(map_photo_file(cfg.maps_dir, m)) { df.want_entry(pak, map_photo_path(m), mut parts)? }
+    }
+    df.fetch(label, parts, cancel, { p => on_event(report.download(p)) })?
+    for m in maps {
+        check_cancelled(cancel)?
+        if save_map_photo(pak, m, cfg.maps_dir) { on_event(report.event("photo", 0, m, "")) }
+    }
+}
+
 /// Builds the 3D pack and 2D radar for `map` from CS2 files under `game_dir`.
 priv fn build_map_assets(
     cfg: FetchConfig,
@@ -753,6 +901,7 @@ priv fn build_map_assets(
     game_dir: str,
     build: str,
     compact: bool,
+    trimmed: Set<str>,
     cancel: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs } fails { Error } {
     if !map_pack_ready(cfg, map) {
@@ -763,6 +912,7 @@ priv fn build_map_assets(
             game_build: build.clone(),
             unpacked_dir: "",
             compact,
+            trimmed: trimmed.clone(),
         }
         let built = run_pack_map_with_hooks(pcfg, cancel, { _ => {} })?
         let _ = verify_pack_file(built.pack_path, map, "")?
@@ -779,11 +929,11 @@ priv fn build_map_assets(
 }
 
 /// Installs every requested map that is not complete yet, reporting `FetchEvent`s:
-/// `connect`, `download`, `pack`, `ready` (one per usable map), `failed` (one per map that could
-/// not be built) and `done`. Complete maps are never downloaded or rebuilt.
+/// `connect`, `download`, `photo` (one per map photo), `pack`, `ready` (one per usable map),
+/// `failed` (one per map that could not be built) and `done`. Complete maps are never downloaded or rebuilt.
 ///
-/// The first map and the shared assets are downloaded and built first, then all other maps
-/// together. An interrupted run keeps its staged chunks and continues from them.
+/// The first map and the shared assets come first, then the other maps one by one. Each is built
+/// while the next one downloads, so the connection never waits for a build. An interrupted run keeps its staged chunks and continues from them.
 pub fn run_fetch_assets(
     cfg: FetchConfig,
     cancel: std.sync.Atomic<u64>,
@@ -807,7 +957,7 @@ pub fn run_fetch_assets(
             missing.push(m.clone())
         }
     }
-    if missing.is_empty() && !need_shared && !need_logos {
+    if missing.is_empty() && !need_shared && !need_logos && !photos_missing(cfg.maps_dir, cfg.maps) {
         on_event(report.event("done", 100, "", "All maps ready"))
         return out
     }
@@ -824,6 +974,7 @@ pub fn run_fetch_assets(
     }
     let shared_left = need_shared
     let logos_left = need_logos
+    if !local_dir.is_empty() { copy_local_photos(cfg, local_dir, mut report, on_event) }
     if !local_dir.is_empty() && logos_left {
         build_team_logos(cfg, local_dir)
         logos_left = !team_logos_ready(cfg.out_dir)
@@ -842,7 +993,7 @@ pub fn run_fetch_assets(
             continue
         }
         on_event(report.event("pack", 0, m, "Building $m"))
-        if (try build_map_assets(cfg, m, local_dir, "local-steam", cfg.compact, cancel)) is .Err(e) {
+        if (try build_map_assets(cfg, m, local_dir, "local-steam", cfg.compact, Set.new(), cancel)) is .Err(e) {
             if e is .Cancelled { fail .Cancelled }
             // A half-updated installation is common. Valve's servers are the fallback.
             remote.push(m.clone())
@@ -851,7 +1002,7 @@ pub fn run_fetch_assets(
         out.installed.push(m.clone())
         if !shared_left { on_event(report.event("ready", 0, m, "")) }
     }
-    if remote.is_empty() && !shared_left && !logos_left {
+    if remote.is_empty() && !shared_left && !logos_left && !photos_missing(cfg.maps_dir, cfg.maps) {
         on_event(report.event("done", 100, "", "All maps ready"))
         return out
     }
@@ -887,12 +1038,11 @@ priv fn install_from_depot(
 ) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, depotfetch.Valve } fails { Error } {
     let known: Vec<str> = []
     for m in remote {
-        if df.depot.file_index(map_depot_file(m)) is .Some(i) {
+        if df.depot.file_index(map_depot_file(m)).is_some() {
             known.push(m.clone())
             // A map installed in another folder only lacks its 2D picture.
             if map_pack_ready(cfg, m) { continue }
-            for c in df.depot.files[i].chunks { df.bytes_expected += c.download }
-            df.bytes_expected += expected_dependency_bytes(m)
+            df.bytes_expected += expected_map_bytes(m)
         } else {
             let why = "Valve does not ship $m with CS2"
             on_event(report.event("failed", 0, m, why))
@@ -901,56 +1051,141 @@ priv fn install_from_depot(
     }
     if need_shared { df.bytes_expected += EXPECTED_SHARED_BYTES }
     df.check_disk_space()?
+    fetch_photos(cfg, mut df, mut report, cancel, on_event)?
 
     let build = "${CS2_DEPOT_ID}_${df.manifest_id()}"
-    let first: Vec<str> = []
-    let rest: Vec<str> = []
-    for m in known {
-        if first.is_empty() { first.push(m.clone()) } else { rest.push(m.clone()) }
+    let groups: Vec<InstallGroup> = [InstallGroup { map: m.clone() } for m in known]
+    if groups.is_empty() && (need_shared || need_logos) { groups.push(InstallGroup {}) }
+    if groups.is_empty() { return }
+    groups[0].shared = need_shared
+    groups[0].logos = need_logos
+    // Group `i` downloads while the one before it is built.
+    for i in 0..=groups.len() {
+        install_step(cfg, groups, i, build, mut df, mut out, mut report, cancel, on_event)?
     }
-    for round in 0..2u64 {
-        let group = if round == 0 { first.view_of() } else { rest.view_of() }
-        let with_shared = round == 0 && need_shared
-        let with_logos = round == 0 && need_logos
-        if group.is_empty() && !with_shared && !with_logos { continue }
-        let label = if with_shared { "Players, weapons and first map" } else { "Maps" }
-        let wants = AssetWants { team_logos: with_logos }
-        if with_shared { wants.shared_out = cfg.out_dir.clone() }
-        for m in group {
-            if map_pack_ready(cfg, m) { wants.radars.push(m.clone()) } else { wants.maps.push(m.clone()) }
+}
+
+/// Downloads group `i`, if there is one, while building the group before it, if there is one.
+priv fn install_step(
+    cfg: FetchConfig,
+    groups: Vec<InstallGroup>,
+    i: u64,
+    build: str,
+    mut df: DepotFetcher,
+    mut out: FetchOutcome,
+    mut report: FetchReporter,
+    cancel: std.sync.Atomic<u64>,
+    on_event: |FetchEvent| -> (),
+) needs { std.sys.Fs, std.tasks.Tasks, depotfetch.Valve } fails { Error } {
+    check_cancelled(cancel)?
+    let built = std.sync.Atomic.new(false)
+    let announced = false
+    let trimmed = df.trimmed.clone()
+    let stage_dir = df.stage_dir.clone()
+    if i > 0 {
+        let detail = "Building players and weapons"
+        if !groups[i - 1].map.is_empty() { detail = "Building ${groups[i - 1].map}" }
+        on_event(report.event("pack", 0, groups[i - 1].map, detail))
+    }
+    let (fetched, result) = scope {
+        let job = fork {
+            let r: Result<(), Error> = if i > 0 {
+                try build_group(cfg, groups[i - 1], stage_dir, build, trimmed, built, cancel)
+            } else {
+                .Ok(())
+            }
+            r
         }
-        df.fetch_assets(wants, label, cancel, { p =>
-            on_event(report.download(p))
-        })?
-        // Nothing is left to discover after the last group, so the total becomes exact.
-        if round == 1 || rest.is_empty() { df.bytes_expected = 0 }
-        on_event(report.download(df.progress(label)))
-        if with_logos { build_team_logos(cfg, df.stage_dir) }
-        if with_shared {
-            on_event(report.event("pack", 0, "", "Building players and weapons"))
-            let _ = run_pack_shared(df.stage_dir, cfg.out_dir, build)?
-            for m in out.already { on_event(report.event("ready", 0, m, "")) }
-            for m in out.installed { on_event(report.event("ready", 0, m, "")) }
+        let got: Result<(), Error> = if i < groups.len() {
+            try fetch_group(cfg, groups[i], i + 1 == groups.len(), mut df, cancel, { p =>
+                if !announced && built.load(.Acquire) {
+                    announced = true
+                    announce_group(groups[i - 1], out, mut report, on_event)
+                }
+                on_event(report.download(p))
+            })
+        } else {
+            .Ok(())
         }
-        for m in group {
-            check_cancelled(cancel)?
-            on_event(report.event("pack", 0, m, "Building $m"))
-            match (try build_map_assets(cfg, m, df.stage_dir, build, false, cancel)) {
-                .Ok(_) => {
-                    out.installed.push(m.clone())
-                    on_event(report.event("ready", 0, m, ""))
-                    // Only this map uses its archive. Its space is needed for the next pack.
-                    if cfg.clean_staging { remove_if_present(std.path.join(df.stage_dir, map_depot_file(m)))? }
-                }
-                .Err(.Cancelled) => fail .Cancelled
-                .Err(e) => {
-                    let why = e.describe()
-                    on_event(report.event("failed", 0, m, why))
-                    out.failed.push(MapFailure { map: m.clone(), message: move why })
-                }
+        (move got, std.tasks.Task.join_ok(move job))
+    }
+    if i > 0 {
+        let done = groups[i - 1]
+        match result {
+            .Ok(_) => {
+                if !announced { announce_group(done, out, mut report, on_event) }
+                if !done.map.is_empty() { out.installed.push(done.map.clone()) }
+            }
+            .Err(.Cancelled) => fail .Cancelled
+            .Err(e) => {
+                // Nothing can be shown without the shared assets. One broken map is only itself.
+                if done.map.is_empty() || (done.shared && !all_shared_packs_valid(cfg.out_dir)) { fail e.clone() }
+                if done.shared { announce_group(InstallGroup { shared: true }, out, mut report, on_event) }
+                let why = e.describe()
+                on_event(report.event("failed", 0, done.map, why))
+                out.failed.push(MapFailure { map: done.map.clone(), message: move why })
             }
         }
     }
+    if fetched is .Err(e) { fail e.clone() }
+}
+
+/// What is downloaded and built together.
+priv struct InstallGroup {
+    /// Empty when only shared assets are missing.
+    map: str = ""
+    shared: bool = false
+    logos: bool = false
+}
+
+priv fn fetch_group(
+    cfg: FetchConfig,
+    g: InstallGroup,
+    last: bool,
+    mut df: DepotFetcher,
+    cancel: std.sync.Atomic<u64>,
+    on_progress: |DepotProgress| -> (),
+) needs { std.sys.Fs, std.tasks.Tasks, depotfetch.Valve } fails { Error } {
+    let label = if g.shared { "Players, weapons and first map" } else { "Maps" }
+    let wants = AssetWants { team_logos: g.logos }
+    if g.shared { wants.shared_out = cfg.out_dir.clone() }
+    if !g.map.is_empty() {
+        if map_pack_ready(cfg, g.map) { wants.radars.push(g.map.clone()) } else { wants.maps.push(g.map.clone()) }
+    }
+    df.fetch_assets(wants, label, cancel, on_progress)?
+    // Nothing is left to discover after the last group, so the total becomes exact.
+    if last { df.bytes_expected = 0 }
+    on_progress(df.progress(label))
+}
+
+/// Builds everything in `g`, then sets `built`.
+priv fn build_group(
+    cfg: FetchConfig,
+    g: InstallGroup,
+    stage_dir: str,
+    build: str,
+    trimmed: Set<str>,
+    built: std.sync.Atomic<bool>,
+    cancel: std.sync.Atomic<u64>,
+) needs { std.sys.Fs } fails { Error } {
+    if g.logos { build_team_logos(cfg, stage_dir) }
+    if g.shared { let _ = run_pack_shared(stage_dir, cfg.out_dir, build, trimmed)? }
+    if !g.map.is_empty() {
+        check_cancelled(cancel)?
+        build_map_assets(cfg, g.map, stage_dir, build, false, trimmed, cancel)?
+        // Only this map uses its archive. Its space is needed for the next pack.
+        if cfg.clean_staging { remove_if_present(std.path.join(stage_dir, map_depot_file(g.map)))? }
+    }
+    built.store(true, .Release)
+}
+
+/// Reports the maps that became usable with `g`.
+priv fn announce_group(g: InstallGroup, out: FetchOutcome, mut report: FetchReporter, on_event: |FetchEvent| -> ()) {
+    if g.shared {
+        for m in out.already { on_event(report.event("ready", 0, m, "")) }
+        for m in out.installed { on_event(report.event("ready", 0, m, "")) }
+    }
+    if !g.map.is_empty() { on_event(report.event("ready", 0, g.map, "")) }
 }
 
 test "df output yields free bytes even when a volume name contains spaces" {

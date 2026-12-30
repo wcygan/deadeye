@@ -1056,23 +1056,28 @@ pub fn decode_bc7_rgba8(width: u32, height: u32, blocks: [u8]) -> Vec<u8> fails 
 
 /// Decodes mip 0 of a `.vtex_c` resource into RGBA8 (`width * height * 4` bytes, top row first).
 pub fn decode_vtex_rgba8(bytes: [u8]) -> (u32, u32, Vec<u8>) fails { Error } {
+    decode_vtex_rgba8_fitting(bytes, std.u32.MAX)?
+}
+
+/// Decodes the largest stored mip whose longest side is at most `max_size`.
+pub fn decode_vtex_rgba8_fitting(bytes: [u8], max_size: u32) -> (u32, u32, Vec<u8>) fails { Error } {
     let vtex = parse_vtex(bytes)?
-    let w = vtex.width
-    let h = vtex.height
+    let mip = first_fitting_mip(vtex.width, vtex.height, vtex.mips, max_size)
+    let (w, h) = vtex.mip_dimensions(mip)
     if w == 0 || h == 0 || w > MAX_DECODE_TEX_DIM || h > MAX_DECODE_TEX_DIM {
         fail .Corrupt { message: "invalid VTEX dimensions ${w}x${h}" }
     }
-    let mip0 = vtex.read_mip(bytes, 0)?
+    let blocks = vtex.read_mip(bytes, mip)?
     let rgba: Vec<u8> = match vtex.format {
         .Rgba8888 => {
             let need = checked_mul_u64(checked_mul_u64(w.to_u64(), h.to_u64(), "RGBA8 pixels")?, 4, "RGBA8 bytes")?
-            if mip0.len() < need { fail .Truncated { context: "RGBA8 mip 0" } }
-            if mip0.len() == need { move mip0 } else { mip0.slice(0, need) }
+            if blocks.len() < need { fail .Truncated { context: "RGBA8 mip 0" } }
+            if blocks.len() == need { move blocks } else { blocks.slice(0, need) }
         }
         .Bgra8888 => {
             let need = checked_mul_u64(checked_mul_u64(w.to_u64(), h.to_u64(), "BGRA8 pixels")?, 4, "BGRA8 bytes")?
-            if mip0.len() < need { fail .Truncated { context: "BGRA8 mip 0" } }
-            let out = if mip0.len() == need { move mip0 } else { mip0.slice(0, need) }
+            if blocks.len() < need { fail .Truncated { context: "BGRA8 mip 0" } }
+            let out = if blocks.len() == need { move blocks } else { blocks.slice(0, need) }
             let i: u64 = 0
             while i < need {
                 let b = out[i]
@@ -1082,12 +1087,12 @@ pub fn decode_vtex_rgba8(bytes: [u8]) -> (u32, u32, Vec<u8>) fails { Error } {
             }
             move out
         }
-        .Dxt1 => decode_bc1_rgba8(w, h, mip0.view_of())?
-        .Dxt5 => decode_bc3_rgba8(w, h, mip0.view_of())?
-        .Ati1n => decode_bc4_rgba8(w, h, mip0.view_of())?
-        .Ati2n => decode_bc5_rgba8(w, h, mip0.view_of())?
-        .Bc6h => decode_bc6h_rgba8(w, h, mip0.view_of())?
-        .Bc7 => decode_bc7_rgba8(w, h, mip0.view_of())?
+        .Dxt1 => decode_bc1_rgba8(w, h, blocks.view_of())?
+        .Dxt5 => decode_bc3_rgba8(w, h, blocks.view_of())?
+        .Ati1n => decode_bc4_rgba8(w, h, blocks.view_of())?
+        .Ati2n => decode_bc5_rgba8(w, h, blocks.view_of())?
+        .Bc6h => decode_bc6h_rgba8(w, h, blocks.view_of())?
+        .Bc7 => decode_bc7_rgba8(w, h, blocks.view_of())?
     }
     (w, h, move rgba)
 }

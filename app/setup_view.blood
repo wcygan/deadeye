@@ -4,7 +4,9 @@ namespace deadeye
 // map is installed. Every map is installed by one download, started from the match, the library
 // or Settings. Sizes below were measured from Valve's servers on 2026-12-29.
 
-const SETUP_SIZES: str = "10 GB download   ·   9 GB on disk   ·   Steam is not needed"
+const SETUP_SIZES: str = "7 GB download   ·   9 GB on disk   ·   Steam is not needed"
+
+const UNFINISHED: str = "Your map download is not finished. Resume continues where it stopped."
 
 /// Maps Valve ships that can appear in a competitive demo but are not in the Active Duty pool.
 priv fn is_reserve_map(map: str) -> bool {
@@ -50,7 +52,13 @@ fn App.replay_locked(s: App) -> bool {
     s.pack_path.is_empty() || !radar || !s.assets.shared_ready()
 }
 
+const STALL_NS: u64 = 4_000_000_000
+
 fn PackState.track(mut p: PackState, bytes_done: u64, bytes_total: u64, now: u64) {
+    // Reports pause while files are checked or a map is built. That is not a stall.
+    if bytes_done != p.bytes_done || now - p.seen_ns >= 1_000_000_000 { p.moved_ns = now }
+    p.seen_ns = now
+    p.stalled = now - p.moved_ns >= STALL_NS
     if p.mark_ns == 0 || bytes_done < p.mark_bytes {
         p.mark_ns = now
         p.mark_bytes = bytes_done
@@ -65,13 +73,13 @@ fn PackState.track(mut p: PackState, bytes_done: u64, bytes_total: u64, now: u64
     p.bytes_total = bytes_total
 }
 
-priv fn PackState.size_label(p: PackState) -> str {
+fn PackState.size_label(p: PackState) -> str {
     if p.bytes_total == 0 { return "" }
     "${file_size(p.bytes_done)} of ${file_size(p.bytes_total)}"
 }
 
-priv fn PackState.time_label(p: PackState) -> str {
-    if p.phase != "download" || p.rate < 1.0 || p.bytes_total <= p.bytes_done { return "" }
+fn PackState.time_label(p: PackState) -> str {
+    if p.phase != "download" || p.stalled || p.rate < 1.0 || p.bytes_total <= p.bytes_done { return "" }
     let seconds = ((p.bytes_total - p.bytes_done).to_f64() / p.rate).to_u64()
     let left = if seconds < 60 { "less than a minute left" }
         else if seconds < 5400 { "about ${(seconds + 30) / 60} min left" }
@@ -79,43 +87,19 @@ priv fn PackState.time_label(p: PackState) -> str {
     "${file_size(p.rate.to_u64())}/s   ·   $left"
 }
 
-priv fn PackState.stage_label(p: PackState) -> str {
+fn PackState.stage_label(p: PackState) -> str {
     match p.phase {
         "connect" => "Connecting to Valve"
         "pack" => if p.map.is_empty() { "Building players and weapons" } else { "Building ${map_name(p.map)}" }
         "canceling" => "Pausing"
-        _ => "Downloading from Valve"
+        _ => if p.stalled { "Waiting for the connection" } else { "Downloading from Valve" }
     }
 }
 
-fn progress_bar(mut v: ui.View<Msg>, key: str, percent: u32, track_w: f32, height: f32) {
-    let fill_w = track_w * std.num.min(percent, 100u32).to_f32() / 100.0
-    let track = v.style(ui.Style { bg: .Some(rgb(LINE)), radius: height * 0.5 })
-    let fill = v.style(ui.Style { bg: .Some(rgb(ACTION)), radius: height * 0.5 })
-    v.stack(key, ui.Box { w: px(track_w), h: px(height), style: track }) { mut v =>
-        if fill_w >= 1.0 { v.rect("fill", ui.Box { w: px(fill_w), h: .Fill, style: fill }) }
-    }
-}
-
-priv fn App.setup_button(s: App) -> str {
-    if s.pack_state.last_canceled { "Resume download" }
-    else if !s.pack_state.last_error.is_empty() { "Try again" }
+fn App.setup_button(s: App) -> str {
+    if !s.pack_state.last_error.is_empty() { "Try again" }
+    else if s.pack_state.last_canceled || s.assets.unfinished { "Resume download" }
     else { "Download CS2 maps" }
-}
-
-priv fn App.setup_tiles(s: App, mut v: ui.View<Msg>) {
-    v.row("maps", ui.Box { gap: 7.0, align: .Center }) { mut v =>
-        for m in active_duty_list() {
-            let ready = s.assets.shared_ready() && s.map_installed(m)
-            let busy = s.pack_state.active && s.pack_state.phase == "pack" && s.pack_state.map == m
-            let edge = if busy { ACTION } else if ready { 0x264A39 } else { LINE }
-            v.col("map-$m", ui.Box { h: px(68.0), align: .Center, justify: .Center, gap: 6.0,
-                style: panel(mut v, RAIL, edge, 8.0) }) { mut v =>
-                badge(mut v, s, m, 26.0)
-                cell(mut v, "name", map_name(m), .Fill, 11.0, if ready { GOOD } else if busy { INK } else { DIM }, ui.FACE_SEMIBOLD, .Center)
-            }
-        }
-    }
 }
 
 /// Setup, live progress and completion for all CS2 assets, shared by the replay pages and Settings.
@@ -129,7 +113,8 @@ fn App.setup_card(s: App, mut v: ui.View<Msg>, width: f32, gate: bool) {
     v.col("setup", ui.Box { w: px(width), pad: ui.Insets.xy(22.0, 20.0), gap: 12.0,
         style: panel(mut v, SURFACE, STROKE, 10.0) }) { mut v =>
         v.row("head", ui.Box { h: px(26.0), gap: 10.0, align: .Center }) { mut v =>
-            symbol(mut v, "icon", if complete { "checkmark.circle.fill" } else { "cube.transparent" }, 19.0, if complete { GOOD } else { ACTION })
+            if p.active { cog(mut v, "cog", 21.0, if p.stalled { T } else { ACTION }, s.drawing_seconds()) }
+            else { symbol(mut v, "icon", if complete { "checkmark.circle.fill" } else { "cube.transparent" }, 19.0, if complete { GOOD } else { ACTION }) }
             cell(mut v, "heading", heading, .Fill, 17.0, INK, ui.FACE_BOLD, .Left)
             if p.active {
                 cell(mut v, "percent", "${p.percent}%", px(60.0), 17.0, INK, ui.FACE_TABULAR_MONO, .Right)
@@ -138,7 +123,7 @@ fn App.setup_card(s: App, mut v: ui.View<Msg>, width: f32, gate: bool) {
             }
         }
         if p.active {
-            progress_bar(mut v, "bar", p.percent, inner, 8.0)
+            liquid_bar(mut v, "bar", s.motion.shown, inner, 14.0, s.drawing_seconds())
             v.row("numbers", ui.Box { h: px(20.0), gap: 10.0, align: .Center }) { mut v =>
                 cell(mut v, "stage", p.stage_label(), .Fill, 13.0, INK, ui.FACE_MEDIUM, .Left)
                 cell(mut v, "size", p.size_label(), px(180.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
@@ -152,7 +137,7 @@ fn App.setup_card(s: App, mut v: ui.View<Msg>, width: f32, gate: bool) {
                 cell(mut v, "sizes", SETUP_SIZES, .Fill, 12.0, DIM, ui.FACE_MEDIUM, .Left)
             }
         }
-        s.setup_tiles(mut v)
+        s.photo_tiles(mut v, inner, 8.0)
         if p.active {
             cell(mut v, "meanwhile", if gate { "${map_name(s.review.summary.map)} opens here as soon as it is ready." }
                 else { "You can import demos and read match overviews while this runs." }, .Fill, 12.0, DIM, ui.FACE_REGULAR, .Left)
@@ -160,6 +145,8 @@ fn App.setup_card(s: App, mut v: ui.View<Msg>, width: f32, gate: bool) {
             cell(mut v, "paused", "Paused. Resume continues where it stopped.", .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left)
         } else if !p.last_error.is_empty() {
             cell(mut v, "error", p.last_error, .Fill, 12.0, DANGER, ui.FACE_MEDIUM, .Left)
+        } else if !complete && s.assets.unfinished {
+            cell(mut v, "unfinished", UNFINISHED, .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left)
         }
         v.row("actions", ui.Box { h: px(32.0), gap: 10.0, align: .Center }) { mut v =>
             if p.active {
@@ -168,6 +155,7 @@ fn App.setup_card(s: App, mut v: ui.View<Msg>, width: f32, gate: bool) {
                 action(mut v, "install", s.setup_button(), .Primary, .Request(.InstallAssets))
             } else {
                 action(mut v, "refresh", "Check again", .Button, .Request(.RefreshAssets))
+                if s.assets.photos_missing > 0 && !gate { action(mut v, "photos", "Download map photos (20 MB)", .Bare, .Request(.InstallAssets)) }
             }
             if gate { action(mut v, "overview", "Match overview", .Bare, .Go(.Overview)) }
         }
@@ -198,7 +186,8 @@ fn App.setup_strip(s: App, mut v: ui.View<Msg>) {
     v.col("setup-strip", ui.Box { h: px(if p.active { 52.0 } else { 46.0 }), justify: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 0.0),
         style: panel(mut v, SURFACE, LINE, 9.0) }) { mut v =>
         v.row("line", ui.Box { h: px(28.0), gap: 10.0, align: .Center }) { mut v =>
-            symbol(mut v, "icon", "cube.transparent", 14.0, ACTION)
+            if p.active { cog(mut v, "cog", 17.0, if p.stalled { T } else { ACTION }, s.drawing_seconds()) }
+            else { symbol(mut v, "icon", "cube.transparent", 14.0, ACTION) }
             if p.active {
                 let time = p.time_label()
                 cell(mut v, "stage", if time.is_empty() { p.stage_label() } else { "${p.stage_label()}   ·   $time" }, .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left)
@@ -208,11 +197,12 @@ fn App.setup_strip(s: App, mut v: ui.View<Msg>) {
             } else {
                 let note = if p.last_canceled { "Map download paused. Resume continues where it stopped." }
                     else if !p.last_error.is_empty() { p.last_error.clone() }
-                    else { "2D and 3D replay need Valve's map files. One 10 GB download, then everything works offline." }
+                    else if s.assets.unfinished { UNFINISHED.clone() }
+                    else { "2D and 3D replay need Valve's map files. One 7 GB download, then everything works offline." }
                 cell(mut v, "note", note, .Fill, 13.0, if p.last_error.is_empty() { SUB } else { DANGER }, ui.FACE_MEDIUM, .Left)
                 small(mut v, "install", s.setup_button(), .Primary, .Request(.InstallAssets))
             }
         }
-        if p.active { progress_bar(mut v, "bar", p.percent, width - 28.0, 4.0) }
+        if p.active { liquid_bar(mut v, "bar", s.motion.shown, width - 28.0, 6.0, s.drawing_seconds()) }
     }
 }

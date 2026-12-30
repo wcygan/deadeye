@@ -180,6 +180,9 @@ pub linear struct Vpk {
     pub path: str
     priv map: std.ReadMap
     pub directory: VpkDirectory
+    /// Entries staged without their largest mips. Their CRC-32 covers the missing part, so it is
+    /// not checked. Every part that is present was checked against Valve's SHA-1 when it arrived.
+    pub trimmed: Set<str>
 }
 
 priv fn close_read_map(move m: std.ReadMap) -> bool {
@@ -198,7 +201,7 @@ pub fn Vpk.open(path: str) -> Vpk needs { std.sys.Fs } fails { Error } {
     }
     errdefer { let _ = close_read_map(move map) }
     let directory = parse_vpk_directory(map.view_of())?
-    Vpk { path: path.clone(), map: move map, directory: move directory }
+    Vpk { path: path.clone(), map: move map, directory: move directory, trimmed: Set.new() }
 }
 
 /// Opens a VPK v2 directory from an owned in-memory `std.bytes.Bytes` buffer (for synthetic tests).
@@ -206,7 +209,7 @@ pub fn Vpk.from_bytes(path: str, move bytes: std.bytes.Bytes) -> Vpk fails { Err
     let map = std.ReadMap.from_bytes(move bytes)
     errdefer { let _ = close_read_map(move map) }
     let directory = parse_vpk_directory(map.view_of())?
-    Vpk { path: path.clone(), map: move map, directory: move directory }
+    Vpk { path: path.clone(), map: move map, directory: move directory, trimmed: Set.new() }
 }
 
 /// Releases the memory mapping backing `v`.
@@ -278,6 +281,25 @@ pub fn Vpk.read_entry_by_index(v: Vpk, idx: u64) -> Vec<u8> needs { std.sys.Fs }
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Reads at most the first `len` bytes of a file, without CRC verification.
+pub fn Vpk.read_start(v: Vpk, path: str, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let .Some(e) = v.directory.entry(path) else { fail .Missing { path: path.clone() } }
+    if e.archive == VPK_IN_DIRECTORY || e.size() <= len || len <= e.preload_len {
+        let whole = v.read(path)?
+        return if whole.len() > len { whole.slice(0, len) } else { whole }
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(v.map.view_of()[e.preload_start..e.preload_start + e.preload_len])
+    let arch_path = v.archive_path(e.archive)
+    let rest = try {
+        let fd = std.sys.Fs.open(arch_path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, e.offset.to_u64(), len - e.preload_len)?
+    } catch { _ => fail .Truncated { context: "VPK archive $arch_path for $path" } }
+    out.push_bytes(rest.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Reads a file from the VPK without CRC verification.
 pub fn Vpk.read(v: Vpk, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let .Some(idx) = v.directory.find_index(path) else {
@@ -286,13 +308,15 @@ pub fn Vpk.read(v: Vpk, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error
     v.read_entry_by_index(idx)?
 }
 
-/// Reads a file from the VPK and verifies its IEEE CRC-32 against the directory entry.
+/// Reads a file from the VPK and verifies its IEEE CRC-32 against the directory entry, unless it
+/// is one of `trimmed`.
 pub fn Vpk.read_checked(v: Vpk, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let .Some(idx) = v.directory.find_index(path) else {
         fail .Missing { path: path.clone() }
     }
     let expected = v.directory.entries[idx].crc
     let bytes = v.read_entry_by_index(idx)?
+    if v.trimmed.contains(path) { return bytes }
     let found = std.hash.crc32(bytes.view_of())
     if found != expected {
         fail .CrcMismatch { path: path.clone(), expected: expected, found: found }

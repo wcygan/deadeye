@@ -656,7 +656,8 @@ priv fn read_model_normal(vb: VertexBuffer, nf: InputField, vi: u64, compressed_
 }
 
 /// Resolves a `.vmat_c` material's base color texture + `g_vColorTint` factor from `pak`,
-/// decoding BCn -> RGBA8 and resizing to at most `max_texels` on the longest side.
+/// decoding the stored mip that fits `max_texels` on its longest side. Only a texture without such a
+/// mip is resized.
 pub fn load_vmat_base_color(
     pak: Vpk,
     mat_path: str,
@@ -728,7 +729,7 @@ pub fn load_vmat_base_color(
     }
     let tex_compiled = compiled_asset_path(tex_path)
     let tbytes = pak.read_checked(tex_compiled)?
-    let (w, h, rgba) = decode_vtex_rgba8(tbytes.view_of())?
+    let (w, h, rgba) = decode_vtex_rgba8_fitting(tbytes.view_of(), max_texels)?
 
     if !translucent {
         let px_count = rgba.len() / 4

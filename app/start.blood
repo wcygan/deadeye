@@ -139,6 +139,7 @@ priv fn parse_start(args: [str]) -> Start needs { Desktop } {
                     "imports" => .Imports
                     "saved" => .Saved
                     "library" => .Library
+                    "welcome" => .Welcome
                     _ => { opt.problem = "Unknown page $value."; return opt }
                 }
                 opt.page_set = true
@@ -208,6 +209,12 @@ priv fn parse_start(args: [str]) -> Start needs { Desktop } {
     opt
 }
 
+/// First launch opens the Welcome page, and so does every launch until it is left or complete.
+fn App.should_welcome(s: App, opt: Start) -> bool {
+    !opt.offscreen() && opt.pace == 0 && !opt.has_explicit_target()
+        && !s.prefs.welcomed && s.assets.checked && !s.assets_complete()
+}
+
 fn App.open_initial(mut s: App, j: Lanes, opt: Start) {
     let key = if opt.key.is_empty() { s.catalog.entries[s.catalog.recent() ?? 0].key } else { opt.key }
     s.start_open(j, key, opt.page, 0, false)
@@ -268,7 +275,7 @@ fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  deadeye --pack-map MAP --vpk-dir DIR [--out DIR] [--compact]       Pack a local CS2 map")
     std.sys.Stdio.eprintln("  deadeye --pack-shared --vpk-dir DIR [--out DIR] [--build STR]      Pack shared 3D assets")
     std.sys.Stdio.eprintln("  deadeye --dedup-textures PACKS_DIR [--build STR]                   Deduplicate shared textures")
-    std.sys.Stdio.eprintln("  --page library|saved|imports|settings|overview|radar|world")
+    std.sys.Stdio.eprintln("  --page welcome|library|saved|imports|settings|overview|radar|world")
     std.sys.Stdio.eprintln("  --match KEY   --round N   --player N   --death N   --tick T   --follow")
     std.sys.Stdio.eprintln("  --layer sight|trades|vision|reach|trails|opening|deaths|duels|smokes")
     std.sys.Stdio.eprintln("  --compare KEY   --other-round N   --camera follow|eyes|free   --xray")

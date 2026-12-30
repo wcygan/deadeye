@@ -1046,6 +1046,13 @@ priv fn is_renderable_entity_class(cls: str) -> bool {
         || cls == "prop_door_rotating" || cls == "prop_ragdoll"
 }
 
+/// The model a map draws for `ent`, if it draws one.
+pub fn renderable_entity_model(ent: Entity) -> Option<str> {
+    if !is_renderable_entity_class(ent.classname()) { return .None }
+    let .Some(path) = ent.get("model") else { return .None }
+    if path.ends_with(".vmdl") || path.ends_with(".vmdl_c") { .Some(move path) } else { .None }
+}
+
 /// Extracts all world-node & renderable-entity draws from one compiled Source 2 map/prefab VPK,
 /// returning `(sorted_draws, fnv1a_content_hash)`.
 pub fn extract_vpk_draws(
@@ -1187,11 +1194,9 @@ pub fn extract_vpk_draws(
 
     // Renderable entities (props, brushes, doors).
     for ent in entities {
-        let cls = ent.classname()
-        if !is_renderable_entity_class(cls) || !ent.is_enabled() { continue }
+        if !ent.is_enabled() { continue }
         if ent.get("nodraw") is .Some(nd) && (eq_ascii_ci(nd, "true") || nd == "1") { continue }
-        let .Some(mpath) = ent.get("model") else { continue }
-        if !mpath.ends_with(".vmdl") && !mpath.ends_with(".vmdl_c") { continue }
+        let .Some(mpath) = renderable_entity_model(ent) else { continue }
         let renderamt = entity_f32(ent, "renderamt", 255.0)
         if !renderamt.is_finite() || renderamt <= 0.0 { continue }
 
