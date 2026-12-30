@@ -80,8 +80,9 @@ priv fn place_tags(s: App, mut v: ui.View<Msg>, layout: Stage, mut boxes: [TagBo
     for i in 0..n {
         let tag = s.world3d.last_tags[i]
         let name: view str = s.review.display_name(tag.id)
-        let len = name.floor_char_boundary(std.num.min(name.len(), 14u64))
-        let pill_w: f32 = std.f32.clamp(42.0 + len.to_f32() * 6.4, 72.0, 142.0)
+        let len = name.floor_char_boundary(std.num.min(name.len(), 18u64))
+        let text_w = v.measure_text(name[0..len], ui.Font.sized(11.0, ui.FACE_SEMIBOLD))
+        let pill_w: f32 = std.f32.clamp(40.0 + std.f32.ceil(text_w), 64.0, 176.0)
         let px_x = std.f32.clamp(tag.x_norm * layout.center - pill_w * 0.5, 4.0, std.f32.max(4.0, layout.center - pill_w - 4.0))
         let px_y = std.f32.clamp(tag.y_norm * layout.height - pill_h - 4.0, 68.0, max_y)
         boxes[i] = TagBox { x: px_x, y: px_y, w: pill_w, h: pill_h, index: i }
@@ -116,23 +117,27 @@ priv fn place_tags(s: App, mut v: ui.View<Msg>, layout: Stage, mut boxes: [TagBo
             let b = boxes[i]
             let tag = s.world3d.last_tags[b.index]
             let name: view str = s.review.display_name(tag.id)
-            let short = name[0..name.floor_char_boundary(std.num.min(name.len(), 14u64))]
-            let accent = if tag.selected { ACTION } else { jt_side_color(tag.side) }
-            let hp_col = if tag.health < 30 { DANGER } else { jt_side_color(tag.side) }
+            let short = name[0..name.floor_char_boundary(std.num.min(name.len(), 18u64))]
+            let side = jt_side_color(tag.side)
+            // The followed player gets a solid tag in the team color, like in 2D.
+            let ink = if tag.selected { 0x0B0C0E } else { INK }
+            let hp_col = if tag.selected { ink } else if tag.health < 30 { DANGER } else { side }
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect { x: b.x, y: b.y, w: b.w, h: b.h },
-                fill: ui.Color.from_rgb(0x121317, 0.84),
+                fill: if tag.selected { rgb(side) } else { ui.Color.from_rgb(0x121317, 0.84) },
                 radius: 4.0,
+                border_w: if tag.selected { 1.5 } else { 0.0 },
+                border_color: rgb(INK),
             })
             let _ = v.paint_rect(ui.PaintRect {
                 at: ui.Rect { x: b.x, y: b.y + 2.0, w: 3.0, h: b.h - 4.0 },
-                fill: rgb(accent),
+                fill: if tag.selected { ui.Color.clear() } else { rgb(side) },
                 radius: 1.5,
             })
             let _ = v.paint_text(short, ui.PaintText {
                 at: ui.Rect { x: b.x + 6.0, y: b.y + 2.0, w: b.w - 34.0, h: b.h - 4.0 },
                 font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left),
-                color: rgb(if tag.selected { ACTION } else { INK }),
+                color: rgb(ink),
                 trim_cap: true,
             })
             let _ = v.paint_text("${tag.health}", ui.PaintText {
@@ -693,7 +698,7 @@ fn App.replay(s: App, mut v: ui.View<Msg>) {
             }
             s.rail(mut v, layout, false)
         }
-        s.lens_clock_pill(mut v)
+        s.lens_clock_pill(mut v, layout)
         s.lens_killfeed(mut v)
     }
     s.round_strip(mut v, ROUNDS_H)

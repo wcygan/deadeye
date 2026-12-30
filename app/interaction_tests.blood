@@ -190,12 +190,17 @@ test "a radar name selects its player outside the marker and still allows pannin
         assert !s.radar.id.is_none() && !s.radar.mono_id.is_none()
         let hit = content_id().child("arena").child("stage").child("center").child("stage").child("radar").child("hit")
         let .Some(rect) = w.rect_of(hit) else { assert false; return }
-        // All ten tokens coincide. The selected label is below the
-        // cluster, the first other player above it. Aim well to the right
-        // of the 22-point marker target, within the upper name.
-        let point = s.radar.view.xy(200.0, 0.0, rect.w)
-        let x = rect.x + point.x + 38.0
-        let y = rect.y + point.y - 24.0
+        // All ten players stand on one spot. Leave two alive, so the other
+        // player's marker moves aside and its name is drawn above it. Aim well
+        // to the right of the 22-point marker target, within that name.
+        for i in 2..s.review.frame.players.len() { s.review.frame.players[i].alive = false }
+        w.invalidate()
+        show_scene(mut w, mut s, mut sh)
+        let base = std.num.clamp(stage(1080.0, 700.0).side * 0.017, 9.0, 13.0)
+        let .Some(spot) = s.token_spots(rect.w, base).find(1) else { assert false; return }
+        assert spot.at.x != spot.origin.x
+        let x = rect.x + spot.at.x + 38.0
+        let y = rect.y + spot.at.y - base - 13.0
         assert s.review.selected == 2 && s.review.frame.players[0].id == 1
         w.input(mut s, .Down { x, y })
         w.input(mut s, .Up { x, y })
@@ -1650,6 +1655,59 @@ priv fn fill_marker_layout(mut layout: MarkerLayout) {
         if i % 2 == 0 { layout.add(rect) } else { layout.add(rect, i) }
         assert layout.entries().len() == i + 1
     }
+}
+
+priv fn crowd(points: [(f32, f32)], selected: u64, base: f32) -> TokenSpots {
+    let t = TokenSpots {}
+    for i in 0..points.len() {
+        let (x, y) = points[i]
+        t.add(i + 1, ui.canvas.Pt.new(x, y))
+    }
+    t.settle(selected, base)
+    t
+}
+
+test "crowded radar markers separate without moving the selected player far from the others" {
+    let base: f32 = 10.0
+    // Five players at spawn, two of them on exactly the same spot.
+    let t = crowd([(100.0, 100.0), (104.0, 98.0), (104.0, 98.0), (96.0, 105.0), (109.0, 106.0)], 1, base)
+    assert t.used == 5
+    assert t.spots[0].at.x == 100.0 && t.spots[0].at.y == 100.0 && t.spots[0].radius == base
+    for i in 0..t.used {
+        let a = t.spots[i]
+        assert std.f32.hypot(a.at.x - a.origin.x, a.at.y - a.origin.y) <= base * 1.75 + 0.01
+        assert a.radius >= 6.75 && a.radius <= base
+        for j in i + 1..t.used {
+            let b = t.spots[j]
+            assert std.f32.hypot(a.at.x - b.at.x, a.at.y - b.at.y) >= 12.0
+        }
+    }
+    // Players with room stay exactly where they were recorded.
+    let apart = crowd([(100.0, 100.0), (130.0, 100.0)], 0, base)
+    for spot in apart.spots[0..2] {
+        assert spot.at.x == spot.origin.x && spot.at.y == spot.origin.y && spot.radius == base
+    }
+}
+
+test "a nearby teammate walking past moves the crowded markers smoothly" {
+    let last = crowd([(100.0, 100.0), (120.0, 104.0)], 1, 10.0)
+    for step in 1..=80u64 {
+        let next = crowd([(100.0, 100.0), (120.0 - step.to_f32() * 0.5, 104.0)], 1, 10.0)
+        let a = last.spots[1].at
+        let b = next.spots[1].at
+        assert std.f32.hypot(a.x - b.x, a.y - b.y) < 3.0
+        last = next
+    }
+}
+
+test "the C4 badge moves to a corner that covers no other player" {
+    let p = ui.canvas.Pt.new(100.0, 100.0)
+    let own = PlayerLabel { rect: around(p, 10.0), id: 1 }
+    let free = bomb_badge(p, 8.0, 1, [own])
+    assert free.x > p.x && free.y < p.y
+    let other = PlayerLabel { rect: around(ui.canvas.Pt.new(113.0, 90.0), 9.0), id: 2 }
+    let moved = bomb_badge(p, 8.0, 1, [own, other])
+    assert !overlaps(moved, other.rect)
 }
 
 test "radar keeps every obstacle and clickable label when crowded" {

@@ -221,12 +221,13 @@ fn App.rail(s: App, mut v: ui.View<Msg>, layout: Stage, ct: bool) {
     }
 }
 
-fn App.lens_clock_pill(s: App, mut v: ui.View<Msg>) {
+// Keep the clock beside the map. Centered, it covers the spawn at the top of Ancient.
+fn App.lens_clock_pill(s: App, mut v: ui.View<Msg>, layout: Stage) {
     let r = s.review
     let b = r.frame.bomb
     let danger = b.state == "planted" || b.defusing != 0
     let label = if danger { live_phase(r) } else { r.clock_label(true) }
-    v.col("lens-clock", ui.Box { h: .Fill, align: .Center, justify: .Start, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+    v.col("lens-clock", ui.Box { h: .Fill, align: .Start, justify: .Start, pad: ui.Insets { left: layout.rail + 8.0, top: 10.0 } }) { mut v =>
         v.row("clock", ui.Box {
             w: .Hug, align: .Center, justify: .Center,
             pad: ui.Insets.xy(14.0, 4.0),

@@ -40,28 +40,104 @@ fn App.pos(s: App, a: deadeye.playback.Actor, side: f32) -> Option<ui.canvas.Pt>
     .Some(center)
 }
 
-// At spawn, five live positions can fit inside a few standard markers.
-// Scale down crowded tokens without moving their centers or hit targets.
-fn App.token_radius(s: App, id: u64, p: ui.canvas.Pt, side: f32, base: f32) -> f32 {
-    if id == s.review.selected { return base }
-    let best = base * base * 5.0
-    for other in s.review.frame.players {
-        if !other.alive || other.id == id { continue }
-        let .Some(q) = s.pos(other, side) else { continue }
-        let distance = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)
-        if distance < best { best = distance }
-    }
-    std.num.clamp(std.f32.sqrt(best) * 0.47, 6.75, base)
+// Where each living player's marker is drawn.
+@derive(Copy)
+struct TokenSpot {
+    id: u64
+    at: ui.canvas.Pt
+    origin: ui.canvas.Pt
+    radius: f32
 }
 
-fn App.direction(s: App, mut c: ui.canvas.Ctx, side: f32, base: f32) {
+// At spawn, five live positions can fit inside one marker. Move crowded
+// markers just far enough apart to read, and shrink any that are still
+// touching. The selected player never moves. Zooming in separates the real
+// positions, so the shift disappears.
+struct TokenSpots {
+    spots: [TokenSpot; 64] = [TokenSpot { id: 0, at: ui.canvas.Pt.new(0.0, 0.0), origin: ui.canvas.Pt.new(0.0, 0.0), radius: 0.0 }; 64]
+    used: u64 = 0
+}
+
+fn TokenSpots.add(mut t: TokenSpots, id: u64, at: ui.canvas.Pt) {
+    if t.used >= t.spots.len() { return }
+    t.spots[t.used] = TokenSpot { id, at, origin: at, radius: 0.0 }
+    t.used += 1
+}
+
+fn TokenSpots.find(t: TokenSpots, id: u64) -> Option<TokenSpot> {
+    for i in 0..t.used {
+        if t.spots[i].id == id { return .Some(t.spots[i]) }
+    }
+    .None
+}
+
+fn TokenSpots.settle(mut t: TokenSpots, selected: u64, base: f32) {
+    let want = base * 1.9
+    let reach = base * 1.75
+    for _ in 0..12 {
+        let moved = false
+        for i in 0..t.used {
+            for j in i + 1..t.used {
+                let a = t.spots[i]
+                let b = t.spots[j]
+                let dx = b.at.x - a.at.x
+                let dy = b.at.y - a.at.y
+                let d2 = dx * dx + dy * dy
+                if d2 >= want * want { continue }
+                let d = std.f32.sqrt(d2)
+                // Players on the same spot part in a direction set by their order.
+                let (sn, cs) = std.f32.sin_cos((i * 7 + j).to_f32() * 2.4)
+                let ux = if d > 0.05 { dx / d } else { cs }
+                let uy = if d > 0.05 { dy / d } else { sn }
+                let gap = want - d
+                let first = if a.id == selected { 0.0f32 } else if b.id == selected { 1.0 } else { 0.5 }
+                t.spots[i].at = ui.canvas.Pt.new(a.at.x - ux * gap * first, a.at.y - uy * gap * first)
+                t.spots[j].at = ui.canvas.Pt.new(b.at.x + ux * gap * (1.0 - first), b.at.y + uy * gap * (1.0 - first))
+                moved = true
+            }
+        }
+        if !moved { break }
+        for i in 0..t.used {
+            let p = t.spots[i]
+            let dx = p.at.x - p.origin.x
+            let dy = p.at.y - p.origin.y
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > reach {
+                t.spots[i].at = ui.canvas.Pt.new(p.origin.x + dx * reach / d, p.origin.y + dy * reach / d)
+            }
+        }
+    }
+    for i in 0..t.used {
+        let p = t.spots[i]
+        let best = base * base * 5.0
+        for j in 0..t.used {
+            if i == j { continue }
+            let q = t.spots[j].at
+            best = std.num.min(best, (p.at.x - q.x) * (p.at.x - q.x) + (p.at.y - q.y) * (p.at.y - q.y))
+        }
+        t.spots[i].radius = if p.id == selected { base } else { std.num.clamp(std.f32.sqrt(best) * 0.5, 6.75, base) }
+    }
+}
+
+fn App.token_spots(s: App, side: f32, base: f32) -> TokenSpots {
+    let t = TokenSpots {}
+    for a in s.review.frame.players {
+        if !a.alive { continue }
+        if s.pos(a, side) is .Some(p) { t.add(a.id, p) }
+    }
+    t.settle(s.review.selected, base)
+    t
+}
+
+fn App.direction(s: App, mut c: ui.canvas.Ctx, spots: TokenSpots) {
     let r = s.review
     for active in [false, true] {
         for a in r.frame.players {
             if (a.id == r.selected) != active { continue }
-            let .Some(p) = s.pos(a, side) else { continue }
-            if !a.alive || !std.f32.is_finite(a.sample.yaw) { continue }
-            let size = s.token_radius(a.id, p, side, base)
+            let .Some(spot) = spots.find(a.id) else { continue }
+            if !std.f32.is_finite(a.sample.yaw) { continue }
+            let p = spot.at
+            let size = spot.radius
             let (sn, cs) = std.f32.sin_cos(-a.sample.yaw * 0.017453293)
             let fill = lens_pin_color(a.sample.side)
             let dist = size + if active { 10.5 } else { std.num.min(size * 0.88, 9.0) }
@@ -173,8 +249,15 @@ fn App.utility(s: App, mut v: ui.View<Msg>, side: f32, mut occupied: MarkerLayou
 fn MapView.label_rect(m: MapView, p: ui.canvas.Pt, radius: f32, width: f32, side: f32, occupied: [PlayerLabel]) -> Option<ui.Rect> {
     let gap = radius + 5.0
     let left = std.num.clamp(p.x - width * 0.5, 1.0, side - width - 1.0)
+    let far = gap + 19.0
+    let wide = gap + 2.0 * radius + 4.0
     for (x, y) in [(left, p.y + gap), (left, p.y - gap - 17.0),
-        (p.x + gap, p.y - 8.5), (p.x - width - gap, p.y - 8.5)] {
+        (p.x + gap, p.y - 8.5), (p.x - width - gap, p.y - 8.5),
+        (p.x + gap * 0.7, p.y + gap * 0.7), (p.x + gap * 0.7, p.y - gap * 0.7 - 17.0),
+        (p.x - width - gap * 0.7, p.y + gap * 0.7), (p.x - width - gap * 0.7, p.y - gap * 0.7 - 17.0),
+        (left, p.y + far), (left, p.y - far - 17.0),
+        (p.x + wide, p.y - 8.5), (p.x - width - wide, p.y - 8.5),
+        (left, p.y + far + 19.0), (left, p.y - far - 36.0)] {
         if x < 0.0 || y < 0.0 || x + width > side || y + 17.0 > m.height(side) { continue }
         let rect = ui.Rect { x: std.f32.round(x), y: std.f32.round(y), w: width, h: 17.0 }
         let ok = for other in occupied {
@@ -185,11 +268,33 @@ fn MapView.label_rect(m: MapView, p: ui.canvas.Pt, radius: f32, width: f32, side
     .None
 }
 
+// Put the C4 badge on the first corner of its carrier that covers nobody else.
+fn bomb_badge(p: ui.canvas.Pt, radius: f32, id: u64, occupied: [PlayerLabel]) -> ui.Rect {
+    let right = p.x + radius - 3.0
+    let left = p.x - radius - 16.0
+    let top = p.y - radius - 7.0
+    let bottom = p.y + radius - 6.0
+    for (x, y) in [(right, top), (left, top), (right, bottom), (left, bottom)] {
+        let rect = ui.Rect { x, y, w: 19.0, h: 13.0 }
+        let ok = for other in occupied {
+            if other.id != id && overlaps(rect, other.rect) { break false }
+        } else { true }
+        if ok { return rect }
+    }
+    ui.Rect { x: right, y: top, w: 19.0, h: 13.0 }
+}
+
 fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
-    mut occupied: MarkerLayout) {
+    spots: TokenSpots, mut occupied: MarkerLayout) {
     let r = s.review
+    // A click on a drawn marker selects that player, even if it was moved.
+    for i in 0..spots.used {
+        let spot = spots.spots[i]
+        occupied.add(around(spot.at, spot.radius + 2.0), spot.id)
+    }
     for a in r.frame.players {
-        if s.pos(a, side) is .Some(pt) { occupied.add(around(pt, base + 3.0)) }
+        if a.alive { continue }
+        if s.pos(a, side) is .Some(pt) { occupied.add(around(pt, 9.0)) }
     }
     let bomb = r.frame.bomb
     if bomb.has_pos && s.radar.view.transform.lower(bomb.z) == s.camera.lower
@@ -216,10 +321,11 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
     for active in [false, true] {
         for a in r.frame.players {
             if (a.id == r.selected) != active { continue }
-            let .Some(p) = s.pos(a, side) else { continue }
+            let spot = spots.find(a.id)
+            let .Some(p) = (if spot is .Some(at) { Option.Some(at.at) } else { s.pos(a, side) }) else { continue }
             let circle = a.sample.side == 3
             let pin = lens_pin_color(a.sample.side)
-            let radius = s.token_radius(a.id, p, side, base)
+            let radius = if spot is .Some(at) { at.radius } else { base }
             let corner = if circle { radius } else { std.num.min(radius * 0.39, 4.0) }
             if active && a.alive {
                 bordered(mut v, around(p, radius + 4.5), corner + 4.5, rgba(INK, 0.16), 2.0, rgb(ACTION))
@@ -234,9 +340,9 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
                         std.num.min(11.0, radius * 1.25), RAIL)
                 }
                 if bomb.id == a.id && (bomb.state == "carried" || bomb.state == "planting") {
-                    let x = p.x + radius - 3.0
-                    let y = p.y - radius - 7.0
-                    let badge = ui.Rect { x, y, w: 19.0, h: 13.0 }
+                    let badge = bomb_badge(p, radius, a.id, occupied.entries())
+                    let x = badge.x
+                    let y = badge.y
                     occupied.add(badge)
                     bordered(mut v, badge, 3.0, rgb(RAIL), 1.0, rgb(T))
                     mark_text(mut v, "C4", x, y, 19.0, 13.0, 9.5, T)
@@ -258,7 +364,7 @@ fn App.markers(s: App, mut v: ui.View<Msg>, side: f32, base: f32,
         if !active && !s.prefs.names { break }
         for a in r.frame.players {
             if (a.id == r.selected) != active || (!a.alive && !active) { continue }
-            let .Some(p) = s.pos(a, side) else { continue }
+            let .Some(p) = (if spots.find(a.id) is .Some(at) { Option.Some(at.at) } else { s.pos(a, side) }) else { continue }
             let name: view str = r.display_name(a.id)
             let width = std.num.clamp(12.0 + v.measure_text(name, ui.Font.sized(10.5, ui.FACE_SEMIBOLD)), 24.0, 116.0)
             let placement = s.radar.view.label_rect(p, base, width, side, occupied.entries())
@@ -321,10 +427,11 @@ fn App.radar_view(s: App, mut v: ui.View<Msg>, layout: Stage) {
         if s.prefs.arcs { v.canvas("arcs", size) { mut c, _ => s.grenades(mut c, side) } }
         let occupied = MarkerLayout {}
         s.utility(mut v, side, mut occupied)
-        v.canvas("facing", size) { mut c, _ => s.direction(mut c, side, radius) }
+        let spots = s.token_spots(side, radius)
+        v.canvas("facing", size) { mut c, _ => s.direction(mut c, spots) }
         // Input needs the name rectangles, so this body must run on a drag probe too.
         let markers = v.open_stack("markers", ui.Box.fill())
-        s.markers(mut v, side, radius, mut occupied)
+        s.markers(mut v, side, radius, spots, mut occupied)
         v.end(move markers)
         if s.layer.aggregate() { s.group_pin(mut v, side) }
         stage_input(mut v, "Radar. Select a marker or name, or drag to pan.", occupied.entries())
