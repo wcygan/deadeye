@@ -13,7 +13,7 @@ Press `V` during replay to switch between the radar and 3D. Use `⌘5` for the r
 
 | View | How it moves | What to watch for |
 | --- | --- | --- |
-| Follow | Tracks the selected player. Drag to orbit. Zoom changes the distance. | The camera checks the mesh between itself and the player. Near a wall it moves closer or raises the viewing angle. It hides the body if the camera would be inside it. |
+| Follow | Tracks the selected player. Drag to orbit. Zoom changes the distance. | The camera stays on the player's side of walls and barred openings, and keeps a small gap from the walls beside it. Near a wall it moves closer or raises the viewing angle. It hides the body if the camera would be inside it. |
 | First person | Looks along the selected player's recorded yaw and pitch. Zoom magnifies the view. | Requires a living player and valid position and angles. Seek back before a death to review the approach. |
 | Free | Starts at the selected player's eye point. Drag to turn. Move independently while paused or playing. | You can pass through walls. Press `C` to return to the selected player's position. |
 

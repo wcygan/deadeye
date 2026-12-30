@@ -73,7 +73,7 @@ test "perspective clips the follow camera before walls and moves free cameras in
     let f = recorded()
     let c = Camera { mode: .Follow }
     if viewpoint(c, a.visibility, f, 42) is .Some(v) {
-        assert v.eye[0] > -64.0 && v.eye[0] < -48.0
+        assert v.eye[0] > -64.0 && v.eye[0] < -48.0 && !boxed_in(a.visibility, v.eye)
         assert a.visibility.is_visible(eyes(f.players[0].sample), v.eye)
     } else { assert false }
     c.zoom(99.0)
@@ -83,7 +83,7 @@ test "perspective clips the follow camera before walls and moves free cameras in
     c.select(.Follow, f, 42)
     f.players[0].sample.x = -46.0
     if viewpoint(c, a.visibility, f, 42) is .Some(v) {
-        assert v.eye[2] > 176.0
+        assert v.eye[2] > 160.0 && !boxed_in(a.visibility, v.eye)
         assert v.eye[0] > -64.0 && a.visibility.is_visible(eyes(f.players[0].sample), v.eye)
         assert !scene(f, 42, v, 16).triangles.is_empty()
     } else { assert false }
@@ -99,6 +99,25 @@ test "perspective clips the follow camera before walls and moves free cameras in
     assert viewpoint(c, a.visibility, f, 42).is_some()
     c.select(.Follow, f, 42)
     assert viewpoint(c, a.visibility, f, 42).is_none()
+}
+
+test "perspective keeps the follow camera off a wall beside its path" {
+    let f = recorded()
+    let c = Camera { mode: .Follow }
+    let open = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    let .Some(far) = viewpoint(c, open, f, 42) else { assert false; return }
+    // A wall 3 units to the side of the camera that stops short of the player.
+    let y = far.eye[1] - 3.0
+    let x = far.eye[0]
+    let wall = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh {
+        vertices: [[x - 200.0, y, -500.0], [x + 30.0, y, -500.0], [x + 30.0, y, 500.0], [x - 200.0, y, 500.0]],
+        triangles: [[0, 1, 2], [0, 2, 3]],
+    })
+    let eye = eyes(f.players[0].sample)
+    assert wall.is_visible(eye, far.eye) && boxed_in(wall, far.eye)
+    let .Some(v) = viewpoint(c, wall, f, 42) else { assert false; return }
+    assert !boxed_in(wall, v.eye) && wall.is_visible(eye, v.eye)
+    assert v.eye[0] > x + 10.0 && v.eye[0] < x + 60.0
 }
 
 test "perspective keeps recorded trails separate from estimated smoke volumes" {

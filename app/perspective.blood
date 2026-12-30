@@ -20,13 +20,13 @@ pub struct Camera {
 }
 
 @derive(Copy)
-priv struct View {
-    eye: [f32; 3]
-    forward: [f32; 3]
-    right: [f32; 3]
-    up: [f32; 3]
-    eyes: bool
-    flash: f32
+pub struct View {
+    pub eye: [f32; 3]
+    pub forward: [f32; 3]
+    pub right: [f32; 3]
+    pub up: [f32; 3]
+    pub eyes: bool
+    pub flash: f32
 }
 
 @inline(always)
@@ -114,20 +114,40 @@ pub fn Camera.zoom(mut c: Camera, factor: f32) {
     c.magnification = std.f32.clamp(c.magnification * factor, 0.55, maximum)
 }
 
-// Probe the same visibility mesh used for sightlines. Seek to a position
-// behind a wall and the follow camera always stops on the player's side.
-priv fn clearance(mesh: bloodhound.geometry.VisibilityMesh, start: [f32; 3], dir: [f32; 3], distance: f32) -> f32 {
-    if mesh.is_visible(start, offset(start, dir, distance)) { return distance }
-    let lo: f32 = 0.0
-    let hi = distance
-    for _ in 0..9 {
-        let mid = (lo + hi) * 0.5
-        if mesh.is_visible(start, offset(start, dir, mid)) { lo = mid } else { hi = mid }
-    }
-    std.f32.max(lo - 5.0, 0.0)
+// Half the width of the box kept clear around the follow camera. It covers
+// the corners of the near plane, which would otherwise cut into a wall.
+const CAMERA_HALF: f32 = 7.0
+
+priv fn boxed_in(mesh: bloodhound.geometry.VisibilityMesh, p: [f32; 3]) -> bool {
+    let h = CAMERA_HALF
+    mesh.intersects_box([p[0] - h, p[1] - h, p[2] - h], [p[0] + h, p[1] + h, p[2] + h])
 }
 
-priv fn viewpoint(c: Camera, vis: bloodhound.geometry.VisibilityMesh, frame: deadeye.playback.Frame, player: u64) -> Option<View> {
+// How far the camera can back away from the player. It stops on the player's
+// side of the first wall, then comes closer until it also clears the walls
+// beside it. A player pressed into a corner may leave no clear spot.
+priv fn clearance(mesh: bloodhound.geometry.VisibilityMesh, start: [f32; 3], dir: [f32; 3], distance: f32) -> f32 {
+    let reach = distance
+    if !mesh.is_visible(start, offset(start, dir, distance)) {
+        let lo: f32 = 0.0
+        let hi = distance
+        for _ in 0..9 {
+            let mid = (lo + hi) * 0.5
+            if mesh.is_visible(start, offset(start, dir, mid)) { lo = mid } else { hi = mid }
+        }
+        reach = std.f32.max(lo - 5.0, 0.0)
+    }
+    let d = reach
+    while d > CAMERA_HALF {
+        if !boxed_in(mesh, offset(start, dir, d)) { return d }
+        d -= 2.0
+    }
+    reach
+}
+
+/// Where the camera stands and looks. `solid` holds the walls that Follow must
+/// stay in front of.
+pub fn viewpoint(c: Camera, solid: bloodhound.geometry.VisibilityMesh, frame: deadeye.playback.Frame, player: u64) -> Option<View> {
     if !std.f32.is_finite(c.yaw) || !std.f32.is_finite(c.pitch) || !(c.magnification > 0.0) || !std.f32.is_finite(c.magnification) { return .None }
     if c.mode == .Free {
         if !c.seeded || !finite(c.position) { return .None }
@@ -146,7 +166,7 @@ priv fn viewpoint(c: Camera, vis: bloodhound.geometry.VisibilityMesh, frame: dea
     // Tight passages may require lifting the camera above the player.
     let dir = offset(offset(v.up, v.right, 1.2), v.forward, -9.0)
     let back = unit(dir)
-    let d = clearance(vis, eye, back, distance)
+    let d = clearance(solid, eye, back, distance)
     v.eye = offset(eye, back, d)
     // Keep the same heading in tight corners. Raise the camera further if
     // the first angle still leaves it within the player's shoulders.
@@ -154,7 +174,7 @@ priv fn viewpoint(c: Camera, vis: bloodhound.geometry.VisibilityMesh, frame: dea
         if d >= 61.0 { break }
         let elevated = view_at(eye, p.yaw + c.yaw, pitch, false, 0.0)
         let raised = offset([0.0; 3], elevated.forward, -1.0)
-        let high = clearance(vis, eye, raised, distance)
+        let high = clearance(solid, eye, raised, distance)
         if high > d + 8.0 {
             elevated.eye = offset(eye, raised, high)
             v = elevated

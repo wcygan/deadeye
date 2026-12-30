@@ -2347,8 +2347,8 @@ pub struct World {
     priv probes: Vec<ProbeCpu> = []
     priv shared: SharedWorldAssets = SharedWorldAssets {}
     priv smoke_jitter: u32 = 0
-    priv smoke_collider_loaded: bool = false
-    priv smoke_collider: bloodhound.geometry.VisibilityMesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
+    priv solid_loaded: bool = false
+    priv solid: bloodhound.geometry.VisibilityMesh = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
     priv smoke_cache: Vec<CachedSmoke> = []
     priv blast_mask_cache: Vec<CachedBlastMask> = []
     priv next_smoke_slot: u32 = 1
@@ -2914,21 +2914,26 @@ priv fn upload_decoded_effects(host: u64, ef: deadeye.pack.Effects, mut sa: Shar
     sa.has_effects = true
 }
 
-/// Lazily loads & builds `GrenadeCollider` BVH ONLY when an active volumetric smoke needs flood-fill/HE blast masking.
-priv fn ensure_smoke_collider(mut w: World) needs { std.sys.Fs } {
-    if w.smoke_collider_loaded { return }
-    w.smoke_collider_loaded = true
-    if w.pack_path.is_empty() { return }
-    let .Ok(pack) = (try deadeye.pack.Pack.open(w.pack_path)) else { return }
+/// The map's grenade collider. Unlike the sightline mesh it keeps full
+/// precision and closes barred openings, so it also bounds the Follow camera.
+priv fn load_solid(pack_path: str) -> bloodhound.geometry.VisibilityMesh needs { std.sys.Fs, std.tasks.Tasks } {
+    bloodhound.geometry.VisibilityMesh.build_par(read_solid(pack_path))
+}
+
+priv fn read_solid(pack_path: str) -> bloodhound.geometry.Mesh needs { std.sys.Fs } {
+    if pack_path.is_empty() { return bloodhound.geometry.Mesh.empty() }
+    let .Ok(pack) = (try deadeye.pack.Pack.open(pack_path)) else { return bloodhound.geometry.Mesh.empty() }
     defer deadeye.pack.Pack.close(move pack)
-    let smoke_col_mesh = if (try pack.grenade_collider_mesh()) is .Ok(gm) && !gm.triangles.is_empty() {
-        move gm
-    } else if (try pack.collider_mesh()) is .Ok(cm) && !cm.triangles.is_empty() {
-        move cm
-    } else {
-        bloodhound.geometry.Mesh.empty()
-    }
-    w.smoke_collider = bloodhound.geometry.VisibilityMesh.build(smoke_col_mesh)
+    if (try pack.grenade_collider_mesh()) is .Ok(gm) && !gm.triangles.is_empty() { return move gm }
+    if (try pack.collider_mesh()) is .Ok(cm) && !cm.triangles.is_empty() { return move cm }
+    bloodhound.geometry.Mesh.empty()
+}
+
+/// Loads the collider for a world that was not prepared from a pack in the background.
+priv fn ensure_solid(mut w: World) needs { std.sys.Fs } {
+    if w.solid_loaded { return }
+    w.solid_loaded = true
+    w.solid = bloodhound.geometry.VisibilityMesh.build(read_solid(w.pack_path))
 }
 
 /// Selects `(idle_idx, shoot_idx, reload_idx, draw_idx)` from a weapon's compiled clip names.
@@ -4037,15 +4042,18 @@ priv fn prepare_host_with_pack(host: u64, src: PackSources, pack: deadeye.pack.P
     // Overlap CPU decode with the map blits. Only this thread touches the Metal
     // context, and each mapped upload still completes before its pack closes.
     let decoded: Option<DecodedShared> = .None
-    let w = if cache.shared.is_some() {
-        prepare_map(host, src, pack, map_key)
-    } else {
-        scope {
+    let need_shared = cache.shared.is_none()
+    let w = scope {
+        let solid = fork { load_solid(src.pack_path) }
+        let map = if need_shared {
             let task = fork { decode_shared(src) }
-            let map = prepare_map(host, src, pack, map_key)
+            let m = prepare_map(host, src, pack, map_key)
             decoded = .Some(std.tasks.Task.join_ok(move task))
-            move map
-        }
+            move m
+        } else { prepare_map(host, src, pack, map_key) }
+        map.solid = std.tasks.Task.join_ok(move solid)
+        map.solid_loaded = true
+        move map
     }
     if !w.ready {
         let _ = Metal3.end_upload(host)
@@ -4270,53 +4278,13 @@ priv fn basis_at(pos: [f32; 3], yaw: f32, pitch: f32, eyes: bool, flash: f32) ->
     }
 }
 
-priv fn cam_clearance(vis: bloodhound.geometry.VisibilityMesh, start: [f32; 3], dir: [f32; 3], distance: f32) -> f32 {
-    if vis.tri_count == 0 { return distance }
-    if vis.is_visible(start, v3_add(start, v3_scale(dir, distance))) { return distance }
-    let lo: f32 = 0.0
-    let hi = distance
-    for _ in 0..9 {
-        let mid = (lo + hi) * 0.5
-        if vis.is_visible(start, v3_add(start, v3_scale(dir, mid))) { lo = mid } else { hi = mid }
-    }
-    std.f32.max(lo - 5.0, 0.0)
-}
-
-priv fn compute_cam(c: deadeye.perspective.Camera, vis: bloodhound.geometry.VisibilityMesh,
+priv fn compute_cam(c: deadeye.perspective.Camera, solid: bloodhound.geometry.VisibilityMesh,
                     frame: deadeye.playback.Frame, player: u64) -> Option<CamBasis> {
-    if !std.f32.is_finite(c.yaw) || !std.f32.is_finite(c.pitch)
-        || !(c.magnification > 0.0) || !std.f32.is_finite(c.magnification) { return .None }
-    if c.mode == .Free {
-        if !c.seeded || !v3_finite(c.position) { return .None }
-        return .Some(basis_at(c.position, c.yaw, c.pitch, false, 0.0))
-    }
-    let .Some(idx) = deadeye.playback.find(frame.players.view_of(), player) else { return .None }
-    let a = frame.players[idx]
-    if !known_player(a.sample) { return .None }
-    let p = a.sample
-    let eye = player_eye(p)
-    if c.mode == .Eyes {
-        if !a.alive { return .None }
-        return .Some(basis_at(eye, p.yaw, p.pitch, true, a.flash))
-    }
-    let v = basis_at(eye, p.yaw + c.yaw, c.pitch, false, 0.0)
-    let distance = 144.0 / c.magnification
-    let dir = v3_add(v3_add(v.up_src, v3_scale(v.right_src, 1.2)), v3_scale(v.fwd_src, -9.0))
-    let back = v3_norm(dir)
-    let d = cam_clearance(vis, eye, back, distance)
-    v.eye_src = v3_add(eye, v3_scale(back, d))
-    for pitch in [std.f32.min(c.pitch + 32.0, 83.0), 84.0] {
-        if d >= 61.0 { break }
-        let elev = basis_at(eye, p.yaw + c.yaw, pitch, false, 0.0)
-        let raised = v3_scale(elev.fwd_src, -1.0)
-        let high = cam_clearance(vis, eye, raised, distance)
-        if high > d + 8.0 {
-            elev.eye_src = v3_add(eye, v3_scale(raised, high))
-            v = elev
-            d = high
-        }
-    }
-    .Some(v)
+    let .Some(v) = deadeye.perspective.viewpoint(c, solid, frame, player) else { return .None }
+    .Some(CamBasis {
+        eye_src: v.eye, fwd_src: v.forward, right_src: v.right, up_src: v.up,
+        eyes: v.eyes, flash: v.flash,
+    })
 }
 
 priv fn moving_shadow_proj(sun_src: [f32; 3], quality: u32, centers: [[f32; 3]]) -> Option<[f32; 16]> {
@@ -4723,8 +4691,8 @@ priv fn lookup_or_sim_smoke(
     let col: view bloodhound.geometry.VisibilityMesh = if fallback_vis.tri_count > 0 {
         fallback_vis
     } else {
-        ensure_smoke_collider(mut world)
-        world.smoke_collider
+        ensure_solid(mut world)
+        world.solid
     }
     deadeye.smoke_sim.simulate_smoke_into(mut world.smoke_scratch, pos, col, world.sun_dir_src)
     let vol: view deadeye.smoke_sim.SmokeVolume = world.smoke_scratch.volume
@@ -4778,8 +4746,8 @@ priv fn lookup_or_build_blast_mask(
     let col: view bloodhound.geometry.VisibilityMesh = if fallback_vis.tri_count > 0 {
         fallback_vis
     } else {
-        ensure_smoke_collider(mut world)
-        world.smoke_collider
+        ensure_solid(mut world)
+        world.solid
     }
     deadeye.smoke_sim.build_mask_into(mut world.scratch_mask, origin, blasts, col)
     let mid = world.next_mask_slot
@@ -4852,7 +4820,8 @@ priv fn assemble_and_submit(
     if frame.players.len() > 64 || frame.utility.len() > 128 { return 0 }
     let w_px = std.num.clamp(width, 1u32, 4096u32)
     let h_px = std.num.clamp(height_px, 1u32, 4096u32)
-    let .Some(cam) = compute_cam(camera, assets.visibility, frame, player) else { return 0 }
+    let walls: view bloodhound.geometry.VisibilityMesh = if world.solid.tri_count > 0 { world.solid } else { assets.visibility }
+    let .Some(cam) = compute_cam(camera, walls, frame, player) else { return 0 }
 
     let aspect = w_px.to_f32() / h_px.to_f32()
     let mag: f32 = if camera.mode == .Follow { 1.0 } else { camera.magnification }
@@ -4989,7 +4958,7 @@ priv fn assemble_and_submit(
     let sun_local: [f32; 4] = if world.has_sun {
         [world.sun_color[0], world.sun_color[1], world.sun_color[2], 1.0]
     } else { [0.0; 4] }
-    let tracer_col: view bloodhound.geometry.VisibilityMesh = if world.smoke_collider.tri_count > 0 { world.smoke_collider } else { assets.visibility }
+    let tracer_col: view bloodhound.geometry.VisibilityMesh = if assets.visibility.tri_count > 0 { assets.visibility } else { world.solid }
 
     // Per-tick pose caching: evaluate AnimGraph2 bones once per unique (tick, player poses) and reuse on camera orbit!
     if world.has_players {
