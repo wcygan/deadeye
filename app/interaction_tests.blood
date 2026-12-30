@@ -102,6 +102,25 @@ test "warm radar and world trails clear across backward seeks and scope changes"
     assert s.analysis.world_trails(s.layer).is_empty() && s.analysis.paths.is_empty()
 }
 
+test "death list shows the match clock, the C4 clock after a plant and the end of the round" {
+    let r = test_review()
+    r.select(3)
+    r.data.rounds[0].end_tick = 700
+    r.summary = deadeye.game.describe(r.data)
+    let rnd = r.summary.rounds[0]
+    assert r.clock_at(0, rnd.live + 320) == "1:50"
+    let deaths = r.collect(.Deaths)
+    assert deaths.len() == 2 && deaths[0].clock == r.clock_at(0, 627) && deaths[0].clock != ""
+    r.data.bomb.push(bloodhound.datasets.BombEvent {
+        tick: 500, event: "finish_plant", entity_id: .None, entity_serial: .None, steamid: .None,
+        name: .None, bombsite: .Some("A"), x: .None, y: .None, z: .None,
+    })
+    assert r.clock_at(0, 499) == "1:51" && r.clock_at(0, 628) == "C4 0:38"
+    assert r.clock_at(0, rnd.end + 1) == "Round over"
+    // The second round has no plant of its own.
+    assert r.clock_at(1, 1007) == "1:55"
+}
+
 test "overview round colors follow the winning team through a side change" {
     let r = deadeye.game.Round { start: 0, live: 1, end: 2, last: 3, ct: 0, winner: 3 }
     assert strip_side(r, true) == team_side(0) && strip_side(r, false) == 3

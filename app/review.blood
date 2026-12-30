@@ -15,6 +15,7 @@ struct Moment {
     target: str
     detail: str
     source: u64
+    clock: str = ""
 }
 
 struct Review {
@@ -74,6 +75,23 @@ fn Review.clock_label(r: Review, padded: bool) -> str {
     if padded { timestamp_padded(seconds) } else { timestamp(seconds) }
 }
 
+/// The match clock at a moment, as the replay shows it. It counts down the C4
+/// after a plant. The clock has stopped once the round is decided.
+fn Review.clock_at(r: Review, round: u64, tick: i32) -> str {
+    let rnd = r.summary.rounds[round]
+    if rnd.freeze_surrender { return "—" }
+    if tick > rnd.end { return "Round over" }
+    let bomb = deadeye.playback.Bomb {}
+    for b in r.data.bomb {
+        if b.event == "finish_plant" && b.tick >= rnd.start && b.tick <= tick {
+            bomb.plant = .Some(b.tick)
+            break
+        }
+    }
+    let left = timestamp(deadeye.playback.clock(bomb, tick, rnd.live, rnd.end, r.summary.rate, r.round_seconds, r.bomb_seconds))
+    if bomb.plant.is_some() { "C4 $left" } else { left }
+}
+
 fn Review.collect(r: Review, feed: Feed) -> Vec<Moment> {
     let events: Vec<Moment> = []
     if !r.ready() { return events }
@@ -94,6 +112,7 @@ fn Review.collect(r: Review, feed: Feed) -> Vec<Moment> {
                 actor: k.attacker_name.clone() ?? "World"
                 target: k.victim_name.clone() ?? "Unknown"
                 detail: deadeye.playback.label(k.weapon)
+                clock: if feed == .Round { "" } else { r.clock_at(round, k.tick) }
             })
         }
     }

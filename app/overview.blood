@@ -169,11 +169,11 @@ fn App.moments_dialog(s: App, mut v: ui.View<Msg>) {
             v.row("event-$i", ui.Box { h: px(44.0), align: .Center, gap: 10.0,
                 pad: ui.Insets.xy(10.0, 0.0), style: band(mut v, r.highlights(e), i) }) { mut v =>
                 v.on_click(e.action(false))
-                v.describe(0, "Round $round   $label   ${e.detail}   Tick ${e.tick}")
+                v.describe(0, "Round $round   $label   ${e.detail}   ${e.clock}")
                 cell(mut v, "round", "R$round", px(44.0), 13.0, SUB, ui.FACE_TABULAR_MONO, .Left)
                 fit_cell(mut v, "event", label, 228.0, 13.5, INK, ui.FACE_SEMIBOLD)
                 cell(mut v, "detail", fit_label(mut v, e.detail, ui.Font.sized(12.0, ui.FACE_MEDIUM), 112.0), px(112.0), 12.0, SUB, ui.FACE_MEDIUM, .Left)
-                cell(mut v, "tick", "Tick ${e.tick}", px(108.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+                cell(mut v, "time", e.clock, px(108.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
                 symbol(mut v, "watch", "play.fill", 11.0, SUB)
             }
         }
