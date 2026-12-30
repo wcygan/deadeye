@@ -22,6 +22,12 @@ After the checksum succeeds, the worker gives `CacheView.from_mapping` the exist
 
 When you open a recording for review, Deadeye checks the same trailer and checksum and decodes the full match. The replay loop uses the decoded match, its in-memory index and reusable frame buffers.
 
+### Refreshing caches after an update
+
+A new Deadeye or Bloodhound revision makes earlier caches unreadable. After launch, [a background lane](../app/refresh.blood) reads only the trailer of each cache and lists the ones from another version whose demo is still at its saved location. It rebuilds them one at a time in a separate worker, starting with the most recently reviewed match. The library heading shows the count. The lane pauses between files during playback, imports, map downloads and loading. A cache you cleared stays cleared. Quitting stops the current file and the next launch continues with the remaining ones. Three failures in a row end the attempt until the next launch. Opening an outdated match before its turn rebuilds it immediately.
+
+On an 18-core Apple M5 Max with a warm file cache, 163 outdated caches took under 20 seconds. The match details, order and reviews in the library did not change.
+
 ### Round boundary recovery
 
 Deadeye checks round numbers, start and end order, freeze-end ticks and official ends. A final surrender with the corresponding winning side during freeze time can lack both the freeze end and official end. Deadeye preserves the missing ticks, the confirmed point and the partial flag. A final buy with no live interval contributes no combat events to the [player histories](metrics.md). This was the cause of the redundant retry on the seven-round recording in the [performance sample](performance.md#batch-import).

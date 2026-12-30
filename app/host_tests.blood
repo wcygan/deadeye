@@ -1,20 +1,5 @@
 namespace deadeye
 
-test "successive imports share a reachable page including a partial last page" {
-    let s = App { root: "", resources: "" }
-    for i in 0..(BATCH_SIZE + 4) {
-        s.enqueue(["Recording $i.dem"], false)
-        assert s.imports_offset == page_start(i)
-        s.queue.cursor += 1
-    }
-    let cmds = ui.Cmds.new<Msg>()
-    s.navigate(.Imports)
-    s.handle(.MovePage(-BATCH_SIZE.to_i32()), mut cmds)
-    assert s.imports_offset == 0
-    s.handle(.MovePage((BATCH_SIZE + 3).to_i32()), mut cmds)
-    assert s.imports_offset == BATCH_SIZE
-}
-
 // Match the actual keyboard path. Sending just Input.Key bypasses the second
 // route pass that can consume the pending redraw before our main loop sees it.
 test "a complete native shortcut batch reaches the presented frame while idle" {

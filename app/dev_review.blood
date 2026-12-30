@@ -32,7 +32,7 @@ fn App.dev_review(mut s: App, mut w: ui.Scene<Msg>, cmd: DevCommand) -> DevOutco
         "bookmark" => {
             if s.page != .Saved || s.dialog != .None || cmd.slot == 0 || i >= s.catalog.notes.len() { return failed }
             let id = s.catalog.notes[i].id
-            let row = content.child("bookmarks").child("list${s.saved_offset}").child("note-$id")
+            let row = bookmark_list().child("note-$id")
             if !review_click(mut w, mut s, row.child("open")) || s.tasks.is_empty() { return failed }
         }
         "note" | "save" => {

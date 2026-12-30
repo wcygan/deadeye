@@ -53,7 +53,6 @@ priv fn App.bookmark_row(s: App, mut v: ui.View<Msg>, n: deadeye.library.Note, i
 
 fn App.bookmarks_view(s: App, mut v: ui.View<Msg>) {
     let n = s.catalog.notes.len()
-    let first = s.saved_offset
     v.col("bookmarks", ui.Box { h: .Fill, pad: ui.Insets.xy(page_pad(v.width()), 0.0) }) { mut v =>
         v.row("heading", ui.Box { h: px(68.0), align: .Center, gap: 12.0 }) { mut v =>
             icon_button(mut v, "back", "chevron.left", "Back to library", .Bare, .Go(.Library))
@@ -68,10 +67,8 @@ fn App.bookmarks_view(s: App, mut v: ui.View<Msg>) {
             }
         } else {
             line(mut v, "rule")
-            v.scroll("list$first", ui.Box.fill()) { mut v =>
-                for i in first..std.num.min(n, first + BATCH_SIZE) { s.bookmark_row(mut v, s.catalog.notes[i], i) }
-            }
-            page_bar(mut v, first, n, "Select a bookmark to open 2D replay paused at its saved tick.")
+            rolling(mut v, "list", n, s.saved_at, BOOKMARK_ROW) { mut v, i => s.bookmark_row(mut v, s.catalog.notes[i], i) }
+            list_footer(mut v, "Select a bookmark to open 2D replay paused at its saved tick.")
         }
     }
 }

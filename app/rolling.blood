@@ -1,0 +1,77 @@
+namespace deadeye
+
+// Lists scroll through every row but lay out only those near the window.
+// Each list has rows of one height, so fixed space above and below stands in
+// for the rest and the scrollbar covers the whole list.
+const LIBRARY_ROW: f32 = 75.0
+const BOOKMARK_ROW: f32 = 68.0
+// Rows kept ready past each edge, so a fast flick does not outrun the layout.
+const ROLL_MARGIN: u64 = 16
+// Move the laid out rows in steps instead of on every scrolled point.
+const ROLL_STEP: u64 = 8
+
+@derive(Copy, Eq)
+enum Jump { None, PageUp, PageDown, Top, Bottom }
+
+fn roll_first(offset: f32, row: f32) -> u64 {
+    if !std.f32.is_finite(offset) || offset <= 0.0 { return 0 }
+    std.f32.floor(offset / row).to_u64() / ROLL_STEP * ROLL_STEP
+}
+
+/// The rows to lay out for a list scrolled near row `at`.
+fn roll_range(at: u64, n: u64, row: f32, height: f32) -> (u64, u64) {
+    let shown = std.f32.ceil(std.num.max(height, row) / row).to_u64()
+    let end = std.num.min(n, at + ROLL_STEP + shown + ROLL_MARGIN)
+    // A list that became shorter shows its last rows until its position updates.
+    let first = std.num.min(at.saturating_sub(ROLL_MARGIN), end.saturating_sub(shown))
+    (first, end)
+}
+
+fn rolling(mut v: ui.View<Msg>, key: str, n: u64, at: u64, row: f32, body: |mut ui.View<Msg>, u64| -> ()) {
+    let (first, end) = roll_range(at, n, row, v.height())
+    v.scroll(key, ui.Box.fill()) { mut v =>
+        if first > 0 { v.spacer("above", px(1.0), px(first.to_f32() * row)) }
+        for i in first..end { body(mut v, i) }
+        if end < n { v.spacer("below", px(1.0), px((n - end).to_f32() * row)) }
+    }
+    let plain = ui.Mods {}
+    v.key(.PageUp, plain, .Jump(.PageUp))
+    v.key(.PageDown, plain, .Jump(.PageDown))
+    v.key(.Home, plain, .Jump(.Top))
+    v.key(.End, plain, .Jump(.Bottom))
+}
+
+fn library_list(s: App) -> ui.Id { ui.key("root").child("content").child("library").child("matches${s.library.filtered}") }
+fn bookmark_list() -> ui.Id { ui.key("root").child("content").child("bookmarks").child("list") }
+
+// Follow the native scroll position, apply a page key and keep a list that
+// became shorter inside its new limit. Runs before layout.
+fn App.scroll_list(mut s: App, mut w: ui.Scene<Msg>) {
+    let jump = s.jump
+    s.jump = .None
+    if s.dialog != .None { return }
+    let saved = s.page == .Saved
+    if !saved && s.page != .Library && s.page != .Imports { return }
+    let id = if saved { bookmark_list() } else { library_list(s) }
+    let row = if saved { BOOKMARK_ROW } else { LIBRARY_ROW }
+    let n = if saved { s.catalog.notes.len() } else { s.library.rows.len() }
+    let .Some(bounds) = w.rect_of(id) else { return }
+    let offset = w.scroll_of(id)
+    let limit = std.num.max(0.0, n.to_f32() * row - bounds.h)
+    let page = std.num.max(row, bounds.h - row)
+    let target = match jump {
+        .None => std.num.min(offset, limit)
+        .PageUp => std.num.max(0.0, offset - page)
+        .PageDown => std.num.min(limit, offset + page)
+        .Top => 0.0
+        .Bottom => limit
+    }
+    if target != offset {
+        w.input(mut s, .Wheel { x: bounds.x + bounds.w * 0.5, y: bounds.y + bounds.h * 0.5, dy: target - offset })
+    }
+    let at = roll_first(target, row)
+    let before = if saved { s.saved_at } else { s.library.at }
+    if at == before { return }
+    if saved { s.saved_at = at } else { s.library.at = at }
+    w.invalidate()
+}

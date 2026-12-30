@@ -251,10 +251,15 @@ priv fn actor(s: bloodhound.datasets.PlayerTickSoAView, i: u64) -> Actor {
 priv fn players_into(mut result: Vec<Actor>, m: bloodhound.datasets.MatchData, start: i32, tick: i32) {
     let s = m.snapshots.view_of()
     let hi = bloodhound.datasets.partition_point_i32(s.tick, tick)
-    if hi == 0 { return }
+    if hi == 0 || s.tick[hi - 1] < start {
+        // A round can begin up to three ticks before its first sample. Use that
+        // sample, never the previous round's, so an opening frame has players.
+        if hi == s.tick.len() || s.tick[hi].to_i64() - start.to_i64() >= SAMPLE_TICKS { return }
+        hi = bloodhound.datasets.partition_point_i32(s.tick, s.tick[hi])
+    }
     let sample = s.tick[hi - 1]
     // A full missing sample interval is unknown, not a stationary player.
-    if sample < start || tick.to_i64() - sample.to_i64() >= SAMPLE_TICKS { return }
+    if tick.to_i64() - sample.to_i64() >= SAMPLE_TICKS { return }
     let lo = hi - 1
     while lo > 0 && s.tick[lo - 1] == sample { lo -= 1 }
     for i in lo..hi {

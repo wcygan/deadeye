@@ -129,7 +129,7 @@ fn App.install_catalog(mut s: App, move catalog: deadeye.library.Catalog, load_n
     s.catalog_refreshed(load_ns, true)
 }
 
-priv fn App.catalog_refreshed(mut s: App, load_ns: u64, changed: bool) needs { std.sys.Fs } {
+fn App.catalog_refreshed(mut s: App, load_ns: u64, changed: bool) needs { std.sys.Fs } {
     s.sqlite_tracker.catalog_load_ns = load_ns
     s.sqlite_tracker.wal_bytes = deadeye.library.wal_bytes(s.root)
     // An identical reimport still has a durable receipt, but leaves the
@@ -143,7 +143,6 @@ priv fn App.catalog_refreshed(mut s: App, load_ns: u64, changed: bool) needs { s
     if s.catalog.entries.is_empty() { s.library.query = ""; s.library.favorites = false }
     if !s.library.map.is_empty() && !s.library.maps.contains(s.library.map) { s.library.map = "" }
     s.library.refresh(s.catalog)
-    if s.saved_offset >= s.catalog.notes.len() { s.saved_offset = 0 }
 }
 
 fn active_duty_list() -> Vec<str> {
@@ -445,7 +444,6 @@ fn App.enqueue_files(mut s: App, files: [ImportSource], auto: bool) {
             auto_open: auto && files.len() == 1,
         })
     }
-    if s.queue.cursor >= first { s.imports_offset = page_start(first) }
     s.notice = ""
     if s.page == .Welcome { s.navigate(.Library) }
     if files.len() > 1 && s.page == .Library { s.navigate(.Imports) }

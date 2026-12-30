@@ -1175,13 +1175,12 @@ test "child_threads_for bounds multi-worker oversubscription and preserves singl
 test "opening a match from Imports returns to the import page without a Back cycle" {
     let s = App { root: "", resources: "", page: .Library, review: test_review() }
     s.navigate(.Imports)
-    s.imports_offset = BATCH_SIZE
     s.enter_recording(.Overview)
     s.watch(0, 627, 3, false)
     s.back()
     assert s.page == .Overview
     s.back()
-    assert s.page == .Imports && s.imports_offset == BATCH_SIZE
+    assert s.page == .Imports
     s.back()
     assert s.page == .Library
 }
@@ -1607,7 +1606,7 @@ test "bookmark keyboard entry, restart, exact paused reopen, edit and delete use
         dispatch_scene(mut w, mut s, j, mut sh)
         assert s.dialog == .None && s.catalog.notes.len() == 1
         let id = s.catalog.notes[0].id
-        let row = content_id().child("bookmarks").child("list0").child("note-$id")
+        let row = content_id().child("bookmarks").child("list").child("note-$id")
         let next = App { root: root.clone(), resources: root.clone() }
         next.refresh_catalog()?
         w.invalidate()

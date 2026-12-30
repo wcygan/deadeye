@@ -19,7 +19,7 @@ Press **P** during replay to show or hide the performance overlay. It shows fram
 
 **Import demo** accepts several files or folders. The folder scan includes subfolders and skips hidden entries and symbolic links. Extract archives first. Active imports show inline inside **Match Library** with live progress and a **Cancel** action. Identical recordings deduplicate cleanly while keeping your original `.dem` files untouched.
 
-Press **⌘F** to search by map, team, player, or filename, and press **Return** to open the top match. Use the **All maps** visual picker (Active Duty maps including Cache) and **Sort** menu to narrow the list. Click any row to open **Overview**, or click **…** at the end of a row for the lightweight **Match Actions** menu (`Open Overview`, `Open 2D Replay`, `Open 3D View`, `Show demo in Finder`, `Locate moved demo…`, `Rebuild replay cache`, `Clear replay cache…`, `Remove from library…`).
+Press **⌘F** to search by map, team, player, or filename, and press **Return** to open the top match. Use the **All maps** visual picker (Active Duty maps including Cache) and **Sort** menu to narrow the list. **Page Up**, **Page Down**, **Home** and **End** move through it. Click any row to open **Overview**, or click **…** at the end of a row for the lightweight **Match Actions** menu (`Open Overview`, `Open 2D Replay`, `Open 3D View`, `Show demo in Finder`, `Locate moved demo…`, `Rebuild replay cache`, `Clear replay cache…`, `Remove from library…`).
 
 ## Read 2D Replay & Fullscreen 3D
 
@@ -86,6 +86,6 @@ Use assets you are licensed to use, from a trusted local source matching the gam
 
 ## Repair a review
 
-Use **…** at the end of a library row. **Locate demo** checks the recording before updating its path. **Rebuild cache** repairs missing, outdated or damaged derived data. **Clear cache** frees space and keeps the match and bookmarks. **Remove from library** removes the entry, its notes and replay cache after confirmation. All four actions leave the original demo intact.
+Use **…** at the end of a library row. **Locate demo** checks the recording before updating its path. **Rebuild cache** repairs missing or damaged derived data. After an update, Deadeye rebuilds outdated replays by itself while you browse. It waits during playback, imports and map downloads. **Clear cache** frees space and keeps the match and bookmarks. **Remove from library** removes the entry, its notes and replay cache after confirmation. All four actions leave the original demo intact.
 
 If a recording appears incomplete, wait for the download or copy to finish and retry. After an interrupted import, reopen Deadeye and import the same file again. See [import recovery](import.md) and [backups and storage](storage.md).

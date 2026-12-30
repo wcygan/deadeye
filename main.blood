@@ -278,7 +278,7 @@ fn App.draw_frame(mut s: App, mut sh: ui.Window, size: ui.Size)
 fn App.prepare_scene(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window)
     needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
     s.scroll_economy(mut w)
-    s.scroll_job(mut w)
+    s.scroll_list(mut w)
     if s.world_dock_shown && s.world_dock_until_ns > 0 && std.perf.now_ns() >= s.world_dock_until_ns && !s.review.scrub_moved {
         s.world_dock_shown = false
         s.world_dock_until_ns = 0
@@ -448,6 +448,10 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                 if scripted { opt.diagnostic(s.notice, "The requested recording is unavailable."); return 3 }
             }
             changed = true
+        }
+        if s.repair_outdated && !pending {
+            s.start_refresh(j)
+            if s.pump_refresh(j, mut connection) { changed = true }
         }
         let paced = opt.pace > 0 && !pending && s.review.ready()
         let profiling = paced || (!headless && s.hud.enabled && s.page.playback() && s.review.ready() && s.loading.is_empty())
@@ -1123,6 +1127,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let staged_avatar_done = j.staged_avatar_done
         let photo_reqs = j.photo_reqs
         let photo_done = j.photo_done
+        let refresh_reqs = j.refresh_reqs
+        let refreshed = j.refreshed
+        let refresh_hold: view std.sync.Atomic<u64> = j.refresh_hold
+        let refresh_stop: view std.sync.Atomic<u64> = j.refresh_stop
+        let refresh_launch = worker_launch(std.sys.Process.self_path() ?? "", std.num.max(1u64, width / 2))
         let pack_cancel: view std.sync.Atomic<u64> = j.pack_cancel
         let stop: view std.sync.Atomic<u64> = j.stop
         let code = provide { deadeye.render3d.Metal3 } { scope {
@@ -1166,6 +1175,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let w3d = fork { if !opt.batch { world3d_work(w3d_reqs, w3d_ready) } }
             let avatar = fork { if !opt.batch { avatar_work(avatar_reqs, staged_avatar_done) } }
             let photo = fork { if !opt.batch { photo_work(photo_reqs, photo_done) } }
+            let refresh = fork { if !opt.batch { refresh_work(root, refresh_launch, refresh_reqs, refreshed, refresh_hold, refresh_stop) } }
             let ret = provide { ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, deadeye.perspective.Metal, deadeye.audio.Audio } { window(root, opt, mut j, batch, start) }
             j.finish()
             std.tasks.Task.join_ok(move scan)
@@ -1180,6 +1190,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.tasks.Task.join_ok(move w3d)
             std.tasks.Task.join_ok(move avatar)
             std.tasks.Task.join_ok(move photo)
+            std.tasks.Task.join_ok(move refresh)
             ret
         } }
         Lanes.release(move j)

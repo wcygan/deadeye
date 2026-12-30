@@ -230,6 +230,21 @@ priv fn open_cache(root: str, key: str, datasets: u32 = DEFAULT_DATASETS) -> Tag
     }
 }
 
+/// A cache is there, but another version of Deadeye wrote it. Reads only the
+/// end of the file. The checksum still guards every load.
+pub fn outdated(root: str, key: str) -> bool needs { std.sys.Fs } {
+    let path = cache_path(root, key)
+    if path.is_empty() || !((try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File) { return false }
+    match (try open_cache(root, key)) {
+        .Ok(cache) => {
+            let TaggedCache { mapping, body: _ } = move cache
+            let _ = try unmap(move mapping)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
 priv fn unmap(move mapping: std.ReadMap) fails { bloodhound.error.Error } {
     if (try std.ReadMap.close(move mapping)) is .Err(_) {
         fail bloodhound.error.Error.Io { detail: "Could not release a file mapping." }

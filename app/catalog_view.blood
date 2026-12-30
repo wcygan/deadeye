@@ -1,9 +1,5 @@
 namespace deadeye
 
-const BATCH_SIZE: u64 = 40
-
-fn page_start(index: u64) -> u64 { index / BATCH_SIZE * BATCH_SIZE }
-
 fn sort_label(order: deadeye.library.Sort) -> str {
     match order {
         .Newest => "Newest file"
@@ -16,24 +12,8 @@ fn sort_label(order: deadeye.library.Sort) -> str {
 
 fn map_label(map: str) -> str { if map.is_empty() { "All maps" } else { map_name(map) } }
 
-fn page_bar(mut v: ui.View<Msg>, first: u64, n: u64, hint: str) {
-    let last = std.num.min(n, first + BATCH_SIZE)
-    v.row("pages", ui.Box { h: px(43.0), align: .Center, gap: 10.0 }) { mut v =>
-        caption(mut v, "hint", hint)
-        v.space()
-        if n > BATCH_SIZE {
-            let step = BATCH_SIZE.to_i32()
-            if first > 0 {
-                small(mut v, "prev", "Previous", .Button, .MovePage(-step))
-                v.key(.PageUp, ui.Mods {}, .MovePage(-step))
-            }
-            caption(mut v, "total", "${first + 1}–$last of $n")
-            if last < n {
-                small(mut v, "next", "Next", .Button, .MovePage(step))
-                v.key(.PageDown, ui.Mods {}, .MovePage(step))
-            }
-        }
-    }
+fn list_footer(mut v: ui.View<Msg>, hint: str) {
+    v.row("footer", ui.Box { h: px(43.0), align: .Center }) { mut v => caption(mut v, "hint", hint) }
 }
 
 fn page_pad(w: f32) -> f32 {
@@ -146,6 +126,9 @@ fn App.library_view(s: App, mut v: ui.View<Msg>) {
             v.row("heading", ui.Box { h: px(68.0), gap: 12.0, align: .Center }) { mut v =>
                 title(mut v, "Match library")
                 caption(mut v, "n", if count == 1 { "1 match" } else { "$count matches" })
+                if s.refresh.active() {
+                    caption(mut v, "refresh", "·   Updating replays for this version, ${s.refresh.done} of ${s.refresh.total}")
+                }
                 v.space()
                 action(mut v, "saved", "Bookmarks  ⌘B", .Button, .Go(.Saved))
             }
@@ -155,7 +138,7 @@ fn App.library_view(s: App, mut v: ui.View<Msg>) {
                     move q => .Search(move q)
                 }
                 if n > 0 && s.dialog == .None && s.loading.is_empty() && !s.dropping {
-                    let first_key = s.catalog.entries[l.rows[l.offset]].key
+                    let first_key = s.catalog.entries[l.rows[0]].key
                     v.on_key(.Enter, ui.Mods {}, .Request(.Open { key: first_key.clone(), page: .Overview }))
                 }
                 if !l.query.is_empty() {
@@ -218,17 +201,14 @@ fn App.library_view(s: App, mut v: ui.View<Msg>) {
                     table_header(mut v, "map", "Map", px(map_w), .Left)
                     table_header(mut v, "match", "Match", .Fill, .Center)
                     if wide { table_header(mut v, "size", "Size", px(86.0), .Right) }
-                    table_header(mut v, "date", "Date", px(108.0), .Right)
+                    table_header(mut v, "date", "File date", px(108.0), .Right)
                     v.spacer("actions", px(36.0), px(1.0))
                 }
                 line(mut v, "rule")
-                let first = l.offset
-                v.scroll("matches$first", ui.Box.fill()) { mut v =>
-                    for i in first..std.num.min(n, first + BATCH_SIZE) { s.library_row(mut v, i, wide) }
-                }
+                rolling(mut v, "matches${l.filtered}", n, l.at, LIBRARY_ROW) { mut v, i => s.library_row(mut v, i, wide) }
                 let hint = if count == n { "Drop demos or folders anywhere    ·    ⌘O to import    ·    ⌘F to search" }
                     else { "$n of $count matches" }
-                page_bar(mut v, first, n, hint)
+                list_footer(mut v, hint)
             }
         }
     }

@@ -112,6 +112,29 @@ test "sample stepping respects tick phase and a missing packet never carries a p
     assert smooth(m, idx, 0, 111, 200).players[0].sample.x == 18.0
 }
 
+test "a round that begins between samples shows its first recorded players from the opening tick" {
+    let m = bloodhound.datasets.MatchData.empty()
+    // The previous round's last sample must never leak into the next round.
+    m.snapshots.push(row(97, 1, 900.0))
+    m.snapshots.push(row(101, 1, 10.0))
+    m.snapshots.push(row(101, 2, 20.0))
+    m.snapshots.push(row(105, 1, 14.0))
+    let idx = index(m)
+    for i in 0..4 {
+        let tick = 98 + i.to_i32()
+        let f = frame(m, idx, 98, tick)
+        assert f.players.len() == 2 && f.players[0].sample.x == 10.0 && f.players[0].sample.tick == 101
+        assert smooth(m, idx, 98, tick, 200).players[0].sample.x == 10.0
+    }
+    assert smooth(m, idx, 98, 103, 200).players[0].sample.x == 12.0
+    // A whole missing interval stays unknown, as does time before the round.
+    assert frame(m, idx, 98, 97).players.is_empty()
+    m.snapshots = bloodhound.datasets.MatchData.empty().snapshots
+    m.snapshots.push(row(97, 1, 900.0))
+    m.snapshots.push(row(102, 1, 10.0))
+    assert frame(m, index(m), 98, 98).players.is_empty()
+}
+
 test "presentation blends nearby living positions and the short angle only inside one life" {
     let m = bloodhound.datasets.MatchData.empty()
     m.snapshots.push(bloodhound.datasets.PlayerTick { yaw: 179.0, ..row(101, 1, 10.0) })
@@ -259,6 +282,9 @@ test "a blind starts between samples and expires at its recorded duration" {
 @derive(Copy)
 priv struct ReplayChecks {
     samples: u64 = 0
+    starts: u64 = 0
+    starts_between: u64 = 0
+    blank_starts: u64 = 0
     deaths: u64 = 0
     between: u64 = 0
     health: u64 = 0
@@ -272,6 +298,13 @@ priv fn verify_samples(m: bloodhound.datasets.MatchData, idx: Index, summary: de
     needs { std.r#test.Asserts }
 {
     let s = m.snapshots.view_of()
+    for r in summary.rounds {
+        let first = bloodhound.datasets.partition_point_i32(s.tick, r.start - 1)
+        if first == s.tick.len() || s.tick[first].to_i64() - r.start.to_i64() >= SAMPLE_TICKS { continue }
+        totals.starts += 1
+        if s.tick[first] != r.start { totals.starts_between += 1 }
+        if frame(m, idx, r.start, r.start).players.len() != frame(m, idx, r.start, s.tick[first]).players.len() { totals.blank_starts += 1 }
+    }
     let hi: u64 = 0
     while hi < s.tick.len() {
         let t = s.tick[hi]
@@ -458,7 +491,8 @@ test "cached replay matches sampled players and exact eliminations in a fixture 
                 deadeye.ingest.verify_mapped_summary(root, entry.key, summary)?
                 verify_reconstruction(m, summary, mut totals)
             }
-            std.sys.Stdio.write_out("collection matches=${catalog.entries.len()} rounds=$rounds players=$players snapshots=${totals.samples} deaths=${totals.deaths} between=${totals.between} health=${totals.health} bomb=${totals.bomb} smokes=${totals.smoke} fires=${totals.fire} flashes=${totals.flashes}\n")?
+            assert totals.blank_starts == 0
+            std.sys.Stdio.write_out("collection matches=${catalog.entries.len()} rounds=$rounds players=$players snapshots=${totals.samples} deaths=${totals.deaths} between=${totals.between} health=${totals.health} bomb=${totals.bomb} smokes=${totals.smoke} fires=${totals.fire} flashes=${totals.flashes} starts=${totals.starts} starts_between=${totals.starts_between} blank_starts=${totals.blank_starts}\n")?
             return
         }
         let m = if std.sys.Env.var("DEADEYE_TEST_DEMO") is .Some(source) {
@@ -481,6 +515,7 @@ test "cached replay matches sampled players and exact eliminations in a fixture 
         }
         let totals = ReplayChecks {}
         verify_reconstruction(m, deadeye.game.describe(m), mut totals)
+        assert totals.blank_starts == 0
     }
 }
 

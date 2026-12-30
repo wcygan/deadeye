@@ -1,0 +1,130 @@
+namespace deadeye
+
+// A new version of Deadeye can read more from a recording, which makes older
+// replay caches unusable. Rebuild them quietly, one at a time, so a match opens
+// at once instead of stopping to rebuild. Imports, playback and map downloads
+// always come first. Each launch looks again, so quitting halfway loses nothing.
+
+struct RefreshItem {
+    key: str
+    path: str
+}
+
+/// `total` is the number of caches to rebuild. The first update only counts.
+struct RefreshUpdate {
+    total: u64 = 0
+    done: u64 = 0
+    report: Option<deadeye.ingest.Report> = .None
+}
+
+struct RefreshState {
+    started: bool = false
+    total: u64 = 0
+    done: u64 = 0
+}
+
+fn RefreshState.active(r: RefreshState) -> bool { r.done < r.total }
+
+// Something is wrong with the disk or the worker, not with one demo.
+priv const MAX_FAILURES: u64 = 3
+
+/// Keep only caches from an older version whose demo is still there. A cache
+/// the user cleared stays cleared.
+fn outdated_items(root: str, items: [RefreshItem]) -> Vec<RefreshItem> needs { std.sys.Fs } {
+    let found: Vec<RefreshItem> = []
+    for item in items {
+        if deadeye.ingest.outdated(root, item.key) && (std.sys.Fs.exists(item.path) ?? false) { found.push(item.clone()) }
+    }
+    found
+}
+
+fn refresh_work(
+    root: str,
+    launch: WorkerLaunch,
+    reqs: std.sync.Channel<Vec<RefreshItem>>,
+    updates: std.sync.Channel<RefreshUpdate>,
+    hold: std.sync.Atomic<u64>,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Ok(candidates) = try reqs.recv() else { return }
+    if reqs.is_closed() { return }
+    let items = outdated_items(root, candidates)
+    let total = items.len()
+    if total == 0 { return }
+    let _ = updates.send(RefreshUpdate { total })
+    let slots = CancelSlots.new()
+    // Nothing reads the progress of one file. A full channel drops it.
+    let progress: std.sync.Channel<Receipt> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move progress)
+    let worker: Option<std.sys.IoChild> = .None
+    let pending = std.bytes.Bytes.new()
+    let failures: u64 = 0
+    let done: u64 = 0
+    for item in items {
+        while hold.load(.Acquire) != 0 && stop.load(.Acquire) == 0 { std.time.sleep(std.time.millis(50)) }
+        if stop.load(.Acquire) != 0 { break }
+        done += 1
+        // Opening or clearing the match may have replaced or removed it since.
+        if !deadeye.ingest.outdated(root, item.key) {
+            let _ = updates.send(RefreshUpdate { total, done })
+            continue
+        }
+        let job = "dem-${std.sys.Process.pid()}-${std.perf.now_ns()}-refresh"
+        let request = Import { id: 1, path: item.path.clone(), job, rebuilding: item.key.clone(), absent_bytes: .None }
+        let (receipt, next) = import_one_persistent(root, launch, request, stop, slots, progress, move worker, mut pending)
+        worker = move next
+        if receipt.canceled { break }
+        let ok = receipt.report.success && receipt.report.key == item.key
+        failures = if ok { 0 } else { failures + 1 }
+        if failures == MAX_FAILURES { done = total }
+        let _ = updates.send(RefreshUpdate { total, done, report: if ok { .Some(move receipt.report) } else { .None } })
+        if failures == MAX_FAILURES { break }
+    }
+    if move worker is .Some(w) { let _ = try std.sys.IoChild.close_exit(move w) }
+}
+
+// Recently reviewed matches first, then the newest files.
+fn App.start_refresh(mut s: App, j: Lanes) {
+    if s.refresh.started { return }
+    s.refresh.started = true
+    let items: Vec<RefreshItem> = []
+    for i in s.catalog.search("", "", false, .Recent) {
+        let e = s.catalog.entries[i]
+        items.push(RefreshItem { key: e.key.clone(), path: e.path.clone() })
+    }
+    if !items.is_empty() { let _ = j.refresh_reqs.try_send(move items) }
+}
+
+fn App.refresh_waits(s: App) -> bool {
+    s.page.playback() || s.queue.pending() || !s.loading.is_empty() || s.pack_state.active || s.world3d_loading
+}
+
+fn App.pump_refresh(mut s: App, j: Lanes, mut connection: deadeye.library.Connection) -> bool needs { std.sys.Fs } {
+    let wait = s.refresh_waits()
+    j.refresh_hold.store(if wait { 1u64 } else { 0u64 }, .Release)
+    // A file finished just as playback began. Its result can wait.
+    if s.page.playback() { return false }
+    let changed = false
+    while true {
+        let .Ok(update) = j.refreshed.try_recv() else { break }
+        changed = true
+        s.refresh.total = update.total
+        s.refresh.done = update.done
+        let .Some(report) = move update.report else { continue }
+        // The match was removed while its cache was being rebuilt.
+        if s.catalog.find(report.key).is_none() {
+            let _ = deadeye.ingest.remove_cache(s.root, report.key)
+            continue
+        }
+        let entry = deadeye.library.Entry.from_report(report)
+        match (try connection.upsert_batch([move entry])) {
+            .Ok(batch) => {
+                let load_ns = batch.load_ns
+                let replaced = s.catalog.apply_batch(move batch)
+                s.catalog_refreshed(load_ns, replaced)
+            }
+            .Err(e) => s.post(e.message, true)
+        }
+    }
+    changed
+}

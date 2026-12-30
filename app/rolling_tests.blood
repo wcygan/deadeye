@@ -1,0 +1,96 @@
+namespace deadeye
+
+priv fn draw(mut w: ui.Scene<Msg>, mut s: App, mut sh: ui.Window)
+    needs { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+    // The first pass follows a new scroll position. The second draws its rows.
+    for _ in 0..2 {
+        s.prepare_scene(mut w, mut sh)
+        let _ = w.step(s, mut sh, ui.OutlineText {})
+    }
+}
+
+priv fn many_matches(n: u64) -> App {
+    let s = App { root: "", resources: "", page: .Library }
+    for i in 0..n {
+        s.catalog.entries.push(deadeye.library.Entry { key: "m$i", mtime: (n - i).to_i64(), rounds: 24,
+            map: if i % 2 == 0 { "de_nuke" } else { "de_mirage" }, left: "A", right: "B" })
+    }
+    s.filters()
+    move s
+}
+
+// Whether a match is laid out and its middle is inside the list.
+priv fn visible(w: ui.Scene<Msg>, s: App, i: u64) -> bool {
+    let list = library_list(s)
+    let .Some(box) = w.rect_of(list) else { return false }
+    let .Some(row) = w.rect_of(list.child("m$i")) else { return false }
+    let middle = row.y + row.h * 0.5
+    middle > box.y && middle < box.y + box.h
+}
+
+test "a list lays out the rows near the window and never all of them" {
+    assert roll_first(0.0, 75.0) == 0 && roll_first(-20.0, 75.0) == 0
+    assert roll_first(75.0 * 7.9, 75.0) == 0 && roll_first(75.0 * 17.0, 75.0) == 16
+    assert roll_range(0, 0, 75.0, 700.0) == (0, 0)
+    assert roll_range(0, 5, 75.0, 700.0) == (0, 5)
+    let (first, end) = roll_range(400, 5000, 75.0, 750.0)
+    assert first == 384 && end == 434
+    // The list became shorter than the position it was scrolled to.
+    let (late, last) = roll_range(4000, 30, 75.0, 750.0)
+    assert late == 20 && last == 30
+}
+
+test "the library scrolls through every match, keeps its place and starts a new search at the top" {
+    provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(1024, 1440.0, 900.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let s = many_matches(170)
+        draw(mut w, mut s, mut sh)
+        assert visible(w, s, 0) && !visible(w, s, 60)
+        assert w.rect_of(library_list(s).child("m100")).is_none()
+
+        // Every row passes through the window on the way down.
+        let seen: Set<u64> = Set.new()
+        for _ in 0..60 {
+            for i in 0..170 { if visible(w, s, i) { let _ = seen.insert(i) } }
+            w.input(mut s, .Key { key: .PageDown })
+            draw(mut w, mut s, mut sh)
+        }
+        assert seen.len() == 170
+        assert visible(w, s, 169) && !visible(w, s, 0)
+        let box = w.rect_of(library_list(s)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let end = w.scroll_of(library_list(s))
+        assert std.f32.abs(end - (170.0 * LIBRARY_ROW - box.h)) < 1.0
+
+        w.input(mut s, .Key { key: .Home })
+        draw(mut w, mut s, mut sh)
+        assert visible(w, s, 0) && w.scroll_of(library_list(s)) == 0.0
+        w.input(mut s, .Key { key: .End })
+        draw(mut w, mut s, mut sh)
+        assert visible(w, s, 169)
+
+        // Coming back from Settings returns to the same place.
+        s.navigate(.Settings)
+        draw(mut w, mut s, mut sh)
+        s.navigate(.Library)
+        draw(mut w, mut s, mut sh)
+        assert visible(w, s, 169)
+
+        // Removing matches near the end must not leave an empty window.
+        while s.catalog.entries.len() > 100 { let _ = try s.catalog.entries.pop() }
+        s.library.refresh(s.catalog)
+        w.invalidate()
+        draw(mut w, mut s, mut sh)
+        draw(mut w, mut s, mut sh)
+        assert visible(w, s, 99)
+
+        s.library.map = "de_nuke"
+        s.filters()
+        w.invalidate()
+        draw(mut w, mut s, mut sh)
+        assert visible(w, s, 0) && w.scroll_of(library_list(s)) == 0.0
+    }
+}

@@ -484,6 +484,10 @@ linear struct Lanes {
     staged_avatar_done: std.sync.Channel<AvatarResult>
     photo_reqs: std.sync.Channel<PhotoRequest>
     photo_done: std.sync.Channel<PhotoResult>
+    refresh_reqs: std.sync.Channel<Vec<RefreshItem>>
+    refreshed: std.sync.Channel<RefreshUpdate>
+    refresh_hold: std.sync.Atomic<u64>
+    refresh_stop: std.sync.Atomic<u64>
     cancel: std.sync.Atomic<u64>
     cancel_slots: CancelSlots
     stop: std.sync.Atomic<u64>
@@ -504,6 +508,9 @@ fn Lanes.new() -> Lanes {
         avatar_reqs: std.sync.Channel.new(64),
         avatar_done: std.sync.Channel.unbounded(), staged_avatar_done: std.sync.Channel.unbounded()
         photo_reqs: std.sync.Channel.new(16), photo_done: std.sync.Channel.unbounded()
+        refresh_reqs: std.sync.Channel.new(1), refreshed: std.sync.Channel.unbounded()
+        refresh_hold: std.sync.Atomic.new(0),
+        refresh_stop: std.sync.Atomic.new(0),
         cancel: std.sync.Atomic.new(0),
         cancel_slots: CancelSlots.new(),
         stop: std.sync.Atomic.new(0),
@@ -1056,6 +1063,9 @@ fn Lanes.finish(j: Lanes) {
     j.stop.store(std.u64.MAX, .Release)
     j.cancel.store(std.u64.MAX, .Release)
     j.pack_cancel.store(std.u64.MAX, .Release)
+    j.refresh_stop.store(std.u64.MAX, .Release)
+    std.sync.Channel.close(j.refresh_reqs)
+    std.sync.Channel.close(j.refreshed)
     std.sync.Channel.close(j.scans)
     std.sync.Channel.close(j.imports)
     std.sync.Channel.close(j.opens)
@@ -1075,8 +1085,8 @@ fn Lanes.finish(j: Lanes) {
 fn Lanes.release(move j: Lanes) {
     let Lanes { workers: _, base_workers: _, throttled: _, scans, lists, staged_lists, imports, receipts, staged_receipts, opens, loaded,
         pack_reqs, pack_updates, staged_pack_updates, world3d_reqs, world3d_ready,
-        avatar_reqs, avatar_done, staged_avatar_done, photo_reqs, photo_done,
-        cancel: _, cancel_slots: _, stop: _, pack_cancel: _, foreground_active: _ } = move j
+        avatar_reqs, avatar_done, staged_avatar_done, photo_reqs, photo_done, refresh_reqs, refreshed,
+        refresh_hold: _, refresh_stop: _, cancel: _, cancel_slots: _, stop: _, pack_cancel: _, foreground_active: _ } = move j
     std.sync.Channel.release(move scans)
     std.sync.Channel.release(move lists)
     std.sync.Channel.release(move staged_lists)
@@ -1095,4 +1105,6 @@ fn Lanes.release(move j: Lanes) {
     std.sync.Channel.release(move staged_avatar_done)
     std.sync.Channel.release(move photo_reqs)
     std.sync.Channel.release(move photo_done)
+    std.sync.Channel.release(move refresh_reqs)
+    std.sync.Channel.release(move refreshed)
 }

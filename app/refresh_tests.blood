@@ -1,0 +1,72 @@
+namespace deadeye
+
+priv const KEY: str = "0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const OTHER: str = "1123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn result(key: str, map: str) -> deadeye.ingest.Report {
+    deadeye.ingest.Report { complete: true, progress: 100, success: true, key: key.clone(),
+        path: "match.dem", rounds: 2, map: map.clone() }
+}
+
+test "only caches from another version with a demo to rebuild from are refreshed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-refresh")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let demo = std.path.join(root, "match.dem")
+        std.sys.write_text(demo, "demo")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "cache"))?
+        let items = [RefreshItem { key: KEY, path: demo.clone() }, RefreshItem { key: OTHER, path: "$root/gone.dem" }]
+        // A cleared cache stays cleared.
+        assert outdated_items(root, items).is_empty()
+        std.sys.write_text(deadeye.ingest.cache_path(root, KEY), "written by an older version of Deadeye")?
+        std.sys.write_text(deadeye.ingest.cache_path(root, OTHER), "written by an older version of Deadeye")?
+        let found = outdated_items(root, items)
+        assert found.len() == 1 && found[0].key == KEY
+        let m = bloodhound.datasets.MatchData.empty()
+        deadeye.ingest.scene_fixture(root, KEY, m)?
+        assert !deadeye.ingest.outdated(root, KEY)
+        assert outdated_items(root, items).is_empty()
+    }
+}
+
+test "a background refresh waits its turn, stays quiet and never restores a removed match" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-refresh")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let connection = deadeye.library.Connection.open(dir.path())?
+        defer deadeye.library.Connection.close(move connection)
+        let s = App { root: dir.path().clone(), resources: "", page: .Radar }
+        let _ = s.catalog.apply_batch(connection.upsert_batch([deadeye.library.Entry.from_report(result(KEY, "de_nuke"))])?)
+        s.catalog.entries[0].favorite = true
+        s.start_refresh(j)
+        s.start_refresh(j)
+        let asked = j.refresh_reqs.try_recv()?
+        assert asked.len() == 1 && asked[0].key == KEY && j.refresh_reqs.try_recv().is_err()
+
+        // Playback holds the next file and leaves a finished one for later.
+        let _ = j.refreshed.try_send(RefreshUpdate { total: 2, done: 1, report: .Some(result(KEY, "de_mirage")) })
+        assert !s.pump_refresh(j, mut connection) && j.refresh_hold.load(.Acquire) == 1
+        assert !s.refresh.active() && s.catalog.entries[0].map == "de_nuke"
+
+        s.page = .Library
+        assert s.pump_refresh(j, mut connection) && j.refresh_hold.load(.Acquire) == 0
+        assert s.refresh.active() && s.catalog.entries[0].map == "de_mirage"
+        assert s.notice.is_empty() && s.queue.rows.is_empty() && s.page == .Library
+
+        std.sys.Fs.make_dir_all("${s.root}/cache")?
+        std.sys.write_text(deadeye.ingest.cache_path(s.root, OTHER), "rebuilt after removal")?
+        let _ = j.refreshed.try_send(RefreshUpdate { total: 2, done: 2, report: .Some(result(OTHER, "de_nuke")) })
+        assert s.pump_refresh(j, mut connection) && !s.refresh.active()
+        assert s.catalog.entries.len() == 1 && !std.sys.Fs.exists(deadeye.ingest.cache_path(s.root, OTHER))?
+
+        for page in [Page.Overview, .Settings] {
+            s.page = page
+            assert !s.refresh_waits()
+        }
+        s.pack_state.active = true
+        assert s.refresh_waits()
+    }
+}

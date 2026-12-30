@@ -77,8 +77,7 @@ enum Msg {
     Favorites
     ResetFilters
     Retry(u64)
-    ShowJob(u64)
-    MovePage(i32)
+    Jump(Jump)
     Dialog(Dialog)
     EconomyJump(i32)
     Preference(Preference)
@@ -154,7 +153,9 @@ struct LibraryView {
     favorites: bool = false
     rows: Vec<u64> = []
     maps: Vec<str> = []
-    offset: u64 = 0
+    /// Row near the top of the list. Each new search or filter starts a new list at the top.
+    at: u64 = 0
+    filtered: u64 = 0
     selected: str = ""
     badges: Map<str, ui.ImageId> = Map.new()
     map_banners: Map<str, ui.ImageId> = Map.new()
@@ -266,6 +267,7 @@ struct App {
     usage: Option<Usage> = .None
     measuring: bool = false
     queue: Queue = Queue {}
+    refresh: RefreshState = RefreshState {}
     tasks: Vec<Request> = []
     confirming: bool = false
     /// Rebuild an outdated replay cache when its match is opened. Off for command-line captures.
@@ -328,9 +330,9 @@ struct App {
     note_player: u64 = 0
     note_player_name: str = ""
     note_round: u64 = 0
-    saved_offset: u64 = 0
-    imports_offset: u64 = 0
-    import_jump: Option<u64> = .None
+    /// Row near the top of the bookmark list, and a page key waiting for the next layout.
+    saved_at: u64 = 0
+    jump: Jump = .None
     selection_dirty: bool = false
     last_save_ns: u64 = 0
     dev_mode: bool = false
@@ -367,12 +369,12 @@ fn Page.match_view(p: Page) -> bool { p.playback() || p == .Overview }
 
 fn LibraryView.refresh(mut l: LibraryView, c: deadeye.library.Catalog) {
     l.rows = c.search(l.query, l.map, l.favorites, l.sort)
-    if l.offset >= l.rows.len() { l.offset = 0 }
 }
 
 
 fn App.filters(mut s: App) {
-    s.library.offset = 0
+    s.library.at = 0
+    s.library.filtered += 1
     s.library.refresh(s.catalog)
 }
 
@@ -663,17 +665,8 @@ fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.enqueue([path], false)
             s.queue.rows[next].source_bytes = s.queue.rows[i].source_bytes
             s.queue.rows[next].rebuilding = move key
-            s.show_job(next)
         }
-        .ShowJob(i) => s.show_job(i)
-        .MovePage(by) => {
-            if s.page == .Saved { s.saved_offset = shifted(s.saved_offset, by, s.catalog.notes.len()) }
-            else if s.page == .Imports {
-                s.import_jump = .None
-                s.imports_offset = page_start(shifted(s.imports_offset, by, s.queue.rows.len()))
-            }
-            else { s.library.offset = shifted(s.library.offset, by, s.library.rows.len()) }
-        }
+        .Jump(jump) => s.jump = jump
         .Dialog(dialog) => {
             s.review.pause()
             if dialog == .Economy { s.economy_jump = -1 }
