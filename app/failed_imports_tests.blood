@@ -1,0 +1,69 @@
+namespace deadeye
+
+priv fn failed_queue() -> App {
+    let s = App { root: "", resources: "", page: .Library }
+    for name in ["a", "b", "c", "d"] { s.enqueue(["/demos/$name.dem"], false) }
+    for i in 0..3 {
+        s.queue.rows[i].status = .Failed
+        s.queue.rows[i].details = "Could not import. The demo is too short. Choose a complete recording."
+    }
+    s.queue.rows[3].status = .Ready
+    s.queue.cursor = 4
+    move s
+}
+
+test "failed imports stay listed until imported, retried or dismissed" {
+    let s = failed_queue()
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.queue.failures() == [0, 1, 2]
+    s.dialog = .Failures
+    s.handle(.Retry(1), mut cmds)
+    assert s.queue.failures() == [0, 2] && s.dialog == .Failures && s.queue.rows.len() == 5
+    // The second attempt fails too.
+    s.queue.rows[4].status = .Failed
+    assert s.queue.failures() == [0, 2, 4]
+    // Dropping the same folder again imports this file.
+    s.enqueue(["/demos/a.dem"], false)
+    s.queue.rows[5].status = .Ready
+    assert s.queue.failures() == [2, 4]
+    s.queue.rows[4].status = .Canceled
+    assert s.queue.failures() == [2]
+    s.queue.rows[4].status = .Failed
+    s.handle(.RetryFailures, mut cmds)
+    assert s.queue.failures().is_empty() && s.dialog == .None && s.queue.rows.len() == 8
+    s.queue.rows[6].status = .Failed
+    s.queue.rows[7].status = .Failed
+    s.queue.rows[7].rebuilding = "key"
+    assert s.queue.failures() == [6]
+    s.handle(.DismissFailures, mut cmds)
+    assert s.queue.failures().is_empty()
+}
+
+test "the library shows failed imports and lists every file with its reason" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        for with_matches in [false, true] {
+            let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+            defer w.close()
+            w.prefer(.Instant)
+            let s = failed_queue()
+            if with_matches {
+                s.catalog.entries = [deadeye.library.Entry { key: "m", map: "de_nuke", rounds: 24 }]
+                s.filters()
+            }
+            s.prepare_scene(mut w, mut sh)
+            let _ = w.step(s, mut sh, ui.OutlineText {})
+            let strip = ui.key("root").child("content").child("library").child("failed")
+            let .Some(show) = w.rect_of(strip.child("show")) else { assert false; return }
+            w.input(mut s, .Down { x: show.x + 4.0, y: show.y + 4.0 })
+            w.input(mut s, .Up { x: show.x + 4.0, y: show.y + 4.0 })
+            assert s.dialog == .Failures
+            w.invalidate()
+            let _ = w.step(s, mut sh, ui.OutlineText {})
+            let files = ui.key("root").child("overlay").child("dialog").child("files")
+            for id in 1..4u64 { assert w.rect_of(files.child("file-$id").child("retry")).is_some() }
+            assert ui.lint_layout(w, ui.LayoutLintConfig { check_text_below_6pt: true }).is_empty()
+        }
+    }
+}

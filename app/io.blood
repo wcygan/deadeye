@@ -574,7 +574,9 @@ priv fn App.collect_import(mut s: App, move receipt: Receipt, mut drain: ImportD
     if !report.success {
         s.queue.rows[i].status = .Failed
         s.queue.advance_cursor()
-        s.post(report.message, true)
+        // The library keeps failed imports listed. Elsewhere a message says so.
+        let listed = s.queue.rows[i].rebuilding.is_empty() && (s.page == .Library || s.page == .Imports)
+        if !listed { s.post(report.message, true) }
         return
     }
     let rebuilding = !s.queue.rows[i].rebuilding.is_empty()

@@ -52,6 +52,9 @@ fn App.dev_review(mut s: App, mut w: ui.Scene<Msg>, cmd: DevCommand) -> DevOutco
                 else { content.child("replay-gate").child("setup") }
             if !review_click(mut w, mut s, card.child("actions").child(cmd.control)) || s.tasks.is_empty() { return failed }
         }
+        "failures" => {
+            if !review_click(mut w, mut s, content.child("library").child("failed").child("show")) || s.dialog != .Failures { return failed }
+        }
         "lead" | "event" | "switch" | "mark" => {
             if !s.review.ready() || !s.page.playback() || s.dialog != .None { return failed }
             if (cmd.control == "lead" || cmd.control == "event") && s.review.reference < 0 { return failed }

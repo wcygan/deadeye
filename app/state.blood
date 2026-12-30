@@ -4,7 +4,7 @@ namespace deadeye
 enum Page { Welcome, Library, Saved, Imports, Settings, Overview, Radar, World }
 
 @derive(Copy, Eq)
-enum Dialog { None, Moments, Note, Shortcuts, Storage, DeleteNote, Remove, Clear, Assets, Metrics, Economy, Log, Compare, Maps, Sort }
+enum Dialog { None, Moments, Note, Shortcuts, Storage, DeleteNote, Remove, Clear, Assets, Metrics, Economy, Log, Compare, Maps, Sort, Failures }
 
 @derive(Copy, Eq)
 enum Layer { Plain, Sight, Trades, Vision, Reach, Trails, Opening, Deaths, Duels, Smokes }
@@ -31,6 +31,8 @@ struct Row {
     details: str = ""
     progress: u64 = 0
     retry_at: Option<u64> = .None
+    /// The user has seen this failure and closed it.
+    dismissed: bool = false
 }
 
 // Messages handled after native event dispatch. No I/O in layout or input probes.
@@ -77,6 +79,8 @@ enum Msg {
     Favorites
     ResetFilters
     Retry(u64)
+    RetryFailures
+    DismissFailures
     Jump(Jump)
     Dialog(Dialog)
     EconomyJump(i32)
@@ -665,7 +669,10 @@ fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.enqueue([path], false)
             s.queue.rows[next].source_bytes = s.queue.rows[i].source_bytes
             s.queue.rows[next].rebuilding = move key
+            if s.dialog == .Failures && s.queue.failures().is_empty() { s.dialog = .None }
         }
+        .RetryFailures => for i in s.queue.failures() { s.handle(.Retry(i), mut cmds) }
+        .DismissFailures => s.dismiss_failures()
         .Jump(jump) => s.jump = jump
         .Dialog(dialog) => {
             s.review.pause()

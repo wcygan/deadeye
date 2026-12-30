@@ -121,6 +121,7 @@ fn App.library_view(s: App, mut v: ui.View<Msg>) {
     v.col("library", ui.Box { h: .Fill, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
         s.setup_strip(mut v)
         if count == 0 && !s.queue.pending() {
+            s.failed_strip(mut v)
             s.first_run(mut v)
         } else {
             v.row("heading", ui.Box { h: px(68.0), gap: 12.0, align: .Center }) { mut v =>
@@ -190,6 +191,7 @@ fn App.library_view(s: App, mut v: ui.View<Msg>) {
                 }
                 v.spacer("pending-gap", px(1.0), px(6.0))
             }
+            s.failed_strip(mut v)
             if n == 0 {
                 if s.queue.pending() { v.space() }
                 else {

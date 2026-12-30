@@ -1,0 +1,72 @@
+namespace deadeye
+
+// Files that could not be imported stay listed in the library until each one is
+// imported, tried again or dismissed. A failed cache rebuild reports on its own.
+
+const FAILED_ROW: f32 = 54.0
+priv const FAILED_SHOWN: u64 = 6
+
+/// Only the latest attempt at each file counts. Importing or canceling it clears an old failure.
+fn Queue.failures(q: Queue) -> Vec<u64> {
+    let failed: Vec<u64> = []
+    let any = false
+    for row in q.rows { if row.status == .Failed { any = true; break } }
+    if !any { return failed }
+    let seen: Set<str> = Set.new()
+    for n in 0..q.rows.len() {
+        let i = q.rows.len() - 1 - n
+        let row = q.rows[i]
+        if !seen.insert(row.path.clone()) { continue }
+        if row.status == .Failed && !row.dismissed && row.rebuilding.is_empty() { failed.push(i) }
+    }
+    failed.reverse()
+    failed
+}
+
+priv fn reason(row: Row) -> str { row.details.replace("Could not import. ", "") }
+
+fn App.dismiss_failures(mut s: App) {
+    for i in s.queue.failures() { s.queue.rows[i].dismissed = true }
+    if s.dialog == .Failures { s.dialog = .None }
+}
+
+fn App.failed_strip(s: App, mut v: ui.View<Msg>) {
+    let failed = s.queue.failures()
+    if failed.is_empty() { return }
+    v.spacer("failed-top", px(1.0), px(6.0))
+    v.row("failed", ui.Box { h: px(44.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0),
+        style: panel(mut v, SURFACE, LINE, 9.0) }) { mut v =>
+        symbol(mut v, "status", "exclamationmark.triangle", 14.0, DANGER)
+        let row = s.queue.rows[failed[0]]
+        let summary = if failed.len() == 1 { "Could not import ${row.file}  ·  ${reason(row)}" }
+            else { "${failed.len()} files could not be imported" }
+        cell(mut v, "summary", summary, .Fill, 13.0, SUB, ui.FACE_MEDIUM, .Left)
+        small(mut v, "show", "Show", .Button, .Dialog(.Failures))
+        icon_button(mut v, "dismiss", "xmark", "Dismiss", .Bare, .DismissFailures)
+    }
+    v.spacer("failed-gap", px(1.0), px(6.0))
+}
+
+fn App.failures_dialog(s: App, mut v: ui.View<Msg>) {
+    let failed = s.queue.failures()
+    dialog_header(mut v, if failed.len() == 1 { "1 file could not be imported" } else { "${failed.len()} files could not be imported" })
+    let rows = std.num.min(failed.len(), FAILED_SHOWN).to_f32()
+    v.scroll("files", ui.Box { h: px(rows * FAILED_ROW) }) { mut v =>
+        for i in failed {
+            let row = s.queue.rows[i]
+            v.row("file-${row.id}", ui.Box { h: px(FAILED_ROW), align: .Center, gap: 8.0 }) { mut v =>
+                v.col("info", ui.Box { gap: 3.0 }) { mut v =>
+                    cell(mut v, "name", row.file, .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
+                    cell(mut v, "reason", reason(row), .Fill, 12.0, SUB, ui.FACE_REGULAR, .Left)
+                }
+                icon_button(mut v, "reveal", "folder", "Show in Finder", .Bare, .Request(.Reveal { path: row.path.clone() }))
+                small(mut v, "retry", "Try again", .Button, .Retry(i))
+            }
+        }
+    }
+    caption(mut v, "note", "Your demo files are unchanged.")
+    v.row("actions", ui.Box { align: .Center, gap: 10.0, justify: .End }) { mut v =>
+        action(mut v, "dismiss", "Dismiss all", .Bare, .DismissFailures)
+        if failed.len() > 1 { action(mut v, "all", "Try all again", .Button, .RetryFailures) }
+    }
+}

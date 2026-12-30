@@ -93,7 +93,7 @@ fn App.dialog_view(s: App, mut v: ui.View<Msg>) {
         .Storage => MATCH_ACTIONS_WIDTH
         .Maps => 436.0
         .Shortcuts => 580.0
-        .Moments => 620.0
+        .Moments | .Failures => 620.0
         .Note | .DeleteNote => 520.0
         _ => 460.0
     }
@@ -116,6 +116,7 @@ fn App.dialog_view(s: App, mut v: ui.View<Msg>) {
             .Shortcuts => help_dialog(mut v)
             .Note | .DeleteNote => s.bookmark_dialog(mut v)
             .Moments => s.moments_dialog(mut v)
+            .Failures => s.failures_dialog(mut v)
             _ => { dialog_header(mut v, "Notice") }
         }
     }

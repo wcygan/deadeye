@@ -4,6 +4,8 @@ Choose or drop uncompressed CS2 `.dem` files or a folder. A recording must be fi
 
 Importing a renamed copy updates its location without creating a second match. The file date is the modification time, which may differ from the match date. Match files stay read-only. A cached replay can open without access to the original. Keep the demo for future cache rebuilds. See [library storage](storage.md) for backup and recovery steps.
 
+Files that could not be imported stay listed at the top of the library with the reason. **Show** opens the list, where you can try each file again or show it in Finder. A file leaves the list once it is imported, or when you dismiss the list or quit Deadeye.
+
 ## What happens during an import
 
 1. [The queue](../app/jobs.blood) runs up to four persistent copies of the executable as `--ingest-worker`. Each child reads one request at a time, with its own Bloodhound schema cache and reusable encoder buffer. The main process divides the available Blood task threads among the children. A single recording in a CLI batch can use the full pool. Each [worker](../worker/ingest.blood) opens a nonblocking read-only descriptor, checks for a regular file and maps it. The OS reclaims that mapping even if the child exits abruptly.
