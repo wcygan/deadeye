@@ -102,6 +102,17 @@ test "warm radar and world trails clear across backward seeks and scope changes"
     assert s.analysis.world_trails(s.layer).is_empty() && s.analysis.paths.is_empty()
 }
 
+test "overview round colors follow the winning team through a side change" {
+    let r = deadeye.game.Round { start: 0, live: 1, end: 2, last: 3, ct: 0, winner: 3 }
+    assert strip_side(r, true) == team_side(0) && strip_side(r, false) == 3
+    r.ct = 1
+    assert strip_side(r, true) == team_side(1) && strip_side(r, false) == 3
+    r.winner = 2
+    assert strip_side(r, true) == team_side(0) && strip_side(r, false) == 2
+    r.confirmed = false
+    assert strip_side(r, true) == 0
+}
+
 test "scoreboard selection, open replay, single-step and keyboard shortcuts use the active scene" {
     provide { ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
         let s = App { root: "", resources: "", page: .Overview, review: test_review() }

@@ -61,6 +61,16 @@ priv fn half_splits(m: deadeye.game.Summary) -> str {
     else { "$h1_a–$h1_b" }
 }
 
+/// Overview colors belong to a team for the whole match, in the colors of the
+/// score. The first team starts as CT. Replay colors follow the current side.
+fn team_side(team: u64) -> u8 { if team == 0 { 3 } else { 2 } }
+
+fn strip_side(r: deadeye.game.Round, by_team: bool) -> u8 {
+    if !r.confirmed || (r.winner != 2 && r.winner != 3) { return 0 }
+    if !by_team { return r.winner }
+    team_side(if r.winner == 3 { r.ct } else { 1 - r.ct })
+}
+
 fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
     let r = s.review
     let n = r.summary.rounds.len()
@@ -114,7 +124,7 @@ fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
         // Only the selected round changes during playback of one recording.
         // The UI also invalidates memo regions on window or size changes.
         let stamp = ui.key(r.key).index(s.order).index(r.round).index(n)
-            .index(first).index(shown).index(width.to_bits().to_u64()).hash()
+            .index(first).index(shown).index(width.to_bits().to_u64()).index(if on_radar { 1u64 } else { 0u64 }).hash()
         if v.begin_memo("round-buttons", stamp) is .Some(memo) {
             for i in first..(first + shown) {
                 let rnd = r.summary.rounds[i]
@@ -123,9 +133,10 @@ fn App.round_strip(s: App, mut v: ui.View<Msg>, height: f32) {
                 if i > first && rnd.ct != r.summary.rounds[i - 1].ct {
                     v.spacer("swap$i", px(16.0), px(1.0))
                 }
-                let active_bg: u32 = if winner == 3 { LENS_CT_BAR } else if winner == 2 { LENS_T_BAR } else { SOFT }
-                let active_hover: u32 = if winner == 3 { 0x3A7491 } else if winner == 2 { 0x947339 } else { 0x353A46 }
-                let pip_col: u32 = if winner == 3 { LENS_CT_PIN } else if winner == 2 { LENS_T_PIN } else { DIM }
+                let hue = strip_side(rnd, !on_radar)
+                let active_bg: u32 = if hue == 3 { LENS_CT_BAR } else if hue == 2 { LENS_T_BAR } else { SOFT }
+                let active_hover: u32 = if hue == 3 { 0x3A7491 } else if hue == 2 { 0x947339 } else { 0x353A46 }
+                let pip_col: u32 = if hue == 3 { LENS_CT_PIN } else if hue == 2 { LENS_T_PIN } else { DIM }
                 let style = v.style(ui.Style {
                     bg: .Some(if active { rgb(active_bg) } else { ui.Color.clear() })
                     hover_bg: .Some(rgb(if active { active_hover } else { 0x262A30 }))

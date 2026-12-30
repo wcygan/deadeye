@@ -4,7 +4,7 @@
 
 ## Score and rounds
 
-The first team starts as CT. Both teams keep their places on the scoreboard through side changes. Each live round's roster votes against the known starting sides by stable player ID. A majority of returning players on the opposite side indicates a swap. This handles overtime without assuming that every block of three or twelve rounds starts with a swap. A substitute joins the team corresponding to their observed side in a confirmed round.
+The first team starts as CT. Both teams keep their places and colors on the Overview page through side changes. A round's mark takes the color of the team that won it. In 2D replay the marks and players use the color of their side in that round. Each live round's roster votes against the known starting sides by stable player ID. A majority of returning players on the opposite side indicates a swap. This handles overtime without assuming that every block of three or twelve rounds starts with a swap. A substitute joins the team corresponding to their observed side in a confirmed round.
 
 A recorded team name needs support from a majority of the roster. Otherwise Deadeye uses a player name as a local label or falls back to Team A and Team B. Identical display names do not merge accounts. Spectators and players without a usable nonzero account ID are omitted from the individual scoreboard.
 
@@ -33,7 +33,7 @@ Bloodhound uses the count of non-knife rounds in the recording for ADR and KAST.
 
 ## Equipment
 
-Open **Economy** on the Overview page to compare all rounds. Team columns stay fixed when the sides switch. Bars extend from the center on a common dollar scale. A dash means the recording lacks a value. If Deadeye cannot confirm the teams, the row shows the two sides without assigning them to teams.
+The economy table compares all rounds. It has no button yet and opens with `--dialog economy`. Team columns stay fixed when the sides switch. Bars extend from the center on a common dollar scale. A dash means the recording lacks a value. If Deadeye cannot confirm the teams, the row shows the two sides without assigning them to teams.
 
 Team equipment is the combined value of the sampled loadouts at freeze end. An asterisk beside a round means Bloodhound used the start or result tick because the freeze end was missing. The figure includes retained weapons. It does not measure cash spent.
 

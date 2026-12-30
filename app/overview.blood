@@ -55,8 +55,7 @@ priv fn columns(mut v: ui.View<Msg>, wide: bool, stat: Option<bloodhound.stats.P
 fn App.team_table(s: App, mut v: ui.View<Msg>, team: u64, row_h: f32, wide: bool) {
     let r = s.review
     let m = r.summary
-    let rnd = m.rounds[r.round]
-    let side: u8 = if rnd.ct == team { 3 } else { 2 }
+    let side = team_side(team)
     let color = slot_color(side)
     let card = v.style(ui.Style {
         bg: .Some(rgb(SURFACE))
