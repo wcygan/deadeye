@@ -39,6 +39,7 @@ struct Row {
 enum Request {
     Browse
     Manage(str)
+    ReviewCache { key: str, bytes: u64 }
     Storage
     Scan { paths: Vec<str> }
     Open { key: str, page: Page, bookmark: i64 = 0 }
@@ -271,6 +272,9 @@ struct App {
     library: LibraryView = LibraryView {}
     cache: CacheSize = .Unavailable
     usage: Option<Usage> = .None
+    measure_again: bool = false
+    checking: bool = false
+    check: CacheCheck = CacheCheck {}
     measuring: bool = false
     queue: Queue = Queue {}
     refresh: RefreshState = RefreshState {}
@@ -656,6 +660,7 @@ fn App.confirm(mut s: App) {
         }
         .DeleteNote => if s.note_id > 0 { s.tasks.push(.DeleteNote { id: s.note_id }) } else { return }
         .Clear | .Remove => {
+            if s.dialog == .Clear && (s.checking || s.check.source.is_none()) { return }
             let .Some(i) = s.catalog.find(s.library.selected) else { return }
             s.tasks.push(.Cache { key: s.library.selected.clone(), remove: s.dialog == .Remove, notes: s.catalog.entries[i].notes })
         }

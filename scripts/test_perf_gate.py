@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -1057,6 +1058,148 @@ class ImportWorkerBudgetTests(unittest.TestCase):
             with mock.patch.object(perf_gate, "validate_catalog"):
                 with self.assertRaises(perf_gate.GateFailure):
                     perf_gate.validate_run(report, trace, "import", "", 1, 1_000_000, Path("."), False, {})
+
+
+class PairedReplayTests(unittest.TestCase):
+    def run_pairs(self, slow=(), fault=None, pairs=4):
+        report, trace, demo_size = _replay_fixture(camera="follow", soak=False)
+        old, new = 500_000_000, 550_000_000
+        calls = []
+        reference = str(Path(sys.executable).resolve())
+
+        def run(command, **kwargs):
+            index = len(calls) // 2
+            candidate = command[0] != reference
+            calls.append(candidate)
+            report["peak_rss_bytes"] = new if candidate and index in slow else old
+            status, stderr = 0, b""
+            if "--compare-baseline" in command:
+                previous = json.loads(Path(command[-1]).read_bytes())
+                stderr = b"Baseline check passed (within +10% p95 latency, +5% RSS, 0 sequential fallbacks)."
+                if report["peak_rss_bytes"] > previous["peak_rss_bytes"]:
+                    stderr = b"  - peak_rss_bytes regressed from 500000000 to 550000000 (limit +5% RSS)"
+                    status = 8
+                if fault == "missing":
+                    stderr = b""
+                if fault == "disagree":
+                    status = 0
+                    stderr = b"Baseline check passed (within +10% p95 latency, +5% RSS, 0 sequential fallbacks)."
+                if fault == "mismatch":
+                    report["replay"]["width_px"] += 1
+                if fault == "drop":
+                    report["frame_summary"]["dropped_frames"] = 1
+            Path(command[command.index("--trace") + 1]).write_text(json.dumps(trace))
+            return perf_gate.subprocess.CompletedProcess(command, status, json.dumps(report).encode(), stderr)
+
+        with tempfile.TemporaryDirectory() as d:
+            demo = Path(d) / "private.dem"
+            demo.write_bytes(bytes(demo_size))
+            argv = ["gate", "candidate", "--pair-replay", reference, "--view", "follow-live",
+                    "--pairs", str(pairs), d, str(demo)]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(perf_gate, "seed_replay"), \
+                    mock.patch.object(perf_gate.subprocess, "run", side_effect=run):
+                perf_gate.main()
+        return calls
+
+    def test_balanced_order_omits_warmup_and_scores_candidate_first(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            calls = self.run_pairs(slow=(0, 2, 4))
+        self.assertEqual(calls, [False, True] + [False, True, True, False] * 2)
+        self.assertIn("2/4", output.getvalue())
+        self.assertNotIn("private.dem", output.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(perf_gate.GateFailure, "regression"):
+            self.run_pairs(slow=(1, 2, 4))
+
+    def test_bad_pairs_fail_immediately(self):
+        for fault in ("missing", "disagree", "mismatch", "drop"):
+            with self.subTest(fault=fault), self.assertRaises(perf_gate.GateFailure):
+                self.run_pairs(slow=(1,), fault=fault)
+        for count in (2, 5):
+            with self.assertRaisesRegex(perf_gate.GateFailure, "even"):
+                self.run_pairs(pairs=count)
+
+    def test_benchmark_limits_and_missing_timing(self):
+        report, _, _ = _replay_fixture(mode="benchmark", soak=False)
+        before = perf_gate.replay_metrics(report)
+        key = "frame.seek_submit_ns"
+        after = before.copy()
+        after[key] += before[key] // 10
+        self.assertFalse(perf_gate.replay_regressions(before, after))
+        after[key] += 1
+        after["frame.playback_allocs"] += 1
+        self.assertEqual(perf_gate.replay_regressions(before, after), {key, "frame.playback_allocs"})
+        report["frame_summary"]["seek_submit_ns"]["p95_ns"] = 0
+        with self.assertRaises(perf_gate.GateFailure):
+            perf_gate.replay_metrics(report)
+
+
+class LibraryGateTests(unittest.TestCase):
+    @staticmethod
+    def profile():
+        return {"workload": dict(version=1, matches=2_000, bookmarks=2_000, demo_bytes=1_000_000,
+                                 cpu_model="unknown", cpu_cores=8, task_threads=8),
+                "samples": [dict(library_open_ns=20_000_000, catalog_update_ns=4_000_000)
+                            for _ in range(perf_gate.LIBRARY_TRIALS)]}
+
+    def test_scaled_library_rejects_sustained_open_or_write_slowdown(self):
+        for key in ("library_open_ns", "catalog_update_ns"):
+            with self.subTest(metric=key), contextlib.redirect_stdout(io.StringIO()):
+                current = self.profile()
+                current["samples"][0][key] *= 2
+                self.assertTrue(perf_gate.compare_library(current, self.profile()))
+                for row in current["samples"][1:]:
+                    row[key] *= 2
+                self.assertFalse(perf_gate.compare_library(current, self.profile()))
+
+    def test_rejects_incompatible_or_incomplete_baseline(self):
+        for field in ("matches", "bookmarks", "demo_bytes", "task_threads", "version"):
+            with self.subTest(field=field), self.assertRaises(perf_gate.GateFailure):
+                prior = self.profile()
+                prior["workload"][field] += 1
+                perf_gate.compare_library(self.profile(), prior)
+        for change in (lambda r: r.pop(), lambda r: r[0].pop("library_open_ns"),
+                       lambda r: r[1].update(catalog_update_ns=0), lambda r: r[1].update(path="private")):
+            prior = self.profile()
+            change(prior["samples"])
+            with self.assertRaises(perf_gate.GateFailure):
+                perf_gate.compare_library(self.profile(), prior)
+
+    def test_cached_relink_needs_real_storage_trace(self):
+        profile, trace = ImportWorkerBudgetTests()._import_fixture(8, 1, 1)
+        with self.assertRaises(perf_gate.GateFailure):
+            perf_gate.library_sample(profile, trace, 1_000_000)
+        profile["import_summary"]["cached_count"] = 1
+        with self.assertRaises(perf_gate.GateFailure):
+            perf_gate.library_sample(profile, trace, 1_000_000)
+        profile["import_summary"]["cache_restore_ns"] = _lat(1_000_000)
+        trace["traceEvents"] = [e for e in trace["traceEvents"] if e["name"] not in ("bh_parse", "bhc_write")]
+        trace["traceEvents"].append(dict(name="cache_restore", cat="storage", ph="X", pid=1,
+                                         tid=1, ts=30_000, dur=1_000))
+        sample = perf_gate.library_sample(profile, trace, 1_000_000)
+        self.assertEqual(sample, dict(library_open_ns=500_000, catalog_update_ns=2_000_000))
+        trace["traceEvents"] = [e for e in trace["traceEvents"] if e["name"] != "catalog_update"]
+        with self.assertRaises(perf_gate.GateFailure):
+            perf_gate.library_sample(profile, trace, 1_000_000)
+
+    def test_relink_requires_preserved_bookmarks_and_position(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE matches(digest PRIMARY KEY,path,bytes,mtime,map,team_a,team_b,
+                                     score_a,score_b,rounds,players,favorite,tick,player,reviewed);
+                CREATE TABLE notes(digest,tick,player,round_no,body);
+                INSERT INTO matches(digest,path) VALUES('real','original.dem');
+            """)
+            target = perf_gate.seed_library(db, 4)
+            perf_gate.verify_library(db, 4, target)
+            for sql in ("UPDATE matches SET path='old.dem'", "UPDATE matches SET tick=0",
+                        "UPDATE notes SET body='changed'", "DELETE FROM notes WHERE digest='real'"):
+                with self.subTest(sql=sql):
+                    db.execute("SAVEPOINT change")
+                    db.execute(sql)
+                    with self.assertRaises(perf_gate.GateFailure):
+                        perf_gate.verify_library(db, 4, target)
+                    db.execute("ROLLBACK TO change")
+                    db.execute("RELEASE change")
 
 
 if __name__ == "__main__":

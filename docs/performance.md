@@ -1,6 +1,24 @@
 # Deadeye performance and replay checks
 
-Deadeye uses a [release gate](../TESTING.md#performance-regression-checks) for local import and playback. It builds with `--opt 3 --lto thin` and saves JSON and Chrome traces for one fixed workload per comparison. Keep recordings, map files, screenshots, raw job receipts and library contents private. The numbers below are aggregates. Times vary with system load, display cadence, file residency and map complexity.
+Deadeye uses a [release gate](../TESTING.md#performance-regression-checks) for local import, library updates and playback. It builds with `--opt 3 --lto thin` unless you supply a release executable with `DEADEYE_EXE`. Keep recordings, map files, screenshots, raw job receipts and library contents private. The numbers below are aggregates. Times vary with system load, display cadence, file residency and map complexity.
+
+## Replay and library limits
+
+The [foundations checks](../TESTING.md#foundations-checks) compare repeated playback within one process and library timings across releases. The limits below are regression thresholds. Historical measurements follow separately.
+
+### Repeated replay in one process
+
+The [replay soak](../scripts/soak.py) alternates between the first two rounds of one demo. Each cycle seeks in 2D, plays briefly, pauses, checks that 3D Follow opens at the same player and tick, then returns to Overview. The default skips three warmups and compares the medians of the first and last thirds of 12 measured cycles.
+
+The run fails if resident memory grows by more than 128 MiB, or open file descriptors or threads increase by more than eight each. For each cycle it measures the 90th percentile of command response times and the whole cycle including view waits. The last median fails if it exceeds **both** twice the first median and the first median plus 50 ms for commands or 250 ms for whole cycles. Resource probes run outside the cycle timer.
+
+This checks sustained growth and responsiveness on one map. A passing run cannot rule out leaks across map changes or very long sessions.
+
+### Opening and updating populated libraries
+
+The [performance gate](../scripts/perf_gate.py) tests 2,000 and 10,000 matches with one bookmark each. Each library combines one real cached recording with synthetic catalog rows. After one warmup, seven timed imports relink the cached recording. The gate checks database integrity and saved review state after each pass.
+
+At each size, the median for opening the library and the median for updating the catalog each have a limit of the reference median plus the larger of 20% of that median or 2 ms. The reference files are `library-2000.json` and `library-10000.json`. These timings measure catalog work with a cache hit. Parsing thousands of recordings is a separate workload.
 
 ## Release checks
 

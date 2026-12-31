@@ -88,6 +88,38 @@ The default suite uses generated fixtures. The opt-in tests exercise the actual 
 
 [The interruption check](scripts/test-interruption.sh) stops its own batch writer before the catalog insert, tests writer exclusion, allows its parser to finish, kills that test writer and verifies reuse on restart. It runs once during first use and once with an existing setting. It checks for a complete or uninitialized schema at interruption, verifies the setting across both the crash and retry, and checks integrity and foreign keys after restart. It cannot simulate a power failure.
 
+## Foundations checks
+
+Run from the repository root with `just` and Python 3 on macOS. Use a folder of distinct recordings and one complete demo from that folder. Recovery runs without a window. Soak and the full comparison need an active desktop, at least two rounds, a first-player death, and matching radar and High 3D assets. Set `DEADEYE_MAPS` and `DEADEYE_PACKS_DIR` to your local asset folders.
+
+```sh
+just recovery "$demo"
+just soak "$demo"         # 3 warmup cycles, then 12 measured cycles
+just soak "$demo" 1200    # extended run, minimum 9 measured cycles
+```
+
+Each recipe builds one temporary optimized release and uses disposable libraries. Set `DEADEYE_EXE` only to test a specific prebuilt executable. The [runner](scripts/test-foundations.sh) stops on the first failing stage.
+
+Record a baseline **once from a reference release** with the current measurement scripts. Use a fresh private directory outside the checkout. Keep the corpus, demo, machine, assets, display and power conditions the same for the candidate.
+
+```sh
+run_dir="$(mktemp -d)"
+baseline="$run_dir/reference"
+DEADEYE_EXE="$reference_exe" scripts/perf-gate.sh --record "$baseline" "$folder" "$demo"
+unset DEADEYE_EXE
+just foundations "$folder" "$demo" "$baseline"
+```
+
+The full run requires a prior baseline including both populated libraries. It runs recovery, Python tests for the comparison and soak logic, the Settings storage review, the default replay soak and the [full performance comparison](#performance-regression-checks). It never records a replacement baseline. Keep the standalone offline review below as a separate release check.
+
+### What the recovery and storage tests cover
+
+`just recovery` runs the integrity, interruption, recovery and [upgrade tests](scripts/test-upgrades.py). The upgrade test uses disposable libraries with Deadeye schema versions 1–4. It interrupts migrations from versions 1–3 during the first and second log frames, checks rollback and retries. It compares a complete backup with a database-only copy that passes integrity checks but lacks recent reviews. It also moves the demo and rebuilds the cache. These tests simulate process interruption and partial writes. Physical power loss remains untested.
+
+The [Settings review](scripts/verify-storage.py) checks that a missing source protects the remaining replay. It restores the source, confirms removal of one cache, restarts and verifies the match, favorite, bookmark, playback position and unrelated files. Reimport must reproduce the original cache bytes. Run it separately with `python3 -B scripts/verify-storage.py "$demo"`.
+
+See [replay and library limits](docs/performance.md#replay-and-library-limits) for the measured workloads and thresholds.
+
 ## Import failures and offline review
 
 Point `DEADEYE_EXE` at the release executable. The scripts create disposable libraries under the temporary directory. For the review, set `DEADEYE_MAPS` and `DEADEYE_PACKS_DIR` to matching local assets and use a complete 64 Hz recording. Pick a death with five seconds of recorded lead-in and both Follow and Eyes poses. The graphical checks need an active desktop.
@@ -110,7 +142,7 @@ The worker test checks cancellation and recovery, a blocked cache destination, c
 
 ## Performance regression checks
 
-Use a source folder and one complete replay from that folder. Run under the same display and power conditions with other benchmarks stopped. Each invocation builds with `--opt 3 --lto thin` and uses a fresh home for every batch import. Use a new directory for each output. Keep raw captures and profiles outside the checkout.
+Use a source folder and one complete replay from that folder. Run under the same display and power conditions with other benchmarks stopped. Each invocation builds with `--opt 3 --lto thin` unless `DEADEYE_EXE` selects a prebuilt binary. Use a new directory for each output. Keep raw captures and profiles outside the checkout.
 
 ```sh
 run_dir="$(mktemp -d)"
@@ -118,7 +150,7 @@ scripts/perf-gate.sh --record "$run_dir/baseline" "$folder" "$demo"
 scripts/perf-gate.sh --compare "$run_dir/baseline" --output "$run_dir/comparison" "$folder" "$demo"
 ```
 
-Each workload uses one warmup and three timed passes with `--profile-json` and `--trace`. The default measures 60 seeks, 60 playback steps and 120 live tick advances per view. Pass `--soak` on both invocations to measure 600 of each and exercise capture beyond the HUD ring. Use a recording with at least ten seconds of review remaining and valid camera poses.
+Each import and replay workload uses one warmup and three timed passes with `--profile-json` and `--trace`. The populated libraries use seven timed passes. Add `--library-only` to both commands for a separate headless comparison of just those libraries. The default measures 60 seeks, 60 playback steps and 120 live tick advances per view. Pass `--soak` on both full invocations to measure 600 of each and exercise capture beyond the HUD ring. This option is independent of `just soak`. Use a recording with at least ten seconds of review remaining and valid camera poses.
 
 A pause, a window close or a gap over one second can interrupt `--pace`. After at least one measured presentation, the CLI returns 7 and retains the profile and trace when requested. The gate checks their privacy, writes `*.interrupted.json` and `*.interrupted.trace.json` when an output directory was requested, then fails the run. Compare `frame_summary.tick_advances` with `replay.samples` for the completed and requested counts. The comparator rejects a partial profile on either side.
 
@@ -129,6 +161,23 @@ The gate keeps isolated replay and concurrent import measurements separate. For 
 The gate sums the UI thread’s Blood heap requests and requested bytes from every `seek` and `frame` event. Both totals must match the profile, and each hitch must match its event. For identical workloads, any increase in either total for seeks or playback counts as a regression. Record a new baseline if an older profile lacks those counters.
 
 Missing measurements, failed integrity checks, dropped frames, worker restarts, sequential fallbacks and incompatible workloads fail the run. A metric beyond the comparison limit in two of three runs fails the comparison. Add `--require-targets` to require the [absolute targets](docs/performance.md#replay-timing), including zero hitches and peak child RSS below 500 MiB in every timed pass. The radar limits include readback. The 3D playback limit applies to submission. The script still reports absolute misses without this flag.
+
+### Investigate a playback regression
+
+Keep the recorded reference and the failed comparison. A saved baseline captures the machine's load, display timing and file residency at the time of recording. Those conditions can change even when the binary stays the same.
+
+Run both releases from the same working directory on the same Mac. Compare two standalone executables or two app bundles. Mixing them can change how Deadeye finds resources. Use identical build flags, demo, local radar artwork, 3D packs, display settings and power mode. Keep the window visible and other benchmarks stopped.
+
+Use absolute paths to both executables. For an app bundle, point to `Deadeye.app/Contents/MacOS/Deadeye` inside the build directory. Choose the view that failed.
+
+```sh
+DEADEYE_EXE="$candidate_exe" scripts/perf-gate.sh --pair-replay "$reference_exe" \
+  --view follow-live --pairs 8 "$folder" "$demo"
+```
+
+Choose `radar`, `follow` or `eyes` with a `-live`, `-1x` or `-2x` suffix. Use an even number of pairs, at least four. Add `--soak` if the original run used it. The diagnostic warms each release once, then alternates which release runs first. It reports both medians and counts how often the candidate exceeds the reference in the same pair.
+
+A metric fails if a strict majority of pairs exceed its limit. The limits allow 10% more latency, 5% more peak resident memory and no increase in allocations, allocated bytes or hitches. Dropped frames, missing measurements and incompatible workloads fail the diagnostic. A passing diagnostic can help isolate timing noise. **It does not override a failed release check.** Repeat the full comparison against the original reference after investigating the cause.
 
 ## Rendering and timing
 

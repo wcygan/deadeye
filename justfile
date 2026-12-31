@@ -33,3 +33,15 @@ run maps=maps: (package maps) launch
 # Run the test suite in release mode
 test:
     blood test --release
+
+# Check integrity, interrupted writes, recovery and upgrades in disposable libraries
+recovery demo:
+    @bash scripts/test-foundations.sh recovery {{quote(demo)}}
+
+# Repeat replay controls in one process and check for sustained growth
+soak demo cycles="12":
+    @bash scripts/test-foundations.sh soak {{quote(demo)}} {{quote(cycles)}}
+
+# Compare a candidate with an independent reference and exercise recovery and replay
+foundations corpus demo baseline:
+    @bash scripts/test-foundations.sh foundations {{quote(corpus)}} {{quote(demo)}} {{quote(baseline)}}

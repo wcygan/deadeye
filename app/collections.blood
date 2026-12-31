@@ -188,17 +188,54 @@ fn App.settings_view(s: App, mut v: ui.View<Msg>) {
                     style: color_box(mut v, SURFACE) }) { mut v =>
                     folder_icon_well(mut v, "folder", 0x1A2633, 0x2A435C, CT)
                     v.col("location", ui.Box { gap: 3.0 }) { mut v =>
-                        cell(mut v, "data", s.usage_label(), .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
-                        cell(mut v, "path", s.root, .Fill, 12.0, DIM, ui.FACE_TABULAR_MONO, .Left)
+                        cell(mut v, "data", if s.measuring { "Measuring storage…" } else if s.usage.is_none() { "Storage unavailable" } else { "Deadeye data folder" }, .Fill, 13.5, INK, ui.FACE_SEMIBOLD, .Left)
+                        fit_cell(mut v, "path", s.root, width - 300.0, 12.0, DIM, ui.FACE_TABULAR_MONO)
                     }
                     icon_button(mut v, "measure", "arrow.clockwise", "Refresh storage usage", .Quiet, .Request(.Storage))
                     action(mut v, "reveal", "Show in Finder", .Button, .Request(.Reveal { path: s.root.clone() }))
                 }
+                if s.usage is .Some(u) { s.storage_rows(mut v, u, width) }
             }
 
             v.spacer("gap-foot", px(1.0), px(12.0))
-            caption(mut v, "hint", "Use the actions menu at the end of a library row to manage its cache. Deadeye 0.1.0 works offline.")
+            caption(mut v, "hint", "Clearing a replay cache keeps your demo and bookmarks. Use Rebuild replay cache in the library to restore it.")
             v.spacer("bottom", px(1.0), px(24.0))
+        }
+    }
+}
+
+priv fn App.storage_rows(s: App, mut v: ui.View<Msg>, u: Usage, width: f32) {
+    line(mut v, "storage-rule")
+    v.row("breakdown", ui.Box { h: px(68.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        for (label, bytes) in [("Library & journals", u.library), ("Replay caches (${u.count})", u.bytes), ("Local maps", u.maps)] {
+            v.col(label, ui.Box { w: px((width - 34.0) / 3.0), gap: 3.0 }) { mut v =>
+                cell(mut v, "label", label, .Fill, 12.0, SUB, ui.FACE_MEDIUM, .Left)
+                cell(mut v, "value", storage_size(bytes), .Fill, 15.0, INK, ui.FACE_TABULAR_MONO, .Left)
+            }
+        }
+    }
+    if !u.complete || u.unmatched > 0 {
+        v.row("partial", ui.Box { h: px(30.0), pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            let label = if u.unmatched == 0 { "" } else { "Includes ${quantity(u.unmatched, "cache")} without a matching library entry." }
+            let warning = if u.complete { "" } else { "Some files could not be measured. " }
+            caption(mut v, "info", "$warning$label")
+        }
+    }
+    if u.rows.is_empty() { return }
+    line(mut v, "largest-rule")
+    v.row("largest", ui.Box { h: px(34.0), pad: ui.Insets.xy(16.0, 0.0), align: .Center }) { mut v =>
+        text(mut v, "label", "Largest replay caches", 13.0, SUB, ui.FACE_SEMIBOLD)
+    }
+    for i in 0..u.rows.len() {
+        let row = u.rows[i]
+        let .Some(index) = s.catalog.find(row.key) else { continue }
+        let e = s.catalog.entries[index]
+        v.row("cache-$i", ui.Box { h: px(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            badge(mut v, s, e.map, 24.0)
+            fit_cell(mut v, "match", "${map_name(e.map)}   ·   ${e.left} ${e.score_left}–${e.score_right} ${e.right}", width - 400.0, 13.0, INK, ui.FACE_MEDIUM)
+            cell(mut v, "date", deadeye.library.file_date(e.mtime), px(110.0), 12.0, SUB, ui.FACE_TABULAR_MONO, .Right)
+            cell(mut v, "size", storage_size(row.bytes), px(96.0), 13.0, INK, ui.FACE_TABULAR_MONO, .Right)
+            small(mut v, "review", "Review", .Button, .Request(.ReviewCache { key: row.key.clone(), bytes: row.bytes }))
         }
     }
 }

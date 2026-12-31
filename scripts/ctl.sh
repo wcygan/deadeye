@@ -18,6 +18,9 @@ Usage: scripts/ctl.sh <command> [args...]
   review player|death|bookmark N             Click a visible 1-based row in the current view
   review install|pause                       Press the CS2 map download buttons in 2D, 3D or Settings
   review failures                            Open the list of failed imports in the library
+  review storage                             Scroll to replay storage in Settings
+  review cache N                             Review one of the three largest replay caches (1–3)
+  review clear                               Confirm clearing the verified replay cache
   review lead|event|switch|mark|save         Use replay shortcuts or Return in a new note
   review note TEXT                           Type into the focused new bookmark field
   seek [--round N] [--tick T] [--player ID] [--slot 1-10] [--camera eyes|follow|free]
@@ -126,7 +129,8 @@ case "$ACTION" in
     SLOT=0; TEXT=""
     case "$CONTROL" in
       player|death|bookmark) [[ $# == 1 && "$1" =~ ^[1-9][0-9]{0,4}$ ]] || usage; SLOT="$1" ;;
-      install|pause|failures|lead|event|switch|mark|save) (( $# == 0 )) || usage ;;
+      cache) [[ $# == 1 && "$1" =~ ^[1-3]$ ]] || usage; SLOT="$1" ;;
+      storage|clear|install|pause|failures|lead|event|switch|mark|save) (( $# == 0 )) || usage ;;
       note) (( $# == 1 )) || usage; TEXT="$1" ;;
       *) usage ;;
     esac

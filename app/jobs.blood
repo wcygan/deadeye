@@ -127,8 +127,8 @@ fn Discovered.balance(mut d: Discovered, workers: u64) {
     }
 }
 
-enum Scan { Demos { id: u64, paths: Vec<str> }, Storage(str) }
-enum ScanResult { Demos(Discovered), Storage(Usage) }
+enum Scan { Demos { id: u64, paths: Vec<str> }, Storage(str), Verify(CacheCheck) }
+enum ScanResult { Demos(Discovered), Storage(Usage), Verified(CacheCheck) }
 
 // Never descend through an alias or symbolic link. The queue accepts an
 // explicitly selected symlink to a file, resolved read-only in the worker.
@@ -831,7 +831,11 @@ fn scan_work(scans: std.sync.Channel<Scan>, lists: std.sync.Channel<ScanResult>,
         if scans.is_closed() { break }
         let result: ScanResult = match paths {
             .Demos { id, paths } => .Demos(discover(paths.view_of(), id, stop))
-            .Storage(root) => .Storage(cache_usage(root))
+            .Storage(root) => .Storage(storage_usage(root))
+            .Verify(check) => {
+                check.source = deadeye.ingest.verified_source(check.path, check.key)
+                .Verified(move check)
+            }
         }
         let _ = lists.send(move result)
     }

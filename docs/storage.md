@@ -5,7 +5,7 @@ On macOS, Deadeye stores the library under `~/Library/Application Support/Deadey
 ## Keep your reviews
 
 - **Move a recording.** Import the same bytes from the new location. Deadeye updates the path and metadata while keeping favorites, bookmarks and playback position. Different recordings at the same path have separate entries.
-- **Recover disk space.** Clear the replay cache for a match. Keep the original demo so Deadeye can rebuild the cache. Bookmarks and preferences remain in the database.
+- **Recover disk space.** [Clear one replay cache](guide.md#free-disk-space) after Deadeye verifies the original demo. Keep that file so Deadeye can rebuild the cache. Bookmarks and preferences remain in the database.
 - **Remove a match.** Deadeye checks the confirmed bookmark count and the loaded bookmarks against SQLite inside the removal transaction. If bookmarks have changed, it cancels removal so you can review them. Successful removal discards the library entry, its bookmarks and its cache. The original demo stays in place. Importing it again cannot restore discarded notes.
 - **Make a backup.** Quit Deadeye first. Copy `library.sqlite3` together with any `library.sqlite3-wal`, `library.sqlite3-shm` and `library.sqlite3-journal` files present. Back up your original demos separately. The `cache/` directory is optional if you have the originals.
 - **Restore a backup.** With Deadeye closed, preserve the current directory, restore the backup into an empty directory and launch with `DEADEYE_HOME` pointing there. Reimport relocated demos. Keep files from each backup together to avoid mixing a database with a different transaction log.
@@ -13,6 +13,12 @@ On macOS, Deadeye stores the library under `~/Library/Application Support/Deadey
 The date shown in the library is the source file's modification date in UTC. A missing date stays blank. Case-insensitive search matches every term against the map, teams, player names, file name and date. Try a map name and a month such as `nuke 2025-04`. [Import and recovery](import.md) describes how Deadeye identifies duplicates and what the player search index includes.
 
 Deadeye remembers the search text, selected map, Favorites filter and sort order when you quit normally. Clear the search before quitting if you prefer to start with an empty field. If a map disappears from the library, Deadeye drops that map filter on relaunch. An empty library keeps only the sort order so the next recording will be visible.
+
+## What Settings measures
+
+**Local Folders & Storage** reports file sizes for the SQLite database and its journals and shared memory, replay caches, and files in `maps/` and `maps-v1/`. The scan skips external asset folders, original recordings and symbolic links. If some files cannot be measured, the totals are partial.
+
+The replay total includes recognized cache files without a matching library entry. **Largest replay caches** lists up to three linked matches. A missing, replaced or unreadable recording prevents clearing its cache through this control.
 
 ## Check a library
 

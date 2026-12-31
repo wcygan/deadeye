@@ -2,6 +2,7 @@
 import argparse
 from bisect import bisect_right
 import collections
+from contextlib import closing
 import json
 import math
 import os
@@ -1619,9 +1620,131 @@ def run_import_comparison(opts, mode, candidate_bin):
         raise GateFailure(f"target profile {opts.target_profile} missed")
 
 
-def measure(opts, home, label, mode, camera="", scale=1):
-    print(f"{label} ", end="", flush=True)
-    args = [str(opts.binary), "--profile-json", "--no-restore"]
+LIBRARY_SIZES = (2_000, 10_000)
+LIBRARY_TRIALS = 7
+LIBRARY_FLOORS_NS = {"library_open_ns": 2_000_000, "catalog_update_ns": 2_000_000}
+
+
+def seed_library(db, size):
+    # Only the real demo needs a cache. The other rows exercise catalog
+    # decoding, search indexing, bookmark joins and update costs at scale.
+    [(key, path)] = db.execute("SELECT digest, path FROM matches")
+    db.executemany("""INSERT INTO matches
+        (digest,path,bytes,mtime,map,team_a,team_b,score_a,score_b,rounds,players)
+        VALUES(?,?,12345,1672531200,'de_mirage','Azure','Golden',13,11,24,
+               'Sable Tähti Cloud Oak Cedar Rain Snow Forest Lake Sky')""",
+                   ((f"{i:048x}", f"match-{i}.dem") for i in range(1, size)))
+    db.execute("UPDATE matches SET favorite=1, tick=1000, player='42', reviewed=rowid")
+    db.execute("""INSERT INTO notes(digest,tick,player,round_no,body)
+                  SELECT digest,900,'42',1,'Check the rotation' FROM matches""")
+    return key, path
+
+
+def verify_library(db, size, target):
+    require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            and not db.execute("PRAGMA foreign_key_check").fetchall(), "scaled library integrity failed")
+    require(db.execute("SELECT count(*) FROM matches").fetchone() == (size,)
+            and db.execute("SELECT count(*) FROM notes").fetchone() == (size,)
+            and db.execute("SELECT digest, path FROM matches WHERE digest=?", (target[0],)).fetchall() == [target]
+            and db.execute("""SELECT count(DISTINCT m.digest) FROM matches m JOIN notes n USING(digest)
+                WHERE m.favorite=1 AND m.tick=1000 AND m.player='42' AND m.reviewed=m.rowid
+                AND n.tick=900 AND n.player='42' AND n.round_no=1 AND n.body='Check the rotation'""").fetchone() == (size,),
+            "cached relink changed library data or lost a bookmark")
+
+
+def library_sample(report, trace, demo_bytes):
+    validate_profile(report)
+    counts = validate_trace(trace)
+    a, sql = report["import_summary"], report["sqlite"]
+    require(report["mode"] == "import" and a["demo_count"] == a["cached_count"] == 1
+            and counts["cache_restore"] == 1 and not counts["bh_parse"] and not counts["bhc_write"]
+            and a["total_input_bytes"] == demo_bytes and not a["fallback_sequential_count"]
+            and not a["worker_restarts"] and not sql.get("busy_failures") and not sql["busy_retries"],
+            "expected one cached import without retries")
+    validate_startup(trace, a)
+    validate_storage(trace, sql)
+    check_distribution([round(e["dur"] * 1000) for e in trace["traceEvents"] if e["name"] == "cache_restore"],
+                       a["cache_restore_ns"])
+    require(sql["commit_count"] == 1 and sql["commit_max_ns"] > 0 and sql["catalog_load_ns"] > 0
+            and a["sqlite_commit_ns"]["p50_ns"] == sql["commit_max_ns"], "missing library write measurement")
+    [update] = [round(e["dur"] * 1000) for e in trace["traceEvents"] if e["name"] == "catalog_update"]
+    return {"library_open_ns": a["library_open_ns"], "catalog_update_ns": update}
+
+
+def library_medians(report, workload):
+    fields(report, "workload samples")
+    fields(report["workload"], "version matches bookmarks demo_bytes cpu_cores task_threads cpu_model")
+    numeric(report["workload"], "version matches bookmarks demo_bytes cpu_cores task_threads")
+    require(report["workload"] == workload, "library workload mismatch")
+    rows = report["samples"]
+    require(isinstance(rows, list) and len(rows) == LIBRARY_TRIALS, "missing library trials")
+    keys = " ".join(LIBRARY_FLOORS_NS)
+    for row in rows:
+        fields(row, keys)
+        numeric(row, keys)
+        require(all(row.values()), "missing library timing")
+    return {key: statistics.median(row[key] for row in rows) for key in LIBRARY_FLOORS_NS}
+
+
+def compare_library(current, baseline=None):
+    workload = current["workload"]
+    medians = library_medians(current, workload)
+    prior = library_medians(baseline, workload) if baseline is not None else None
+    passed = True
+    for key, value in medians.items():
+        line = f"Library {workload['matches']}  {key} median {value / 1e6:.3f} ms"
+        if prior:
+            limit = prior[key] + max(prior[key] // 5, LIBRARY_FLOORS_NS[key])
+            line += f"  limit {limit / 1e6:.3f} ms"
+            if value > limit:
+                line += "  REGRESSION"
+                passed = False
+        print(line)
+    return passed
+
+
+def measure_library(opts, root, size):
+    name = f"library-{size}.json"
+    baseline = None
+    if opts.compare:
+        path = opts.compare / name
+        require(path.is_file() and path.stat().st_size <= 4096, "missing or oversized library baseline, record again")
+        baseline = decode(path.read_bytes())
+        require(isinstance(baseline, dict), "invalid library baseline")
+    home = root / f"library-{size}"
+    env = dict(os.environ, DEADEYE_HOME=str(home))
+    command = [opts.binary, "--import", opts.demo, "--profile-json"]
+    seed = subprocess.run(command, capture_output=True, timeout=180, env=env)
+    check_result(seed, False)
+    report = decode(seed.stdout)
+    validate_profile(report)
+    workload = dict(version=1, matches=size, bookmarks=size, demo_bytes=opts.demo.stat().st_size,
+                    cpu_cores=report["cpu_cores"], task_threads=report["task_threads"], cpu_model=report["cpu_model"])
+    db_path = (home / "library.sqlite3").as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(db_path, uri=True)) as db, db:
+        target = seed_library(db, size)
+    samples = []
+    for i in range(LIBRARY_TRIALS + 1):
+        # Make every sample do a real write, not an unchanged duplicate.
+        with closing(sqlite3.connect(db_path, uri=True)) as db, db:
+            db.execute("UPDATE matches SET path='before-relink.dem' WHERE digest=?", (target[0],))
+        trace = root / f"library-{size}-{i}.trace.json"
+        proc = subprocess.run(command + ["--trace", trace], capture_output=True, timeout=180, env=env)
+        check_result(proc, False)
+        sample = library_sample(decode(proc.stdout), decode(trace.read_bytes()), workload["demo_bytes"])
+        with closing(sqlite3.connect(db_path, uri=True)) as db:
+            verify_library(db, size, target)
+        if i:
+            samples.append(sample)
+    current = {"workload": workload, "samples": samples}
+    passed = compare_library(current, baseline)
+    if opts.output:
+        (opts.output / name).write_text(json.dumps(current, indent=2) + "\n")
+    return passed
+
+
+def trial(opts, binary, home, label, mode, camera, scale, baseline=None, inputs=None):
+    args = [str(binary), "--profile-json", "--no-restore"]
     if mode == "import":
         args += ["--import", str(opts.corpus)]
     else:
@@ -1630,6 +1753,26 @@ def measure(opts, home, label, mode, camera="", scale=1):
         args += ["--page", "radar"] if camera == "radar" else ["--page", "world", "--camera", camera, "--quality", "high"]
         if scale == 2:
             args += ["--retina"]
+    with tempfile.TemporaryDirectory() as private:
+        root = Path(private)
+        data = root / "library" if mode == "import" else home
+        trace = root / "trace.json"
+        command = args + ["--trace", str(trace)]
+        if baseline:
+            command += ["--compare-baseline", str(baseline)]
+        proc = subprocess.run(command, capture_output=True, timeout=180,
+                              env=dict(os.environ, DEADEYE_HOME=str(data)))
+        if mode == "pace" and proc.returncode == 7 and proc.stdout:
+            fail_interrupted(proc, trace, opts, label)
+        failures = check_result(proc, bool(baseline))
+        report = decode(proc.stdout)
+        events = decode(trace.read_bytes())
+        validate_run(report, events, mode, camera, scale, opts.demo.stat().st_size, data, opts.soak, inputs)
+        return report, events, proc.stdout, failures
+
+
+def measure(opts, home, label, mode, camera="", scale=1):
+    print(f"{label} ", end="", flush=True)
     baseline = opts.compare / (label + ".json") if opts.compare else None
     if baseline:
         require(baseline.is_file() and baseline.stat().st_size <= 1_048_576, "missing or oversized baseline")
@@ -1637,27 +1780,14 @@ def measure(opts, home, label, mode, camera="", scale=1):
     inputs = corpus_files(opts.corpus) if mode == "import" else None
     runs, failed = [], collections.Counter()
     for i in range(4):
-        with tempfile.TemporaryDirectory() as private:
-            root = Path(private)
-            data = root / "library" if mode == "import" else home
-            trace = root / "trace.json"
-            command = args + ["--trace", str(trace)]
-            comparing = bool(baseline and i)
-            if comparing:
-                command += ["--compare-baseline", str(baseline)]
-            proc = subprocess.run(command, capture_output=True, timeout=180,
-                                  env=dict(os.environ, DEADEYE_HOME=str(data)))
-            if mode == "pace" and proc.returncode == 7 and proc.stdout:
-                fail_interrupted(proc, trace, opts, label)
-            failed.update(check_result(proc, comparing))
-            report = decode(proc.stdout)
-            events = decode(trace.read_bytes())
-            validate_run(report, events, mode, camera, scale, opts.demo.stat().st_size, data, opts.soak, inputs)
-            if i:
-                runs.append(report)
-                if opts.output:
-                    (opts.output / f"{label}.{i}.json").write_bytes(proc.stdout)
-                    (opts.output / f"{label}.{i}.trace.json").write_text(json.dumps(events, separators=(",", ":")))
+        report, events, raw, failures = trial(opts, opts.binary, home, label, mode, camera, scale,
+                                               baseline if i else None, inputs)
+        failed.update(failures)
+        if i:
+            runs.append(report)
+            if opts.output:
+                (opts.output / f"{label}.{i}.json").write_bytes(raw)
+                (opts.output / f"{label}.{i}.trace.json").write_text(json.dumps(events, separators=(",", ":")))
     summary = median_profile(runs)
     if opts.output:
         (opts.output / (label + ".json")).write_text(json.dumps(summary, separators=(",", ":")) + "\n")
@@ -1667,6 +1797,84 @@ def measure(opts, home, label, mode, camera="", scale=1):
     for key, count in sorted(failed.items()):
         print(f"  {key} exceeded the baseline limit in {count}/3 runs.")
     return (not opts.require_targets or within) and all(count < 2 for count in failed.values())
+
+
+def seed_replay(opts, home):
+    proc = subprocess.run([opts.binary, "--import", opts.demo, "--profile-json"], timeout=180,
+                          env=dict(os.environ, DEADEYE_HOME=str(home)), capture_output=True)
+    check_result(proc, False)
+    validate_profile(decode(proc.stdout))
+
+
+REPLAY_VIEWS = {f"{camera}-{suffix}": (mode, camera, scale)
+                for camera in ("radar", "follow", "eyes")
+                for suffix, mode, scale in (("1x", "benchmark", 1), ("2x", "benchmark", 2), ("live", "pace", 1))}
+
+
+def replay_metrics(report):
+    f = report["frame_summary"]
+    metrics = {"peak_rss_bytes": report["peak_rss_bytes"], "frame.first_frame_ns": f["first_frame_ns"]}
+    if report["mode"] == "pace":
+        metrics["frame.playback_ready_ns"] = f["playback_ready_ns"]
+        names = ("frame_interval_ns", "work_ns")
+    else:
+        names = ("seek_submit_ns", "seek_complete_ns", "playback_submit_ns", "playback_complete_ns")
+    metrics.update(("frame." + name, f[name]["p95_ns"]) for name in names)
+    require(all(metrics.values()), "missing replay measurement")
+    metrics["frame.seek_hitches"] = f["seek_hitches"]
+    metrics["frame.playback_hitches"] = f["hitch_count"] - f["seek_hitches"]
+    for phase in ("seek", "playback"):
+        for unit in ("allocs", "bytes"):
+            metrics[f"frame.{phase}_{unit}"] = f[phase + "_heap"]["total_" + unit]
+    return metrics
+
+
+def replay_regressions(before, after):
+    # Mirror telemetry.compare_baseline so candidate-first pairs can be scored
+    # in the same direction. Check this against the app on every second run.
+    def limit(key, value):
+        if key == "peak_rss_bytes":
+            return value + value // 20
+        return value + value // 10 if key.endswith("_ns") else value
+    return {key for key, value in before.items() if after[key] > limit(key, value)}
+
+
+def pair_replay(opts, root):
+    require(opts.pairs >= 4 and opts.pairs % 2 == 0, "use an even --pairs count of at least 4")
+    require(not opts.output and not opts.require_targets, "paired replay only reports relative aggregates")
+    reference = opts.pair_replay.resolve()
+    require(reference.is_file() and os.access(reference, os.X_OK), "expected an executable reference")
+    home = root / "replay"
+    seed_replay(opts, home)
+    baseline = root / "first.json"
+    workload = None
+    samples = collections.defaultdict(list)
+    counts = collections.Counter()
+    for i in range(opts.pairs + 1):
+        reverse = i > 0 and i % 2 == 0
+        order = (opts.binary, reference) if reverse else (reference, opts.binary)
+        pair = []
+        for binary in order:
+            report, _, raw, failures = trial(opts, binary, home, opts.view, *REPLAY_VIEWS[opts.view],
+                                             baseline if pair else None)
+            current = (report["replay"], report["frame_summary"]["excluded_seeks"],
+                       report["import_summary"]["cached_count"], report["task_threads"])
+            require(workload is None or current == workload, "paired replay workload changed")
+            workload = current
+            if not pair:
+                baseline.write_bytes(raw)
+            pair.append(replay_metrics(report))
+        require(failures == replay_regressions(*pair), "replay comparison disagrees with application")
+        if i:  # omit both warmups
+            before, after = reversed(pair) if reverse else pair
+            counts.update(replay_regressions(before, after))
+            for key in before:
+                samples[key].append((before[key], after[key]))
+    print(f"{opts.view} paired medians (reference, candidate), pairs over limit")
+    for key, values in samples.items():
+        old, new = map(statistics.median, zip(*values))
+        print(f"  {key} {old:g} {new:g} {counts[key]}/{opts.pairs}")
+    require(all(count * 2 <= opts.pairs for count in counts.values()), "paired replay regression")
 
 
 def main():
@@ -1679,12 +1887,16 @@ def main():
                       help="run same-binary CPU-service-matched import control pairs")
     mode.add_argument("--alternate-import", type=Path, metavar="CANDIDATE_BIN",
                       help="run alternating baseline/candidate CPU-service-matched import pairs")
+    mode.add_argument("--pair-replay", type=Path, metavar="REFERENCE_EXE",
+                      help="diagnose one replay view with alternating reference and candidate runs")
+    parser.add_argument("--view", choices=tuple(REPLAY_VIEWS), help="required for --pair-replay")
     parser.add_argument("--output", type=Path, metavar="NEW_DIR", help="also retain the comparison profiles and traces")
     parser.add_argument("--require-targets", action="store_true", help="also fail absolute speed or hitch targets")
     parser.add_argument("--target-profile", choices=tuple(TARGET_PROFILES), default="baseline",
                         help="import target profile (baseline or target-11gbs)")
+    parser.add_argument("--library-only", action="store_true", help="only measure opening and updating populated libraries")
     parser.add_argument("--soak", action="store_true", help="run 600 seeks, 600 playback steps and 600 live tick advances per view")
-    parser.add_argument("--pairs", type=int, default=3, help="number of alternating import pairs (default: 3)")
+    parser.add_argument("--pairs", type=int, default=3, help="alternating pairs (import default 3, replay requires even count >=4)")
     parser.add_argument("--workload-id", choices=_WORKLOAD_IDS, default="import_batch",
                         help="anonymized workload identifier for comparison reports")
     parser.add_argument("--cpu-match-tol", type=float, default=DEFAULT_CPU_MATCH_TOL,
@@ -1703,6 +1915,13 @@ def main():
     require(opts.corpus.is_dir() and opts.demo.is_file(), "expected a corpus directory and a replay file")
     require(not (opts.record and opts.output), "--record already stores the trial files")
     require(opts.pairs >= 1, "--pairs must be at least 1")
+    require(not opts.library_only or ((opts.record or opts.compare) and not opts.soak and not opts.require_targets),
+            "--library-only requires record or compare without replay or absolute targets")
+    require(bool(opts.view) == bool(opts.pair_replay), "use --view and --pair-replay together")
+    if opts.pair_replay:
+        with tempfile.TemporaryDirectory() as d:
+            pair_replay(opts, Path(d))
+        return
     opts.output = opts.record or opts.output
     if opts.output:
         require(not opts.output.exists(), "choose a fresh output directory")
@@ -1714,16 +1933,18 @@ def main():
         run_import_comparison(opts, "alternating_revision", opts.alternate_import)
         return
     with tempfile.TemporaryDirectory() as d:
+        ok = True
+        for size in LIBRARY_SIZES:
+            ok &= measure_library(opts, Path(d), size)
+        if opts.library_only:
+            if not ok:
+                raise GateFailure("library regression")
+            return
         home = Path(d) / "replay"
-        ok = measure(opts, home, "import", "import")
-        proc = subprocess.run([opts.binary, "--import", opts.demo, "--profile-json"], timeout=180,
-                              env=dict(os.environ, DEADEYE_HOME=str(home)), capture_output=True)
-        check_result(proc, False)
-        validate_profile(decode(proc.stdout))
-        for camera in ("radar", "follow", "eyes"):
-            for scale in (1, 2):
-                ok &= measure(opts, home, f"{camera}-{scale}x", "benchmark", camera, scale)
-            ok &= measure(opts, home, f"{camera}-live", "pace", camera)
+        ok &= measure(opts, home, "import", "import")
+        seed_replay(opts, home)
+        for label, view in REPLAY_VIEWS.items():
+            ok &= measure(opts, home, label, *view)
     if not ok:
         raise GateFailure("regression or required target missed")
     print("Recorded a baseline." if opts.record else "No median regressions against the saved baseline.")

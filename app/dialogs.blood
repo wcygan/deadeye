@@ -85,9 +85,17 @@ fn App.storage_dialog(s: App, mut v: ui.View<Msg>) {
         dialog_action(mut v, "Remove match", .Danger, .Confirm)
     } else if s.dialog == .Clear {
         dialog_header(mut v, "Clear replay cache?")
-        if s.cache is .Present(bytes) { text(mut v, "size", "Cached replay  ·  ${file_size(bytes)}", 13.5, INK, ui.FACE_SEMIBOLD) }
-        text(mut v, "what", "The match entry stays in your library and can be rebuilt from the demo.", 13.5, SUB, ui.FACE_REGULAR)
-        dialog_action(mut v, "Clear cache", .Danger, .Confirm)
+        fit_cell(mut v, "match", "$name   ·   ${e.left} ${e.score_left}–${e.score_right} ${e.right}", 424.0, 13.5, INK, ui.FACE_SEMIBOLD)
+        if s.cache is .Present(bytes) { text(mut v, "size", "${deadeye.library.file_date(e.mtime)}   ·   Cached replay  ·  ${storage_size(bytes)}", 13.5, INK, ui.FACE_SEMIBOLD) }
+        if s.checking {
+            text(mut v, "checking", "Checking the original demo…", 13.5, SUB, ui.FACE_REGULAR)
+        } else if s.check.source.is_none() {
+            text(mut v, "protected", "Cache protected. Could not verify the demo or cache.", 13.5, SUB, ui.FACE_REGULAR)
+            caption(mut v, "locate", "Check the files or use Locate moved demo… in the library.")
+        } else {
+            text(mut v, "what", "Keep the demo, match and bookmarks. Rebuild from the demo.", 13.5, SUB, ui.FACE_REGULAR)
+            dialog_action(mut v, "Clear cache", .Danger, .Confirm)
+        }
     } else {
         // Exclude dialog padding, badge, close button, and both gaps.
         let width = MATCH_ACTIONS_WIDTH - 36.0 - 22.0 - 30.0 - 20.0
@@ -132,8 +140,8 @@ fn App.storage_dialog(s: App, mut v: ui.View<Msg>) {
         }
         line(mut v, "rule-bot")
         v.col("danger-actions", ui.Box { gap: 2.0 }) { mut v =>
-            if s.cache is .Present(_) {
-                menu_item(mut v, "clear", "trash.slash", "Clear replay cache…", false, .Dialog(.Clear))
+            if s.cache is .Present(bytes) {
+                menu_item(mut v, "clear", "trash.slash", "Clear replay cache…", false, .Request(.ReviewCache { key: e.key.clone(), bytes }))
             }
             menu_item(mut v, "remove", "trash", "Remove from library…", true, .Dialog(.Remove))
         }

@@ -18,6 +18,25 @@ fn App.dev_review(mut s: App, mut w: ui.Scene<Msg>, cmd: DevCommand) -> DevOutco
     let content = ui.key("root").child("content")
     let i = if cmd.slot > 0 { cmd.slot - 1 } else { 0 }
     match cmd.control {
+        "storage" => {
+            if s.page != .Settings || s.dialog != .None { return failed }
+            if s.measuring { return DevOutcome { ok: false, message: "Checking storage" } }
+            if s.usage.is_none() { return failed }
+            w.input(mut s, .Wheel { x: w.vp().w * 0.5, y: w.vp().h * 0.5, dy: 4096.0 })
+        }
+        "cache" => {
+            if s.page != .Settings || s.dialog != .None || cmd.slot == 0 || i >= 3 { return failed }
+            let card = content.child("settings").child("list").child("storage-card")
+            if !review_click(mut w, mut s, card.child("cache-$i").child("review")) || s.tasks.is_empty() { return failed }
+        }
+        "clear" => {
+            if s.page != .Settings || s.dialog != .Clear { return failed }
+            if s.checking { return DevOutcome { ok: false, message: "Checking storage" } }
+            if s.check.source.is_none() { return DevOutcome { ok: false, message: "Cache protected" } }
+            let actions = ui.key("root").child("overlay").child("dialog").child("actions")
+            if w.rect_of(actions.child("confirm")).is_none() { return DevOutcome { ok: false, message: "Checking storage" } }
+            if !review_click(mut w, mut s, actions.child("confirm")) || !s.confirming { return failed }
+        }
         "player" => {
             if s.page != .Overview || s.dialog != .None || cmd.slot == 0 || i >= s.review.summary.players.len() { return failed }
             let team = s.review.summary.players[i].team

@@ -73,6 +73,8 @@ blood build --opt 3 --lto thin -o ./deadeye
 ./deadeye --help
 ```
 
+Run `just recovery "$demo"` to exercise interrupted writes, upgrades and restores with a local recording. Use `just soak "$demo"` to check repeated replay in one window. The [full foundations check](TESTING.md#foundations-checks) adds storage controls and a comparison against a reference release.
+
 [Testing](TESTING.md) includes real recordings, screenshots, offline verification, interruption tests and measurements. [Architecture](ARCHITECTURE.md) explains the worker, SQLite library, replay clock and Metal renderer.
 
 [package.blood](package.blood) pins the [Bloodhound library](https://github.com/wcygan/bloodhound/tree/6cba0fa63fd9845cd987d5c258497d90c379999b/lib) by commit. Keep [package.lock](package.lock) with it. A build has no dependency on local checkouts outside this repository.

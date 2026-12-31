@@ -97,9 +97,17 @@ If Deadeye warns you while quitting, review the unsaved changes. Choose **Try Ag
 
 If the library won't open, [check the database](storage.md#check-a-library) before restoring a backup. Rebuilding a replay cache cannot recover lost notes.
 
+## Free disk space
+
+1. Open **Settings → Local Folders & Storage**. Use the refresh button to measure the library, replay caches and local maps again. **Show in Finder** opens Deadeye’s data folder.
+2. Under **Largest replay caches**, choose **Review** for one match. You can also choose **… → Clear replay cache…** from a library row.
+3. Check the match and size. Deadeye verifies the original recording before offering **Clear cache**. Confirm to remove just that replay cache. The recording, library entry and bookmarks stay in place.
+
+If you see **Cache protected**, check that the original demo is readable and unchanged. If it moved, choose **… → Locate moved demo…** in the library and select the original file. Then try again.
+
 ## Repair a review
 
-Use **…** at the end of a library row. **Locate demo** checks the recording before updating its path. **Rebuild cache** repairs missing or damaged derived data. **Clear cache** frees space and keeps the match and bookmarks. **Remove from library** removes the entry, its notes and replay cache after confirmation. All four actions leave the original demo intact.
+Use **…** at the end of a library row. **Rebuild replay cache** repairs missing or damaged derived data. **Remove from library…** removes the entry, its notes and replay cache after confirmation. The original demo stays in place.
 
 If an import fails, click **Show** in the library’s failed imports bar to see the reason for each file. Fix the problem, then choose **Try again** or **Try all again**. After restarting Deadeye, import those files again.
 

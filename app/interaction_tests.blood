@@ -794,12 +794,87 @@ test "long player and team names keep their own cells and preserve the full name
     }
 }
 
+priv fn finish_verification(mut s: App, j: Lanes) needs { std.sys.Fs } {
+    let .Ok(.Verify(check)) = j.scans.try_recv() else { assert false; return }
+    check.source = deadeye.ingest.verified_source(check.path, check.key)
+    s.accept_check(move check)
+}
+
+test "storage shows the largest linked replay files at small sizes and guards changed originals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-storage")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/cache")?
+        std.sys.Fs.make_dir_all("$root/maps-v1/shared")?
+        std.sys.write_text("$root/maps-v1/shared/textures.pack", "assets")?
+        std.sys.write_text("$root/maps-v1/misplaced.DEM", "private")?
+        std.sys.write_text("$root/library.sqlite3", "library")?
+        std.sys.write_text("$root/library.sqlite3-wal", "wal")?
+        std.sys.Fs.symlink("$root/library.sqlite3", "$root/maps-v1/link")?
+        let s = App { root: root.clone(), resources: root.clone(), dev_mode: true, page: .Settings }
+        for source in ["test", "a", "bb", "ccc", "orphan"] {
+            let key = deadeye.ingest.test_cache_key(std.bytes.of_str(source).view_of())
+            std.sys.write_text(deadeye.ingest.cache_path(root, key), source)?
+            if source == "orphan" { continue }
+            let path = "$root/$source.dem"
+            std.sys.write_text(path, source)?
+            s.catalog.entries.push(deadeye.library.Entry { key: key.clone(), path: path.clone(), map: "de_nuke", left: "North International Professional Academy", right: "Orange", size: source.len() })
+        }
+        let key = s.catalog.entries[0].key.clone()
+        let file = deadeye.ingest.cache_path(root, key)
+        let path = "$root/test.dem"
+        let u = storage_usage(root)
+        assert u.library == 10 && u.maps == 6 && u.count == 5 && u.bytes == 16 && !u.complete
+        s.accept_storage(move u)
+        let .Some(report) = s.usage else { assert false; return }
+        assert report.unmatched == 1 && report.rows.len() == 3 && report.rows[0].key == key && report.rows[2].bytes == 2
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        show_scene(mut w, mut s, mut sh)
+        assert s.dev_review(mut w, DevCommand { control: "storage" }).ok
+        expect_usable(mut w, mut s, mut sh, "storage")
+        assert s.dev_review(mut w, DevCommand { control: "cache", slot: 1 }).ok
+        dispatch_scene(mut w, mut s, j, mut sh)
+        assert s.dialog == .Clear && s.checking
+        assert !s.dev_review(mut w, DevCommand { control: "clear" }).ok
+        finish_verification(mut s, j)
+        assert s.safe_to_clear(s.catalog.entries[0])
+        std.sys.write_text(path, "nope")?
+        assert deadeye.ingest.verified_source(path, key).is_none()
+        expect_usable(mut w, mut s, mut sh, "changed demo")
+        assert s.dev_review(mut w, DevCommand { control: "clear" }).ok
+        assert s.requested(j, mut sh) && s.error && s.check.source.is_none()
+        assert std.sys.Fs.read_text(file)? == "test" && std.sys.Fs.read_text(path)? == "nope"
+        std.sys.Fs.remove(path)?
+        assert deadeye.ingest.verified_source(path, key).is_none()
+        std.sys.Fs.symlink(file, path)?
+        assert deadeye.ingest.verified_source(path, key).is_none()
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(path, "test")?
+        s.review_cache(j, key, 4)
+        finish_verification(mut s, j)
+        assert s.safe_to_clear(s.catalog.entries[0])
+        std.sys.write_text(file, "larger")?
+        assert !s.safe_to_clear(s.catalog.entries[0])
+        s.review_cache(j, key, 4)
+        assert !s.checking && s.check.source.is_none()
+        j.finish()
+    }
+}
+
 test "storage reports genuine caches and clearing from a library row preserves notes and sources" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
         let dir = std.r#test.TempDir.with_prefix("deadeye-storage")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
         let fixture = test_review()
+        fixture.key = deadeye.ingest.test_cache_key(b"untouched")
         let key = fixture.key.clone()
         let path = std.path.join(root, "source.dem")
         std.sys.write_text(path, "untouched")?
@@ -833,8 +908,12 @@ test "storage reports genuine caches and clearing from a library row preserves n
         dispatch_scene(mut w, mut s, j, mut sh)
         assert s.dialog == .Storage && s.cache == .Present(length)
         let dialog = ui.key("root").child("overlay").child("dialog")
-        click_and_show(mut w, mut s, mut sh, dialog.child("danger-actions").child("clear"))
-        assert s.dialog == .Clear && cache_size(root, key) == .Present(length)
+        click_scene(mut w, mut s, dialog.child("danger-actions").child("clear"))
+        dispatch_scene(mut w, mut s, j, mut sh)
+        assert s.dialog == .Clear && s.checking && cache_size(root, key) == .Present(length)
+        assert w.rect_of(dialog.child("actions").child("confirm")).is_none()
+        finish_verification(mut s, j)
+        expect_usable(mut w, mut s, mut sh, "clear cache")
         click_scene(mut w, mut s, dialog.child("actions").child("confirm"))
         dispatch_scene(mut w, mut s, j, mut sh)
         assert !s.review.ready() && s.catalog.notes.len() == 1 && s.catalog.entries.len() == 1
@@ -2070,6 +2149,8 @@ test "settings retry saves current values without clearing unrelated save warnin
 }
 
 namespace deadeye.ingest
+
+fn test_cache_key(bytes: [u8]) -> str { fingerprint_serial(bytes) }
 
 // Build only a synthetic versioned cache in the test's private directory.
 fn scene_fixture(root: str, key: str, data: bloodhound.datasets.MatchData)

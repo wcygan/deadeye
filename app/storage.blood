@@ -5,11 +5,18 @@ namespace deadeye
 @derive(Copy, Eq)
 enum CacheSize { Missing, Unavailable, Present(u64) }
 
-@derive(Copy, Eq)
+@derive(Eq)
+struct CacheRow { key: str, bytes: u64 }
+
+@derive(Eq)
 struct Usage {
     count: u64 = 0
     bytes: u64 = 0
     complete: bool = true
+    library: u64 = 0
+    maps: u64 = 0
+    unmatched: u64 = 0
+    rows: Vec<CacheRow> = []
 }
 
 fn cache_size(root: str, key: str) -> CacheSize needs { std.sys.Fs } {
@@ -37,11 +44,11 @@ fn cache_usage(root: str) -> Usage needs { std.sys.Fs } {
     let .Ok(files) = try std.sys.Fs.list(path) else { return Usage { complete: false } }
     let usage = Usage {}
     for f in files {
-        if f.kind != .File { continue }
         let key = f.name.strip_suffix(".bhc") ?? ""
         if !deadeye.ingest.valid_key(key) { continue }
         let .Ok(stat) = try std.sys.Fs.lstat(std.path.join(path, f.name)) else { usage.complete = false; continue }
         if stat.kind != .File || stat.len > std.u64.MAX - usage.bytes { usage.complete = false; continue }
+        usage.rows.push(CacheRow { key: key.clone(), bytes: stat.len })
         usage.count += 1
         usage.bytes += stat.len
     }
@@ -54,10 +61,102 @@ fn App.inspect_match(mut s: App, key: str) needs { std.sys.Fs } {
     s.dialog = .Storage
 }
 
-fn App.usage_label(s: App) -> str {
-    if s.measuring { return "Measuring replay caches…" }
-    let .Some(report) = s.usage else { return "Replay storage unavailable" }
-    if !report.complete { return "Some replay files could not be measured" }
-    let count = quantity(report.count, "replay cache")
-    "$count    ·    ${file_size(report.bytes)}"
+priv fn Usage.measure(mut u: Usage, path: str, depth: u64, optional: bool) -> u64 needs { std.sys.Fs } {
+    let info = match (try std.sys.Fs.lstat(path)) {
+        .Ok(info) => info
+        .Err(e) => {
+            if !optional || !(e.kind is .NotFound) { u.complete = false }
+            return 0
+        }
+    }
+    if info.kind == .File { return info.len }
+    if info.kind != .Dir || depth == 0 { u.complete = false; return 0 }
+    let .Ok(files) = try std.sys.Fs.list(path) else { u.complete = false; return 0 }
+    let total = 0u64
+    for f in files {
+        if std.text.lower(f.name).ends_with(".dem") { continue }
+        let n = u.measure(std.path.join(path, f.name), depth - 1, false)
+        if n > std.u64.MAX - total { u.complete = false; continue }
+        total += n
+    }
+    total
+}
+
+// Count files in Deadeye's own managed folders only. No external paths from
+// user preferences, symlinks, or original demos are traversed.
+fn storage_usage(root: str) -> Usage needs { std.sys.Fs } {
+    let u = cache_usage(root)
+    if root.is_empty() { return move u }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let n = u.measure(std.path.join(root, "library.sqlite3$suffix"), 0, !suffix.is_empty())
+        if n > std.u64.MAX - u.library { u.complete = false; continue }
+        u.library += n
+    }
+    for folder in ["maps", "maps-v1"] {
+        let n = u.measure(std.path.join(root, folder), 6, true)
+        if n > std.u64.MAX - u.maps { u.complete = false; continue }
+        u.maps += n
+    }
+    u.rows.sort_by { a, b => if a.bytes == b.bytes { a.key.cmp(b.key) } else { b.bytes.cmp(a.bytes) } }
+    move u
+}
+
+// Join once on delivery against the current catalog. Layout only sees the
+// three largest linked files, even after a large interrupted import.
+fn App.accept_storage(mut s: App, move report: Usage) {
+    s.measuring = false
+    let files = std.mem.take(mut report.rows)
+    for f in files {
+        if s.catalog.find(f.key).is_none() { report.unmatched += 1 }
+        else if report.rows.len() < 3 { report.rows.push(f.clone()) }
+    }
+    s.usage = .Some(move report)
+    if s.measure_again { s.measure_again = false; s.tasks.push(.Storage) }
+}
+
+fn storage_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    if bytes < 1_000_000 { return "${bytes / 1000} KB" }
+    file_size(bytes)
+}
+
+struct CacheCheck {
+    id: u64 = 0
+    key: str = ""
+    path: str = ""
+    cache: Option<std.sys.Stat> = .None
+    source: Option<std.sys.Stat> = .None
+}
+
+fn App.review_cache(mut s: App, j: Lanes, key: str, bytes: u64) needs { std.sys.Fs } {
+    let .Some(i) = s.catalog.find(key) else { s.tasks.push(.Storage); s.dialog = .None; return }
+    s.library.selected = key.clone()
+    s.cache = cache_size(s.root, key)
+    s.dialog = .Clear
+    s.checking = false
+    s.check = CacheCheck { id: s.check.id + 1, key: key.clone(), path: s.catalog.entries[i].path.clone() }
+    if s.cache == .Present(bytes) && !s.catalog_stale {
+        if (try std.sys.Fs.lstat(deadeye.ingest.cache_path(s.root, key))) is .Ok(info)
+            && info.kind == .File && info.len == bytes && info.nlink == 1 {
+            s.check.cache = .Some(info)
+            s.checking = j.scans.try_send(.Verify(s.check.clone())).is_ok()
+        }
+    }
+    if !s.checking && s.page == .Settings { s.tasks.push(.Storage) }
+}
+
+fn App.accept_check(mut s: App, move result: CacheCheck) {
+    if result.id != s.check.id { return }
+    s.checking = false
+    if s.dialog == .Clear && result.key == s.library.selected { s.check = move result }
+}
+
+fn App.safe_to_clear(s: App, e: deadeye.library.Entry) -> bool needs { std.sys.Fs } {
+    if s.catalog_stale || s.checking || e.key != s.check.key || e.path != s.check.path { return false }
+    let .Some(cache) = s.check.cache else { return false }
+    let .Some(source) = s.check.source else { return false }
+    if cache_size(s.root, e.key) != .Present(cache.len) { return false }
+    let .Ok(now) = try std.sys.Fs.lstat(deadeye.ingest.cache_path(s.root, e.key)) else { return false }
+    let .Ok(demo) = try std.sys.Fs.lstat(e.path) else { return false }
+    now == cache && demo == source && now.file_id() != demo.file_id()
 }

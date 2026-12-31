@@ -144,6 +144,7 @@ fn App.catalog_refreshed(mut s: App, load_ns: u64, changed: bool) needs { std.sy
     // An identical reimport still has a durable receipt, but leaves the
     // visible rows, ordering and filters unchanged.
     if !changed { return }
+    if s.page == .Settings { s.tasks.push(.Storage) }
     s.library.maps.clear()
     for e in s.catalog.entries {
         if !s.library.maps.contains(e.map) { s.library.maps.push(e.map.clone()) }
@@ -768,8 +769,11 @@ fn App.pump(mut s: App, j: Lanes, mut sh: ui.Window, mut connection: deadeye.lib
     while true {
         let .Ok(result) = j.lists.try_recv() else { break }
         changed = true
-        if result is .Storage(report) { s.usage = .Some(report); s.measuring = false; continue }
-        let .Demos(batch) = result else { continue }
+        let batch = match move result {
+            .Storage(report) => { s.accept_storage(move report); continue }
+            .Verified(check) => { s.accept_check(move check); continue }
+            .Demos(batch) => move batch
+        }
         if s.queue.scans > 0 { s.queue.scans -= 1 }
         if s.queue.cancel_scans > 0 { s.queue.cancel_scans -= 1; continue }
         if !s.queue.pending() { batch.balance(j.workers) }
@@ -983,7 +987,8 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
             }
         }
         .Manage(key) => s.inspect_match(key)
-        .Storage => if !s.measuring {
+        .ReviewCache { key, bytes } => s.review_cache(j, key, bytes)
+        .Storage => if s.measuring { s.measure_again = true } else {
             if j.scans.try_send(.Storage(s.root.clone())).is_ok() { s.measuring = true }
             else { s.usage = .None }
         }
@@ -1036,12 +1041,22 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
                 s.post("This replay is updating. Try again when it finishes.", true)
                 return
             }
+            if !remove && !s.safe_to_clear(s.catalog.entries[i]) {
+                s.check.source = .None
+                if s.page == .Settings { s.tasks.push(.Storage) }
+                fail deadeye.library.Error { message: "The demo or cache changed. Nothing was cleared." }
+            }
             if remove && (try s.catalog.remove(s.root, key, notes)) is .Err(e) {
                 s.dialog = .None
                 s.refresh_catalog()?
                 fail e
             }
             let ok = deadeye.ingest.remove_cache(s.root, key)
+            if !ok && !remove {
+                s.check.source = .None
+                if s.page == .Settings { s.tasks.push(.Storage) }
+                fail deadeye.library.Error { message: "Could not clear the cache. Check folder permissions." }
+            }
             if s.review.key == key {
                 if s.world_loaded { deadeye.perspective.close(mut sh) }
                 s.forget_images(mut sh)
@@ -1053,12 +1068,12 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
             s.order += 1
             s.loading = ""
             s.dialog = .None
-            if remove { s.reload_after_commit() } else { s.refresh_catalog()? }
+            if remove { s.reload_after_commit() }
+            else if s.page == .Settings { s.tasks.push(.Storage) }
             if ok {
                 s.post(if remove { "Removed from the library. The demo is unchanged." }
                     else { "Cache cleared. Your demo and notes are unchanged." }, false)
-            } else { s.post(if remove { "Removed the match and its notes. Could not delete its cache file." }
-                else { "Could not clear the cache. Check folder permissions." }, true) }
+            } else { s.post("Removed the match and its notes. Could not delete its cache file.", true) }
         }
         .Rebuild { key, locate } => {
             if s.queue.rebuilding(key) { s.post("A rebuild is already queued for this match.", true); return }

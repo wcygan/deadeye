@@ -307,3 +307,29 @@ pub fn load_profiled(root: str, key: str, datasets: u32 = DEFAULT_DATASETS) -> (
     let (m, _, decode) = read_record(root, key, datasets)?
     (move m, decode)
 }
+
+// Check the original only on explicit review, on the folder worker. Stream
+// both components of the import fingerprint, avoiding a full-file allocation
+// and a mapped read that could fault if another process truncates the demo.
+pub fn verified_source(path: str, key: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if info.kind != .File || info.len == 0 || !key.starts_with(std.text.fmt_hex_u64(info.len, 16)) { return .None }
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let a = std.hash.Xxh64.new(0)
+    let b = std.hash.WyHash.new(0)
+    let at = 0u64
+    while at < info.len {
+        buf.clear()
+        let len = std.num.min(262144u64, info.len - at)
+        let .Ok(n) = try std.sys.Fs.read_at(fd, at, len, mut buf) else { return .None }
+        if n != len { return .None }
+        a.update(buf.view_of())
+        b.update(buf.view_of())
+        at += n
+    }
+    if format_fingerprint(info.len, a.finish(), b.finish()) != key { return .None }
+    let .Ok(after) = try std.sys.Fs.lstat(path) else { return .None }
+    if after == info { .Some(info) } else { .None }
+}
