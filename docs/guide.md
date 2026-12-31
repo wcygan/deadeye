@@ -84,6 +84,19 @@ Use assets you are licensed to use, from a trusted local source matching the gam
 | **−**, **=**, **C** | Zoom out, zoom in, reset view |
 | **⌃⌘F**, **⌘Q** | Full screen, quit |
 
+## If a save fails
+
+Check free disk space and write access to the [Deadeye data folder](storage.md). Use the warning to decide what to do next.
+
+- **Bookmark not saved.** Keep the editor open. Your text is still there. Choose **Try again** after fixing the problem.
+- **Change saved. The library could not refresh.** Choose **Reload library** to see the saved change. You don't need to submit it again.
+- **Some settings could not be saved.** Choose **Try again** to save the current settings.
+- **Session or replay position.** Deadeye retries automatically. Pause playback to let it save the current position.
+
+If Deadeye warns you while quitting, review the unsaved changes. Choose **Try Again** when offered. **Quit Anyway** can lose unsaved work.
+
+If the library won't open, [check the database](storage.md#check-a-library) before restoring a backup. Rebuilding a replay cache cannot recover lost notes.
+
 ## Repair a review
 
 Use **…** at the end of a library row. **Locate demo** checks the recording before updating its path. **Rebuild cache** repairs missing or damaged derived data. **Clear cache** frees space and keeps the match and bookmarks. **Remove from library** removes the entry, its notes and replay cache after confirmation. All four actions leave the original demo intact.

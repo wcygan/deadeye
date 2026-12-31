@@ -56,6 +56,7 @@ enum Request {
     FetchAvatars { ids: Vec<u64> }
     CancelPack
     RefreshAssets
+    ReloadCatalog
     Settings
     Checkpoint
     Compare { key: str }
@@ -68,6 +69,7 @@ enum Msg {
     Back
     Dismiss
     Notice
+    DismissSaveWarning
     Help
     Quit
     Fullscreen
@@ -277,6 +279,17 @@ struct App {
     /// Rebuild an outdated replay cache when its match is opened. Off for command-line captures.
     repair_outdated: bool = false
     stale: str = ""
+    // Independent of transient messages. A successful write resolves only its own warning.
+    session_failed: bool = false
+    position_failed: bool = false
+    settings_failed: bool = false
+    settings_error: str = ""
+    bookmark_failed: bool = false
+    favorite_failed: str = ""
+    favorite_error: str = ""
+    delete_failed: i64 = 0
+    bookmark_error: str = ""
+    catalog_stale: bool = false
     notice_since: u64 = 0
     notice: str = ""
     error: bool = false
@@ -435,7 +448,7 @@ fn App.navigate(mut s: App, page: Page) {
 }
 
 fn App.back(mut s: App) {
-    if s.dialog != .None { s.dialog = .None; return }
+    if s.dialog != .None { s.dismiss_dialog(); return }
     if !s.loading.is_empty() { s.loading = ""; s.order += 1; return }
     if s.page == .Settings || s.page == .Imports {
         let page = s.prior
@@ -461,12 +474,20 @@ fn App.back(mut s: App) {
     else { s.notice = "" }
 }
 
+fn App.dismiss_dialog(mut s: App) {
+    s.dialog = .None
+    s.bookmark_failed = false
+    s.bookmark_error = ""
+    s.delete_failed = 0
+}
+
 fn App.mark(mut s: App) {
     if !s.review.ready() { return }
     s.review.pause()
     s.checkpoint()
     if s.note_id != 0 || s.note_key != s.review.key || s.note_tick != s.review.tick || s.note_player != s.review.selected {
         s.note = ""
+        s.bookmark_failed = false
     }
     s.note_key = s.review.key.clone()
     s.note_id = 0
@@ -480,6 +501,8 @@ fn App.mark(mut s: App) {
 fn App.use_note(mut s: App, id: i64, remove: bool) {
     for n in s.catalog.notes {
         if n.id == id {
+            s.bookmark_failed = false
+            s.delete_failed = 0
             s.note = n.text.clone()
             s.note_id = id
             s.note_key = n.key.clone()
@@ -622,7 +645,11 @@ fn App.confirm(mut s: App) {
         .Note => {
             if s.note_tick < 0 || s.note_key.is_empty() { return }
             let text = s.note.trim()
-            if text.len() > 2048 { s.post("Shorten this note to 2,048 bytes or less.", true); return }
+            if text.len() > 2048 {
+                s.bookmark_failed = true
+                s.bookmark_error = "Shorten this note to 2,048 bytes or less."
+                return
+            }
             let note = deadeye.library.Note { key: s.note_key.clone(), id: s.note_id, tick: s.note_tick,
                 round: s.note_round, player: s.note_player, player_name: s.note_player_name.clone(), text: move text }
             s.tasks.push(.Save { note: move note })
@@ -644,8 +671,9 @@ fn App.handle(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Request(op) => s.tasks.push(op.clone())
         .Go(p) => s.navigate(p)
         .Back => { s.back(); cmds.focus(ui.Id.none()) }
-        .Dismiss => { s.dialog = .None; cmds.focus(ui.Id.none()) }
+        .Dismiss => { s.dismiss_dialog(); cmds.focus(ui.Id.none()) }
         .Notice => s.notice = ""
+        .DismissSaveWarning => { s.favorite_failed = ""; s.favorite_error = "" }
         .Help => { s.review.pause(); s.dialog = .Shortcuts }
         .Quit => cmds.quit()
         .Fullscreen => cmds.fullscreen()

@@ -17,6 +17,7 @@ extern service Desktop {
     fn thread_cpu_ns() -> u64 = "deye_thread_cpu_ns"
     fn documents() = "deye_documents"
     fn start_error(message: [u8]) = "deye_start_error"
+    fn save_error(message: [u8], retry: i32) -> i32 = "deye_save_error"
     fn setup(host: u64) -> u64 = "deye_setup"
     fn prepare_present(host: u64) -> u64 = "deye_prepare_present"
     fn take_redraw() -> u64 = "deye_take_redraw"

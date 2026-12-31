@@ -673,9 +673,13 @@ def corpus_files(folder):
 
 
 def validate_catalog(home, summary, inputs):
-    db = sqlite3.connect((home / "library.sqlite3").as_uri() + "?mode=ro", uri=True)
+    # Recreate WAL sidecars if necessary, but never create a missing catalog
+    # or write SQL changes during verification.
+    db = sqlite3.connect((home / "library.sqlite3").as_uri() + "?mode=rw", uri=True)
     try:
+        db.execute("PRAGMA query_only=ON")
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "library integrity check failed")
+        require(not db.execute("PRAGMA foreign_key_check").fetchall(), "library foreign key check failed")
         rows = db.execute("SELECT path, bytes, digest FROM matches").fetchall()
     finally:
         db.close()

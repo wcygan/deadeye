@@ -444,16 +444,59 @@ test "closing reports a rejected bookmark and still saves later preferences" {
         s.tasks.push(.Save { note: move note })
         s.tasks.push(.Storage)
         s.tasks.push(.Settings)
-        assert (try s.flush_requests(j, mut sh)).is_err()
+        let issues = QuitIssues {}
+        s.flush_requests(j, mut sh, mut issues)
+        assert issues.once.contains("Bookmark") && issues.retry.is_empty()
         assert s.tasks.is_empty() && !s.measuring && !s.error
         let catalog = deadeye.library.load(root)?
         assert catalog.notes.is_empty() && catalog.settings.lookup("names") == .Some("off")
         s.prefs.names = true
         s.tasks.push(.Settings)
-        s.flush_requests(j, mut sh)?
-        s.flush_requests(j, mut sh)?
+        issues = QuitIssues {}
+        s.flush_requests(j, mut sh, mut issues)
+        s.flush_requests(j, mut sh, mut issues)
+        assert issues.message().is_empty()
         let reopened = deadeye.library.load(root)?
         assert reopened.settings.lookup("names") == .Some("on")
+    }
+}
+
+test "quit retries a rejected bookmark only on request and does not replay a committed write" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-close")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef"
+        let s = App { root: root.clone(), resources: root.clone(), dialog: .Note,
+            note: "private draft", note_key: key.clone(), note_tick: 42, note_round: 1 }
+        let issues = QuitIssues {}
+        s.confirm()
+        s.flush_requests(j, mut sh, mut issues)
+        assert s.bookmark_failed && issues.once.is_empty() && issues.retry.contains("Bookmark")
+        assert !issues.message().contains("private draft") && s.tasks.is_empty()
+        let entry = deadeye.library.Entry { key: key.clone(), map: "de_nuke",
+            path: "match.dem", size: 9, rounds: 2, left: "Blue", right: "Orange" }
+        let _ = deadeye.library.upsert_batch(root, [move entry])?
+        assert deadeye.library.load(root)?.notes.is_empty()
+        s.note = "edited before quit"
+        s.retry_writes(mut issues)
+        s.flush_requests(j, mut sh, mut issues)
+        assert !s.bookmark_failed && issues.message().is_empty()
+        s.flush_requests(j, mut sh, mut issues)
+        let catalog = deadeye.library.load(root)?
+        assert catalog.notes.len() == 1 && catalog.notes[0].text == "edited before quit"
+        s.dialog = .Note
+        s.note_tick = 50
+        for _ in 0..2049 { s.note.push("x") }
+        s.confirm()
+        s.flush_requests(j, mut sh, mut issues)
+        assert issues.note_too_long && issues.message().contains("2,048") && issues.retry.is_empty()
+        s.retry_writes(mut issues)
+        assert s.tasks.is_empty() && deadeye.library.load(root)?.notes.len() == 1
     }
 }
 
@@ -1903,6 +1946,127 @@ test "replay excludes idle time before and after a complete import batch" {
     s.queue.scans = 0
     s.queue.diagnostics.push("incomplete")
     assert s.import_duration(false, 1500) == 0
+}
+
+test "a rejected bookmark keeps its editable draft through notices and retry or cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-save")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let s = App { root: dir.path().clone(), resources: "", page: .Radar, review: test_review() }
+        s.mark()
+        s.note = "Unchanged draft"
+        s.confirm()
+        // No catalog row for the recording yet, so its foreign key must fail.
+        assert s.requested(j, mut sh)
+        assert s.dialog == .Note && s.bookmark_failed && !s.confirming
+        assert s.note == "Unchanged draft" && !s.bookmark_error.is_empty()
+        s.post("An unrelated import finished.", false)
+        expect_usable(mut w, mut s, mut sh, "failed bookmark")
+        let dialog = ui.key("root").child("overlay").child("dialog")
+        assert w.rect_of(dialog.child("failure")).is_some()
+        click_and_show(mut w, mut s, mut sh, dialog.child("actions").child("cancel"))
+        assert !s.bookmark_failed && s.dialog == .None
+        s.mark()
+        s.note = "Revised draft"
+        s.confirm()
+        assert s.requested(j, mut sh) && s.bookmark_failed
+        let _ = deadeye.library.upsert_batch(s.root, [deadeye.library.Entry { key: s.review.key.clone(), map: "de_nuke",
+            path: "scene.dem", size: 1024, mtime: 1672531200, rounds: 2, left: "Blue", right: "Orange" }])?
+        expect_usable(mut w, mut s, mut sh, "retry bookmark")
+        click_scene(mut w, mut s, dialog.child("actions").child("confirm"))
+        assert s.requested(j, mut sh)
+        assert !s.bookmark_failed && !s.catalog_stale && s.dialog == .None
+        assert s.catalog.notes.len() == 1 && s.catalog.notes[0].text == "Revised draft"
+        // Model a failed read after a committed write. Retry reads only.
+        s.root = ""
+        s.reload_after_commit()
+        assert s.catalog_stale
+        s.root = dir.path().clone()
+        expect_usable(mut w, mut s, mut sh, "reload committed bookmark")
+        click_scene(mut w, mut s, ui.key("root").child("save-warnings").child("stale").child("reload"))
+        assert s.requested(j, mut sh)
+        assert !s.catalog_stale && s.catalog.notes.len() == 1 && s.catalog.notes[0].text == "Revised draft"
+    }
+}
+
+test "session retries a failed save even after returning to the last saved view" {
+    provide { std.sys.MemFs } {
+        let s = App { root: "/session", resources: "", page: .Library }
+        let writer = SessionWriter {}
+        let snap = s.snapshot_session(1080.0, 700.0, 10)
+        assert s.save_session(mut writer, move snap)
+        s.root = ""
+        s.page = .Settings
+        let changed = s.snapshot_session(1080.0, 700.0, 20)
+        assert !s.save_session(mut writer, move changed)
+        s.post("Other notice", false)
+        assert s.session_failed && !writer.due(s, 1080.0, 700.0, 1_000_000_019)
+        s.page = .Library
+        s.root = "/session"
+        assert writer.due(s, 1080.0, 700.0, 1_000_000_020)
+        let retry = s.snapshot_session(1080.0, 700.0, 1_000_000_020)
+        assert s.save_session(mut writer, move retry)
+        assert !s.session_failed && writer.retry_ns == 0
+    }
+}
+
+test "settings retry saves current values without clearing unrelated save warnings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-save")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let s = App { root: dir.path().clone(), resources: "", page: .Library, review: test_review() }
+        let key = s.review.key.clone()
+        let _ = deadeye.library.upsert_batch(s.root, [deadeye.library.Entry { key: key.clone(), map: "de_nuke",
+            path: "scene.dem", size: 1024, mtime: 1672531200, rounds: 2, left: "Blue", right: "Orange" }])?
+        s.refresh_catalog()?
+        s.root = ""
+        s.post("An unrelated import finished.", false)
+        s.prefs.names = false
+        s.tasks.push(.Settings)
+        s.tasks.push(.Favorite { key: key.clone() })
+        s.review.mark_dirty = true
+        s.tasks.push(.Checkpoint)
+        assert s.requested(j, mut sh)
+        assert s.settings_failed && s.favorite_failed == key && s.position_failed && s.review.mark_dirty
+        assert s.notice == "An unrelated import finished." && !s.error
+        assert !s.settings_error.is_empty() && !s.favorite_error.is_empty()
+        s.session_failed = true
+        let alerts = content_id().child("save-warnings")
+        for (page, body) in [(Page.Settings, "settings"), (.Saved, "bookmarks"), (.Library, "library")] {
+            s.page = page
+            expect_usable(mut w, mut s, mut sh, "simultaneous save warnings - $body")
+            let .Some(strip) = w.rect_of(alerts) else { assert false; return }
+            let .Some(area) = w.rect_of(content_id().child(body)) else { assert false; return }
+            assert strip.h > 0.0 && strip.y + strip.h <= area.y && area.h > 0.0
+        }
+        s.root = dir.path().clone()
+        s.prefs.names = true
+        click_scene(mut w, mut s, alerts.child("settings").child("retry"))
+        assert s.requested(j, mut sh)
+        assert !s.settings_failed && s.favorite_failed == key && s.position_failed && s.session_failed
+        let saved = deadeye.library.load(s.root)?
+        assert saved.settings.lookup("names") == .Some("on") && !saved.entries[0].favorite
+        s.persist()?
+        assert !s.position_failed && !s.review.mark_dirty && s.session_failed
+        assert s.notice == "An unrelated import finished." && !s.error
+        s.tasks.push(.Favorite { key: key.clone() })
+        assert s.requested(j, mut sh)
+        assert s.favorite_failed.is_empty() && s.catalog.entries[0].favorite
+    }
 }
 
 namespace deadeye.ingest

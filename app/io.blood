@@ -124,8 +124,17 @@ fn App.refresh_catalog(mut s: App) needs { std.sys.Fs } fails { deadeye.library.
     s.install_catalog(move catalog, std.perf.now_ns() - t0)
 }
 
+// A failed read after a commit must never ask the user to repeat the write.
+fn App.reload_after_commit(mut s: App) needs { std.sys.Fs } {
+    if (try s.refresh_catalog()) is .Err(e) {
+        s.catalog_stale = true
+        s.post(e.message, true)
+    }
+}
+
 fn App.install_catalog(mut s: App, move catalog: deadeye.library.Catalog, load_ns: u64) needs { std.sys.Fs } {
     s.catalog = move catalog
+    s.catalog_stale = false
     s.catalog_refreshed(load_ns, true)
 }
 
@@ -276,7 +285,9 @@ fn App.queue_match_avatars(mut s: App, j: Lanes, mut sh: ui.Window) needs { std.
 fn App.persist(mut s: App) needs { std.sys.Fs } fails { deadeye.library.Error } {
     if !s.review.ready() || !s.review.mark_dirty { return }
     let .Some(i) = s.catalog.find(s.review.key) else { return }
+    s.position_failed = true
     deadeye.library.resume(s.root, s.review.key, s.review.tick, s.review.selected)?
+    s.position_failed = false
     let last = s.catalog.recent()
     let mut_order: i64 = if last is .Some(j) { s.catalog.entries[j].reviewed } else { 0 }
     s.catalog.entries[i].tick = s.review.tick
@@ -653,7 +664,10 @@ priv fn App.finish_import(mut s: App, j: Lanes, i: u64, entry: deadeye.library.E
         return
     }
     if s.queue.rows[i].auto_open && (s.page == .Library || s.page == .Imports) && s.dialog == .None && s.loading.is_empty() {
-        if (try s.persist()) is .Err(e) { s.post(e.message, true); return }
+        if (try s.persist()) is .Err(e) {
+            if !s.position_failed { s.post(e.message, true) }
+            return
+        }
         s.start_open(j, entry.key, .Overview, 0, false)
     }
     if rebuilding { s.post("Replay cache rebuilt.", false) }
@@ -975,28 +989,35 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
         }
         .Scan { paths } => s.scan(j, paths.clone())
         .Open { key, page, bookmark } => { s.persist()?; s.start_open(j, key, page, bookmark, false) }
+        .ReloadCatalog => { s.refresh_catalog()?; s.post("Library refreshed.", false) }
         .Favorite { key } => {
             if s.catalog.find(key) is .Some(i) {
                 deadeye.library.favorite(s.root, key, !s.catalog.entries[i].favorite)?
-                s.refresh_catalog()?
+                if s.favorite_failed == key { s.favorite_failed = ""; s.favorite_error = "" }
+                s.reload_after_commit()
             }
         }
         .Save { note } => {
+            s.bookmark_failed = true
             deadeye.library.save_note(s.root, note)?
+            s.bookmark_failed = false
+            s.bookmark_error = ""
             s.dialog = .None
             s.note = ""
             s.note_id = 0
             s.note_tick = -1
-            s.refresh_catalog()?
-            s.post("Moment saved in Bookmarks.", false)
+            s.reload_after_commit()
+            if !s.catalog_stale { s.post("Moment saved in Bookmarks.", false) }
         }
         .DeleteNote { id } => {
             deadeye.library.delete_note(s.root, id)?
+            s.delete_failed = 0
+            s.bookmark_error = ""
             if s.review.cue == .Note(id) { s.review.cue = .Point; s.review.lead = -1; s.review.reference = -1 }
             s.dialog = .None
             s.note_id = 0
             s.note = ""
-            s.refresh_catalog()?
+            s.reload_after_commit()
         }
         .Cache { key, remove, notes } => {
             if s.queue.rebuilding(key) {
@@ -1032,7 +1053,7 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
             s.order += 1
             s.loading = ""
             s.dialog = .None
-            s.refresh_catalog()?
+            if remove { s.reload_after_commit() } else { s.refresh_catalog()? }
             if ok {
                 s.post(if remove { "Removed from the library. The demo is unchanged." }
                     else { "Cache cleared. Your demo and notes are unchanged." }, false)
@@ -1085,6 +1106,7 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
         }
         .RefreshAssets => s.refresh_assets()
         .Settings => {
+            s.settings_failed = true
             for (name, setting) in [("names", s.prefs.names), ("freeze", s.prefs.freeze), ("arcs", s.prefs.arcs), ("auto-floor", s.prefs.auto_floor), ("xray", s.prefs.xray), ("audio-muted", s.prefs.audio_muted), ("welcomed", s.prefs.welcomed)] {
                 let value = bool_pref(setting)
                 if s.catalog.settings.lookup(name) != .Some(value.clone()) {
@@ -1102,6 +1124,8 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
                 deadeye.library.set(s.root, "quality", qname)?
                 s.catalog.settings.insert("quality", move qname)
             }
+            s.settings_failed = false
+            s.settings_error = ""
         }
         .FetchAvatars { ids } => {
             for steam_id in ids {
@@ -1135,6 +1159,28 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
             s.selection_dirty = true
         }
     }
+}
+
+fn App.request_failed(mut s: App, op: Request, message: str) {
+    match op {
+        // A dedicated warning follows the failed write until recovery. A second
+        // toast would outlive a successful retry and hide unrelated notices.
+        .Checkpoint | .Open { .. } | .Swap(_) | .Cache { .. } if s.position_failed => return
+        .Settings => { s.settings_error = message.clone(); return }
+        .Favorite { key } => {
+            s.favorite_failed = key.clone()
+            s.favorite_error = message.clone()
+            return
+        }
+        .Save { .. } if s.dialog == .Note => { s.bookmark_error = message.clone(); return }
+        .DeleteNote { id } if s.dialog == .DeleteNote => {
+            s.delete_failed = id
+            s.bookmark_error = message.clone()
+            return
+        }
+        _ => {}
+    }
+    s.post(message, true)
 }
 
 fn Request.persistent(op: Request) -> bool {

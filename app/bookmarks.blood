@@ -8,13 +8,22 @@ fn App.bookmark_dialog(s: App, mut v: ui.View<Msg>) {
     if remove {
         if !s.note.is_empty() { fit_cell(mut v, "text", s.note, 484.0, 14.0, INK, ui.FACE_MEDIUM) }
         caption(mut v, "warning", "The bookmark and its note will be permanently deleted.")
+        if s.delete_failed == s.note_id && s.note_id > 0 {
+            text(mut v, "failure", "Bookmark could not be deleted. Try again or cancel.", 13.0, DANGER, ui.FACE_MEDIUM)
+            fit_cell(mut v, "reason", s.bookmark_error, 484.0, 13.0, SUB, ui.FACE_MEDIUM)
+        }
         dialog_action(mut v, "Delete", .Danger, .Confirm)
     } else {
         v.field("note", "Add a note (optional)", s.note, ui.FieldSpec { w: .Fill, h: px(36.0), style: input_style(mut v) }) {
             move text => .NoteText(move text)
         }
         v.on_key(.Enter, ui.Mods {}, .Confirm)
-        dialog_action(mut v, if s.note_id > 0 { "Save changes" } else { "Save bookmark" }, .Primary, .Confirm)
+        if s.bookmark_failed {
+            text(mut v, "failure", "Bookmark not saved. Your draft is still here.", 13.0, DANGER, ui.FACE_MEDIUM)
+            fit_cell(mut v, "reason", s.bookmark_error, 484.0, 13.0, SUB, ui.FACE_MEDIUM)
+        }
+        let save = if s.note_id > 0 { "Save changes" } else { "Save bookmark" }
+        dialog_action(mut v, if s.bookmark_failed { "Try again" } else { save }, .Primary, .Confirm)
     }
 }
 

@@ -21,6 +21,6 @@ trap cleanup EXIT
 touch "$file"
 mkdir "$folder"
 xcrun clang -std=c23 -fobjc-arc -Wall -Wextra -Werror \
-  -framework Foundation -framework AppKit \
+  -framework Foundation -framework AppKit -framework QuartzCore \
   scripts/test-drop.m native/desktop.m -o "$work/test-drop"
 "$work/test-drop" "$file" "$folder"

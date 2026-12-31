@@ -4,6 +4,9 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <sys/file.h>
+#include <stdio.h>
+#include <string.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -242,6 +245,20 @@ void deye_start_error(const uint8_t *bytes, size_t length) {
     }
 }
 
+int32_t deye_save_error(const uint8_t *bytes, size_t length, int32_t retry) {
+    @autoreleasepool {
+        NSAlert *alert = [NSAlert new];
+        alert.alertStyle = NSAlertStyleCritical;
+        alert.messageText = @"Deadeye couldn’t save all changes";
+        alert.informativeText = [[NSString alloc] initWithBytes:bytes length:length
+            encoding:NSUTF8StringEncoding] ?: @"Check free space and folder permissions.";
+        if (retry) [alert addButtonWithTitle:@"Try Again"];
+        [alert addButtonWithTitle:retry ? @"Quit Anyway" : @"Quit"];
+        NSModalResponse response = [alert runModal];
+        return retry && response == NSAlertFirstButtonReturn;
+    }
+}
+
 @interface DeadeyeDropTarget : NSView
 @property(nonatomic,strong) NSMutableArray<NSData *> *paths;
 @property(nonatomic) BOOL hovering;
@@ -422,6 +439,16 @@ uint64_t deye_drop(uint8_t *out, size_t capacity) {
         [target.paths removeObjectAtIndex:0];
         return item.length;
     }
+}
+
+// Publish the first SQLite header without ever replacing a library. Both
+// names belong to the same already-open directory.
+int32_t deye_library_publish_new(int32_t dir, const uint8_t *leaf, size_t length) {
+    if (!length || length > NAME_MAX || memchr(leaf, '/', length) || memchr(leaf, 0, length)) return -1;
+    char name[NAME_MAX + 1];
+    memcpy(name, leaf, length);
+    name[length] = 0;
+    return renameatx_np(dir, name, dir, "library.sqlite3", RENAME_EXCL);
 }
 
 // An advisory lock excludes a second editor, including a second CLI import.

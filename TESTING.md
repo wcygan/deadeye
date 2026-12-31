@@ -95,6 +95,7 @@ Point `DEADEYE_EXE` at the release executable. The scripts create disposable lib
 ```sh
 scripts/test-workers.sh "$demo"
 scripts/test-recovery.py "$demo"
+scripts/test-integrity.py
 scripts/verify-review.py "$demo" --width 1080 --player 1 --death 1
 scripts/verify-review.py "$demo" --width 1440 --player 1 --death 1
 ```
@@ -103,7 +104,9 @@ The worker test checks cancellation and recovery, a blocked cache destination, c
 
 [The recovery test](scripts/test-recovery.py) moves a disposable demo and limits file size during offline reimport to force a partial write to SQLite’s write-ahead log. The import must fail explicitly. After reopening, the original path, favorite, resume position, review history, note and settings must remain intact. One unrestricted retry must update the path without duplicating the match. The test checks SQLite integrity, foreign keys and both recording checksums. It simulates a short write without filling the disk.
 
-[The offline review](scripts/verify-review.py) denies network access, selects a player and death through the displayed controls, plays the lead-in, switches perspectives and saves a note. It tests session restore, then opens the bookmark with restore disabled. Before the third restart it saves a different player and tick and flips one bit in the replay cache. Opening the bookmark with restore disabled must rebuild the original cache bytes and pause at the saved match, player, round and tick. The test checks that SQLite still contains exactly one match and the original note, verifies database integrity and compares the source checksum. Intermediate screenshots stay private.
+[The integrity test](scripts/test-integrity.py) checks a healthy library, a missing file, damaged and stale indexes, foreign and newer databases, and a bookmark whose match is missing. That bookmark exists only in the write-ahead log. The test checks that the diagnostic sees it and that import stops before creating worker directories.
+
+[The offline review](scripts/verify-review.py) denies network access, selects a player and death through the displayed controls, plays the lead-in and switches perspectives. A temporary SQLite trigger rejects the first bookmark save. The test checks that no note was written, removes the trigger and retries from the same editor without retyping. It tests session restore, then opens the bookmark with restore disabled. Before the third restart it saves a different player and tick and flips one bit in the replay cache. Opening the bookmark with restore disabled must rebuild the original cache bytes and pause at the saved match, player, round and tick. The test checks that SQLite still contains exactly one match and one copy of the original note, verifies database integrity and compares the source checksum. Intermediate screenshots stay private.
 
 ## Performance regression checks
 

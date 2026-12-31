@@ -36,6 +36,7 @@ def checksum(path):
 def verify(args, folder):
     exe = Path(os.environ.get("DEADEYE_EXE", ROOT / "deadeye")).resolve()
     home = folder / "home"
+    db = home / "library.sqlite3"
     env = dict(os.environ, DEADEYE_HOME=str(home), DEADEYE_CTL_TIMEOUT_MS="8000")
     sandbox = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", str(exe)]
     check(exe.is_file() and args.demo.is_file(), "Build the release and supply one real demo.")
@@ -45,12 +46,17 @@ def verify(args, folder):
                             env=env, capture_output=True, timeout=90)
     check(result.returncode == 0, "Offline import failed.")
 
-    def control(*parts):
+    def control(*parts, expected_error=None):
         r = subprocess.run([str(ROOT / "scripts/ctl.sh"), *map(str, parts)],
                            capture_output=True, env=env, timeout=15)
         check(r.returncode == 0 and r.stdout, f"Control {parts[0]} failed.")
         reply = json.loads(r.stdout)
-        check(reply.get("ok") and "state" in reply, f"Live command {parts[1] if parts[0] == 'review' else parts[0]} was rejected.")
+        check("state" in reply, "Missing live command state.")
+        if expected_error is None:
+            check(reply.get("ok"), f"Live command {parts[1] if parts[0] == 'review' else parts[0]} was rejected.")
+        else:
+            check(reply.get("ok") is False and reply.get("message") == expected_error,
+                  "Deadeye did not report the rejected bookmark save.")
         return reply
 
     def ready(page, rendered=False):
@@ -125,10 +131,22 @@ def verify(args, folder):
         same(review("mark"), event)
         review("note", NOTE)
         shot("note")
+        # Commit the trigger before pressing Save so the app sees the fault.
+        with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, isolation_level=None)) as conn:
+            conn.execute("""CREATE TRIGGER reject_bookmark BEFORE INSERT ON notes
+                            BEGIN SELECT RAISE(ABORT, 'test write failure'); END""")
+            try:
+                rejected = control("review", "save", expected_error="Review action failed")
+                same(rejected["state"], event)
+                check(conn.execute("SELECT count(*) FROM notes").fetchone() == (0,),
+                      "A rejected save left a bookmark behind.")
+                shot("save-failed")
+            finally:
+                conn.execute("DROP TRIGGER reject_bookmark")
+        # Retry without reopening the editor or retyping the draft.
         same(review("save"), event)
 
     def check_library():
-        db = home / "library.sqlite3"
         # SQLite may need to recreate WAL sidecars after a clean exit.
         # Open only the existing disposable database and forbid SQL writes.
         with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
@@ -183,7 +201,7 @@ def verify(args, folder):
     check(checksum(cache) == original, "Rebuild did not restore the replay cache.")
     check_library()
     check(checksum(args.demo) == source, "Source demo changed.")
-    print("Passed offline review, 320-tick lead-in, 2D, Follow, Eyes, note, three restarts, "
+    print("Passed offline review, 320-tick lead-in, 2D, Follow, Eyes, rejected save and retry, three restarts, "
           "bookmark recovery, SQLite integrity and source checksum.")
 
 

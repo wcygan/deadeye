@@ -142,6 +142,42 @@ fn App.overlay(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+// Keep save problems separate from short-lived import and playback notices.
+// Retry buttons read current state. Never queue another insert, toggle or delete.
+priv fn App.save_warnings(s: App, mut v: ui.View<Msg>) {
+    if s.catalog_stale {
+        v.row("stale", warning_row(mut v)) { mut v =>
+            text(mut v, "message", "Change saved. The library could not refresh.", 13.0, INK, ui.FACE_MEDIUM)
+            small(mut v, "reload", "Reload library", .Button, .Request(.ReloadCatalog))
+        }
+    }
+    if !s.favorite_failed.is_empty() {
+        v.row("favorite", warning_row(mut v)) { mut v =>
+            text(mut v, "message", "Favorite unchanged. ${s.favorite_error}", 13.0, INK, ui.FACE_MEDIUM)
+            icon_button(mut v, "dismiss", "xmark", "Dismiss favorite warning", .Bare, .DismissSaveWarning)
+        }
+    }
+    if s.settings_failed {
+        v.row("settings", warning_row(mut v)) { mut v =>
+            text(mut v, "message", "Some settings could not be saved. ${s.settings_error}", 13.0, INK, ui.FACE_MEDIUM)
+            small(mut v, "retry", "Try again", .Button, .Request(.Settings))
+        }
+    }
+    if s.session_failed || s.position_failed {
+        let label = if s.session_failed && s.position_failed { "Session and replay position" }
+            else if s.session_failed { "Session" } else { "Replay position" }
+        v.row("autosave", warning_row(mut v)) { mut v =>
+            symbol(mut v, "state", "exclamationmark.triangle.fill", 15.0, DANGER)
+            text(mut v, "message", "$label not saved. Check disk space and folder permissions. Retrying automatically.", 13.0, INK, ui.FACE_MEDIUM)
+        }
+    }
+}
+
+priv fn warning_row(mut v: ui.View<Msg>) -> ui.Box {
+    ui.Box { w: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 6.0),
+        style: panel(mut v, RAISED, DANGER, 8.0) }
+}
+
 impl ui.App<Msg> for App {
     fn draw(s: App, mut v: ui.View<Msg>) {
         let locked = s.replay_locked()
@@ -161,8 +197,16 @@ impl ui.App<Msg> for App {
                     v.image("base", ui.Size { w: layout.width, h: ROUNDS_H + BUTTONS_H }, s.radar.bars)
                 }
             }
+            let warnings = s.catalog_stale || s.settings_failed || s.session_failed || s.position_failed || !s.favorite_failed.is_empty()
+            let in_list = s.page == .Settings || s.page == .Library || s.page == .Imports || s.page == .Saved
             v.col("content", ui.Box.fill()) { mut v =>
                 if !fullscreen_3d && s.page != .Welcome { s.header(mut v) }
+                // Shrink the scroll viewport so every control stays reachable.
+                if warnings && in_list {
+                    v.col("save-warnings", ui.Box { h: .Hug, align: .Center, gap: 5.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                        s.save_warnings(mut v)
+                    }
+                }
                 match s.page {
                     .Welcome => s.welcome_view(mut v)
                     .Library | .Imports => s.library_view(mut v)
@@ -173,6 +217,15 @@ impl ui.App<Msg> for App {
                 }
             }
             if s.hud.enabled && s.page.playback() && s.review.ready() && !locked { s.perf_overlay(mut v) }
+            // Preserve fixed replay geometry and keep warnings below modal dialogs.
+            if warnings && !in_list && !s.dropping && s.loading.is_empty() && s.dialog == .None {
+                let bottom = if s.page.playback() { ROUNDS_H + BUTTONS_H + 12.0 }
+                    else if !s.notice.is_empty() { 64.0 } else { 14.0 }
+                v.col("save-warnings", ui.Box { h: .Fill, align: .Center, justify: .End, gap: 5.0,
+                    pad: ui.Insets { left: 16.0, right: 16.0, bottom } }) { mut v =>
+                    s.save_warnings(mut v)
+                }
+            }
             if s.dropping || !s.loading.is_empty() || s.dialog != .None { s.overlay(mut v) }
             else if s.page == .Radar && s.review.ready() && s.preview.is_some() { s.hover_track(mut v) }
             if !s.notice.is_empty() && !s.dropping && s.loading.is_empty() {

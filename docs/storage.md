@@ -14,6 +14,23 @@ The date shown in the library is the source file's modification date in UTC. A m
 
 Deadeye remembers the search text, selected map, Favorites filter and sort order when you quit normally. Clear the search before quitting if you prefer to start with an empty field. If a map disappears from the library, Deadeye drops that map filter on relaunch. An empty library keeps only the sort order so the next recording will be visible.
 
+## Check a library
+
+At startup and before a command-line import, Deadeye checks an existing library's identity and schema version, runs SQLite's `integrity_check` and `foreign_key_check`, and reads the catalog. These checks can catch a damaged index or a bookmark pointing to a missing match. Deadeye checks older supported libraries before upgrading them.
+
+To check a library without opening the app, quit Deadeye and run one of these commands from the repository root. The second checks a separate copy.
+
+```sh
+./deadeye --check-library
+DEADEYE_HOME="/path/to/library-copy" ./deadeye --check-library
+```
+
+The check leaves the database and committed changes in the write-ahead log intact. For a read-only backup, copy `library.sqlite3` and all accompanying files into a private, writable folder. Make the copies writable too, since SQLite may need write access for locks and shared memory.
+
+The command prints `Library integrity check passed.` and exits with status 0 on success. It checks only the database. It never creates, upgrades or repairs a library.
+
+If the check fails, confirm the folder and file permissions. The command rejects missing, uninitialized, damaged and unrelated databases. A newer schema requires a compatible version of Deadeye. If you suspect damage, preserve the entire folder and check a separate backup before following the [restore instructions](#keep-your-reviews).
+
 ## Database design
 
 [The catalog](../app/library.blood) uses Blood's `bsqlite` package. Only the desktop process writes the database. It opens the library under the writer lock, reads matches, notes and settings in one transaction and builds searchable text. After an import commits, the app replaces only the affected rows and their search text, then sorts the visible indices once. Relinking a match preserves its favorite, review cursor, note count and position in insertion order. Browsing the list does not read any replay files.
@@ -32,7 +49,9 @@ On macOS, each connection enables foreign keys and uses a fully synchronized wri
 
 ### Schema upgrades
 
-Deadeye identifies its SQLite files with application ID `0x44455945` and tracks the schema in `user_version`. It initializes an empty database and applies all pending upgrades in one transaction. An unrelated database, malformed file or newer version produces an error. Keep a copy of an unreadable library before attempting recovery. For a newer schema, reopen it with a version of Deadeye that supports it.
+On macOS, Deadeye holds the writer lock while it prepares a blank SQLite database in a private temporary file with write-ahead logging enabled. It [renames the file](../native/desktop.m) to `library.sqlite3` using `renameatx_np` with `RENAME_EXCL`, so it cannot overwrite a library that appeared during setup. If setup stops before the schema transaction commits, the next launch can resume from a valid blank database. Deadeye refuses a zero-byte file or a missing database with leftover journal or shared-memory files.
+
+Deadeye identifies its SQLite files with application ID `0x44455945` and tracks the schema in `user_version`. It creates the initial schema and applies pending upgrades in one transaction. An unrelated database, malformed file or newer version produces an error. Keep a copy of an unreadable library before attempting recovery. For a newer schema, reopen it with a version of Deadeye that supports it.
 
 | Version | Change |
 | --- | --- |

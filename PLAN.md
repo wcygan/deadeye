@@ -11,6 +11,8 @@ The release test is a real, offline review. Find a player, open a death five sec
 - [x] Open a player’s death, replay the lead-in, switch perspective and restore a saved bookmark after restart in the [offline review](scripts/verify-review.py).
 - [x] Measure import, seek, playback and live frame costs with the [performance gate](scripts/perf-gate.sh). Expose the replay HUD with **P** and `--perf-hud`. Track measured results and remaining targets in [performance checks](docs/performance.md).
 - [x] Persist the library, filters, favorites, resume position and timestamped notes. The packaged app reopened a saved player and exact tick after restart.
+- [x] Show [save failures](docs/guide.md#if-a-save-fails), keep rejected bookmark drafts open and distinguish a failed write from a saved change that needs a library reload.
+- [x] Check the existing library before upgrades and imports. Provide a [read-only integrity check](docs/storage.md#check-a-library) for the current library or a backup.
 - [x] Verify player statistics, round boundaries, economy and team identities through side changes. Independent checks covered 4,084 rounds.
 - [x] Connect the scoreboard and event list to deterministic playback with exact marker selection, time controls, utility, floor and camera controls.
 - [x] Add evidence panels for sightlines, trades, control, movement, utility and engagement patterns, plus 3D tactical overlays (wall-only X-ray outlines, 60 ms bullet tracers, muzzle glows, 3D analysis rays and stacked Name+HP tags). Link opening paths across rounds and recordings.

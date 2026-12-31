@@ -309,27 +309,77 @@ fn App.drops(mut s: App, j: Lanes) -> bool needs { Desktop } {
 fn App.requested(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
     needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, deadeye.perspective.Metal } {
     if s.tasks.is_empty() { return false }
-    let ops = std.mem.take(mut s.tasks)
-    for op in ops {
-        s.confirming = false
-        if (try s.do_request(j, op, mut sh)) is .Err(e) { s.post(e.message, true) }
-    }
+    let _ = s.dispatch_requests(j, mut sh)
     true
 }
 
-// A notice on a closing window is invisible. Report the first write error
-// after giving every other queued write a chance to commit.
-fn App.flush_requests(mut s: App, j: Lanes, mut sh: ui.Window)
-    needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, deadeye.perspective.Metal }
-    fails { deadeye.library.Error } {
+// A previous, unrelated notice must not determine the result of a live command.
+priv fn App.dispatch_requests(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
+    needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, deadeye.perspective.Metal } {
     let ops = std.mem.take(mut s.tasks)
-    let first: Option<deadeye.library.Error> = .None
+    let ok = true
+    for op in ops {
+        s.confirming = false
+        if (try s.do_request(j, op, mut sh)) is .Err(e) {
+            s.request_failed(op, e.message)
+            ok = false
+        }
+    }
+    ok
+}
+
+struct QuitIssues {
+    once: str = ""
+    note_too_long: bool = false
+    retry: str = ""
+}
+
+fn QuitIssues.message(issues: QuitIssues) -> str {
+    let message = issues.once.clone()
+    if issues.note_too_long { message.push("Bookmark unsaved. The note exceeds 2,048 bytes.\n") }
+    message.push(issues.retry)
+    message.trim()
+}
+
+// Keep non-repeatable errors across attempts. Never replay a deletion, toggle,
+// or a bookmark that committed before the catalog failed to refresh.
+fn App.flush_requests(mut s: App, j: Lanes, mut sh: ui.Window, mut issues: QuitIssues)
+    needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, deadeye.perspective.Metal } {
+    let ops = std.mem.take(mut s.tasks)
+    let settings = s.settings_failed
     for op in ops {
         if !op.persistent() { continue }
         s.confirming = false
-        if (try s.do_request(j, op, mut sh)) is .Err(e) && first.is_none() { first = .Some(move e) }
+        // Coalesce settings and the final playback position on exit.
+        if op is .Settings { settings = true; continue }
+        if op is .Checkpoint { continue }
+        if (try s.do_request(j, op, mut sh)) is .Err(e) {
+            if op is .Save { .. } && s.dialog == .Note { s.bookmark_error = e.message.clone(); continue }
+            let label = match op {
+                .Save { .. } | .DeleteNote { .. } => "Bookmark"
+                .Favorite { .. } => "Favorite"
+                _ => "Library"
+            }
+            issues.once.push("$label — ${e.message}\n")
+        }
     }
-    if move first is .Some(e) { fail e }
+    issues.note_too_long = s.bookmark_failed && s.dialog == .Note && s.note.trim().len() > 2048
+    if s.bookmark_failed && s.dialog == .Note && !issues.note_too_long {
+        issues.retry.push("Bookmark unsaved. ${s.bookmark_error}\n")
+    }
+    if settings && (try s.do_request(j, .Settings, mut sh)) is .Err(e) {
+        issues.retry.push("Settings — ${e.message}\n")
+    }
+    if (try s.persist()) is .Err(e) {
+        if s.review.mark_dirty { issues.retry.push("Playback position — ${e.message}\n") }
+        else { issues.once.push("Bookmark details — ${e.message}\n") }
+    }
+    if (try s.save_filters()) is .Err(e) { issues.retry.push("Library filters — ${e.message}\n") }
+}
+
+fn App.retry_writes(mut s: App, mut issues: QuitIssues) {
+    issues.retry = ""
+    if s.bookmark_failed && s.dialog == .Note && !issues.note_too_long { s.confirm() }
 }
 
 // Key-up can commit a new scene while poll_inputs is routing the same batch.
@@ -489,7 +539,11 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
             break
         }
         if !scripted && now - s.last_save_ns > 5_000_000_000 && s.review.mark_dirty && !s.review.running {
-            if (try s.persist()) is .Err(e) { s.post(e.message, true); changed = true }
+            let was_failed = s.position_failed
+            if (try s.persist()) is .Err(e) {
+                if !s.position_failed { s.post(e.message, true) }
+                changed = true
+            } else if was_failed != s.position_failed { changed = true }
             s.last_save_ns = now
         }
         if !headless && opt.pace == 0 {
@@ -497,8 +551,9 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                 if poll_dev_command(s.root) is .Some(cmd) {
                     let t0 = std.perf.now_ns()
                     let out = if cmd.action == "review" { s.dev_review(mut w, cmd) } else { s.execute_dev_command(j, cmd) }
-                    if cmd.action == "review" && out.ok && s.requested(j, mut sh) {
-                        if s.error { out.ok = false; out.message = "Review action failed" }
+                    if cmd.action == "review" && out.ok && !s.dispatch_requests(j, mut sh) {
+                        out.ok = false
+                        out.message = "Review action failed"
                     }
                     if !out.screenshot.is_empty() {
                         s.sync_world3d(mut sh, w.vp())
@@ -513,10 +568,12 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                     }
                     let snap = s.snapshot_session(w.vp().w, w.vp().h, now)
                     if !pending && s.loading.is_empty() {
-                        if !session.save(s.root, snap.clone()) {
+                        let was_failed = s.session_failed
+                        if !s.save_session(mut session, snap.clone()) {
                             out.ok = false
                             out.message = "Could not save the current session."
                         }
+                        if was_failed != s.session_failed { changed = true }
                     }
                     let ack = DevAck {
                         id: cmd.id,
@@ -532,7 +589,10 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                 }
             }
             if !pending && s.loading.is_empty() && session.due(s, w.vp().w, w.vp().h, now, w.is_dragging()) {
-                let _ = session.save(s.root, s.snapshot_session(w.vp().w, w.vp().h, now))
+                let was_failed = s.session_failed
+                let snap = s.snapshot_session(w.vp().w, w.vp().h, now)
+                let _ = s.save_session(mut session, move snap)
+                if was_failed != s.session_failed { changed = true }
             }
         }
         if changed { w.invalidate() }
@@ -716,14 +776,27 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
         s.world3d_loading = false
     }
     if !headless && opt.pace == 0 {
-        if (try s.flush_requests(j, mut sh)) is .Err(e) { opt.diagnostic(e.message, "Could not save local state."); result = 1 }
-        if (try s.persist()) is .Err(e) { opt.diagnostic(e.message, "Could not save local state."); result = 1 }
-        if (try s.save_filters()) is .Err(e) { opt.diagnostic(e.message, "Could not save local state."); result = 1 }
-        if !pending && s.loading.is_empty() {
-            if !write_session_atomic(s.root, s.snapshot_session(w.vp().w, w.vp().h, std.perf.now_ns())) {
-                std.sys.Stdio.eprintln("Could not save the current session.")
-                result = 1
+        let issues = QuitIssues {}
+        if s.session_failed && (pending || !s.loading.is_empty()) {
+            issues.once.push("The previous session could not be saved before loading the next match.\n")
+        }
+        loop {
+            s.flush_requests(j, mut sh, mut issues)
+            if !pending && s.loading.is_empty() {
+                let snap = s.snapshot_session(w.vp().w, w.vp().h, std.perf.now_ns())
+                if !write_session_atomic(s.root, snap) {
+                    issues.retry.push("Current session unsaved. Check free space and folder permissions.\n")
+                }
             }
+            let message = issues.message()
+            if message.is_empty() { break }
+            if s.dev_mode || opt.telemetry() ||
+                Desktop.save_error(ui.engine.shell_bytes(message).view_of(), if issues.retry.is_empty() { 0 } else { 1 }) == 0 {
+                opt.diagnostic(message, "Could not save local state.")
+                result = 1
+                break
+            }
+            s.retry_writes(mut issues)
         }
     }
     result
@@ -811,14 +884,13 @@ fn App.open_window(mut s: App, opt: Start) -> ui.Window
 
 fn window(root: str, opt: Start, mut j: Lanes, batch: Discovered, start: u64) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host,
         Desktop, deadeye.telemetry.TelemetryHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
-    let dev_env = (std.sys.Env.var("DEADEYE_DEV") ?? "") == "1"
     let s = App {
         root: root.clone(),
         resources: resource_dir(),
         cli_packs: opt.packs.clone(),
         cli_quality: if opt.quality_set { .Some(opt.quality) } else { .None },
         cli_xray: opt.xray,
-        dev_mode: opt.dev || dev_env,
+        dev_mode: opt.dev,
         res_start: deadeye.telemetry.capture_resource_snapshot(),
     }
     for file in batch.files { s.queue.cache_scan.expect(file.size) }
@@ -1085,7 +1157,7 @@ fn cli_dedup_textures(args: [str]) -> u8 needs { std.sys.Host, Desktop } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, std.os.Libc, Desktop, deadeye.telemetry.TelemetryHost, deadeye.ingest.WorkerHost } {
+    provide { std.tasks.PoolTasks, std.os.Libc, Desktop, deadeye.telemetry.TelemetryHost, deadeye.ingest.WorkerHost, deadeye.library.LibraryHost } {
         let start = std.perf.now_ns()
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--icon" { return app_icon(args[1]) }
@@ -1099,8 +1171,19 @@ pub fn main() -> u8 needs { std.sys.Host } {
         if !args.is_empty() && args[0] == "--pack-shared" { return cli_pack_shared(args.view_of()) }
         if !args.is_empty() && args[0] == "--dedup-textures" { return cli_dedup_textures(args.view_of()) }
         let root = app_root()
+        // A diagnostic must never initialize a missing library or run a migration.
+        if !args.is_empty() && args[0] == "--check-library" {
+            if args.len() != 1 { std.sys.Stdio.eprintln("Usage: deadeye --check-library"); return 2 }
+            if (try deadeye.library.check_library(root)) is .Err(e) {
+                std.sys.Stdio.eprintln(e.message)
+                return 1
+            }
+            if (try std.sys.Stdio.write_out("Library integrity check passed.\n")).is_err() { return 1 }
+            return 0
+        }
         let home = std.sys.home_dir() ?? ""
         let opt = start_options(args.view_of())
+        if (std.sys.Env.var("DEADEYE_DEV") ?? "") == "1" { opt.dev = true }
         if opt.help || !opt.problem.is_empty() {
             if !opt.problem.is_empty() { std.sys.Stdio.eprintln(opt.problem) }
             show_usage()
@@ -1115,6 +1198,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return opt.failed("This library is already open or unavailable. Close the other Deadeye window and try again.")
         }
         defer Desktop.unlock(fd)
+        if (try deadeye.library.prepare_library(root)) is .Err(e) {
+            if opt.batch { opt.diagnostic(e.message, "Could not open the import library."); return 2 }
+            return opt.failed(e.message)
+        }
         let width = std.num.max(std.tasks.Tasks.width(), 1u64)
         let requested = std.num.parse_u64(std.sys.Env.var("DEADEYE_WORKERS") ?? "") ?? (width / 3)
         let j = Lanes.new()

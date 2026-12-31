@@ -144,9 +144,9 @@ priv fn database_error(e: bsqlite.Error) -> Error {
         .Io => "Cannot access the library. Check that the application folder is writable."
         .Full => "The library is full. Free up disk space and try again."
         .Unsupported => "This library version requires a newer version of Deadeye."
-        .InvalidHeader | .Truncated | .Corrupt => "Cannot read library.sqlite3. Check the file or restore a backup."
+        .InvalidHeader | .Truncated | .Corrupt => "Cannot read library.sqlite3. Keep a copy of the library folder before restoring a backup."
         .NotFound => "This match or note is no longer in the library."
-        .Constraint => "The library could not save this change. Check for saved moments before removing a match."
+        .Constraint => "The library rejected this change."
         _ => "Library error (${bsqlite.error_text(e)})."
     }
     Error { message }
@@ -162,10 +162,95 @@ pub linear struct CheckedLibrary { db: bsqlite.Database, version: i64 }
 
 pub fn CheckedLibrary.empty(c: CheckedLibrary) -> bool { c.version == 0 }
 
+@derive(Copy)
+priv enum Check { Startup, Operation, Inspect }
+
+// A missing file can be initialized. An existing empty or truncated file
+// might be a damaged library, so never treat it as a first launch.
+priv fn library_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind != .File { fail database_error(.Io) }
+            if st.len == 0 {
+                fail Error { message: "library.sqlite3 is empty. Keep the library folder intact. Restore a backup or choose a new folder for a first setup." }
+            }
+            true
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail database_error(.Io) }
+            // An absent database with a surviving journal is not a new library.
+            // The pager can discard these files if allowed to initialize here.
+            for suffix in ["-wal", "-journal", "-shm"] {
+                match (try std.sys.Fs.lstat("$path$suffix")) {
+                    .Ok(_) => fail Error { message: "library.sqlite3 is missing. Keep the remaining files together and restore a complete backup." }
+                    .Err(err) => if !(err.kind is .NotFound) { fail database_error(.Io) }
+                }
+            }
+            false
+        }
+    }
+}
+
+pub extern service LibraryHost {
+    fn publish_new(dir: i32, leaf: [u8]) -> i32 = "deye_library_publish_new"
+}
+
+// Never expose a zero-byte file at the catalog path. If the first import
+// dies before the schema transaction, the next launch sees either no file
+// or a complete blank SQLite database. Exclusive publication cannot replace
+// a library that appeared while the header was being prepared.
+priv fn publish_empty(root: str, path: str) needs { std.sys.Fs, LibraryHost } fails { Error, std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail database_error(.Io) }
+    std.sys.Fs.make_dir_all(root)?
+    let stage = std.sys.AtomicFile.create(path, 384)?
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move stage)
+    let renamed = false
+    defer { if !renamed { std.sys.Fs.remove_os(tmp)? } }
+    std.sys.Fs.close(move fd)?
+    let name = tmp.to_str() ?? ""
+    if name.is_empty() { fail database_error(.Io) }
+    try {
+        let db = bsqlite.Database.open_rw(name)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+    } catch { e => fail database_error(e) }
+    if std.sys.Fs.stat(name)?.len == 0 || library_exists(path)? { fail database_error(.Io) }
+    // rename_os would replace an existing file. A hard link can outlive
+    // the process and leave an alias to the user’s growing database.
+    let dir = std.sys.Fs.open(root, .Read)?
+    defer std.sys.Fs.close_quiet(move dir)
+    if !std.sys.Fs.allow_native_child_mutations(dir) { fail database_error(.Io) }
+    let .Some(leaf) = tmp.file_name() else { fail database_error(.Io) }
+    let rc = LibraryHost.publish_new(dir.borrow().raw_fd(), leaf)
+    if rc != 0 { fail database_error(.Io) }
+    renamed = true
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+}
+
+/// Called under Deadeye's writer lock, before either desktop or batch startup.
+pub fn prepare_library(root: str) needs { std.sys.Fs, LibraryHost } fails { Error } {
+    if root.is_empty() { fail database_error(.Io) }
+    let path = std.path.join(root, "library.sqlite3")
+    if library_exists(path)? { return }
+    try { publish_empty(root, path)? } catch {
+        std.sys.IoError { .. } => fail database_error(.Io)
+        e => fail e
+    }
+}
+
 pub fn CheckedLibrary.open(root: str) -> CheckedLibrary needs { std.sys.Fs } fails { Error } {
+    open_checked(root, .Startup)?
+}
+
+priv fn open_checked(root: str, check: Check) -> CheckedLibrary needs { std.sys.Fs } fails { Error } {
     if root.is_empty() { fail Error { message: "Choose a folder for the match library." } }
-    let db = try { bsqlite.Database.open_rw(std.path.join(root, "library.sqlite3"))? } catch { e => fail database_error(e) }
-    match (try check_version(mut db)) {
+    let path = std.path.join(root, "library.sqlite3")
+    let exists = library_exists(path)?
+    if !exists && check is .Inspect { fail Error { message: "No library.sqlite3 found. Check the library folder." } }
+    let db = try {
+        if check is .Inspect { bsqlite.Database.open(path)? } else { bsqlite.Database.open_rw(path)? }
+    } catch { e => fail database_error(e) }
+    match (try preflight(mut db, check, exists)) {
         .Ok(version) => CheckedLibrary { db: move db, version }
         .Err(e) => {
             bsqlite.Database.close(move db)
@@ -188,13 +273,20 @@ pub fn Connection.open(root: str) -> Connection needs { std.sys.Fs } fails { Err
     CheckedLibrary.finish(move checked)?
 }
 
+// Short-lived save and reload connections still validate ownership and
+// version. Do not rescan all indexes for every cursor or preference write.
+priv fn reopen(root: str) -> Connection needs { std.sys.Fs } fails { Error } {
+    let checked = open_checked(root, .Operation)?
+    CheckedLibrary.finish(move checked)?
+}
+
 pub fn Connection.close(move c: Connection) needs { std.sys.Fs } {
     let Connection { db } = move c
     bsqlite.Database.close(move db)
 }
 
 priv fn access<T>(root: str, work: |mut bsqlite.Database| -> Result<T, bsqlite.Error> from { work }) -> T needs { std.sys.Fs } fails { Error } {
-    let c = Connection.open(root)?
+    let c = reopen(root)?
     defer Connection.close(move c)
     match work(mut c.db) { .Err(e) => fail database_error(e), .Ok(v) => move v }
 }
@@ -247,7 +339,6 @@ priv fn add_timers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
 }
 
 priv fn check_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("PRAGMA foreign_keys=ON")?
     let app = first(db.returning("PRAGMA application_id")?)?
     let version = first(db.returning("PRAGMA user_version")?)?
     if app == 0 && version == 0 {
@@ -257,6 +348,45 @@ priv fn check_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fail
     }
     if version > VERSION { fail .Unsupported }
     version
+}
+
+// Check both the data structures and the relationships. A successful
+// PRAGMA call may return error rows containing private data. Never log them.
+priv fn verify_integrity(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result = db.query("PRAGMA integrity_check")?
+    if result.rows.len() != 1 || result.rows[0].vals.len() != 1 ||
+        string(result.rows[0].vals[0])? != "ok" { fail .Corrupt }
+    if !db.query("PRAGMA foreign_key_check")?.is_empty() { fail .Corrupt }
+}
+
+priv fn preflight(mut db: bsqlite.Database, check: Check, exists: bool) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !(check is .Inspect) { let _ = db.exec("PRAGMA foreign_keys=ON")? }
+    let version = check_version(mut db)?
+    if version == 0 {
+        // A crash during first launch may leave a valid empty SQLite file
+        // between enabling WAL and committing the schema.
+        if check is .Inspect { fail .InvalidHeader }
+        if exists { verify_integrity(mut db)? }
+        return 0
+    }
+    // Startup will read a current WAL catalog immediately after open. Only
+    // decode it here if inspecting it or about to change the on-disk format.
+    let to_wal = std.path.host_flavor() == .Posix && !(check is .Inspect)
+        && !(db.query("PRAGMA journal_mode")?.cell(0, 0) is .Some(mode) && mode.as_str() == .Some("wal"))
+    if version < VERSION || to_wal || !(check is .Operation) {
+        db.transaction { mut tx =>
+            verify_integrity(mut tx)?
+            if version < VERSION || to_wal || check is .Inspect { let _ = read_catalog(mut tx, version)? }
+        }?
+    }
+    version
+}
+
+/// Check an existing library without initializing, migrating or repairing it.
+pub fn check_library(root: str) needs { std.sys.Fs } fails { Error } {
+    let CheckedLibrary { db, version: _ } = open_checked(root, .Inspect)?
+    bsqlite.Database.close(move db)
 }
 
 priv fn migrate(mut db: bsqlite.Database, version: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -328,9 +458,10 @@ priv fn valid(e: Entry) -> bool {
         && e.round_seconds >= 0 && e.bomb_seconds >= 0 && e.build >= 0
 }
 
-priv const MATCH_COLUMNS: str = "
+priv const ORIGINAL_COLUMNS: str = "
     digest, path, bytes, mtime, map, team_a, team_b, score_a, score_b,
-    rounds, players, favorite, tick, player, reviewed, round_seconds, bomb_seconds, partial, build"
+    rounds, players, favorite, tick, player, reviewed"
+priv const MATCH_COLUMNS: str = "$ORIGINAL_COLUMNS, round_seconds, bomb_seconds, partial, build"
 
 priv fn read_match(v: [bsqlite.OwnedVal]) -> Entry fails { bsqlite.Error } {
     if v.len() != 19 { fail .Corrupt }
@@ -346,7 +477,8 @@ priv fn read_match(v: [bsqlite.OwnedVal]) -> Entry fails { bsqlite.Error } {
     move e
 }
 
-priv const NOTE_COLUMNS: str = "id, digest, tick, player, round_no, body, player_name"
+priv const ORIGINAL_NOTE_COLUMNS: str = "id, digest, tick, player, round_no, body"
+priv const NOTE_COLUMNS: str = "$ORIGINAL_NOTE_COLUMNS, player_name"
 
 priv fn read_note(v: [bsqlite.OwnedVal]) -> Note fails { bsqlite.Error } {
     if v.len() != 7 { fail .Corrupt }
@@ -358,9 +490,16 @@ priv fn read_note(v: [bsqlite.OwnedVal]) -> Note fails { bsqlite.Error } {
     move note
 }
 
-priv fn read_catalog(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
-    let matches = db.query("SELECT $MATCH_COLUMNS FROM matches ORDER BY rowid DESC")?
-    let notes = db.query("SELECT $NOTE_COLUMNS FROM notes ORDER BY id DESC")?
+priv fn read_catalog(mut db: bsqlite.Database, version: i64 = VERSION) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Project the migration defaults while inspecting a legacy library.
+    let match_columns = match version {
+        1 => "$ORIGINAL_COLUMNS, 0, 0, 1, 0"
+        2 => "$ORIGINAL_COLUMNS, round_seconds, bomb_seconds, partial, 0"
+        _ => MATCH_COLUMNS
+    }
+    let note_columns = if version < 4 { "$ORIGINAL_NOTE_COLUMNS, ''" } else { NOTE_COLUMNS }
+    let matches = db.query("SELECT $match_columns FROM matches ORDER BY rowid DESC")?
+    let notes = db.query("SELECT $note_columns FROM notes ORDER BY id DESC")?
     let settings = db.query("SELECT name, value FROM settings")?
     let catalog = Catalog {
         entries: Vec.with_capacity(matches.rows.len()),
@@ -394,7 +533,7 @@ priv fn snapshot(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } fails
 
 /// Return one consistent snapshot for the UI. No file handle survives this call.
 pub fn load(root: str) -> Catalog needs { std.sys.Fs } fails { Error } {
-    let c = Connection.open(root)?
+    let c = reopen(root)?
     defer Connection.close(move c)
     c.load()?
 }
@@ -674,7 +813,7 @@ pub fn wal_bytes(root: str) -> u64 needs { std.sys.Fs } {
 /// Clearing the cache never calls this. Deletion is strictly catalog-local.
 /// Removal requires the bookmark count shown to the user and the matching snapshot.
 pub fn Catalog.remove(c: Catalog, root: str, key: str, confirmed: u64) needs { std.sys.Fs } fails { Error } {
-    let connection = Connection.open(root)?
+    let connection = reopen(root)?
     defer Connection.close(move connection)
     if (try delete_match(mut connection.db, key, confirmed, c)) is .Err(e) {
         if e is .Constraint { fail Error { message: "Bookmarks changed. Check this match before removing it." } }

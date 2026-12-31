@@ -59,7 +59,7 @@ fn Start.diagnostic(opt: Start, message: str, safe: str) needs { std.sys.Stdio }
 
 fn Start.failed(opt: Start, message: str) -> u8 needs { Desktop, std.sys.Stdio } {
     opt.diagnostic(message, "Deadeye could not open the library or display.")
-    if !opt.offscreen() && opt.pace == 0 { Desktop.start_error(ui.engine.shell_bytes(message).view_of()) }
+    if !opt.offscreen() && opt.pace == 0 && !opt.dev && !opt.telemetry() { Desktop.start_error(ui.engine.shell_bytes(message).view_of()) }
     1
 }
 
@@ -267,6 +267,7 @@ fn App.apply_start(mut s: App, opt: Start) -> str {
 fn show_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Deadeye for macOS   ·   Offline CS2 review")
     std.sys.Stdio.eprintln("  deadeye [files or folders]         Launch the app")
+    std.sys.Stdio.eprintln("  deadeye --check-library            Check the existing library without modifying it")
     std.sys.Stdio.eprintln("  deadeye --import FILE...           Import and print local match keys")
     std.sys.Stdio.eprintln("  deadeye --capture NEW.png          Render a native offscreen frame")
     std.sys.Stdio.eprintln("  deadeye --benchmark N              Measure N timeline clicks and playback steps")

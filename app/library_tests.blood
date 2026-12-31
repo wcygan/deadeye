@@ -227,7 +227,11 @@ test "migration preserves legacy notes and refuses newer schemas without overwri
             let _ = db.exec_params("INSERT INTO notes(digest,tick,player,round_no,body)
                 VALUES(?, 511, '3', 1, 'Anchor')", [text(KEY_A)])?
         }
+        let legacy = std.sys.Fs.read(file)?
+        check_library(dir.path())?
+        assert std.sys.Fs.read(file)? == legacy
         let c = load(dir.path())?
+        check_library(dir.path())?
         assert c.entries.len() == 1 && c.entries[0].partial && c.entries[0].build == 0
         assert c.entries[0].bomb_seconds == 0 && c.entries[0].round_seconds == 0
         assert c.notes[0].player_name.is_empty()
@@ -238,6 +242,7 @@ test "migration preserves legacy notes and refuses newer schemas without overwri
             let _ = db.exec("PRAGMA user_version=500")?
         }
         let bytes = std.sys.Fs.read(file)?
+        assert (try check_library(dir.path())).is_err()
         assert (try load(dir.path())).is_err()
         assert (try favorite(dir.path(), KEY_A, true)).is_err()
         assert std.sys.Fs.read(file)? == bytes
@@ -302,11 +307,162 @@ test "foreign or damaged databases stay untouched" {
             let _ = db.exec("CREATE TABLE unrelated(data TEXT); INSERT INTO unrelated VALUES('preserve')")?
         }
         let bytes = std.sys.Fs.read(file)?
+        assert (try check_library(dir.path())).is_err()
         assert (try load(dir.path())).is_err()
         assert std.sys.Fs.read(file)? == bytes
         std.sys.write_text(file, "unfinished")?
         assert (try load(dir.path())).is_err()
         assert std.sys.Fs.read_text(file)? == "unfinished"
+    }
+}
+
+test "a check never creates a missing library or initializes an existing empty file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        assert (try check_library(dir.path())).is_err() && !std.sys.Fs.exists(file)?
+        let wal = "$file-wal"
+        std.sys.write_text(wal, "remaining transactions")?
+        assert (try load(dir.path())).is_err() && !std.sys.Fs.exists(file)?
+        assert std.sys.Fs.read_text(wal)? == "remaining transactions"
+        std.sys.Fs.remove(wal)?
+        std.sys.write_text(file, "")?
+        assert (try check_library(dir.path())).is_err() && (try load(dir.path())).is_err()
+        assert std.sys.Fs.read(file)?.is_empty()
+    }
+}
+
+test "the first open publishes a complete header before schema creation" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, LibraryHost } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        prepare_library(dir.path())?
+        let checked = CheckedLibrary.open(dir.path())?
+        let fresh = checked.empty()
+        let CheckedLibrary { db, version: _ } = move checked
+        bsqlite.Database.close(move db)
+        assert fresh && std.sys.Fs.stat(file)?.len > 0
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        assert load(dir.path())?.entries.is_empty()
+        check_library(dir.path())?
+    }
+}
+
+test "first setup cannot replace a concurrent library" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, LibraryHost } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        let stage = dir.join("staged")?
+        std.sys.write_text(file, "already here")?
+        std.sys.write_text(stage, "new")?
+        let fd = std.sys.Fs.open(dir.path(), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert LibraryHost.publish_new(fd.borrow().raw_fd(), b"staged") != 0
+        assert std.sys.Fs.read_text(file)? == "already here" && std.sys.Fs.read_text(stage)? == "new"
+    }
+}
+
+test "an interrupted first setup with a healthy SQLite header can finish on restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE transient(x); DROP TABLE transient")?
+        }
+        let before = std.sys.Fs.read(file)?
+        assert (try check_library(dir.path())).is_err()
+        assert std.sys.Fs.read(file)? == before
+        assert load(dir.path())?.entries.is_empty()
+        check_library(dir.path())?
+    }
+}
+
+test "a dangling bookmark blocks upgrades before changing the library" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            initialize(mut db)?
+            let _ = db.exec("PRAGMA foreign_keys=OFF")?
+            let _ = db.exec_params("INSERT INTO notes(digest,tick,player,round_no,body)
+                VALUES(?, 512, '2', 1, 'Private note')", [text(KEY_A)])?
+            assert db.query("PRAGMA foreign_key_check")?.len() == 1
+        }
+        let before = std.sys.Fs.read(file)?
+        let .Err(problem) = try check_library(dir.path()) else { assert false; return }
+        assert !problem.message.contains("Private note") && !problem.message.contains(KEY_A)
+        assert (try load(dir.path())).is_err()
+        assert std.sys.Fs.read(file)? == before
+    }
+}
+
+test "an invalid current catalog row is rejected before switching journal mode" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        upsert(dir.path(), example(KEY_A))?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=DELETE; UPDATE matches SET favorite=42")?
+            assert db.query("PRAGMA journal_mode")?.cell(0, 0) is .Some(mode) && mode.as_str() == .Some("delete")
+            verify_integrity(mut db)?
+        }
+        let before = std.sys.Fs.read(file)?
+        assert (try check_library(dir.path())).is_err()
+        if (try Connection.open(dir.path())) is .Ok(c) {
+            Connection.close(move c)
+            assert false
+        }
+        assert std.sys.Fs.read(file)? == before
+    }
+}
+
+test "a readable index with the wrong key fails integrity checking before migration" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("library.sqlite3")?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer bsqlite.Database.close(move db)
+            initialize(mut db)?
+            let _ = db.exec("INSERT INTO settings VALUES('checkme1','saved')")?
+        }
+        check_library(dir.path())?
+        // One copy in the table, one in the unique index. Change one byte
+        // of just one copy, preserving text encoding and B-tree shape.
+        let bytes = std.sys.Fs.read(file)?
+        let mark = std.bytes.load_u64_le(b"checkme1", 0)
+        let seen: u64 = 0
+        for i in 0..bytes.len() - 7 {
+            if std.bytes.load_u64_le(bytes.view_of(), i) == mark {
+                seen += 1
+                if seen == 2 { bytes[i] = 0x64 }
+            }
+        }
+        assert seen == 2
+        std.sys.Fs.write(file, bytes)?
+        {
+            let db = bsqlite.Database.open(file)?
+            defer bsqlite.Database.close(move db)
+            let result = db.query("PRAGMA integrity_check")?
+            assert result.len() > 0 && string(result.rows[0].vals[0])? != "ok"
+        }
+        assert (try check_library(dir.path())).is_err() && (try load(dir.path())).is_err()
+        assert std.sys.Fs.read(file)? == bytes
     }
 }
 
