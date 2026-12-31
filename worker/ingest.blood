@@ -34,6 +34,8 @@ pub struct Report {
     pub pid: i32 = 0
     pub key: str = ""
     pub success: bool = false
+    // Output failures affect other jobs too. Source errors belong to one demo.
+    pub storage_error: bool = false
     pub complete: bool = false
     pub cached: bool = false
     pub message: str = ""
@@ -128,7 +130,10 @@ priv fn record_stage_result(
                 last_stage_ns = started + dur
             }
         }
-        .Err(_) => fail .Io { detail: "Cannot write import progress. Check free space and permissions." }
+        .Err(_) => {
+            r.storage_error = true
+            fail .Io { detail: "Cannot write import progress. Check free space and permissions." }
+        }
     }
 }
 
@@ -150,6 +155,7 @@ priv fn stage(mut r: Report, out: str, progress: u64, message: str, mut last_sta
     let started = now
     let body = worker_status(r)
     if (try publish(out, body, false)) is .Err(_) {
+        r.storage_error = true
         fail .Io { detail: "Cannot write import progress. Check free space and permissions." }
     }
     let ended = std.perf.now_ns()
@@ -304,13 +310,14 @@ priv fn unchanged(r: Report, before: std.sys.Stat) needs { std.sys.Fs } fails { 
 
 // The full disk write can outlive a move or replacement of the source.
 // Keep the existing replay until we have rechecked the same file identity.
-priv fn commit_replay(move file: std.sys.AtomicFile, r: Report, before: std.sys.Stat)
+priv fn commit_replay(move file: std.sys.AtomicFile, mut r: Report, before: std.sys.Stat)
     needs { std.sys.Fs } fails { bloodhound.error.Error } {
     if (try unchanged(r, before)) is .Err(e) {
         std.sys.AtomicFile.abort(move file)
         fail e
     }
     if (try std.sys.AtomicFile.commit(move file)) is .Err(_) {
+        r.storage_error = true
         fail .Io { detail: "Cannot save the replay cache. Check free space and permissions." }
     }
 }
@@ -710,9 +717,12 @@ priv fn process_cached(
             }
         }
     } catch {
-        std.sys.IoError { .. } => fail .Io { detail: "Cannot save the replay cache. Check free space and permissions." }
+        std.sys.IoError { .. } => {
+            r.storage_error = true
+            fail .Io { detail: "Cannot save the replay cache. Check free space and permissions." }
+        }
     }
-    commit_replay(move file, r, stat)?
+    commit_replay(move file, mut r, stat)?
     r.profile.bhc_write_ns = std.perf.now_ns() - write_started
 }
 
@@ -745,6 +755,7 @@ priv fn handle_worker_line(root: str, line: str, mut worker: WorkerState) -> boo
             let body = worker_status(r)
             if (try publish(out, body, false)).is_err() {
                 r.success = false
+                r.storage_error = true
                 r.message = "Could not save the import result. Check free space and permissions."
             } else {
                 r.profile.stage_bytes += body.len()

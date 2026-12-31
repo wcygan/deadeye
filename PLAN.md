@@ -7,6 +7,7 @@ The release test is a real, offline review. Find a player, open a death five sec
 - [x] Study the Deadeye interface prototype, the pinned Bloodhound API and the installed Blood packages.
 - [x] Launch a native Metal window with the original mark, render a calibrated radar and route keyboard and pointer input.
 - [x] Import through bounded persistent workers, reuse parsed schemas, isolate crashes and upsert each ready group in one SQLite transaction. The [worker checks](scripts/test-workers.sh) cover corrupt files, cancellation, worker loss and relocated copies.
+- [x] Refresh outdated replays in the background. Continue past bad recordings, report failed and unchecked files separately after repeated worker or storage failures, and rescan on launch.
 - [x] Open a player’s death, replay the lead-in, switch perspective and restore a saved bookmark after restart in the [offline review](scripts/verify-review.py).
 - [x] Measure import, seek, playback and live frame costs with the [performance gate](scripts/perf-gate.sh). Expose the replay HUD with **P** and `--perf-hud`. Track measured results and remaining targets in [performance checks](docs/performance.md).
 - [x] Persist the library, filters, favorites, resume position and timestamped notes. The packaged app reopened a saved player and exact tick after restart.

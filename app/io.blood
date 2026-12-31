@@ -596,7 +596,6 @@ priv fn App.collect_import(mut s: App, move receipt: Receipt, mut drain: ImportD
         row: i, duplicate, profile: report.profile, spans: move report.worker_spans, stages: move report.stages,
     })
     s.queue.rows[i].status = .Failed
-    s.queue.rows[i].details = "The recording parsed but the library could not be updated."
 }
 
 priv fn App.commit_imports(mut s: App, j: Lanes, move drain: ImportDrain,
@@ -604,7 +603,10 @@ priv fn App.commit_imports(mut s: App, j: Lanes, move drain: ImportDrain,
     needs { std.sys.Fs } fails { deadeye.library.Error } {
     if drain.entries.is_empty() { return false }
     let started = std.perf.now_ns()
-    let batch = connection.upsert_batch(drain.entries.view_of())?
+    let batch = try { connection.upsert_batch(drain.entries.view_of())? } catch { e => {
+        for item in drain.completions { s.queue.rows[item.row].details = e.message.clone() }
+        fail e
+    } }
     let committed = std.perf.now_ns()
     let load_start = batch.load_start_ns
     let load_ns = batch.load_ns
@@ -1008,7 +1010,16 @@ fn App.do_request(mut s: App, j: Lanes, op: Request, mut sh: ui.Window)
                 return
             }
             s.persist()?
-            if remove { deadeye.library.remove(s.root, key, true)? }
+            let available = j.refresh_guard.with { mut g => g.invalidate(key) }
+            if !available {
+                s.post("This replay is updating. Try again when it finishes.", true)
+                return
+            }
+            if remove && (try s.catalog.remove(s.root, key, notes)) is .Err(e) {
+                s.dialog = .None
+                s.refresh_catalog()?
+                fail e
+            }
             let ok = deadeye.ingest.remove_cache(s.root, key)
             if s.review.key == key {
                 if s.world_loaded { deadeye.perspective.close(mut sh) }

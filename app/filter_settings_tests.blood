@@ -64,12 +64,12 @@ test "library filters drop a missing map and cannot hide a first import" {
         s.library.query = "tähti"
         s.library.favorites = true
         s.save_filters()?
-        deadeye.library.remove(root, FILTER_C, false)?
+        s.catalog.remove(root, FILTER_C, 0)?
         let after = filter_app(root)?
         assert after.library.map.is_empty() && after.library.rows.len() == 1
         assert after.library.favorites && after.library.query == "tähti"
-        deadeye.library.remove(root, FILTER_A, false)?
-        deadeye.library.remove(root, FILTER_B, false)?
+        after.catalog.remove(root, FILTER_A, 0)?
+        after.catalog.remove(root, FILTER_B, 0)?
         let empty = filter_app(root)?
         assert empty.library.rows.is_empty() && empty.library.sort == .Oldest
         assert empty.library.map.is_empty() && !empty.library.favorites && empty.library.query.is_empty()

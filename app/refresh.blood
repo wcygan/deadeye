@@ -10,22 +10,53 @@ struct RefreshItem {
     path: str
 }
 
+// Serialize only the handoff. Never hold the lock across I/O. A clear or
+// removal owns this key for the rest of this one-shot refresh, including
+// any completed result still waiting for the UI.
+struct RefreshGuard {
+    writing: str = ""
+    invalidated: Set<str> = Set.new()
+}
+
+fn RefreshGuard.invalidate(mut g: RefreshGuard, key: str) -> bool {
+    if g.writing == key { return false }
+    let _ = g.invalidated.insert(key.clone())
+    true
+}
+
+fn RefreshGuard.begin(mut g: RefreshGuard, key: str) -> bool {
+    if g.invalidated.contains(key) { return false }
+    g.writing = key.clone()
+    true
+}
+
 /// `total` is the number of caches to rebuild. The first update only counts.
 struct RefreshUpdate {
     total: u64 = 0
     done: u64 = 0
+    failed: bool = false
+    stopped: bool = false
     report: Option<deadeye.ingest.Report> = .None
 }
 
 struct RefreshState {
     started: bool = false
+    failed: u64 = 0
+    stopped: bool = false
     total: u64 = 0
     done: u64 = 0
 }
 
-fn RefreshState.active(r: RefreshState) -> bool { r.done < r.total }
+fn RefreshState.active(r: RefreshState) -> bool { !r.stopped && r.done < r.total }
 
-// Something is wrong with the disk or the worker, not with one demo.
+fn RefreshState.caption(r: RefreshState) -> str {
+    if r.stopped { return "Replay updates stopped · ${r.failed} failed · ${r.total - r.done} left" }
+    if r.active() { return "Updating replays · ${r.done} of ${r.total} checked" }
+    if r.failed > 0 { return "${r.failed} of ${r.total} replay updates failed" }
+    ""
+}
+
+// Only consecutive worker or output failures justify stopping the scan.
 priv const MAX_FAILURES: u64 = 3
 
 /// Keep only caches from an older version whose demo is still there. A cache
@@ -45,6 +76,7 @@ fn refresh_work(
     updates: std.sync.Channel<RefreshUpdate>,
     hold: std.sync.Atomic<u64>,
     stop: std.sync.Atomic<u64>,
+    guard: std.sync.Mutex<RefreshGuard>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Ok(candidates) = try reqs.recv() else { return }
     if reqs.is_closed() { return }
@@ -65,7 +97,9 @@ fn refresh_work(
         if stop.load(.Acquire) != 0 { break }
         done += 1
         // Opening or clearing the match may have replaced or removed it since.
-        if !deadeye.ingest.outdated(root, item.key) {
+        let claimed = guard.with { mut g => g.begin(item.key) }
+        defer { if claimed { guard.with { mut g => g.writing = "" } } }
+        if !claimed || !deadeye.ingest.outdated(root, item.key) {
             let _ = updates.send(RefreshUpdate { total, done })
             continue
         }
@@ -75,10 +109,14 @@ fn refresh_work(
         worker = move next
         if receipt.canceled { break }
         let ok = receipt.report.success && receipt.report.key == item.key
-        failures = if ok { 0 } else { failures + 1 }
-        if failures == MAX_FAILURES { done = total }
-        let _ = updates.send(RefreshUpdate { total, done, report: if ok { .Some(move receipt.report) } else { .None } })
-        if failures == MAX_FAILURES { break }
+        // Only a validated worker response carries 100% progress. A rejected
+        // recording still proves that the worker can process another file.
+        let systemic = receipt.report.progress != 100 || receipt.report.storage_error
+        failures = if systemic { failures + 1 } else { 0 }
+        let stopped = failures == MAX_FAILURES && done < total
+        let _ = updates.send(RefreshUpdate { total, done, failed: !ok, stopped,
+            report: if ok { .Some(move receipt.report) } else { .None } })
+        if stopped { break }
     }
     if move worker is .Some(w) { let _ = try std.sys.IoChild.close_exit(move w) }
 }
@@ -110,12 +148,17 @@ fn App.pump_refresh(mut s: App, j: Lanes, mut connection: deadeye.library.Connec
         changed = true
         s.refresh.total = update.total
         s.refresh.done = update.done
+        s.refresh.stopped = update.stopped
+        if update.failed { s.refresh.failed += 1 }
         let .Some(report) = move update.report else { continue }
-        // The match was removed while its cache was being rebuilt.
-        if s.catalog.find(report.key).is_none() {
+        let stale = j.refresh_guard.with { mut g => g.invalidated.contains(report.key) }
+        if stale { continue }
+        let .Some(i) = s.catalog.find(report.key) else {
             let _ = deadeye.ingest.remove_cache(s.root, report.key)
             continue
         }
+        // Locate demo may have installed a different path for the same digest.
+        if s.catalog.entries[i].path != report.path { continue }
         let entry = deadeye.library.Entry.from_report(report)
         match (try connection.upsert_batch([move entry])) {
             .Ok(batch) => {
@@ -123,7 +166,10 @@ fn App.pump_refresh(mut s: App, j: Lanes, mut connection: deadeye.library.Connec
                 let replaced = s.catalog.apply_batch(move batch)
                 s.catalog_refreshed(load_ns, replaced)
             }
-            .Err(e) => s.post(e.message, true)
+            .Err(e) => {
+                s.refresh.failed += 1
+                s.post(e.message, true)
+            }
         }
     }
     changed

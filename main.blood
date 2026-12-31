@@ -306,16 +306,30 @@ fn App.drops(mut s: App, j: Lanes) -> bool needs { Desktop } {
     true
 }
 
-fn App.requested(mut s: App, j: Lanes, mut sh: ui.Window, closing: bool) -> bool
+fn App.requested(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
     needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, deadeye.perspective.Metal } {
     if s.tasks.is_empty() { return false }
     let ops = std.mem.take(mut s.tasks)
     for op in ops {
-        if closing && !op.persistent() { continue }
         s.confirming = false
         if (try s.do_request(j, op, mut sh)) is .Err(e) { s.post(e.message, true) }
     }
     true
+}
+
+// A notice on a closing window is invisible. Report the first write error
+// after giving every other queued write a chance to commit.
+fn App.flush_requests(mut s: App, j: Lanes, mut sh: ui.Window)
+    needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, deadeye.perspective.Metal }
+    fails { deadeye.library.Error } {
+    let ops = std.mem.take(mut s.tasks)
+    let first: Option<deadeye.library.Error> = .None
+    for op in ops {
+        if !op.persistent() { continue }
+        s.confirming = false
+        if (try s.do_request(j, op, mut sh)) is .Err(e) && first.is_none() { first = .Some(move e) }
+    }
+    if move first is .Some(e) { fail e }
 }
 
 // Key-up can commit a new scene while poll_inputs is routing the same batch.
@@ -413,7 +427,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
         let dropped = if !headless { s.drops(j) } else { false }
         let redraw = if !headless { Desktop.take_redraw() != 0 } else { false }
         let changed = dropped || redraw
-        if s.requested(j, mut sh, false) { changed = true }
+        if s.requested(j, mut sh) { changed = true }
         let foreground_active = !headless && s.replay_interactive(prev_wants_frame, prev_dragging)
         let _ = j.sync_foreground(foreground_active)
         let _ = j.forward_staged(foreground_active)
@@ -483,7 +497,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
                 if poll_dev_command(s.root) is .Some(cmd) {
                     let t0 = std.perf.now_ns()
                     let out = if cmd.action == "review" { s.dev_review(mut w, cmd) } else { s.execute_dev_command(j, cmd) }
-                    if cmd.action == "review" && out.ok && s.requested(j, mut sh, false) {
+                    if cmd.action == "review" && out.ok && s.requested(j, mut sh) {
                         if s.error { out.ok = false; out.message = "Review action failed" }
                     }
                     if !out.screenshot.is_empty() {
@@ -702,7 +716,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
         s.world3d_loading = false
     }
     if !headless && opt.pace == 0 {
-        let _ = s.requested(j, mut sh, true)
+        if (try s.flush_requests(j, mut sh)) is .Err(e) { opt.diagnostic(e.message, "Could not save local state."); result = 1 }
         if (try s.persist()) is .Err(e) { opt.diagnostic(e.message, "Could not save local state."); result = 1 }
         if (try s.save_filters()) is .Err(e) { opt.diagnostic(e.message, "Could not save local state."); result = 1 }
         if !pending && s.loading.is_empty() {
@@ -1129,6 +1143,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let photo_done = j.photo_done
         let refresh_reqs = j.refresh_reqs
         let refreshed = j.refreshed
+        let refresh_guard: view std.sync.Mutex<RefreshGuard> = j.refresh_guard
         let refresh_hold: view std.sync.Atomic<u64> = j.refresh_hold
         let refresh_stop: view std.sync.Atomic<u64> = j.refresh_stop
         let refresh_launch = worker_launch(std.sys.Process.self_path() ?? "", std.num.max(1u64, width / 2))
@@ -1175,7 +1190,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let w3d = fork { if !opt.batch { world3d_work(w3d_reqs, w3d_ready) } }
             let avatar = fork { if !opt.batch { avatar_work(avatar_reqs, staged_avatar_done) } }
             let photo = fork { if !opt.batch { photo_work(photo_reqs, photo_done) } }
-            let refresh = fork { if !opt.batch { refresh_work(root, refresh_launch, refresh_reqs, refreshed, refresh_hold, refresh_stop) } }
+            let refresh = fork { if !opt.batch { refresh_work(root, refresh_launch, refresh_reqs, refreshed, refresh_hold, refresh_stop, refresh_guard) } }
             let ret = provide { ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, deadeye.perspective.Metal, deadeye.audio.Audio } { window(root, opt, mut j, batch, start) }
             j.finish()
             std.tasks.Task.join_ok(move scan)

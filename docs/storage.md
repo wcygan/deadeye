@@ -6,7 +6,7 @@ On macOS, Deadeye stores the library under `~/Library/Application Support/Deadey
 
 - **Move a recording.** Import the same bytes from the new location. Deadeye updates the path and metadata while keeping favorites, bookmarks and playback position. Different recordings at the same path have separate entries.
 - **Recover disk space.** Clear the replay cache for a match. Keep the original demo so Deadeye can rebuild the cache. Bookmarks and preferences remain in the database.
-- **Remove a match.** Confirming removal discards the library entry, its bookmarks and its cache. The original demo stays in place. Importing it again cannot restore discarded notes.
+- **Remove a match.** Deadeye checks the confirmed bookmark count and the loaded bookmarks against SQLite inside the removal transaction. If bookmarks have changed, it cancels removal so you can review them. Successful removal discards the library entry, its bookmarks and its cache. The original demo stays in place. Importing it again cannot restore discarded notes.
 - **Make a backup.** Quit Deadeye first. Copy `library.sqlite3` together with any `library.sqlite3-wal`, `library.sqlite3-shm` and `library.sqlite3-journal` files present. Back up your original demos separately. The `cache/` directory is optional if you have the originals.
 - **Restore a backup.** With Deadeye closed, preserve the current directory, restore the backup into an empty directory and launch with `DEADEYE_HOME` pointing there. Reimport relocated demos. Keep files from each backup together to avoid mixing a database with a different transaction log.
 

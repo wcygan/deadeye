@@ -127,9 +127,8 @@ fn App.library_view(s: App, mut v: ui.View<Msg>) {
             v.row("heading", ui.Box { h: px(68.0), gap: 12.0, align: .Center }) { mut v =>
                 title(mut v, "Match library")
                 caption(mut v, "n", if count == 1 { "1 match" } else { "$count matches" })
-                if s.refresh.active() {
-                    caption(mut v, "refresh", "·   Updating replays for this version, ${s.refresh.done} of ${s.refresh.total}")
-                }
+                let status = s.refresh.caption()
+                if !status.is_empty() { caption(mut v, "refresh", status) }
                 v.space()
                 action(mut v, "saved", "Bookmarks  ⌘B", .Button, .Go(.Saved))
             }

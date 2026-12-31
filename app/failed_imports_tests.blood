@@ -67,3 +67,28 @@ test "the library shows failed imports and lists every file with its reason" {
         }
     }
 }
+
+test "every recording in a rejected import batch reports the catalog error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-import-error")?
+        defer std.r#test.TempDir.close(move dir)?
+        let connection = deadeye.library.Connection.open(dir.path())?
+        defer deadeye.library.Connection.close(move connection)
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let s = App { root: dir.path().clone(), resources: "", page: .Library }
+        s.enqueue(["a.dem", "b.dem"], false)
+        for i in 0..2 {
+            s.queue.rows[i].status = .Importing
+            let report = deadeye.ingest.Report { path: s.queue.rows[i].path.clone(), success: true,
+                complete: true, progress: 100, key: "0123456789abcdef0123456789abcdef0123456789abcdef",
+                rounds: 1, score_left: if i == 0 { 1 } else { -1 } }
+            let _ = j.receipts.try_send(Receipt { id: s.queue.rows[i].id, complete: true, report: move report })
+        }
+        let _ = s.pump_imports(j, false, mut connection)
+        assert s.catalog.entries.is_empty() && s.import_profiles.is_empty()
+        for row in s.queue.rows {
+            assert row.status == .Failed && row.details == "The demo has invalid library metadata."
+        }
+    }
+}

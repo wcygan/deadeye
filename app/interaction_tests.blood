@@ -428,11 +428,40 @@ test "library search accepts text without firing replay hotkeys and Escape clear
     }
 }
 
+test "closing reports a rejected bookmark and still saves later preferences" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Memory, deadeye.perspective.Metal } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-close")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let s = App { root: root.clone(), resources: root.clone() }
+        s.prefs.names = false
+        // The match disappeared before the bookmark reached SQLite.
+        let note = deadeye.library.Note { key: "0123456789abcdef0123456789abcdef0123456789abcdef", round: 1, tick: 42 }
+        s.tasks.push(.Save { note: move note })
+        s.tasks.push(.Storage)
+        s.tasks.push(.Settings)
+        assert (try s.flush_requests(j, mut sh)).is_err()
+        assert s.tasks.is_empty() && !s.measuring && !s.error
+        let catalog = deadeye.library.load(root)?
+        assert catalog.notes.is_empty() && catalog.settings.lookup("names") == .Some("off")
+        s.prefs.names = true
+        s.tasks.push(.Settings)
+        s.flush_requests(j, mut sh)?
+        s.flush_requests(j, mut sh)?
+        let reopened = deadeye.library.load(root)?
+        assert reopened.settings.lookup("names") == .Some("on")
+    }
+}
+
 // Complete one input batch using the application's request dispatcher and
 // load queue. Run the loader inline so no thread or wall-clock waits are needed.
 priv fn dispatch_scene(mut w: ui.Scene<Msg>, mut s: App, j: Lanes, mut sh: ui.Window)
     needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, deadeye.perspective.Metal } {
-    let dispatched = s.requested(j, mut sh, false)
+    let dispatched = s.requested(j, mut sh)
     assert dispatched
     if !s.loading.is_empty() {
         let .Ok(req) = j.opens.try_recv() else { assert false; return }
@@ -750,7 +779,7 @@ test "storage reports genuine caches and clearing from a library row preserves n
         s.mark()
         s.note = "preserve me"
         s.confirm()
-        assert s.requested(j, mut sh, false)
+        assert s.requested(j, mut sh)
         assert s.catalog.notes.len() == 1
         let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
         defer w.close()

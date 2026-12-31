@@ -38,6 +38,7 @@ pub fn Entry.from_report(report: deadeye.ingest.Report) -> Entry {
     }
 }
 
+@derive(Eq)
 pub struct Note {
     pub id: i64 = 0
     pub key: str
@@ -345,9 +346,21 @@ priv fn read_match(v: [bsqlite.OwnedVal]) -> Entry fails { bsqlite.Error } {
     move e
 }
 
+priv const NOTE_COLUMNS: str = "id, digest, tick, player, round_no, body, player_name"
+
+priv fn read_note(v: [bsqlite.OwnedVal]) -> Note fails { bsqlite.Error } {
+    if v.len() != 7 { fail .Corrupt }
+    let note = Note {
+        id: number(v[0])?, key: string(v[1])?, tick: int(v[2])?,
+        player: player_id(v[3])?, round: unsigned(v[4])?, text: string(v[5])?, player_name: string(v[6])?,
+    }
+    if note.id < 1 || note.round == 0 || note.round > std.i32.MAX.to_u64() { fail .Corrupt }
+    move note
+}
+
 priv fn read_catalog(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
     let matches = db.query("SELECT $MATCH_COLUMNS FROM matches ORDER BY rowid DESC")?
-    let notes = db.query("SELECT id, digest, tick, player, round_no, body, player_name FROM notes ORDER BY id DESC")?
+    let notes = db.query("SELECT $NOTE_COLUMNS FROM notes ORDER BY id DESC")?
     let settings = db.query("SELECT name, value FROM settings")?
     let catalog = Catalog {
         entries: Vec.with_capacity(matches.rows.len()),
@@ -363,14 +376,8 @@ priv fn read_catalog(mut db: bsqlite.Database) -> Catalog needs { std.sys.Fs } f
         catalog.entries.push(move e)
     }
     for row in notes.rows {
-        let v = row.vals
-        if v.len() != 7 { fail .Corrupt }
-        let note = Note {
-            id: number(v[0])?, key: string(v[1])?, tick: int(v[2])?,
-            player: player_id(v[3])?, round: unsigned(v[4])?, text: string(v[5])?, player_name: string(v[6])?,
-        }
+        let note = read_note(row.vals.view_of())?
         let .Some(i) = catalog.positions.lookup(note.key) else { fail .Corrupt }
-        if note.id < 1 || note.round == 0 || note.round > std.i32.MAX.to_u64() { fail .Corrupt }
         catalog.entries[i].notes += 1
         catalog.notes.push(move note)
     }
@@ -632,9 +639,24 @@ pub fn set(root: str, name: str, value: str) needs { std.sys.Fs } fails { Error 
     }?
 }
 
-priv fn delete_match(mut db: bsqlite.Database, key: str, discard_notes: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn delete_match(mut db: bsqlite.Database, key: str, confirmed: u64, catalog: Catalog)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate { mut tx =>
-        if discard_notes { let _ = tx.exec_params("DELETE FROM notes WHERE digest=?", [text(key)])? }
+        // A save may commit even if reloading the catalog fails. Compare the
+        // snapshot under the write lock, including edits and replacements.
+        let current = tx.query_params("SELECT $NOTE_COLUMNS FROM notes WHERE digest=? ORDER BY id DESC", [text(key)])?
+        if current.rows.len() != confirmed { fail bsqlite.Error.Constraint }
+        let i: u64 = 0
+        for note in catalog.notes {
+            if note.key != key { continue }
+            if i >= confirmed || read_note(current.rows[i].vals.view_of())? != note { fail bsqlite.Error.Constraint }
+            i += 1
+        }
+        if i != confirmed { fail bsqlite.Error.Constraint }
+        if confirmed > 0 {
+            let deleted = tx.exec_params("DELETE FROM notes WHERE digest=?", [text(key)])?
+            if deleted != confirmed.to_i64() { fail bsqlite.Error.Constraint }
+        }
         require_one(tx.exec_params("DELETE FROM matches WHERE digest=?", [text(key)])?)?
     }?
 }
@@ -650,7 +672,12 @@ pub fn wal_bytes(root: str) -> u64 needs { std.sys.Fs } {
 }
 
 /// Clearing the cache never calls this. Deletion is strictly catalog-local.
-/// Foreign keys reject deletion while notes exist without explicit confirmation.
-pub fn remove(root: str, key: str, discard_notes: bool) needs { std.sys.Fs } fails { Error } {
-    access(root) { mut db => try delete_match(mut db, key, discard_notes) }?
+/// Removal requires the bookmark count shown to the user and the matching snapshot.
+pub fn Catalog.remove(c: Catalog, root: str, key: str, confirmed: u64) needs { std.sys.Fs } fails { Error } {
+    let connection = Connection.open(root)?
+    defer Connection.close(move connection)
+    if (try delete_match(mut connection.db, key, confirmed, c)) is .Err(e) {
+        if e is .Constraint { fail Error { message: "Bookmarks changed. Check this match before removing it." } }
+        fail database_error(e)
+    }
 }

@@ -488,13 +488,13 @@ test "a source change during cache staging preserves the previous replay and dis
         std.sys.write_text(path, "previous")?
         let file = stage_checked(path, b"new replay")?
         let replaced = try std.sys.write_text(r.path, "different recording")
-        let changed = try commit_replay(move file, r, stat)
+        let changed = try commit_replay(move file, mut r, stat)
         assert replaced.is_ok() && changed.is_err()
         assert std.sys.Fs.read_text(path)? == "previous"
         assert std.sys.Fs.list("/review/cache")?.len() == 1
         let other = stage_checked(path, b"new replay")?
         let removed = try std.sys.Fs.remove(r.path)
-        let missing = try commit_replay(move other, r, stat)
+        let missing = try commit_replay(move other, mut r, stat)
         assert removed.is_ok() && missing.is_err()
         assert std.sys.Fs.read_text(path)? == "previous"
         assert std.sys.Fs.list("/review/cache")?.len() == 1
@@ -518,5 +518,15 @@ test "dataset mask defaults to DS_ALL and preserves opt-in u32 flags across work
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, WorkerHost } {
         assert run("/review", "mask-default", "/missing.dem") == 1
         assert run("/review", "mask-ext", "/missing.dem", .Import, extended) == 1
+    }
+}
+
+test "a failed job publication signals a storage fault" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/review/jobs")?
+        let r = Report { path: "input.dem", pid: 19 }
+        let last: u64 = 0
+        let blocked = try stage(mut r, "/review/jobs", 1, "Checking", mut last)
+        assert blocked.is_err() && r.storage_error
     }
 }

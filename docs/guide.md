@@ -86,6 +86,10 @@ Use assets you are licensed to use, from a trusted local source matching the gam
 
 ## Repair a review
 
-Use **…** at the end of a library row. **Locate demo** checks the recording before updating its path. **Rebuild cache** repairs missing or damaged derived data. After an update, Deadeye rebuilds outdated replays by itself while you browse. It waits during playback, imports and map downloads. **Clear cache** frees space and keeps the match and bookmarks. **Remove from library** removes the entry, its notes and replay cache after confirmation. All four actions leave the original demo intact.
+Use **…** at the end of a library row. **Locate demo** checks the recording before updating its path. **Rebuild cache** repairs missing or damaged derived data. **Clear cache** frees space and keeps the match and bookmarks. **Remove from library** removes the entry, its notes and replay cache after confirmation. All four actions leave the original demo intact.
+
+If an import fails, click **Show** in the library’s failed imports bar to see the reason for each file. Fix the problem, then choose **Try again** or **Try all again**. After restarting Deadeye, import those files again.
+
+After an update, Deadeye rebuilds outdated replays while you browse. It waits during playback, imports and map downloads. The library heading shows how many replay updates failed. If an individual recording fails, Deadeye continues with the others. After three consecutive worker or storage failures it stops and shows how many replays failed and how many remain unchecked. Check free space and folder permissions, then reopen Deadeye to retry outdated replays. To check a particular match, open it or choose **… → Rebuild replay cache** to retry and see any error. If a replay is updating, wait for it to finish before clearing or removing it.
 
 If a recording appears incomplete, wait for the download or copy to finish and retry. After an interrupted import, reopen Deadeye and import the same file again. See [import recovery](import.md) and [backups and storage](storage.md).

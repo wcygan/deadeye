@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise a real offline release, including two process restarts.
+"""Exercise a real offline release, including restarts and bookmark recovery.
 
 Use a 64 Hz demo with a full five-second lead-in and installed map assets.
 All private state, including live screenshots and control replies, is temporary.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,12 +25,21 @@ def check(ok, message):
         raise SystemExit(message)
 
 
+def checksum(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.digest()
+
+
 def verify(args, folder):
     exe = Path(os.environ.get("DEADEYE_EXE", ROOT / "deadeye")).resolve()
     home = folder / "home"
     env = dict(os.environ, DEADEYE_HOME=str(home), DEADEYE_CTL_TIMEOUT_MS="8000")
     sandbox = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", str(exe)]
     check(exe.is_file() and args.demo.is_file(), "Build the release and supply one real demo.")
+    source = checksum(args.demo)
     result = subprocess.run(sandbox + ["--import", str(args.demo.resolve()), "--profile-json",
                                        "--trace", str(folder / "import.json")],
                             env=env, capture_output=True, timeout=90)
@@ -117,13 +127,22 @@ def verify(args, folder):
         shot("note")
         same(review("save"), event)
 
-    db = home / "library.sqlite3"
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
-        rows = conn.execute("SELECT digest,player,round_no,tick,body FROM notes").fetchall()
-        check(rows == [(event["key"], str(event["player"]), event["round"], event["tick"], NOTE)],
-              "Saved note did not match the selected event.")
-        check(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "SQLite integrity check failed.")
-    conn.close()
+    def check_library():
+        db = home / "library.sqlite3"
+        # SQLite may need to recreate WAL sidecars after a clean exit.
+        # Open only the existing disposable database and forbid SQL writes.
+        with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            matches = conn.execute("SELECT digest,player,tick FROM matches").fetchall()
+            check(len(matches) == 1 and matches[0][0] == event["key"],
+                  "Expected only the original match.")
+            rows = conn.execute("SELECT digest,player,round_no,tick,body FROM notes").fetchall()
+            check(rows == [(event["key"], str(event["player"]), event["round"], event["tick"], NOTE)],
+                  "Saved note did not match the selected event.")
+            check(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "SQLite integrity check failed.")
+            return matches[0][1:]
+
+    check_library()
     with window():
         restored = ready("world", True)
         same(restored, event)
@@ -139,7 +158,33 @@ def verify(args, folder):
         ready("saved")
         review("bookmark", 1)
         same(ready("radar", True), event)
-    print("Passed offline review, 320-tick lead-in, 2D, Follow, Eyes, note, two restarts and SQLite integrity.")
+        # Leave the last review position somewhere other than the bookmark.
+        control("seek", "--tick", lead["tick"], "--slot", 2 if args.player == 1 else 1)
+    resume_player, resume_tick = check_library()
+    check(resume_player != str(event["player"]) and resume_tick == lead["tick"], "Resume position did not change.")
+
+    # Keep the version tag intact to bypass the startup version scan.
+    caches = list((home / "cache").glob("*.bhc"))
+    check(len(caches) == 1 and caches[0].name == event["key"] + ".bhc"
+          and not caches[0].is_symlink() and caches[0].stat().st_nlink == 1, "Unexpected replay cache.")
+    cache = caches[0]
+    original = checksum(cache)
+    with cache.open("r+b") as f:
+        offset = cache.stat().st_size // 2
+        f.seek(offset)
+        byte = f.read(1)[0]
+        f.seek(offset)
+        f.write(bytes([byte ^ 1]))
+    with window("--no-restore", "--page", "saved"):
+        ready("saved")
+        check(checksum(cache) != original, "Expected a damaged cache before opening the bookmark.")
+        review("bookmark", 1)
+        same(ready("radar", True), event)
+    check(checksum(cache) == original, "Rebuild did not restore the replay cache.")
+    check_library()
+    check(checksum(args.demo) == source, "Source demo changed.")
+    print("Passed offline review, 320-tick lead-in, 2D, Follow, Eyes, note, three restarts, "
+          "bookmark recovery, SQLite integrity and source checksum.")
 
 
 if __name__ == "__main__":

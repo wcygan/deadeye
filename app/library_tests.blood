@@ -80,10 +80,10 @@ test "removing a match requires consent for notes and leaves recordings alone" {
         std.sys.write_text(e.path, "original bytes")?
         upsert(root, e)?
         save_note(root, Note { key: e.key.clone(), round: 1, tick: 10 })?
-        assert (try remove(root, e.key, false)).is_err()
         let before = load(root)?
+        assert (try before.remove(root, e.key, 0)).is_err()
         assert before.entries.len() == 1 && before.notes.len() == 1
-        remove(root, e.key, true)?
+        before.remove(root, e.key, 1)?
         let after = load(root)?
         assert after.entries.is_empty() && after.notes.is_empty()
         assert std.sys.Fs.read_text(e.path)? == "original bytes"
@@ -91,6 +91,45 @@ test "removing a match requires consent for notes and leaves recordings alone" {
         assert (try favorite(root, e.key, true)).is_err()
         assert (try resume(root, e.key, 20, 1)).is_err()
         assert (try upsert(root, example("../untrusted"))).is_err()
+    }
+}
+
+test "a stale removal confirmation preserves new, edited and replaced bookmarks across reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        upsert(root, example(KEY_A))?
+        resume(root, KEY_A, 110, 225)?
+        let empty = load(root)?
+        save_note(root, Note { key: KEY_A, round: 1, tick: 110, text: "Trade" })?
+        assert (try empty.remove(root, KEY_A, 0)).is_err()
+        let one = load(root)?
+        assert one.notes.len() == 1 && one.notes[0].text == "Trade"
+        save_note(root, Note { key: KEY_A, round: 2, tick: 300, text: "Rotate" })?
+        assert (try one.remove(root, KEY_A, 1)).is_err()
+        let two = load(root)?
+        assert two.entries[0].tick == 110 && two.entries[0].player == 225
+        assert two.notes.len() == 2 && two.notes[0].text == "Rotate" && two.notes[1] == one.notes[0]
+        delete_note(root, two.notes[0].id)?
+        assert (try two.remove(root, KEY_A, 2)).is_err()
+        delete_note(root, one.notes[0].id)?
+        save_note(root, Note { key: KEY_A, round: 1, tick: 110, text: "Trade" })?
+        assert (try one.remove(root, KEY_A, 1)).is_err()
+        let replaced = load(root)?
+        assert replaced.notes.len() == 1 && replaced.notes[0].id != one.notes[0].id
+        save_note(root, Note { key: KEY_A, id: replaced.notes[0].id, round: 1, tick: 110, text: "Wait" })?
+        assert (try replaced.remove(root, KEY_A, 1)).is_err()
+        let edited = load(root)?
+        assert edited.notes.len() == 1 && edited.notes[0].text == "Wait"
+        upsert(root, example(KEY_B))?
+        save_note(root, Note { key: KEY_B, round: 1, tick: 52, text: "Keep" })?
+        save_note(root, Note { key: KEY_A, round: 3, tick: 480, text: "Exit" })?
+        let refreshed = load(root)?
+        refreshed.remove(root, KEY_A, 2)?
+        let remaining = load(root)?
+        assert remaining.entries.len() == 1 && remaining.entries[0].key == KEY_B
+        assert remaining.notes.len() == 1 && remaining.notes[0].text == "Keep"
     }
 }
 

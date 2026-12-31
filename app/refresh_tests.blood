@@ -70,3 +70,132 @@ test "a background refresh waits its turn, stays quiet and never restores a remo
         assert s.refresh_waits()
     }
 }
+
+test "background refresh reaches healthy files after three rejected recordings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-refresh")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/cache")?
+        let path = "$root/source.dem"
+        std.sys.write_text(path, "demo")?
+        let items: Vec<RefreshItem> = []
+        let script = "#!/bin/sh\n"
+        for i in 0..4 {
+            let key = "$i${KEY[1..KEY.len()]}"
+            std.sys.write_text(deadeye.ingest.cache_path(root, key), "old")?
+            items.push(RefreshItem { key: key.clone(), path: path.clone() })
+            let reply = result(key, "de_nuke")
+            reply.path = path.clone()
+            reply.success = i == 3
+            reply.pid = 1
+            script.push("read -r request || exit 1\necho '${std.json.encode(reply)}'\n")
+        }
+        let launch = WorkerLaunch { program: "$root/worker", env: [] }
+        write_test_script(launch.program, script)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let _ = j.refresh_reqs.try_send(move items)
+        refresh_work(root, launch, j.refresh_reqs, j.refreshed, j.refresh_hold, j.refresh_stop, j.refresh_guard)
+        assert j.refreshed.try_recv()?.total == 4
+        for i in 1..=3 {
+            let update = j.refreshed.try_recv()?
+            assert update.done == i && update.failed && !update.stopped && update.report.is_none()
+        }
+        let healthy = j.refreshed.try_recv()?
+        assert healthy.done == 4 && !healthy.failed && healthy.report.is_some()
+    }
+}
+
+test "background refresh stops after three consecutive worker or storage failures and leaves unattempted work pending" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-refresh")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/cache")?
+        let path = "$root/source.dem"
+        std.sys.write_text(path, "demo")?
+        let items: Vec<RefreshItem> = []
+        for i in 0..5 {
+            let key = "$i${KEY[1..KEY.len()]}"
+            std.sys.write_text(deadeye.ingest.cache_path(root, key), "old")?
+            items.push(RefreshItem { key, path: path.clone() })
+        }
+        let connection = deadeye.library.Connection.open(root)?
+        defer deadeye.library.Connection.close(move connection)
+        let failure = deadeye.ingest.Report { path: path.clone(), complete: true, progress: 100, pid: 1, storage_error: true }
+        write_test_script("$root/full", "#!/bin/sh\nwhile read -r request; do echo '${std.json.encode(failure)}'; done\n")?
+        write_test_script("$root/exit", "#!/bin/sh\nread -r request\nexit 1\n")?
+        for program in ["", "$root/exit", "$root/full"] {
+            let j = Lanes.new()
+            defer Lanes.release(move j)
+            let _ = j.refresh_reqs.try_send(items.clone())
+            let launch = WorkerLaunch { program: program.clone(), env: [] }
+            refresh_work(root, launch, j.refresh_reqs, j.refreshed, j.refresh_hold, j.refresh_stop, j.refresh_guard)
+            let s = App { root: root.clone(), resources: "", page: .Library }
+            assert s.pump_refresh(j, mut connection)
+            assert !s.refresh.active() && s.refresh.stopped && s.refresh.done == 3 && s.refresh.failed == 3
+            assert s.refresh.caption().contains("2 left")
+            assert outdated_items(root, items).len() == 5
+            let released = j.refresh_guard.with { mut g => g.writing.is_empty() }
+            assert released
+        }
+    }
+}
+
+test "late background refresh cannot undo a relocation or clear and counts rejected catalog writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-refresh")?
+        defer std.r#test.TempDir.close(move dir)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let connection = deadeye.library.Connection.open(dir.path())?
+        defer deadeye.library.Connection.close(move connection)
+        let s = App { root: dir.path().clone(), resources: "", page: .Library }
+        let entry = deadeye.library.Entry.from_report(result(KEY, "de_nuke"))
+        entry.path = "new.dem"
+        let _ = s.catalog.apply_batch(connection.upsert_batch([move entry])?)
+        let _ = j.refreshed.try_send(RefreshUpdate { total: 3, done: 1, report: .Some(result(KEY, "de_mirage")) })
+        assert s.pump_refresh(j, mut connection)
+        assert s.catalog.entries[0].path == "new.dem"
+        let rejected = result(KEY, "de_mirage")
+        rejected.path = "new.dem"
+        rejected.score_left = -1
+        let _ = j.refreshed.try_send(RefreshUpdate { total: 3, done: 2, report: .Some(move rejected) })
+        assert s.pump_refresh(j, mut connection)
+        assert s.refresh.failed == 1 && !s.notice.is_empty()
+        let protected = j.refresh_guard.with { mut g =>
+            let started = g.begin(KEY)
+            let busy = !g.invalidate(KEY)
+            g.writing = ""
+            started && busy && g.invalidate(KEY) && !g.begin(KEY)
+        }
+        assert protected
+        let late = result(KEY, "de_mirage")
+        late.path = "new.dem"
+        let _ = j.refreshed.try_send(RefreshUpdate { total: 3, done: 3, report: .Some(move late) })
+        assert s.pump_refresh(j, mut connection)
+        assert s.refresh.caption().contains("1 of 3")
+        assert s.catalog.entries[0].map == "de_nuke"
+    }
+}
+
+test "background refresh counts fit the smallest library window" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, deadeye.perspective.Metal } {
+        let s = App { root: "", resources: "", page: .Library }
+        s.catalog.entries = [deadeye.library.Entry.from_report(result(KEY, "de_nuke"))]
+        s.filters()
+        let w = ui.Scene.open<Msg>(1024, 1080.0, 700.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        s.refresh = RefreshState { total: 100000, done: 50000, failed: 40000 }
+        expect_usable(mut w, mut s, mut sh, "updating")
+        s.refresh.stopped = true
+        expect_usable(mut w, mut s, mut sh, "stopped")
+        s.refresh.stopped = false
+        s.refresh.done = s.refresh.total
+        expect_usable(mut w, mut s, mut sh, "failed")
+    }
+}
