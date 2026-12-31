@@ -557,17 +557,20 @@ pub struct GpuTimings {
 // ============================================================================
 
 pub shareable extern service Metal3 {
+    fn prefetch(data: [u8]) = "deye_m3_prefetch"
+    fn map_stage(start_ns: u64, label: [u8]) -> u64 = "deye_m3_map_stage"
     fn warm(cache_dir: [u8]) = "deye_m3_warm"
     fn create(host: u64, cache_dir: [u8]) -> u64 = "deye_m3_create"
     fn release(host: u64) = "deye_m3_release"
     fn reset_map(host: u64) = "deye_m3_reset_map"
 
-    fn begin_upload(host: u64) -> u64 = "deye_m3_begin_upload"
+    fn begin_upload(host: u64, fd: i32, pack: [u8]) -> u64 = "deye_m3_begin_upload"
     fn end_upload(host: u64) -> u64 = "deye_m3_end_upload"
     fn set_max_tex_dim(host: u64, max_dim: u32) = "deye_m3_set_max_tex_dim"
     fn set_pov_fx(host: u64, flash_alpha: f32, scope_amount: f32, scope_zoom_blur: f32) = "deye_m3_set_pov_fx"
     fn activate_cached_map(host: u64, map_key: u64) -> u64 = "deye_m3_activate_cached_map"
     fn cache_current_map(host: u64, map_key: u64) = "deye_m3_cache_current_map"
+    fn trim_cached_maps(host: u64, budget: u64, incoming: u64, mut keys: [u64]) = "deye_m3_trim_cached_maps"
 
     fn upload_geometry(host: u64, bytes: [u8]) -> u64 = "deye_m3_upload_geometry"
     fn upload_slots(host: u64, slots: [GpuSlot]) -> u64 = "deye_m3_upload_slots"
@@ -590,9 +593,8 @@ pub shareable extern service Metal3 {
                                 bytes: [u8], slices: [GpuMipDesc]) -> u64 = "deye_m3_upload_parallax_cube_buf"
     fn upload_env_cube_array_buf(host: u64, format: u32, size: u32, cube_count: u32, mip_count: u32,
                                  bytes: [u8], slices: [GpuMipDesc]) -> u64 = "deye_m3_upload_env_cube_array_buf"
-    fn upload_probe_volumes_3d(host: u64,
-                               irr_format: u32, irr_w: u32, irr_h: u32, irr_d: u32, irr_bytes: [u8],
-                               sh_format: u32, sh_w: u32, sh_h: u32, sh_d: u32, sh_bytes: [u8]) -> u64 = "deye_m3_upload_probe_volumes_3d"
+    fn upload_probe_3d(host: u64, shadow: u32, format: u32, width: u32, height: u32, depth: u32,
+                       bytes_per_row: u32, bytes: [u8]) -> u64 = "deye_m3_upload_probe_3d"
     fn upload_lut_3d(host: u64, dim: u32, rgba8: [u8]) -> u64 = "deye_m3_upload_lut_3d"
     fn upload_smoke_noise_3d(host: u64, dim: u32, data: [u8]) -> u64 = "deye_m3_upload_smoke_noise_3d"
     fn upload_smoke_volume_3d(host: u64, volume_id: u32, dim: u32, rgba8: [u8]) -> u64 = "deye_m3_upload_smoke_volume_3d"
@@ -2398,6 +2400,7 @@ priv struct CachedWorldEntry {
 /// plus persistent `SharedWorldAssets` reused across map switches and quality changes.
 pub struct WorldCache {
     priv host: u64 = 0
+    priv map_budget_bytes: u64 = 0
     priv entries: Vec<CachedWorldEntry> = []
     priv next_seq: u64 = 0
     priv shared: Option<SharedWorldAssets> = .None
@@ -2406,6 +2409,32 @@ pub struct WorldCache {
 }
 
 pub fn WorldCache.empty() -> WorldCache { WorldCache {} }
+
+// Always keep the active map, even if it alone exceeds the budget. On small
+// unified-memory Macs, retain other maps only if the total fits in 1.5 GiB.
+pub fn WorldCache.for_memory(memory_bytes: u64) -> WorldCache {
+    if std.os.target() is .MacOs && memory_bytes > 0 && memory_bytes <= 8 * 1024 * 1024 * 1024 {
+        return WorldCache { map_budget_bytes: 1536 * 1024 * 1024 }
+    }
+    WorldCache.empty()
+}
+
+priv fn WorldCache.trim(mut c: WorldCache, incoming: u64) needs { Metal3 } {
+    if c.host == 0 || c.map_budget_bytes == 0 { return }
+    let keys: [u64; 3] = [0; 3]
+    for i in 0..c.entries.len() { keys[i] = c.entries[i].map_key }
+    Metal3.trim_cached_maps(c.host, c.map_budget_bytes, incoming, mut keys)
+    // Walk backwards so a swap never changes a key still to be checked.
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if keys[i] != 0 { continue }
+        let last = c.entries.len() - 1
+        if i != last { c.entries.swap(i, last) }
+        c.entries.truncate(last)
+    }
+}
+
 pub fn WorldCache.clear(mut c: WorldCache) {
     c.entries.clear()
     c.host = 0
@@ -2414,7 +2443,7 @@ pub fn WorldCache.clear(mut c: WorldCache) {
     c.fallback_shared_dir = ""
 }
 
-/// O(1) main-thread check whether `(pack_path, quality)` is already resident in Metal 3's VRAM LRU cache.
+/// Cheap hint only. The pack hash, shared roots and GPU residency still need validation.
 pub fn WorldCache.has_cached_map(c: WorldCache, host: u64, pack_path: str, quality: u32) -> bool {
     if host == 0 || c.host != host || pack_path.is_empty() { return false }
     let max_dim = max_tex_dim_for_quality(quality)
@@ -2428,28 +2457,58 @@ pub fn WorldCache.has_cached_map(c: WorldCache, host: u64, pack_path: str, quali
 // Upload Helpers (Map Pack + Shared Packs -> Metal 3)
 // ============================================================================
 
-priv fn repack_3d_tight(
-    src: [u8],
-    offset: u64,
-    fmt: deadeye.pack.TextureFormat,
-    w: u32,
-    h: u32,
-    d: u32,
-    src_bpr: u32,
-) -> Vec<u8> {
+// Probe mips have one layer per depth slice. Prove the pitched byte count
+// against the descriptor before slicing, even for untrusted sidecar metadata.
+priv fn valid_probe_span(size: u64, fmt: deadeye.pack.TextureFormat, depth: u32, mip: GpuMipDesc) -> bool {
     let block = fmt.block_dim()
-    let tight_bpr = deadeye.pack.div_ceil_u32(w, block).to_u64() * fmt.block_bytes().to_u64()
-    let rows = deadeye.pack.div_ceil_u32(h, block).to_u64()
-    let total_rows = rows * d.to_u64()
-    let out = Vec.filled<u8>(tight_bpr * total_rows, 0)
-    let sbpr = src_bpr.to_u64()
-    for r in 0..total_rows {
-        let s0 = offset + r * sbpr
-        if s0 + tight_bpr > src.len() { break }
-        let d0 = r * tight_bpr
-        std.buf.copy_from_slice(mut out.items, d0, src, s0, tight_bpr)
+    let pitch = mip.bytes_per_row.to_u64()
+    let len = mip.byte_len.to_u64()
+    if depth == 0 || mip.width == 0 || mip.height == 0 || mip.width % block != 0 || mip.height % block != 0 { return false }
+    if mip.byte_offset > size || len > size - mip.byte_offset { return false }
+    if mip.byte_offset % deadeye.pack.ROW_ALIGN.to_u64() != 0 || mip.bytes_per_row % deadeye.pack.ROW_ALIGN != 0 { return false }
+    if pitch < (mip.width / block).to_u64() * fmt.block_bytes().to_u64() { return false }
+    let rows = (mip.height / block).to_u64() * depth.to_u64()
+    len % pitch == 0 && len / pitch == rows
+}
+
+// Compact packs and cached packs share the same probe descriptors. Both
+// source slices stay alive through end_upload, including the shared mapping.
+priv fn upload_probe_textures(host: u64, entries: [CachedTexEntry], local: [u8], has_shared: bool,
+    shared: deadeye.pack.SharedTextures, index: deadeye.pack.SharedTextureIndex, shared_bytes: [u8]) -> bool needs { Metal3 } {
+    let irradiance_depth: u32 = 0
+    for kind in [TEX_KIND_PROBE_IRR, TEX_KIND_PROBE_SH] {
+        for te in entries {
+            if te.kind != kind || (te.is_shared && !has_shared) { continue }
+            let shadow = kind == TEX_KIND_PROBE_SH
+            let fmt = pack_fmt_from_u8(te.pack_fmt)
+            if te.mip_count != 1 || fmt.tag() != te.pack_fmt || te.gpu_fmt != tex_format_id(fmt, false) { return false }
+            if shadow {
+                if irradiance_depth == 0 { continue }
+                if deadeye.pack.shadow_channels(fmt).is_none() || te.extra_slot.to_u64() * 6 != irradiance_depth.to_u64() { return false }
+            } else {
+                if fmt != .Bc6h || te.extra_slot % 6 != 0 { return false }
+            }
+            let mip = if te.is_shared {
+                // A fallback pack may lack this probe. A present entry must be valid.
+                let .Some(i) = index.find(te.shared_key) else { continue }
+                let .Ok(sp) = (try shared.mip_span(i, 0)) else { return false }
+                let tex = shared.entries[i].texture
+                if !tex.volume || tex.format != fmt || tex.layers != te.extra_slot || sp.len > std.u32.MAX.to_u64() { return false }
+                let m = tex.mips[0]
+                GpuMipDesc { byte_offset: sp.offset, byte_len: sp.len.to_u32(), width: m.width, height: m.height, bytes_per_row: m.bytes_per_row }
+            } else {
+                if te.mips.len() != 1 { return false }
+                te.mips[0]
+            }
+            let src = if te.is_shared { shared_bytes } else { local }
+            if mip.width != te.width || mip.height != te.height || !valid_probe_span(src.len(), fmt, te.extra_slot, mip) { return false }
+            let bytes = src[mip.byte_offset..mip.byte_offset + mip.byte_len.to_u64()]
+            if Metal3.upload_probe_3d(host, if shadow { 1 } else { 0 }, te.gpu_fmt,
+                mip.width, mip.height, te.extra_slot, mip.bytes_per_row, bytes) == 0 { return false }
+            if !shadow { irradiance_depth = te.extra_slot }
+        }
     }
-    out
+    true
 }
 
 priv fn upload_rgba8_2d(host: u64, slot: u32, w: u32, h: u32, rgba: [u8], srgb: bool) -> bool needs { Metal3 } {
@@ -2474,6 +2533,7 @@ priv fn open_optional_shared(shared_dir: str, fallback_dir: str, file: str) -> O
 priv fn upload_scene_textures_inner(
     host: u64,
     map_tex_bytes: [u8],
+    entries: [CachedTexEntry],
     scene: deadeye.pack.Scene,
     has_shared: bool,
     shared_st: deadeye.pack.SharedTextures,
@@ -2491,41 +2551,7 @@ priv fn upload_scene_textures_inner(
     let probe_irr_idx: Option<u32> = if scene.probes is .Some(pr) { .Some(pr.irradiance) } else { .None }
     let probe_sh_idx: Option<u32> = if scene.probes is .Some(pr) { pr.shadows } else { .None }
 
-    // Upload 3D probe volumes (repacking 256B-aligned rows to tight rows for m3_upload_3d).
-    if probe_irr_idx is .Some(irr_i) && irr_i.to_u64() < tex_count {
-        let t_irr = scene.textures[irr_i.to_u64()]
-        let m_res = if has_shared {
-            try deadeye.pack.resolve_mip(scene, shared_st, shared_idx, irr_i, 0)
-        } else {
-            try deadeye.pack.resolve_local_mip(scene, irr_i, 0)
-        }
-        if !t_irr.mips.is_empty() {
-            if m_res is .Ok(rm) {
-                let src = if rm.origin == .Local { map_tex_bytes } else { shared_tex_bytes }
-                let irr_tight = repack_3d_tight(src, rm.offset, t_irr.format, rm.mip.width, rm.mip.height, rm.mip.layers, rm.mip.bytes_per_row)
-                let irr_fmt = tex_format_id(t_irr.format, false)
-                let sh_tight: Vec<u8> = []
-                let sh_fmt: u32 = TEX_RGBA8_UNORM
-                let sh_w: u32 = 0; let sh_h: u32 = 0; let sh_d: u32 = 0
-                if probe_sh_idx is .Some(sh_i) && sh_i.to_u64() < tex_count {
-                    let t_sh = scene.textures[sh_i.to_u64()]
-                    if !t_sh.mips.is_empty() {
-                        if (try deadeye.pack.resolve_mip(scene, shared_st, shared_idx, sh_i, 0)) is .Ok(rm_s) {
-                            let ssrc = if rm_s.origin == .Local { map_tex_bytes } else { shared_tex_bytes }
-                            sh_tight = repack_3d_tight(ssrc, rm_s.offset, t_sh.format, rm_s.mip.width, rm_s.mip.height, rm_s.mip.layers, rm_s.mip.bytes_per_row)
-                            sh_fmt = tex_format_id(t_sh.format, false)
-                            sh_w = rm_s.mip.width; sh_h = rm_s.mip.height; sh_d = rm_s.mip.layers
-                        }
-                    }
-                }
-                let _ = Metal3.upload_probe_volumes_3d(
-                    host,
-                    irr_fmt, rm.mip.width, rm.mip.height, rm.mip.layers, irr_tight.view_of(),
-                    sh_fmt, sh_w, sh_h, sh_d, sh_tight.view_of(),
-                )
-            }
-        }
-    }
+    if !upload_probe_textures(host, entries, map_tex_bytes, has_shared, shared_st, shared_idx, shared_tex_bytes) { return false }
 
     // Upload all 2D, sky cube, parallax cube, and indoor env cube array textures.
     for ti in 0..tex_count {
@@ -2607,15 +2633,25 @@ priv fn discover_cs2_game_dir(override_dir: str, home_dir: str) -> str needs { s
     ""
 }
 
+// DEADEYE_METAL_UPLOADS=1 records coarse spans, including overlapping tasks.
+priv fn map_stage_start() -> u64 needs { Metal3 } { Metal3.map_stage(0, b"") }
+
+priv fn map_stage_end(start_ns: u64, label: [u8]) needs { Metal3 } {
+    if start_ns != 0 { let _ = Metal3.map_stage(start_ns, label) }
+}
+
 priv fn upload_geometry_and_textures(
     host: u64,
     pack: deadeye.pack.Pack,
+    entries: [CachedTexEntry],
     scene: deadeye.pack.Scene,
     shared_pack_opt: Option<str>,
     game_dir: str,
     home_dir: str,
     parallax_map: Map<u32, u32>,
 ) -> bool needs { std.sys.Fs, Metal3 } {
+    let start = map_stage_start()
+    defer map_stage_end(start, b"geometry_textures")
     let geom = pack.geometry()
     let map_tex_bytes = pack.textures()
 
@@ -2624,10 +2660,10 @@ priv fn upload_geometry_and_textures(
         let cs2_dir = discover_cs2_game_dir(game_dir, home_dir)
         if !cs2_dir.is_empty() {
             if (try deadeye.source2.resolve_compact_scene_textures(cs2_dir, scene)) is .Ok(resolved) {
-                if Metal3.begin_upload(host) == 0 { return false }
+                if Metal3.begin_upload(host, -1, b"") == 0 { return false }
                 let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
                 let ok_t = ok_g && upload_scene_textures_inner(
-                    host, map_tex_bytes, scene, true, resolved.table, resolved.index, resolved.data.view_of(), parallax_map,
+                    host, map_tex_bytes, entries, scene, true, resolved.table, resolved.index, resolved.data.view_of(), parallax_map,
                 )
                 return Metal3.end_upload(host) != 0 && ok_t
             }
@@ -2640,9 +2676,9 @@ priv fn upload_geometry_and_textures(
             defer deadeye.pack.Pack.close(move sp)
             if (try sp.shared_textures()) is .Ok(st) {
                 let st_idx = deadeye.pack.SharedTextureIndex.build(st)
-                if Metal3.begin_upload(host) == 0 { return false }
+                if Metal3.begin_upload(host, -1, b"") == 0 { return false }
                 let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
-                let ok_t = ok_g && upload_scene_textures_inner(host, map_tex_bytes, scene, true, st, st_idx, sp.textures(), parallax_map)
+                let ok_t = ok_g && upload_scene_textures_inner(host, map_tex_bytes, entries, scene, true, st, st_idx, sp.textures(), parallax_map)
                 return Metal3.end_upload(host) != 0 && ok_t
             }
         }
@@ -2651,19 +2687,10 @@ priv fn upload_geometry_and_textures(
     let empty_st = deadeye.pack.SharedTextures.empty()
     let empty_idx = deadeye.pack.SharedTextureIndex.empty()
     let empty_bytes: [u8; 0] = []
-    if Metal3.begin_upload(host) == 0 { return false }
+    if Metal3.begin_upload(host, -1, b"") == 0 { return false }
     let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
-    let ok_t = ok_g && upload_scene_textures_inner(host, map_tex_bytes, scene, false, empty_st, empty_idx, empty_bytes, parallax_map)
+    let ok_t = ok_g && upload_scene_textures_inner(host, map_tex_bytes, entries, scene, false, empty_st, empty_idx, empty_bytes, parallax_map)
     Metal3.end_upload(host) != 0 && ok_t
-}
-
-priv fn upload_shared_players(
-    host: u64,
-    path: str,
-    mut sa: SharedWorldAssets,
-) -> Option<ActorRig> needs { std.sys.Fs, Metal3 } {
-    let .Ok(pp) = (try deadeye.pack.open_players_pack(path)) else { return .None }
-    upload_decoded_players(host, pp, mut sa)
 }
 
 priv fn load_vm_index_into(mut sa: SharedWorldAssets) needs { std.sys.Fs } {
@@ -2739,13 +2766,69 @@ priv struct DecodedVmBundle {
     weapons: Vec<DecodedHeldWeapon>
 }
 
-priv fn decode_vm_bundle(vm_pack_path: str, sidecar_dir: str, plan: WeaponPlan) -> DecodedVmBundle needs { std.sys.Fs } {
+const VM_READ_LIMIT: u64 = 16_777_216
+
+priv fn vm_needs_mapping(idx: deadeye.pack.ViewModelIndex, plan: WeaponPlan) -> bool {
+    if idx.arms.len > VM_READ_LIMIT { return true }
+    for key in plan.held {
+        let .Some(item) = idx.items.lookup(key) else { continue }
+        if item.model.len > VM_READ_LIMIT || (item.clips.len > VM_READ_LIMIT && plan.eyes.contains(key)) { return true }
+    }
+    false
+}
+
+priv struct VmReader {
+    section: deadeye.pack.Span
+    mapped: [u8]
+    direct: bool
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// The section comes from the validated pack. Check cached offsets before
+// borrowing a slice or reading it into scratch, which expires on the next read.
+priv fn read_vm_span(mut r: VmReader, fd: std.os.Fd, span: deadeye.pack.Span) -> [u8]
+    needs { std.sys.Fs, Metal3 } fails { deadeye.pack.Error } {
+    if span.len == 0 || span.offset > r.section.len || span.len > r.section.len - span.offset {
+        fail .Truncated
+    }
+    if !r.direct || span.len > VM_READ_LIMIT {
+        if r.mapped.len() != r.section.len { fail .Truncated }
+        let bytes = r.mapped[span.offset..span.offset + span.len]
+        Metal3.prefetch(bytes)
+        return bytes
+    }
+    r.scratch.clear()
+    // A short read can mean the backing file shrank. Never retry via mmap.
+    let n = std.sys.Fs.read_at(fd, r.section.offset + span.offset, span.len, mut r.scratch) ?? 0
+    if n != span.len { fail .Truncated }
+    r.scratch.view_of()
+}
+
+priv fn VmReader.model(mut r: VmReader, fd: std.os.Fd, span: deadeye.pack.Span, key: str) -> deadeye.pack.Skinned
+    needs { std.sys.Fs, Metal3 } fails { deadeye.pack.Error } {
+    let bytes = read_vm_span(mut r, fd, span)?
+    deadeye.pack.decode_skinned_at(bytes, deadeye.pack.Span { offset: 0, len: span.len }, key)?
+}
+
+priv fn VmReader.clips(mut r: VmReader, fd: std.os.Fd, span: deadeye.pack.Span, key: str) -> Vec<deadeye.pack.Clip>
+    needs { std.sys.Fs, Metal3 } fails { deadeye.pack.Error } {
+    let bytes = read_vm_span(mut r, fd, span)?
+    deadeye.pack.decode_clips_at(bytes, deadeye.pack.Span { offset: 0, len: span.len }, key)?
+}
+
+priv fn decode_vm_bundle(vm_pack_path: str, sidecar_dir: str, plan: WeaponPlan, direct: bool) -> DecodedVmBundle needs { std.sys.Fs, Metal3 } {
+    let start = map_stage_start()
+    defer map_stage_end(start, b"decode_vm")
     if vm_pack_path.is_empty() { return DecodedVmBundle { index: .None, arms: .None, weapons: [] } }
-    let pack_size: u64 = if (try std.sys.Fs.stat(vm_pack_path)) is .Ok(st) { st.len } else { 0 }
-    let .Ok(pack) = (try deadeye.pack.Pack.open(vm_pack_path)) else {
+    let .Ok(fd) = (try std.sys.Fs.open(vm_pack_path, .ReadNonBlock)) else {
         return DecodedVmBundle { index: .None, arms: .None, weapons: [] }
     }
-    defer deadeye.pack.Pack.close(move pack)
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(pack) = (try deadeye.pack.Pack.open_fd(fd)) else {
+        return DecodedVmBundle { index: .None, arms: .None, weapons: [] }
+    }
+    let pack_size = pack.len()
+    let index_start = map_stage_start()
     let export_hash = pack.contents.source.export_hash.clone()
     let sc_path = if !sidecar_dir.is_empty() && pack_size > 0 {
         vm_index_sidecar_path(sidecar_dir, vm_pack_path, export_hash)
@@ -2753,43 +2836,70 @@ priv fn decode_vm_bundle(vm_pack_path: str, sidecar_dir: str, plan: WeaponPlan) 
     let idx_opt: Option<deadeye.pack.ViewModelIndex> = if !sc_path.is_empty() {
         load_vm_index_bin(sc_path, pack_size, export_hash)
     } else { .None }
-    let idx_val: Option<deadeye.pack.ViewModelIndex> = if idx_opt.is_some() {
+    let index_hit = idx_opt.is_some()
+    let idx_val: Option<deadeye.pack.ViewModelIndex> = if index_hit {
         move idx_opt
     } else if (try pack.view_model_index()) is .Ok(scanned) {
         if !sc_path.is_empty() { let _ = write_vm_index_bin_atomic(sc_path, pack_size, export_hash, scanned) }
         .Some(move scanned)
     } else { .None }
+    if index_hit { map_stage_end(index_start, b"vm_index_hit") }
+    else { map_stage_end(index_start, b"vm_index_miss") }
     let .Some(idx) = idx_val else {
+        deadeye.pack.Pack.close(move pack)
         return DecodedVmBundle { index: .None, arms: .None, weapons: [] }
     }
-    let .Ok(sec) = (try pack.section(.ViewModels)) else {
+    let .Some(sec) = pack.section_span(.ViewModels) else {
+        deadeye.pack.Pack.close(move pack)
         return DecodedVmBundle { index: .Some(move idx), arms: .None, weapons: [] }
     }
-    let arms: Option<deadeye.pack.Skinned> = if (try deadeye.pack.decode_skinned_at(sec, idx.arms, "arms")) is .Ok(a) {
+    let positional = direct && std.sys.Fs.native_fd(fd).is_some()
+    // Release pages touched by a cold index scan before retaining decoded models.
+    // A warm index touches only the header, so avoid an extra pass over the plan.
+    if positional && !index_hit && !vm_needs_mapping(idx, plan) {
+        deadeye.pack.Pack.close(move pack)
+        return decode_vm_items(fd, move idx, plan, sec, b"", true)
+    }
+    defer deadeye.pack.Pack.close(move pack)
+    decode_vm_items(fd, move idx, plan, sec, pack.bytes()[sec.offset..sec.end()], positional)
+}
+
+priv fn decode_vm_items(fd: std.os.Fd, move idx: deadeye.pack.ViewModelIndex, plan: WeaponPlan,
+    sec: deadeye.pack.Span, mapped: [u8], direct: bool) -> DecodedVmBundle needs { std.sys.Fs, Metal3 } {
+    let reader = VmReader { section: sec, mapped, direct }
+    let arms: Option<deadeye.pack.Skinned> = if (try reader.model(fd, idx.arms, "arms")) is .Ok(a) {
         .Some(move a)
     } else { .None }
     let weapons = Vec.with_capacity<DecodedHeldWeapon>(plan.held.len())
-    for wkey in plan.held {
+    for i in 0..plan.held.len() {
+        let wkey = plan.held[i]
         let .Some(span) = idx.items.lookup(wkey) else { continue }
-        let .Ok(model) = (try deadeye.pack.decode_skinned_at(sec, span.model, wkey)) else { continue }
+        let .Ok(model) = (try reader.model(fd, span.model, wkey)) else { continue }
         let clips: Option<Vec<deadeye.pack.Clip>> = if plan.eyes.contains(wkey) {
-            if (try deadeye.pack.decode_clips_at(sec, span.clips, wkey)) is .Ok(c) { .Some(move c) } else { .None }
+            if (try reader.clips(fd, span.clips, wkey)) is .Ok(c) { .Some(move c) } else { .None }
         } else { .None }
         weapons.push(DecodedHeldWeapon { key: wkey.clone(), model: move model, clips: move clips })
     }
     DecodedVmBundle { index: .Some(move idx), arms: move arms, weapons: move weapons }
 }
 
-priv fn decode_players_opt(path: str) -> Option<deadeye.pack.PlayersPack> needs { std.sys.Fs } {
+priv fn decode_players_opt(path: str) -> Option<deadeye.pack.PlayersPack> needs { std.sys.Fs, Metal3 } {
+    let start = map_stage_start()
+    defer map_stage_end(start, b"decode_players")
     if path.is_empty() { return .None }
-    if (try deadeye.pack.open_players_pack(path)) is .Ok(pp) { .Some(move pp) } else { .None }
+    // The renderer owns the mapping for the hint. The pack decoder owns validation.
+    let .Ok(map) = (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))) else { return .None }
+    defer { let _ = try std.ReadMap.close(move map) }
+    Metal3.prefetch(map.view_of())
+    if (try deadeye.pack.PlayersPack.decode(map.view_of())) is .Ok(pp) { .Some(move pp) } else { .None }
 }
 
-priv fn decode_effects_opt(path: str) -> Option<deadeye.pack.Effects> needs { std.sys.Fs } {
-    if path.is_empty() { return .None }
-    let .Ok(pack) = (try deadeye.pack.Pack.open(path)) else { return .None }
-    defer deadeye.pack.Pack.close(move pack)
-    if (try pack.effects()) is .Ok(ef) { .Some(move ef) } else { .None }
+priv fn decode_effects_opt(bytes: [u8]) -> Option<deadeye.pack.IndexedEffects> needs { Metal3 } {
+    let start = map_stage_start()
+    defer map_stage_end(start, b"decode_effects")
+    if bytes.is_empty() { return .None }
+    Metal3.prefetch(bytes)
+    if (try deadeye.pack.IndexedEffects.decode(bytes)) is .Ok(ef) { .Some(move ef) } else { .None }
 }
 
 priv fn upload_decoded_players(host: u64, pp: deadeye.pack.PlayersPack, mut sa: SharedWorldAssets) -> Option<ActorRig> needs { Metal3 } {
@@ -2872,18 +2982,21 @@ priv fn upload_decoded_players(host: u64, pp: deadeye.pack.PlayersPack, mut sa: 
     })
 }
 
-priv fn upload_decoded_effects(host: u64, ef: deadeye.pack.Effects, mut sa: SharedWorldAssets) needs { Metal3 } {
-    let _ = Metal3.upload_smoke_noise_3d(host, deadeye.pack.NOISE_SIZE.to_u32(), ef.noise.view_of())
+priv fn upload_decoded_effects(host: u64, fx: deadeye.pack.IndexedEffects, bytes: [u8], mut sa: SharedWorldAssets) needs { Metal3 } {
+    let _ = Metal3.upload_smoke_noise_3d(host, deadeye.pack.NOISE_SIZE.to_u32(), fx.effects.noise.view_of())
     let book_slot: u32 = 0
-    for fb in ef.flipbooks {
+    for i in 0..fx.effects.flipbooks.len() {
+        let fb: view deadeye.pack.Flipbook = fx.effects.flipbooks[i]
         let is_floor = fb.name.contains("onsurface") || fb.name.contains("floor")
         let slot = if is_floor { 7u32 } else { book_slot }
         if slot >= 8 { continue }
         if !is_floor { book_slot += 1 }
+        let .Ok(rgba) = (try fx.pixels(bytes, i)) else { return }
+        if rgba.is_empty() { continue }
         let width = fb.columns * fb.cell
         let height = fb.rows * fb.cell
-        let mip = [GpuMipDesc { byte_offset: 0, byte_len: (width * height * 4), width, height, bytes_per_row: width * 4 }]
-        if Metal3.upload_flipbook_buf(host, slot, TEX_RGBA8_UNORM, width, height, fb.rgba.view_of(), mip) != 0 {
+        let mip = [GpuMipDesc { byte_offset: 0, byte_len: rgba.len().to_u32(), width, height, bytes_per_row: width * 4 }]
+        if Metal3.upload_flipbook_buf(host, slot, TEX_RGBA8_UNORM, width, height, rgba, mip) != 0 {
             let first: f32 = if !fb.sequences.is_empty() { fb.sequences[0].first.to_f32() } else { 0.0 }
             let count: f32 = if !fb.sequences.is_empty() { fb.sequences[0].count.to_f32() } else { (fb.columns * fb.rows).to_f32() }
             let meta = FlipbookMeta {
@@ -2895,7 +3008,7 @@ priv fn upload_decoded_effects(host: u64, ef: deadeye.pack.Effects, mut sa: Shar
             sa.flipbooks.push(meta)
         }
     }
-    for g in ef.grenades {
+    for g in fx.effects.grenades {
         let parts: Vec<MeshPartRef> = []
         for p in g.parts {
             let pid = sa.next_prop_id; sa.next_prop_id += 1
@@ -2916,17 +3029,11 @@ priv fn upload_decoded_effects(host: u64, ef: deadeye.pack.Effects, mut sa: Shar
 
 /// The map's grenade collider. Unlike the sightline mesh it keeps full
 /// precision and closes barred openings, so it also bounds the Follow camera.
-priv fn load_solid(pack_path: str) -> bloodhound.geometry.VisibilityMesh needs { std.sys.Fs, std.tasks.Tasks } {
-    bloodhound.geometry.VisibilityMesh.build_par(read_solid(pack_path))
-}
-
 priv fn read_solid(pack_path: str) -> bloodhound.geometry.Mesh needs { std.sys.Fs } {
     if pack_path.is_empty() { return bloodhound.geometry.Mesh.empty() }
     let .Ok(pack) = (try deadeye.pack.Pack.open(pack_path)) else { return bloodhound.geometry.Mesh.empty() }
     defer deadeye.pack.Pack.close(move pack)
-    if (try pack.grenade_collider_mesh()) is .Ok(gm) && !gm.triangles.is_empty() { return move gm }
-    if (try pack.collider_mesh()) is .Ok(cm) && !cm.triangles.is_empty() { return move cm }
-    bloodhound.geometry.Mesh.empty()
+    deadeye.pack.decode_solid(pack.section(.GrenadeCollider) ?? b"", pack.section(.Collider) ?? b"")
 }
 
 /// Loads the collider for a world that was not prepared from a pack in the background.
@@ -3185,55 +3292,6 @@ priv fn upload_held_prop(host: u64, mut sa: SharedWorldAssets, wkey: str,
     }
     sa.held_props.insert(wkey.clone(), HeldWeaponProp { parts: move parts, inverse_bind })
     true
-}
-
-priv fn upload_shared_effects(
-    host: u64,
-    path: str,
-    mut sa: SharedWorldAssets,
-) needs { std.sys.Fs, Metal3 } {
-    let .Ok(pack) = (try deadeye.pack.Pack.open(path)) else { return }
-    defer deadeye.pack.Pack.close(move pack)
-    let .Ok(ef) = (try pack.effects()) else { return }
-    let _ = Metal3.upload_smoke_noise_3d(host, deadeye.pack.NOISE_SIZE.to_u32(), ef.noise.view_of())
-    let book_slot: u32 = 0
-    for fb in ef.flipbooks {
-        let is_floor = fb.name.contains("onsurface") || fb.name.contains("floor")
-        let slot = if is_floor { 7u32 } else { book_slot }
-        if slot >= 8 { continue }
-        if !is_floor { book_slot += 1 }
-        let width = fb.columns * fb.cell
-        let height = fb.rows * fb.cell
-        let mip = [GpuMipDesc { byte_offset: 0, byte_len: (width * height * 4), width, height, bytes_per_row: width * 4 }]
-        if Metal3.upload_flipbook_buf(host, slot, TEX_RGBA8_UNORM, width, height, fb.rgba.view_of(), mip) != 0 {
-            let first: f32 = if !fb.sequences.is_empty() { fb.sequences[0].first.to_f32() } else { 0.0 }
-            let count: f32 = if !fb.sequences.is_empty() { fb.sequences[0].count.to_f32() } else { (fb.columns * fb.rows).to_f32() }
-            let meta = FlipbookMeta {
-                slot, cols: fb.columns.to_f32(), rows: fb.rows.to_f32(),
-                first, count, sequences: std.num.max(1u64, fb.sequences.len()).to_f32(),
-            }
-            if is_floor { sa.floor_book = .Some(meta) }
-            else if sa.fire_book.is_none() { sa.fire_book = .Some(meta) }
-            sa.flipbooks.push(meta)
-        }
-    }
-    for g in ef.grenades {
-        let parts: Vec<MeshPartRef> = []
-        for p in g.parts {
-            let pid = sa.next_prop_id; sa.next_prop_id += 1
-            let tid = SHARED_TEX_FLAG | sa.next_shared_tex_slot; sa.next_shared_tex_slot += 1
-            let verts = Vec.with_capacity<GpuPropVertex>(p.positions.len())
-            for i in 0..p.positions.len() {
-                verts.push(GpuPropVertex { pos: p.positions[i], normal: p.normals[i], uv: p.uvs[i] })
-            }
-            if Metal3.upload_prop_mesh(host, pid, verts.view_of(), p.indices.view_of()) != 0
-                && upload_rgba8_2d(host, tid, p.width, p.height, p.rgba.view_of(), false) {
-                parts.push(MeshPartRef { mesh_id: pid, texture_id: tid })
-            }
-        }
-        if !parts.is_empty() { sa.grenade_meshes.insert(g.name.clone(), move parts) }
-    }
-    sa.has_effects = true
 }
 
 // ============================================================================
@@ -3663,14 +3721,6 @@ priv fn resolve_shared_tex_descs(
 ) -> Option<Vec<GpuMipDesc>> {
     let .Some(ei) = st_idx.find(te.shared_key) else { return .None }
     let entry_t = st.entries[ei].texture
-    if te.kind == TEX_KIND_PROBE_IRR || te.kind == TEX_KIND_PROBE_SH {
-        let .Ok(sp) = (try st.mip_span(ei, 0)) else { return .None }
-        let m0 = entry_t.mips[0]
-        return .Some([GpuMipDesc {
-            byte_offset: sp.offset, byte_len: sp.len.to_u32(),
-            width: m0.width, height: m0.height, bytes_per_row: m0.bytes_per_row,
-        }])
-    }
     if te.kind == TEX_KIND_SKY_CUBE || te.kind == TEX_KIND_ENV_ARRAY || te.kind == TEX_KIND_PARALLAX_CUBE {
         let cubes: u32 = if te.kind == TEX_KIND_ENV_ARRAY { te.extra_slot } else { 1 }
         let face_total = cubes * 6
@@ -3718,50 +3768,11 @@ priv fn upload_cached_textures_inner(
         return false
     }
 
-    // 1. Upload 3D probe volumes (irradiance + optional shadows) together.
-    let irr_idx: Option<u64> = .None
-    let sh_idx: Option<u64> = .None
-    for i in 0..sc.tex_entries.len() {
-        let k = sc.tex_entries[i].kind
-        if k == TEX_KIND_PROBE_IRR { irr_idx = .Some(i) }
-        else if k == TEX_KIND_PROBE_SH { sh_idx = .Some(i) }
-    }
-    if irr_idx is .Some(ii) {
-        let te = sc.tex_entries[ii]
-        let desc_opt: Option<GpuMipDesc> = if te.is_shared {
-            if has_shared && resolve_shared_tex_descs(te, shared_st, shared_idx) is .Some(v) && !v.is_empty() {
-                .Some(v[0])
-            } else { .None }
-        } else if !te.mips.is_empty() { .Some(te.mips[0]) } else { .None }
-        if desc_opt is .Some(dm) {
-            let src = if te.is_shared { shared_tex_bytes } else { map_tex_bytes }
-            let irr_tight = repack_3d_tight(src, dm.byte_offset, pack_fmt_from_u8(te.pack_fmt), dm.width, dm.height, te.extra_slot, dm.bytes_per_row)
-            let sh_tight: Vec<u8> = []
-            let sh_fmt: u32 = TEX_RGBA8_UNORM
-            let sh_w: u32 = 0; let sh_h: u32 = 0; let sh_d: u32 = 0
-            if sh_idx is .Some(si) {
-                let ste = sc.tex_entries[si]
-                let sdesc: Option<GpuMipDesc> = if ste.is_shared {
-                    if has_shared && resolve_shared_tex_descs(ste, shared_st, shared_idx) is .Some(v) && !v.is_empty() {
-                        .Some(v[0])
-                    } else { .None }
-                } else if !ste.mips.is_empty() { .Some(ste.mips[0]) } else { .None }
-                if sdesc is .Some(sdm) {
-                    let ssrc = if ste.is_shared { shared_tex_bytes } else { map_tex_bytes }
-                    sh_tight = repack_3d_tight(ssrc, sdm.byte_offset, pack_fmt_from_u8(ste.pack_fmt), sdm.width, sdm.height, ste.extra_slot, sdm.bytes_per_row)
-                    sh_fmt = ste.gpu_fmt
-                    sh_w = sdm.width; sh_h = sdm.height; sh_d = ste.extra_slot
-                }
-            }
-            let _ = Metal3.upload_probe_volumes_3d(
-                host,
-                te.gpu_fmt, dm.width, dm.height, te.extra_slot, irr_tight.view_of(),
-                sh_fmt, sh_w, sh_h, sh_d, sh_tight.view_of(),
-            )
-        }
+    if !upload_probe_textures(host, sc.tex_entries.view_of(), map_tex_bytes, has_shared, shared_st, shared_idx, shared_tex_bytes) {
+        return false
     }
 
-    // 2. Upload 2D, sky cube, env cube array, and parallax cubes.
+    // Upload 2D, sky cube, env cube array, and parallax cubes.
     let use_prog = progressive && max_dim == 0
     for te in sc.tex_entries {
         if te.kind == TEX_KIND_PROBE_IRR || te.kind == TEX_KIND_PROBE_SH { continue }
@@ -3803,6 +3814,7 @@ priv fn upload_cached_textures_inner(
 
 priv fn upload_geom_and_sidecar_textures(
     host: u64,
+    raw_fd: i32,
     pack: deadeye.pack.Pack,
     sc: M3Sidecar,
     shared_pack_opt: Option<str>,
@@ -3810,6 +3822,8 @@ priv fn upload_geom_and_sidecar_textures(
     max_dim: u32,
     mut pending: Vec<PendingTexUpgrade>,
 ) -> bool needs { std.sys.Fs, Metal3 } {
+    let start = map_stage_start()
+    defer map_stage_end(start, b"geometry_textures")
     let geom = pack.geometry()
     let map_tex_bytes = pack.textures()
     if shared_pack_opt is .Some(sp_path) {
@@ -3817,7 +3831,7 @@ priv fn upload_geom_and_sidecar_textures(
             defer deadeye.pack.Pack.close(move sp)
             if (try sp.shared_textures()) is .Ok(st) {
                 let st_idx = deadeye.pack.SharedTextureIndex.build(st)
-                if Metal3.begin_upload(host) == 0 { return false }
+                if Metal3.begin_upload(host, raw_fd, pack.bytes()) == 0 { return false }
                 let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
                 let ok_t = ok_g && upload_cached_textures_inner(
                     host, map_tex_bytes, sc, true, st, st_idx, sp.textures(), progressive, max_dim, mut pending,
@@ -3829,7 +3843,7 @@ priv fn upload_geom_and_sidecar_textures(
     let empty_st = deadeye.pack.SharedTextures.empty()
     let empty_idx = deadeye.pack.SharedTextureIndex.empty()
     let empty_bytes: [u8; 0] = []
-    if Metal3.begin_upload(host) == 0 { return false }
+    if Metal3.begin_upload(host, raw_fd, pack.bytes()) == 0 { return false }
     let ok_g = geom.is_empty() || Metal3.upload_geometry(host, geom) != 0
     let ok_t = ok_g && upload_cached_textures_inner(
         host, map_tex_bytes, sc, false, empty_st, empty_idx, empty_bytes, progressive, max_dim, mut pending,
@@ -3898,7 +3912,7 @@ pub fn step_streaming(host: u64, mut w: World, budget: u64) -> bool needs { std.
 }
 
 /// Saves the active map's GPU buffers/heaps into Metal 3's VRAM LRU cache and stashes its CPU metadata.
-/// Moves `SharedWorldAssets` back into `cache` so subsequent map loads reuse it in 0 ms.
+/// Returns shared assets to the cache for reuse across map switches.
 pub fn stash_world(mut w: World, mut cache: WorldCache) needs { std.sys.Fs, Metal3 } {
     if !w.ready || w.host == 0 || w.map_key == 0 {
         w = World.empty()
@@ -3969,25 +3983,25 @@ priv fn World.attach_shared(mut w: World, move sa: SharedWorldAssets) {
 priv struct DecodedShared {
     assets: SharedWorldAssets
     players: Option<deadeye.pack.PlayersPack>
-    effects: Option<deadeye.pack.Effects>
+    effects: Option<deadeye.pack.IndexedEffects>
     pov: PovMeta
     viewmodels: DecodedVmBundle
 }
 
-priv fn decode_shared(src: PackSources) -> DecodedShared needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn decode_shared(src: PackSources, defer_vm: bool, effects: [u8]) -> DecodedShared needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
     let sa = SharedWorldAssets {}
     sa.sidecar_dir = if !src.sidecar_dir.is_empty() { src.sidecar_dir.clone() } else { src.cache_dir.clone() }
     let pp_path = open_optional_shared(src.shared_dir, src.fallback_shared_dir, "players-v1.pack") ?? ""
     sa.vm_pack_path = open_optional_shared(src.shared_dir, src.fallback_shared_dir, "viewmodel.pack") ?? ""
     sa.pov_pack_path = open_optional_shared(src.shared_dir, src.fallback_shared_dir, "pov-v1.pack") ?? ""
-    let ef_path = open_optional_shared(src.shared_dir, src.fallback_shared_dir, "effects.pack") ?? ""
 
-    // Close the large viewmodel mapping before decoding the smaller packs.
-    // Both stages fit inside the map upload on a cold world load.
-    let vm_bundle = decode_vm_bundle(sa.vm_pack_path, sa.sidecar_dir, src.weapons)
+    // Mapped hosts release the larger viewmodel mapping first. With bounded
+    // reads the caller waits for collider construction before decoding weapons.
+    let vm_bundle = DecodedVmBundle { index: .None, arms: .None, weapons: [] }
+    if !defer_vm { vm_bundle = decode_vm_bundle(sa.vm_pack_path, sa.sidecar_dir, src.weapons, false) }
     let (pp_opt, ef_opt, pov_res) = all {
         decode_players_opt(pp_path),
-        decode_effects_opt(ef_path),
+        decode_effects_opt(effects),
         decode_pov_finishes_cached(sa.pov_pack_path, sa.sidecar_dir),
     }
     DecodedShared {
@@ -3996,9 +4010,11 @@ priv fn decode_shared(src: PackSources) -> DecodedShared needs { std.sys.Fs, std
     }
 }
 
-priv fn upload_shared(host: u64, move decoded: DecodedShared) -> SharedWorldAssets needs { std.sys.Fs, Metal3 } {
+priv fn upload_shared(host: u64, move decoded: DecodedShared, effects: [u8]) -> SharedWorldAssets needs { std.sys.Fs, Metal3 } {
     let sa = move decoded.assets
     if move decoded.players is .Some(pp) {
+        let start = map_stage_start()
+        defer map_stage_end(start, b"upload_players")
         if upload_decoded_players(host, pp, mut sa) is .Some(rig) {
             sa.rig = move rig
             sa.has_players = true
@@ -4011,6 +4027,8 @@ priv fn upload_shared(host: u64, move decoded: DecodedShared) -> SharedWorldAsse
     sa.pov_kit_count = pov_meta.kit_count
     let vm_bundle = move decoded.viewmodels
     if vm_bundle.index is .Some(idx) {
+        let start = map_stage_start()
+        defer map_stage_end(start, b"upload_vm")
         sa.vm_loaded = true
         sa.has_viewmodel = !idx.items.is_empty()
         sa.vm_index = .Some(move idx)
@@ -4023,7 +4041,9 @@ priv fn upload_shared(host: u64, move decoded: DecodedShared) -> SharedWorldAsse
         }
     }
     if move decoded.effects is .Some(ef) {
-        upload_decoded_effects(host, ef, mut sa)
+        let start = map_stage_start()
+        defer map_stage_end(start, b"upload_effects")
+        upload_decoded_effects(host, ef, effects, mut sa)
     }
     // Procedural C4 prop mesh (always available for dropped/planted bomb).
     let (c4_verts, c4_idx) = generate_c4_box()
@@ -4037,45 +4057,115 @@ priv fn upload_shared(host: u64, move decoded: DecodedShared) -> SharedWorldAsse
     move sa
 }
 
-priv fn prepare_host_with_pack(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_key: u64, mut cache: WorldCache) -> World
+priv fn decode_pack_solid(grenade: [u8], collider: [u8]) -> bloodhound.geometry.VisibilityMesh
+    needs { std.tasks.Tasks, Metal3 } {
+    let start = map_stage_start()
+    defer map_stage_end(start, b"load_solid")
+    Metal3.prefetch(if grenade.is_empty() { collider } else { grenade })
+    bloodhound.geometry.VisibilityMesh.build_par(deadeye.pack.decode_solid(grenade, collider))
+}
+
+priv fn prepare_host_with_pack(host: u64, raw_fd: i32, src: PackSources, pack: deadeye.pack.Pack, map_key: u64, mut cache: WorldCache) -> World
     needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
-    // Overlap CPU decode with the map blits. Only this thread touches the Metal
-    // context, and each mapped upload still completes before its pack closes.
+    // The decoder returns offsets, so keep the same section mapped through
+    // the final upload drain. Cached shared assets never reopen this pack.
+    if cache.shared.is_none() {
+        if open_optional_shared(src.shared_dir, src.fallback_shared_dir, "effects.pack") is .Some(path) {
+            if (try deadeye.pack.Pack.open(path)) is .Ok(fx) {
+                defer deadeye.pack.Pack.close(move fx)
+                return prepare_with_effects(host, raw_fd, src, pack, map_key, mut cache, fx.section(.Effects) ?? b"")
+            }
+        }
+    }
+    prepare_with_effects(host, raw_fd, src, pack, map_key, mut cache, b"")
+}
+
+priv fn prepare_with_effects(host: u64, raw_fd: i32, src: PackSources, pack: deadeye.pack.Pack, map_key: u64,
+    mut cache: WorldCache, effects: [u8]) -> World needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
+    // Overlap CPU decode with context creation and map blits. Only this thread
+    // touches the context. Join all tasks even when creation fails.
     let decoded: Option<DecodedShared> = .None
     let need_shared = cache.shared.is_none()
     let w = scope {
-        let solid = fork { load_solid(src.pack_path) }
-        let map = if need_shared {
-            let task = fork { decode_shared(src) }
-            let m = prepare_map(host, src, pack, map_key)
-            decoded = .Some(std.tasks.Task.join_ok(move task))
+        let grenade = pack.section(.GrenadeCollider) ?? b""
+        let collider = pack.section(.Collider) ?? b""
+        let map = if need_shared && raw_fd >= 0 {
+            let task = fork {
+                let start = map_stage_start()
+                defer map_stage_end(start, b"decode_shared")
+                let (solid, shared) = all {
+                    decode_pack_solid(grenade, collider),
+                    decode_shared(src, true, effects),
+                }
+                shared.viewmodels = decode_vm_bundle(shared.assets.vm_pack_path, shared.assets.sidecar_dir, src.weapons, true)
+                (move solid, move shared)
+            }
+            let m = prepare_map(host, raw_fd, src, pack, map_key, mut cache)
+            let (solid, shared) = std.tasks.Task.join_ok(move task)
+            m.solid = move solid
+            decoded = .Some(move shared)
             move m
-        } else { prepare_map(host, src, pack, map_key) }
-        map.solid = std.tasks.Task.join_ok(move solid)
+        } else {
+            let solid = fork { decode_pack_solid(grenade, collider) }
+            let m = if need_shared {
+                let task = fork {
+                    let start = map_stage_start()
+                    defer map_stage_end(start, b"decode_shared")
+                    decode_shared(src, false, effects)
+                }
+                let prepared = prepare_map(host, raw_fd, src, pack, map_key, mut cache)
+                decoded = .Some(std.tasks.Task.join_ok(move task))
+                move prepared
+            } else { prepare_map(host, raw_fd, src, pack, map_key, mut cache) }
+            m.solid = std.tasks.Task.join_ok(move solid)
+            move m
+        }
         map.solid_loaded = true
         move map
     }
+    if cache.host == 0 { return World.empty() }
     if !w.ready {
         let _ = Metal3.end_upload(host)
-        return move w
+        // Draining releases staging. Drop the incomplete map itself while
+        // retaining the context, inactive maps and shared assets for retries.
+        Metal3.reset_map(host)
+        return World.empty()
     }
     if move decoded is .Some(bundle) {
-        w.attach_shared(upload_shared(host, move bundle))
+        let start = map_stage_start()
+        w.attach_shared(upload_shared(host, move bundle, effects))
+        map_stage_end(start, b"upload_shared")
     }
-    if Metal3.end_upload(host) == 0 { return World.empty() }
+    let wait_start = map_stage_start()
+    let ok = Metal3.end_upload(host)
+    map_stage_end(wait_start, b"final_wait")
+    if ok == 0 {
+        Metal3.reset_map(host)
+        return World.empty()
+    }
     if std.mem.take(mut cache.shared) is .Some(sa) {
         w.attach_shared(move sa)
     }
     move w
 }
 
-priv fn prepare_map(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_key: u64) -> World
+priv fn prepare_map(host: u64, raw_fd: i32, src: PackSources, pack: deadeye.pack.Pack, map_key: u64, mut cache: WorldCache) -> World
     needs { std.sys.Fs, Metal3 } {
+    if cache.host == 0 {
+        let create_start = map_stage_start()
+        let cache_bytes = std.bytes.of_str(src.cache_dir)
+        let created = Metal3.create(host, cache_bytes.view_of())
+        map_stage_end(create_start, b"create")
+        if created == 0 { return World.empty() }
+        cache.host = host
+    }
+    let start = map_stage_start()
+    defer map_stage_end(start, b"prepare_map")
     Metal3.reset_map(host)
     let max_dim = max_tex_dim_for_quality(src.quality)
     Metal3.set_max_tex_dim(host, max_dim)
 
-    let pack_size: u64 = if (try std.sys.Fs.stat(src.pack_path)) is .Ok(st) { st.len } else { 0 }
+    let pack_size = pack.len()
     let is_compact = deadeye.source2.is_compact_pack(pack.contents)
     let sc_dir = if !src.sidecar_dir.is_empty() { src.sidecar_dir } else { src.cache_dir }
     let sc_path = if !is_compact && !sc_dir.is_empty() {
@@ -4086,17 +4176,21 @@ priv fn prepare_map(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_ke
     let pending: Vec<PendingTexUpgrade> = []
     let sidecar_hit = false
 
+    let load_start = map_stage_start()
     let sc_opt: Option<M3Sidecar> = if !sc_path.is_empty() && pack_size > 0 {
         load_m3bin(sc_path, pack_size, pack.contents.source.export_hash)
     } else { .None }
 
     let sc: M3Sidecar = if sc_opt is .Some(loaded_sc) {
+        map_stage_end(load_start, b"sidecar_hit")
         sidecar_hit = true
-        if !upload_geom_and_sidecar_textures(host, pack, loaded_sc, shared_tex_path, src.progressive, max_dim, mut pending) {
+        if !upload_geom_and_sidecar_textures(host, raw_fd, pack, loaded_sc, shared_tex_path, src.progressive, max_dim, mut pending) {
             return World.empty()
         }
         move loaded_sc
     } else {
+        map_stage_end(load_start, b"sidecar_miss")
+        let build_start = map_stage_start()
         let .Ok(scene) = (try pack.scene()) else { return World.empty() }
         let parallax_map = Map.new<u32, u32>()
         let next_pcube: u32 = 0
@@ -4109,15 +4203,18 @@ priv fn prepare_map(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_ke
             }
         }
         let built = build_sidecar_from_scene(pack_size, pack, scene, parallax_map)
+        map_stage_end(build_start, b"sidecar_build")
         if is_compact {
-            if !upload_geometry_and_textures(host, pack, scene, shared_tex_path, src.game_dir, src.home_dir, parallax_map) {
+            if !upload_geometry_and_textures(host, pack, built.tex_entries.view_of(), scene, shared_tex_path, src.game_dir, src.home_dir, parallax_map) {
                 return World.empty()
             }
         } else {
             if !sc_path.is_empty() && pack_size > 0 {
+                let save_start = map_stage_start()
                 let _ = write_m3bin_atomic(sc_path, built)
+                map_stage_end(save_start, b"sidecar_save")
             }
-            if !upload_geom_and_sidecar_textures(host, pack, built, shared_tex_path, src.progressive, max_dim, mut pending) {
+            if !upload_geom_and_sidecar_textures(host, raw_fd, pack, built, shared_tex_path, src.progressive, max_dim, mut pending) {
                 return World.empty()
             }
         }
@@ -4125,6 +4222,7 @@ priv fn prepare_map(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_ke
     }
 
     // Upload GPU scene tables straight from flat sidecar arrays.
+    let table_start = map_stage_start()
     if !sc.materials.is_empty() && Metal3.upload_materials(host, sc.materials.view_of()) == 0 { return World.empty() }
     if !sc.probes_gpu.is_empty() && Metal3.upload_probes(host, sc.probes_gpu.view_of()) == 0 { return World.empty() }
     if !sc.env_maps.is_empty() && Metal3.upload_env_maps(host, sc.env_maps.view_of()) == 0 { return World.empty() }
@@ -4151,6 +4249,7 @@ priv fn prepare_map(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_ke
     if sc.lut_dim >= 2 && !sc.lut_rgba.is_empty() {
         let _ = Metal3.upload_lut_3d(host, sc.lut_dim, sc.lut_rgba.view_of())
     }
+    map_stage_end(table_start, b"upload_tables")
 
     // Upload procedural fire noise/palette + default 32^3 smoke volume.
     let f_noise = generate_fire_noise()
@@ -4205,22 +4304,30 @@ priv fn prepare_map(host: u64, src: PackSources, pack: deadeye.pack.Pack, map_ke
     world
 }
 
-/// Loads a map `.pack` onto `host`, hitting Metal 3's in-process VRAM LRU cache (`< 5 ms`) when resident.
-pub fn prepare_cached(host: u64, src: PackSources, mut cache: WorldCache) -> World
+/// With resident_only, a stale UI cache hint must never trigger an upload here.
+pub fn prepare_cached(host: u64, src: PackSources, mut cache: WorldCache, resident_only: bool = false) -> World
     needs { std.sys.Fs, std.tasks.Tasks, Metal3 } {
     if host == 0 || src.pack_path.is_empty() { return World.empty() }
-    let .Ok(pack) = (try deadeye.pack.Pack.open(src.pack_path)) else { return World.empty() }
-    defer deadeye.pack.Pack.close(move pack)
-
-    if cache.host != host {
-        let cache_bytes = std.bytes.of_str(src.cache_dir)
-        if Metal3.create(host, cache_bytes.view_of()) == 0 { return World.empty() }
+    let same_host = cache.host == host
+    let same_roots = same_host && cache.shared_dir == src.shared_dir && cache.fallback_shared_dir == src.fallback_shared_dir
+    if resident_only && !same_roots { return World.empty() }
+    let start = map_stage_start()
+    let lru_hit = false
+    defer {
+        if lru_hit { map_stage_end(start, b"total_lru_hit") }
+        else { map_stage_end(start, b"total_lru_miss") }
     }
+    let .Ok(fd) = (try std.sys.Fs.open(src.pack_path, .ReadNonBlock)) else { return World.empty() }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(pack) = (try deadeye.pack.Pack.open_fd(fd)) else { return World.empty() }
+    defer deadeye.pack.Pack.close(move pack)
+    map_stage_end(start, b"pack_open")
+
     // A resident map can reference textures from either shared pack root.
-    // Invalidate those entries together with cached weapon and effect lookups.
-    if cache.host != host || cache.shared_dir != src.shared_dir || cache.fallback_shared_dir != src.fallback_shared_dir {
+    // Changing roots invalidates these assets but preserves the host context.
+    if !same_roots {
         cache.clear()
-        cache.host = host
+        if same_host { cache.host = host }
         cache.shared_dir = src.shared_dir.clone()
         cache.fallback_shared_dir = src.fallback_shared_dir.clone()
     }
@@ -4236,12 +4343,22 @@ pub fn prepare_cached(host: u64, src: PackSources, mut cache: WorldCache) -> Wor
         if Metal3.activate_cached_map(host, map_key) != 0 {
             if take_cached_world(mut cache, map_key) is .Some(cached_w) {
                 cached_w.lru_hit = true
+                lru_hit = true
                 return move cached_w
             }
         }
     }
 
-    prepare_host_with_pack(host, src, pack, map_key, mut cache)
+    if resident_only { return World.empty() }
+    cache.trim(pack.len())
+    // Only small Macs opt into direct staging. Keep the descriptor alive through
+    // the upload and never pass a synthetic file handle to the native backend.
+    let raw_fd = if cache.map_budget_bytes != 0 && std.sys.Fs.native_fd(fd).is_some() {
+        fd.borrow().raw_fd()
+    } else { -1 }
+    let world = prepare_host_with_pack(host, raw_fd, src, pack, map_key, mut cache)
+    if world.ready && !cache.entries.is_empty() { cache.trim(0) }
+    move world
 }
 
 // ============================================================================

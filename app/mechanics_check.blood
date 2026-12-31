@@ -18,28 +18,28 @@ pub const M4_ACCURATE_SPEED_THRESHOLD: f32 = 76.5
 priv const THRESHOLD_EPS: f32 = 0.0001
 
 /// Return the opt-in dataset mask required for shot-context and subtick mechanics review.
-pub fn required_dataset_mask() -> bloodhound.datasets.DatasetMask {
+priv fn required_dataset_mask() -> bloodhound.datasets.DatasetMask {
     bloodhound.datasets.DatasetMask.of(REQUIRED_DATASETS)
 }
 
 /// True when `bits` enables both `DS_SHOT_CONTEXT` and `DS_SUBTICK`.
-pub fn has_required_datasets_bits(bits: u32) -> bool {
+priv fn has_required_datasets_bits(bits: u32) -> bool {
     (bits & REQUIRED_DATASETS) == REQUIRED_DATASETS
 }
 
 /// True when `mask` enables both `DS_SHOT_CONTEXT` and `DS_SUBTICK`.
-pub fn has_required_datasets(mask: bloodhound.datasets.DatasetMask) -> bool {
+priv fn has_required_datasets(mask: bloodhound.datasets.DatasetMask) -> bool {
     mask.has(bloodhound.datasets.DS_SHOT_CONTEXT) && mask.has(bloodhound.datasets.DS_SUBTICK)
 }
 
 /// True when a raw `weapon_fire` name carries the single leading `"weapon_"` event prefix.
-pub fn weapon_has_event_prefix(raw_weapon: str) -> bool {
+priv fn weapon_has_event_prefix(raw_weapon: str) -> bool {
     raw_weapon.starts_with("weapon_")
 }
 
 /// Strip a single leading `"weapon_"` event prefix for lookup comparison only.
 /// Callers must continue to store and display `raw_weapon` verbatim.
-pub fn canonical_weapon_name(raw_weapon: str) -> str {
+priv fn canonical_weapon_name(raw_weapon: str) -> str {
     if raw_weapon.starts_with("weapon_") {
         raw_weapon[7..raw_weapon.len()].clone()
     } else {
@@ -48,14 +48,14 @@ pub fn canonical_weapon_name(raw_weapon: str) -> str {
 }
 
 /// Expected standing/scoped accurate speed threshold (units/sec) for `raw_weapon` and `stance_bits`.
-pub fn expected_speed_threshold(raw_weapon: str, stance_bits: u8) -> f32 {
+priv fn expected_speed_threshold(raw_weapon: str, stance_bits: u8) -> f32 {
     let crouched = (stance_bits & bloodhound.datasets.STANCE_CROUCHED) != 0
     let scoped = (stance_bits & bloodhound.datasets.STANCE_SCOPED) != 0
     bloodhound.mechanics.accurate_speed_threshold(raw_weapon, crouched, scoped)
 }
 
 /// Verify that `raw_weapon` and its single-prefix-stripped form resolve to the same threshold.
-pub fn thresholds_match_prefix_variants(raw_weapon: str, stance_bits: u8) -> bool {
+priv fn thresholds_match_prefix_variants(raw_weapon: str, stance_bits: u8) -> bool {
     let crouched = (stance_bits & bloodhound.datasets.STANCE_CROUCHED) != 0
     let scoped = (stance_bits & bloodhound.datasets.STANCE_SCOPED) != 0
     let raw_t = bloodhound.mechanics.accurate_speed_threshold(raw_weapon, crouched, scoped)
@@ -65,12 +65,12 @@ pub fn thresholds_match_prefix_variants(raw_weapon: str, stance_bits: u8) -> boo
 }
 
 /// True when `speed_xy` is finite and within the weapon's accurate threshold (inclusive boundary).
-pub fn is_accurate_speed(speed_xy: f32, threshold: f32) -> bool {
+priv fn is_accurate_speed(speed_xy: f32, threshold: f32) -> bool {
     std.f32.is_finite(speed_xy) && std.f32.is_finite(threshold) && threshold > 0.0 && speed_xy <= threshold
 }
 
 /// True only for an exact opposite directional pair (A/D or W/S).
-pub fn is_opposing_move_pair(release_btn: u64, press_btn: u64) -> bool {
+priv fn is_opposing_move_pair(release_btn: u64, press_btn: u64) -> bool {
     (release_btn == bloodhound.subtick.IN_MOVELEFT && press_btn == bloodhound.subtick.IN_MOVERIGHT)
         || (release_btn == bloodhound.subtick.IN_MOVERIGHT && press_btn == bloodhound.subtick.IN_MOVELEFT)
         || (release_btn == bloodhound.subtick.IN_FORWARD && press_btn == bloodhound.subtick.IN_BACK)
@@ -79,7 +79,7 @@ pub fn is_opposing_move_pair(release_btn: u64, press_btn: u64) -> bool {
 
 /// True when `click_when` is a valid observed subtick fraction in `[0.0, 1.0]`.
 /// A fraction of `0.0` is a valid click observation and must NOT be treated as absent.
-pub fn has_qualifying_click_hint(click_when: Option<f32>) -> bool {
+priv fn has_qualifying_click_hint(click_when: Option<f32>) -> bool {
     match click_when {
         .Some(w) => std.f32.is_finite(w) && w >= 0.0 && w <= 1.0
         .None => false
@@ -123,7 +123,7 @@ pub struct SampleTickWindow {
     pub post_t2: i32
 }
 
-pub fn SampleTickWindow.for_fire_tick(fire_tick: i32) -> SampleTickWindow {
+priv fn SampleTickWindow.for_fire_tick(fire_tick: i32) -> SampleTickWindow {
     SampleTickWindow {
         prior_t3: fire_tick - 3,
         prior_t2: fire_tick - 2,
@@ -135,12 +135,12 @@ pub fn SampleTickWindow.for_fire_tick(fire_tick: i32) -> SampleTickWindow {
 }
 
 /// True only when `sample_tick` is the exact fire tick.
-pub fn is_fire_tick_sample(sample_tick: i32, fire_tick: i32) -> bool {
+priv fn is_fire_tick_sample(sample_tick: i32, fire_tick: i32) -> bool {
     sample_tick == fire_tick
 }
 
 /// True when `sample_tick` came from an earlier cached/snapshot tick before `fire_tick`.
-pub fn is_prior_snapshot(sample_tick: i32, fire_tick: i32) -> bool {
+priv fn is_prior_snapshot(sample_tick: i32, fire_tick: i32) -> bool {
     sample_tick < fire_tick
 }
 
@@ -224,7 +224,7 @@ pub struct ClickIntervalStats {
     pub mean_ms: Option<f64>
 }
 
-pub fn ClickIntervalStats.empty() -> ClickIntervalStats {
+priv fn ClickIntervalStats.empty() -> ClickIntervalStats {
     ClickIntervalStats {
         raw_sum_ms: 0.0,
         qualifying_count: 0,
@@ -232,7 +232,7 @@ pub fn ClickIntervalStats.empty() -> ClickIntervalStats {
     }
 }
 
-pub fn ClickIntervalStats.record(mut stats: ClickIntervalStats, value_ms: f32) {
+priv fn ClickIntervalStats.record(mut stats: ClickIntervalStats, value_ms: f32) {
     if !std.f32.is_finite(value_ms) || value_ms < 0.0 { return }
     let v = if value_ms == 0.0 { 0.0f64 } else { value_ms.to_f64() }
     stats.raw_sum_ms += v
@@ -288,7 +288,7 @@ pub struct MechanicsAuditReport {
 }
 
 /// Look up a per-weapon summary by exact raw weapon name (does not merge prefixed/unprefixed keys).
-pub fn find_weapon_summary(report: MechanicsAuditReport, raw_weapon: str) -> Option<WeaponMechanicsSummary> {
+priv fn find_weapon_summary(report: MechanicsAuditReport, raw_weapon: str) -> Option<WeaponMechanicsSummary> {
     for i in 0..report.per_weapon.len() {
         let w = report.per_weapon[i]
         if w.raw_weapon == raw_weapon {
@@ -311,7 +311,7 @@ pub fn find_weapon_summary(report: MechanicsAuditReport, raw_weapon: str) -> Opt
 }
 
 /// Extract and verify shot mechanics from raw `ShotContext` rows via Bloodhound's `analyze_shots`.
-pub fn extract_verified_mechanics(shots: [bloodhound.datasets.ShotContext]) -> MechanicsAuditReport {
+priv fn extract_verified_mechanics(shots: [bloodhound.datasets.ShotContext]) -> MechanicsAuditReport {
     let analyzed = bloodhound.mechanics.analyze_shots(shots)
     let n = shots.len()
     let out_shots: Vec<VerifiedShotMechanics> = Vec.with_capacity(n)
@@ -495,6 +495,6 @@ pub fn extract_verified_mechanics(shots: [bloodhound.datasets.ShotContext]) -> M
 }
 
 /// Extract and verify shot mechanics directly from a decoded or restored `MatchData`.
-pub fn extract_verified_mechanics_from_match(data: bloodhound.datasets.MatchData) -> MechanicsAuditReport {
+priv fn extract_verified_mechanics_from_match(data: bloodhound.datasets.MatchData) -> MechanicsAuditReport {
     extract_verified_mechanics(data.shot_contexts.view_of())
 }

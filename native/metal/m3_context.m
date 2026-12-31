@@ -9,17 +9,17 @@
 
 #include <math.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 
 @implementation DYE3Mesh
 @end
 
 @implementation DYE3MapAssets
-- (void)dealloc {
-    free(batches);
-    batches = NULL;
-}
 @end
 
 @implementation DYE3Program
@@ -27,7 +27,6 @@
 
 @implementation DYE3Context
 - (void)dealloc {
-    free(batches);            batches = NULL;
     free(hizVisScratch);      hizVisScratch = NULL;
     free(stageVisBatches);    stageVisBatches = NULL;
     free(stageVisSkyBatches); stageVisSkyBatches = NULL;
@@ -80,7 +79,7 @@ static NSURL *m3_archive_url(const char *cacheDir, size_t cacheDirLen) {
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *path = [dir stringByAppendingPathComponent:@"deadeye-m3-v9.metallib"];
+    NSString *path = [dir stringByAppendingPathComponent:@"deadeye-m3-v12.metallib"];
     return [NSURL fileURLWithPath:path];
 }
 
@@ -103,7 +102,9 @@ static id<MTLLibrary> m3_try_load_prebuilt_lib(id<MTLDevice> dev, NSURL *archive
         if (!lib) continue;
         // Verify prebuilt library contains all 3 shader modules (world + fx + post).
         if ([lib newFunctionWithName:@"map_opaque"] &&
-            [lib newFunctionWithName:@"cull_and_encode_icb_counted"] &&
+            [lib newFunctionWithName:@"map_opaque_direct"] &&
+            [lib newFunctionWithName:@"map_blend_src_alpha"] &&
+            [lib newFunctionWithName:@"cull_and_encode_icb_cut"] &&
             [lib newFunctionWithName:@"hiz_spd_top"] &&
             [lib newFunctionWithName:@"smoke_upsample_composite"] &&
             [lib newFunctionWithName:@"post_exposure_fused"] &&
@@ -352,9 +353,9 @@ static DYE3Program *m3_compile_program(NSURL *archiveURL) {
                 p->mapPipe[m][1] = m3_make_rpso_ex(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
                                                    @"map_mask", @"map_vertex", @"map_mask", HDR, MTLPixelFormatInvalid, DEPTH, sc, NO, NO, YES, M3BlendNone);
                 p->mapPipe[m][2] = m3_make_rpso_ex(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
-                                                   @"map_blend", @"map_vertex", @"map_blend", HDR, MTLPixelFormatInvalid, DEPTH, sc, NO, NO, YES, M3BlendAlpha);
+                                                   @"map_blend", @"map_vertex", @"map_blend_src_alpha", HDR, MTLPixelFormatInvalid, DEPTH, sc, NO, NO, YES, M3BlendAlpha);
                 p->mapPipe[m][3] = m3_make_rpso_ex(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
-                                                   @"map_additive", @"map_vertex", @"map_blend", HDR, MTLPixelFormatInvalid, DEPTH, sc, NO, NO, YES, M3BlendAdditive);
+                                                   @"map_additive", @"map_vertex", @"map_blend_src_alpha", HDR, MTLPixelFormatInvalid, DEPTH, sc, NO, NO, YES, M3BlendAdditive);
 
                 p->playerPipe[m] = m3_make_rpso(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
                                                 @"player", @"player_vertex", @"player_fragment", HDR, MTLPixelFormatInvalid, DEPTH, sc, NO, M3BlendNone);
@@ -376,6 +377,9 @@ static DYE3Program *m3_compile_program(NSURL *archiveURL) {
 
     dispatch_group_async(psoGrp, psoQ, ^{
         @autoreleasepool {
+            p->mapOpaqueDirectPipe = m3_make_rpso_ex(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
+                                                      @"map_opaque_direct", @"map_vertex", @"map_opaque_direct", HDR, MTLPixelFormatInvalid, DEPTH, 4, NO, NO, YES, M3BlendNone);
+
             // 4x MSAA mask with alpha-to-coverage + alphaToOne (for High TBDR HSR without prepass).
             p->mapMaskA2CPipe = m3_make_rpso_ex(dev, worldLib, archive, dirtyPtr, pipeCountPtr,
                                                 @"map_mask_a2c", @"map_vertex", @"map_mask", HDR, MTLPixelFormatInvalid, DEPTH, 4, YES, YES, YES, M3BlendNone);
@@ -418,7 +422,7 @@ static DYE3Program *m3_compile_program(NSURL *archiveURL) {
             p->hizSpdTopPipe          = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"hiz_spd_top");
             p->hizSpdTailPipe         = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"hiz_spd_tail");
             p->hizCullBatchesPipe     = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"hiz_cull_batches");
-            p->cullAndEncodeIcbPipe   = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"cull_and_encode_icb_counted");
+            p->cullAndEncodeIcbPipe   = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"cull_and_encode_icb_cut");
             p->gtaoMainPipe           = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"gtao_main");
             p->gtaoDenoisePipe        = m3_make_cpso(dev, fxLib, archive, dirtyPtr, pipeCountPtr, @"gtao_denoise");
 
@@ -457,6 +461,7 @@ static DYE3Program *m3_compile_program(NSURL *archiveURL) {
 
     // Validate all required pipelines compiled cleanly.
     if (!p->skyPipe[0] || !p->skyPipe[1] || !p->mapPipe[0][0] || !p->mapPipe[1][0] || !p->mapMaskA2CPipe ||
+        !p->mapPipe[0][2] || !p->mapPipe[1][2] || !p->mapPipe[0][3] || !p->mapPipe[1][3] ||
         !p->waterPipe || !p->glassPipe || !p->effectsPipe || !p->shadowPlayerPipe ||
         !p->resolveMsaa4Pipe || !p->hizBuildMip0Msaa4Pipe || !p->hizBuildMip0Depth1xPipe ||
         !p->hizSpdTopPipe || !p->hizSpdTailPipe || !p->hizCullBatchesPipe || !p->cullAndEncodeIcbPipe ||
@@ -666,8 +671,7 @@ BOOL deye_m3_ensure_targets(DYE3Context *ctx, uint32_t w, uint32_t h, uint32_t q
             ctx->aoDenoised     = nil;
         }
         ctx->sceneResolved  = m3_tex2d(dev, w, h, MTLPixelFormatRGBA16Float, 1, MTLStorageModePrivate, rtReadUsage);
-        ctx->sceneCopy      = m3_tex2d(dev, w, h, MTLPixelFormatRGBA16Float, 1, MTLStorageModePrivate, rtReadUsage);
-        ctx->hdrPost        = m3_tex2d(dev, w, h, MTLPixelFormatRGBA16Float, 1, MTLStorageModePrivate, rtReadUsage);
+        ctx->sceneScratch   = m3_tex2d(dev, w, h, MTLPixelFormatRGBA16Float, 1, MTLStorageModePrivate, rtReadUsage);
         ctx->smokeDepth     = m3_tex2d(dev, w, h, MTLPixelFormatR32Float, 1, MTLStorageModePrivate, rtReadUsage);
         if (w > 1280u || h > 720u) {
             ctx->smokeHalfW = (w + 1u) / 2u;
@@ -770,6 +774,42 @@ DYE3Context *deye_m3_lookup(uint64_t host) {
     }
 }
 
+// Only advise pages intersecting a selected asset, never the whole VM pack.
+// The caller owns the mapping and decodes it regardless of the hint's result.
+void deye_m3_prefetch(const uint8_t *data, size_t len) {
+    const size_t page = (size_t)getpagesize();
+    const size_t chunk = 8u * 1024u * 1024u;
+    if (!data || !len || len > 256u * 1024u * 1024u || !page || chunk % page) return;
+    uintptr_t base = (uintptr_t)data;
+    const size_t prefix = base % page;
+    base -= prefix;
+    size_t remaining = ((prefix + len + page - 1) / page) * page;
+    while (remaining) {
+        size_t n = remaining < chunk ? remaining : chunk;
+        if (madvise((void *)base, n, MADV_WILLNEED) != 0) break;
+        base += n;
+        remaining -= n;
+    }
+}
+
+// Empty label starts a span. All labels are fixed byte literals in render3d.
+// The upload worker and parallel decode tasks use the same host clock.
+uint64_t deye_m3_map_stage(uint64_t start_ns, const uint8_t *label, size_t len) {
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *flag = getenv("DEADEYE_METAL_UPLOADS");
+        enabled = flag && !strcmp(flag, "1");
+    });
+    if (!enabled) return 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (start_ns && label && len && len <= 48) {
+        fprintf(stderr, "DEADEYE_MAP_STAGE {\"stage\":\"%.*s\",\"start_ns\":%llu,\"end_ns\":%llu}\n",
+                (int)len, (const char *)label, (unsigned long long)start_ns, (unsigned long long)now);
+    }
+    return now;
+}
+
 void deye_m3_warm(const char *cache_dir, size_t cache_dir_len) {
     @autoreleasepool {
         NSString *copy = (cache_dir && cache_dir_len > 0)
@@ -813,8 +853,8 @@ uint64_t deye_m3_create(uint64_t host, const char *cache_dir, size_t cache_dir_l
         }
         ctx->parallaxTableDirty = YES;
         ctx->defZeroBuf = [prog->device newBufferWithLength:256 options:MTLResourceStorageModeShared];
-        if (ctx->defZeroBuf) memset(ctx->defZeroBuf.contents, 0, 256);
-        deye_m3_make_defaults(ctx);
+        if (!ctx->defZeroBuf.contents || !deye_m3_make_defaults(ctx)) return 0;
+        memset(ctx->defZeroBuf.contents, 0, 256);
         @synchronized ([DYE3Context class]) {
             if (!gContexts) gContexts = [NSMutableDictionary new];
             gContexts[@(host)] = ctx;
@@ -835,6 +875,9 @@ static size_t m3_estimate_map_vram(DYE3Context *ctx) {
     if (ctx->batchesBuf) total += ctx->batchesBuf.allocatedSize;
     if (ctx->batchBoundsBuf) total += ctx->batchBoundsBuf.allocatedSize;
     if (ctx->mapOrderBuf) total += ctx->mapOrderBuf.allocatedSize;
+    for (uint32_t i = 0; i < DEYE_M3_OUTPUT_RING_SIZE; i++) {
+        total += ctx->mapIcb[i].allocatedSize + ctx->mapIcbArgBuf[i].allocatedSize;
+    }
     for (id<MTLHeap> h in ctx->texHeaps) total += h.size;
     for (id<MTLTexture> t in ctx->tex2dStandalone) total += t.allocatedSize;
     for (id<MTLTexture> t in ctx->parallaxCubeObjs) total += t.allocatedSize;
@@ -844,6 +887,44 @@ static size_t m3_estimate_map_vram(DYE3Context *ctx) {
     if (ctx->probeShadows3D) total += ctx->probeShadows3D.allocatedSize;
     if (ctx->lut3D) total += ctx->lut3D.allocatedSize;
     return total;
+}
+
+static void m3_trim_map_cache(DYE3Context *ctx, uint64_t budget, uint64_t keep) {
+    while (ctx->mapCache.count) {
+        uint64_t bytes = 0, oldest = UINT64_MAX;
+        NSNumber *victim = nil;
+        for (NSNumber *key in ctx->mapCache) {
+            DYE3MapAssets *map = ctx->mapCache[key];
+            bytes += map->estimatedVramBytes;
+            if (key.unsignedLongLongValue != keep && map->lastUsedSeq < oldest) {
+                oldest = map->lastUsedSeq;
+                victim = key;
+            }
+        }
+        if (!victim || (ctx->mapCache.count <= 3 && bytes <= budget)) break;
+        [ctx->mapCache removeObjectForKey:victim];
+    }
+}
+
+// On a miss, reserve the incoming pack size before upload. After upload use
+// the actual map allocation, including heap padding and shared-pack textures.
+// Only inactive maps are candidates. Zero any evicted keys in the CPU mirror.
+void deye_m3_trim_cached_maps(uint64_t host, uint64_t budget, uint64_t incoming,
+                              uint64_t *keys, size_t count) {
+    @autoreleasepool {
+        DYE3Context *ctx = deye_m3_lookup(host);
+        if (!ctx) return;
+        for (NSNumber *key in ctx->mapCache.allKeys) {
+            size_t i = 0;
+            while (i < count && keys[i] != key.unsignedLongLongValue) i++;
+            if (i == count) [ctx->mapCache removeObjectForKey:key];
+        }
+        if (!incoming) incoming = m3_estimate_map_vram(ctx);
+        m3_trim_map_cache(ctx, budget > incoming ? budget - incoming : 0, 0);
+        for (size_t i = 0; i < count; i++) {
+            if (!ctx->mapCache[@(keys[i])]) keys[i] = 0;
+        }
+    }
 }
 
 void deye_m3_cache_current_map(uint64_t host, uint64_t map_key) {
@@ -874,13 +955,8 @@ void deye_m3_cache_current_map(uint64_t host, uint64_t map_key) {
             a->mapIcb[i] = ctx->mapIcb[i];
             a->mapIcbArgBuf[i] = ctx->mapIcbArgBuf[i];
         }
-        if (ctx->batches && ctx->batchCount > 0) {
-            a->batches = (DeyeM3DrawBatch *)malloc(ctx->batchCount * sizeof(DeyeM3DrawBatch));
-            if (a->batches) {
-                memcpy(a->batches, ctx->batches, ctx->batchCount * sizeof(DeyeM3DrawBatch));
-                a->batchCount = ctx->batchCount;
-            }
-        }
+        a->batchData = ctx->batchData;
+        a->batchCount = ctx->batchCount;
         a->batchBoundsCount = ctx->batchBoundsCount;
         a->tex2dObjs = [ctx->tex2dObjs mutableCopy];
         a->texHeaps = [ctx->texHeaps mutableCopy];
@@ -895,26 +971,8 @@ void deye_m3_cache_current_map(uint64_t host, uint64_t map_key) {
 
         ctx->mapCache[@(map_key)] = a;
 
-        // Enforce LRU budget: max 3 resident maps and <= 6 GiB total cached VRAM.
-        static const NSUInteger kMaxCachedMaps = 3u;
-        static const size_t kMaxCacheVramBytes = (size_t)6u * 1024u * 1024u * 1024u;
-        while (ctx->mapCache.count > 1u) {
-            size_t totalBytes = 0;
-            for (DYE3MapAssets *item in ctx->mapCache.allValues) totalBytes += item->estimatedVramBytes;
-            if (ctx->mapCache.count <= kMaxCachedMaps && totalBytes <= kMaxCacheVramBytes) break;
-            NSNumber *evictKey = nil;
-            uint64_t oldestSeq = UINT64_MAX;
-            for (NSNumber *k in ctx->mapCache) {
-                if (k.unsignedLongLongValue == map_key) continue;
-                DYE3MapAssets *item = ctx->mapCache[k];
-                if (item->lastUsedSeq < oldestSeq) {
-                    oldestSeq = item->lastUsedSeq;
-                    evictKey = k;
-                }
-            }
-            if (!evictKey) break;
-            [ctx->mapCache removeObjectForKey:evictKey];
-        }
+        // Keep the just-stashed map available for immediate reactivation.
+        m3_trim_map_cache(ctx, (uint64_t)6 * 1024 * 1024 * 1024, map_key);
     }
 }
 
@@ -924,6 +982,17 @@ uint64_t deye_m3_activate_cached_map(uint64_t host, uint64_t map_key) {
         if (!ctx || map_key == 0) return 0;
         DYE3MapAssets *a = ctx->mapCache[@(map_key)];
         if (!a || a->maxTexDimUsed != ctx->maxTexDim) return 0;
+        // A cached Blood world may skip CPU visibility entirely. Refuse a
+        // partial snapshot before replacing any of the active map's resources.
+        if (a->batchCount && (!a->batchesBuf || !a->batchData.bytes ||
+            a->batchData.length / sizeof(DeyeM3DrawBatch) != a->batchCount)) return 0;
+        if (a->mapOrderTotal) {
+            if (!a->mapOrderBuf || !a->batchBoundsBuf || a->batchBoundsCount != a->batchCount ||
+                a->mapOrderTotal > a->batchCount) return 0;
+            for (uint32_t i = 0; i < DEYE_M3_OUTPUT_RING_SIZE; i++) {
+                if (!a->mapIcb[i] || !a->mapIcbArgBuf[i]) return 0;
+            }
+        }
 
         deye_m3_flush_uploads(ctx, YES);
         for (uint32_t i = 0; i < DEYE_M3_OUTPUT_RING_SIZE; i++) {
@@ -952,15 +1021,9 @@ uint64_t deye_m3_activate_cached_map(uint64_t host, uint64_t map_key) {
             ctx->mapIcb[i] = a->mapIcb[i];
             ctx->mapIcbArgBuf[i] = a->mapIcbArgBuf[i];
         }
-        if (ctx->batches) { free(ctx->batches); ctx->batches = NULL; }
-        ctx->batchCount = 0;
-        if (a->batches && a->batchCount > 0) {
-            ctx->batches = (DeyeM3DrawBatch *)malloc(a->batchCount * sizeof(DeyeM3DrawBatch));
-            if (ctx->batches) {
-                memcpy(ctx->batches, a->batches, a->batchCount * sizeof(DeyeM3DrawBatch));
-                ctx->batchCount = a->batchCount;
-            }
-        }
+        ctx->batchData = a->batchData;
+        ctx->batches = ctx->batchData.bytes;
+        ctx->batchCount = a->batchCount;
         ctx->batchBoundsCount = a->batchBoundsCount;
         ctx->tex2dObjs = [a->tex2dObjs mutableCopy];
         ctx->texHeaps = [a->texHeaps mutableCopy];
@@ -976,8 +1039,6 @@ uint64_t deye_m3_activate_cached_map(uint64_t host, uint64_t map_key) {
         for (uint32_t i = 0; i < DEYE_M3_OUTPUT_RING_SIZE; i++) ctx->tex2dTableDirty[i] = YES;
         ctx->parallaxTableDirty = YES;
         a->lastUsedSeq = ++ctx->mapCacheSeq;
-        deye_m3_rebuild_tex2d_table(ctx);
-        deye_m3_rebuild_parallax_table(ctx);
         return 1;
     }
 }
@@ -1004,7 +1065,6 @@ void deye_m3_reset_map(uint64_t host) {
             ctx->tex2dTable[i] = nil;
             ctx->tex2dTableDirty[i] = YES;
         }
-        ctx->hizValid = NO;
         ctx->pendingCmd = nil;
         ctx->geomBuf = nil;
         ctx->slotsBuf = nil;
@@ -1014,18 +1074,10 @@ void deye_m3_reset_map(uint64_t host) {
         ctx->indoorLightsBuf = nil;
         ctx->slotListsBuf = nil;
         ctx->batchesBuf = nil;
-        ctx->batchBoundsBuf = nil;
-        ctx->mapOrderBuf = nil;
-        memset(ctx->mapStageOffset, 0, sizeof(ctx->mapStageOffset));
-        memset(ctx->mapStageCount, 0, sizeof(ctx->mapStageCount));
-        ctx->mapOrderTotal = 0;
-        for (uint32_t i = 0; i < DEYE_M3_OUTPUT_RING_SIZE; i++) {
-            ctx->mapIcb[i] = nil;
-            ctx->mapIcbArgBuf[i] = nil;
-        }
-        if (ctx->batches) { free(ctx->batches); ctx->batches = NULL; }
+        deye_m3_clear_batch_bounds(ctx);
+        ctx->batches = NULL;
+        ctx->batchData = nil;
         ctx->batchCount = 0;
-        ctx->batchBoundsCount = 0;
         ctx->stageVisBatchCount = 0;
         ctx->stageVisSkyBatchCount = 0;
         ctx->stagePlayerCount = 0;
@@ -1051,8 +1103,8 @@ void deye_m3_reset_map(uint64_t host) {
         ctx->probeIrradiance3D = nil;
         ctx->probeShadows3D = nil;
         ctx->lut3D = nil;
-        deye_m3_rebuild_tex2d_table(ctx);
-        deye_m3_rebuild_parallax_table(ctx);
+        // Reset also runs on failed uploads. Leave the resource tables dirty
+        // and allocate only the slot a future frame actually needs.
     }
 }
 

@@ -1114,6 +1114,38 @@ test "scripted review rejects missing moments and keeps exact event ticks" {
     assert s.can_measure()
 }
 
+test "scripted runs use cached avatars and leave missing ones offline" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-avatars-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let cached = STEAM_ID64_MIN + 1
+        let missing = STEAM_ID64_MIN + 2
+        std.sys.Fs.make_dir_all("$root/cache/avatars")?
+        let pic = image.Image { w: 8, h: 8, pixels: Vec.filled(8 * 8 * 4, 255) }
+        std.sys.Fs.write(avatar_cache_path(root, cached), image.png.encode(pic)?)?
+        let sh = ui.Window.open(320.0, 200.0, "Avatars", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        for opt in [Start { benchmark: 1 }, Start { pace: 1 }, Start { capture: "frame.png" }, Start {}, Start { dev: true }] {
+            let s = App { root: root.clone(), resources: "", review: test_review(), avatars_cache_only: opt.scripted() }
+            s.review.summary.players[0].id = cached
+            s.review.summary.players[1].id = missing
+            s.queue_match_avatars(j, mut sh)
+            s.queue_match_avatars(j, mut sh)
+            assert s.avatars.contains(cached) && !s.avatars.contains(missing)
+            if opt.benchmark > 0 || opt.pace > 0 || !opt.capture.is_empty() {
+                assert s.avatar_requested.len() == 0
+            } else {
+                let .Ok(req) = j.avatar_reqs.try_recv() else { assert false; return }
+                assert req.steam_id == missing
+            }
+            assert j.avatar_reqs.try_recv().is_err()
+        }
+    }
+}
+
 test "launch options distinguish the library, review and measurement modes" {
     provide { Desktop } {
         assert start_options([]).page == .Library
@@ -1391,6 +1423,55 @@ test "visual map picker includes Cache and filters the match library cleanly" {
         click_and_show(mut w, mut s, mut sh, grid.child("pair").index(3).child("de_cache"))
         assert s.dialog == .None && s.library.map == "de_cache" && s.library.rows.len() == 1
         assert s.catalog.entries[s.library.rows[0]].key == "m2"
+    }
+}
+
+test "speculative 3D map loads require more than eight GiB of memory" {
+    let gib = 1_073_741_824u64
+    let s = App { root: "", resources: "", page: .Radar, review: test_review(), pack_path: "map.pack" }
+    assert !s.should_preload_world3d(0)
+    assert !s.should_preload_world3d(8 * gib)
+    assert s.should_preload_world3d(16 * gib)
+    s.page = .Overview
+    assert !s.should_preload_world3d(8 * gib)
+    assert s.should_preload_world3d(16 * gib)
+    s.world3d_loading = true
+    assert !s.should_preload_world3d(16 * gib)
+    s.world3d_loading = false
+    s.page = .World
+    assert !s.should_preload_world3d(16 * gib)
+}
+
+test "interactive 3D reuses a resident map but queues a stale cache hint" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, deadeye.render3d.Metal3 } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-map-switch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = "${dir.path()}/map.pack"
+        deadeye.render3d.make_synthetic_pack(path)?
+        let j = Lanes.new()
+        defer Lanes.release(move j)
+        let sh = ui.Window.open(1080.0, 700.0, "Map switch", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+        assert sh.is_open()
+        let host = sh.host_handle()
+        defer deadeye.render3d.Metal3.release(host)
+        let s = App { root: dir.path(), resources: "", page: .World, review: test_review(), pack_path: path.clone() }
+        assert s.ensure_world3d_ready_sync(mut sh)
+        s.world3d_dirty = true
+        s.world3d_attempted = false
+        assert s.ensure_world3d_ready(j, mut sh, true)
+        assert s.world3d.lru_hit && !s.world3d_loading
+
+        // Same path and quality, but a changed shared root invalidates the hit.
+        s.shared_dir = "${dir.path()}/different"
+        s.world3d_dirty = true
+        s.world3d_attempted = false
+        assert !s.ensure_world3d_ready(j, mut sh, true)
+        assert s.world3d_loading && !s.world3d.ready
+        let .Ok(req) = j.world3d_reqs.try_recv() else { assert false; return }
+        assert req.order == s.world3d_order && req.src.shared_dir == s.shared_dir
+        assert req.cache.has_cached_map(host, path, s.prefs.quality)
     }
 }
 

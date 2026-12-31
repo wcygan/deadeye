@@ -63,7 +63,7 @@ priv fn App.weapon_plan(s: App) -> deadeye.render3d.WeaponPlan {
     deadeye.render3d.recorded_weapons(s.review.data, round.start, round.last, s.world.mode == .Eyes)
 }
 
-fn App.ensure_world3d_ready_sync(mut s: App, mut sh: ui.Window) -> bool
+fn App.ensure_world3d_ready_sync(mut s: App, mut sh: ui.Window, resident_only: bool = false) -> bool
     needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, deadeye.render3d.Metal3 } {
     if s.world3d_loading {
         s.world3d_active = false
@@ -96,10 +96,11 @@ fn App.ensure_world3d_ready_sync(mut s: App, mut sh: ui.Window) -> bool
             game_dir,
             home_dir,
             progressive: false,
-            weapons: s.weapon_plan(),
+            weapons: if resident_only { deadeye.render3d.WeaponPlan {} } else { s.weapon_plan() },
         }
         let world = std.perf.now_ns()
-        s.world3d = deadeye.render3d.prepare_cached(sh.host_handle(), src, mut s.world3d_cache)
+        s.world3d = deadeye.render3d.prepare_cached(sh.host_handle(), src, mut s.world3d_cache, resident_only)
+        if resident_only && !s.world3d.ready { return false }
         s.replay_open.world = deadeye.telemetry.StageSpan.since(world)
         s.world3d_attempted = true
     }
@@ -111,11 +112,19 @@ fn App.ensure_world3d_ready_sync(mut s: App, mut sh: ui.Window) -> bool
     true
 }
 
+// A speculative upload can occupy several GiB while the user stays on radar.
+// An explicit switch to World still reuses a resident map or loads it asynchronously.
+fn App.should_preload_world3d(s: App, memory_bytes: u64) -> bool {
+    memory_bytes > 8 * 1024 * 1024 * 1024 && s.page != .World &&
+        !s.queue.pending() && s.review.ready() && !s.pack_path.is_empty() &&
+        !s.world3d.ready && !s.world3d_loading && (!s.world3d_attempted || s.world3d_dirty)
+}
+
 priv fn App.start_world3d_async(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
     needs { std.sys.Env, ui.WindowHost, deadeye.render3d.Metal3 } {
     if s.world3d_loading || !s.review.ready() || s.pack_path.is_empty() { return false }
     let host = sh.host_handle()
-    if !s.world3d_dirty && s.world3d_cache.has_cached_map(host, s.pack_path, s.prefs.quality) {
+    if s.page != .World && !s.world3d_dirty && s.world3d_cache.has_cached_map(host, s.pack_path, s.prefs.quality) {
         return false
     }
     let cache_dir = if !s.root.is_empty() { std.path.join(s.root, "shaders") } else { "" }
@@ -150,7 +159,7 @@ priv fn App.start_world3d_async(mut s: App, j: Lanes, mut sh: ui.Window) -> bool
     false
 }
 
-priv fn App.ensure_world3d_ready(mut s: App, j: Lanes, mut sh: ui.Window, async_load: bool) -> bool
+fn App.ensure_world3d_ready(mut s: App, j: Lanes, mut sh: ui.Window, async_load: bool) -> bool
     needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, deadeye.render3d.Metal3 } {
     if !async_load {
         return s.ensure_world3d_ready_sync(mut sh)
@@ -172,11 +181,10 @@ priv fn App.ensure_world3d_ready(mut s: App, j: Lanes, mut sh: ui.Window, async_
     s.world.seed_free(s.review.frame, s.review.selected)
     if !s.world3d_attempted {
         let host = sh.host_handle()
-        if s.world3d_cache.has_cached_map(host, s.pack_path, s.prefs.quality) {
-            return s.ensure_world3d_ready_sync(mut sh)
-        }
-        if s.start_world3d_async(j, mut sh) { return false }
-        return s.ensure_world3d_ready_sync(mut sh)
+        if s.world3d_cache.has_cached_map(host, s.pack_path, s.prefs.quality) &&
+            s.ensure_world3d_ready_sync(mut sh, true) { return true }
+        let _ = s.start_world3d_async(j, mut sh)
+        return false
     }
     if !s.world3d.ready {
         s.world3d_active = false
@@ -419,7 +427,9 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
     needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, Desktop, deadeye.telemetry.TelemetryHost, deadeye.perspective.Metal, deadeye.render3d.Metal3, deadeye.audio.Audio } {
     s.queue.batch = opt.offscreen() && !opt.page.match_view()
     let headless = opt.offscreen()
-    let scripted = headless || opt.pace > 0
+    let scripted = opt.scripted()
+    let memory_bytes = if std.os.target() is .MacOs { Desktop.physical_memory_bytes() } else { 0u64 }
+    s.world3d_cache = deadeye.render3d.WorldCache.for_memory(memory_bytes)
     s.repair_outdated = !scripted
     let w = ui.Scene.open<Msg>(1024, opt.w, opt.h)
     defer w.close()
@@ -464,8 +474,9 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
     let playback_activity = false
     let display_period_ns: u64 = if !headless {
         let p = Desktop.display_period_ns(sh.host_handle())
-        if p >= 4_000_000 && p <= 20_000_000 { p } else { 8_333_333 }
+        if deadeye.telemetry.valid_target_period(p) { p } else { 8_333_333 }
     } else { 16_666_667 }
+    if !headless { s.frame_ring.target_period_ns = display_period_ns }
     defer { if playback_activity { Desktop.set_playback_activity(0) } }
     loop {
         // Include foreground work on incoming jobs, even when the last
@@ -601,9 +612,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
             continue
         }
         if !headless {
-            if !scripted && !s.queue.pending() && s.review.ready() && !s.pack_path.is_empty()
-                && s.page != .World && !s.world3d.ready && !s.world3d_loading
-                && (!s.world3d_attempted || s.world3d_dirty) {
+            if !scripted && s.should_preload_world3d(memory_bytes) {
                 let _ = s.start_world3d_async(j, mut sh)
             }
             let t_frame_start = std.perf.now_ns()
@@ -740,6 +749,7 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
             continue
         }
         let world_ready = s.ensure_world3d_ready_sync(mut sh)
+        let stage = if opt.benchmark > 0 && world_ready { deadeye.render3d.Metal3.map_stage(0, b"") } else { 0u64 }
         let readback = if opt.benchmark > 0 && std.os.target() is .MacOs {
             Desktop.readback_open(sh.host_handle(), if world_ready { 1 } else { 0 })
         } else { 0 }
@@ -751,11 +761,17 @@ fn App.run(mut s: App, mut j: Lanes, mut sh: ui.Window, mut connection: deadeye.
             result = 7
             break
         }
+        if stage != 0 { stage = deadeye.render3d.Metal3.map_stage(stage, b"first_setup") }
         let staged = world_ready && s.stage_world3d(sh, w.vp())
+        if stage != 0 { stage = deadeye.render3d.Metal3.map_stage(stage, b"first_world_submit") }
         s.prepare_scene(mut w, mut sh)
+        if stage != 0 { stage = deadeye.render3d.Metal3.map_stage(stage, b"first_ui_prepare") }
         s.finish_world3d(mut sh, mut w, staged, readback)
+        if stage != 0 { stage = deadeye.render3d.Metal3.map_stage(stage, b"first_world_finish") }
         let kind = w.step_host(s, mut sh)
+        if stage != 0 { stage = deadeye.render3d.Metal3.map_stage(stage, b"first_ui_layout") }
         let submitted = sh.present_offscreen(mut w, kind, false)
+        if stage != 0 { let _ = deadeye.render3d.Metal3.map_stage(stage, b"first_present") }
         if opt.benchmark > 0 {
             if submitted == 0 || !s.measure(mut w, mut sh, opt.benchmark, start, readback) { result = 7 }
             else {
@@ -891,6 +907,7 @@ fn window(root: str, opt: Start, mut j: Lanes, batch: Discovered, start: u64) ->
         cli_quality: if opt.quality_set { .Some(opt.quality) } else { .None },
         cli_xray: opt.xray,
         dev_mode: opt.dev,
+        avatars_cache_only: opt.scripted(),
         res_start: deadeye.telemetry.capture_resource_snapshot(),
     }
     for file in batch.files { s.queue.cache_scan.expect(file.size) }
@@ -914,7 +931,7 @@ fn window(root: str, opt: Start, mut j: Lanes, batch: Discovered, start: u64) ->
     s.refresh_assets()
     s.restore_filters()
     let launch_opt = opt
-    if !launch_opt.offscreen() && launch_opt.pace == 0 && !launch_opt.no_restore && !launch_opt.has_explicit_target() {
+    if !launch_opt.scripted() && !launch_opt.no_restore && !launch_opt.has_explicit_target() {
         if read_session(root) is .Some(st) {
             launch_opt.w = std.num.clamp(st.window_w, 1080.0, 4096.0)
             launch_opt.h = std.num.clamp(st.window_h, 700.0, 2304.0)
@@ -1275,7 +1292,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let open = fork { if !opt.batch { open_work(root, home, opens, loaded) } }
             let pack = fork { if !opt.batch { pack_work(pack_reqs, staged_pack_updates, pack_cancel) } }
             let w3d = fork { if !opt.batch { world3d_work(w3d_reqs, w3d_ready) } }
-            let avatar = fork { if !opt.batch { avatar_work(avatar_reqs, staged_avatar_done) } }
+            let avatar = fork { if !opt.scripted() { avatar_work(avatar_reqs, staged_avatar_done) } }
             let photo = fork { if !opt.batch { photo_work(photo_reqs, photo_done) } }
             let refresh = fork { if !opt.batch { refresh_work(root, refresh_launch, refresh_reqs, refreshed, refresh_hold, refresh_stop, refresh_guard) } }
             let ret = provide { ui.WindowHost, ui.MacUnsafeHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, deadeye.perspective.Metal, deadeye.audio.Audio } { window(root, opt, mut j, batch, start) }

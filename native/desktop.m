@@ -318,6 +318,10 @@ static CAMetalLayer *find_metal_layer(NSView *v) {
     return nil;
 }
 
+uint64_t deye_physical_memory_bytes(void) {
+    return NSProcessInfo.processInfo.physicalMemory;
+}
+
 uint64_t deye_display_period_ns(uint64_t host) {
     @autoreleasepool {
         NSWindow *window = host ? (__bridge NSWindow *)blood_mac_nswindow(host) : nil;

@@ -588,7 +588,14 @@ priv fn decode_m3bin(bytes: [u8], expected_pack_size: u64, expected_hash: str) -
         let is_shared = r.u8() != 0
         let k0 = r.u64(); let k1 = r.u64()
         let n_mips = r.u32().to_u64()
-        if n_mips > 4096 || !r.ok { return .None }
+        // An environment array has one descriptor per cube face per level.
+        // Shared arrays resolve those descriptors from the shared pack instead.
+        if kind == TEX_KIND_ENV_ARRAY {
+            if extra_slot == 0 || mip_count == 0 || mip_count > 32 { return .None }
+            let slices = extra_slot.to_u64() * 6 * mip_count.to_u64()
+            if slices > 65_536 || n_mips != (if is_shared { 0 } else { slices }) { return .None }
+        } else if n_mips > 4096 { return .None }
+        if !r.need(n_mips * 24) { return .None }
         let mips = Vec.with_capacity<GpuMipDesc>(n_mips)
         for _ in 0..n_mips {
             mips.push(GpuMipDesc {

@@ -125,7 +125,13 @@ def validate_profile(report):
     numeric(report, "cpu_cores task_threads peak_rss_bytes")
     require(report["cpu_cores"] and report["task_threads"] and report["peak_rss_bytes"], "missing CPU or RSS measurement")
     w = report["replay"]
-    fields(w, "view renderer camera quality width_px height_px recording_bytes samples layers xray hud during_import")
+    require(isinstance(w, dict))
+    # Old imports and offscreen profiles retain their original thresholds.
+    keys = "view renderer camera quality width_px height_px recording_bytes samples layers xray hud during_import"
+    fields(w, keys + (" target_period_ns" if "target_period_ns" in w else ""))
+    period = w.get("target_period_ns", 0)
+    require(type(period) is int and (4_000_000 <= period <= 20_000_000 if report["mode"] == "pace" else period == 0),
+            "invalid or missing pacing period, record a matching baseline")
     numeric(w, "width_px height_px recording_bytes samples layers")
     require(w["view"] in ("", "world", "radar") and w["renderer"] in ("", "pack", "mesh", "radar"))
     require(w["camera"] in ("", "follow", "eyes", "free") and w["quality"] in ("", "low", "medium", "high", "ultra"))
@@ -454,7 +460,7 @@ def frame_heap(events):
                 max_allocs=max(allocs, default=0), max_bytes=max(sizes, default=0))
 
 
-def validate_frame_times(spans, summary, offline):
+def validate_frame_times(spans, summary, target_period_ns):
     """Rebuild the distributions and hitch history from CPU timestamps."""
     def ns(us):
         return round(us * 1000)
@@ -481,7 +487,8 @@ def validate_frame_times(spans, summary, offline):
     require(expected_pct == summary["hiz_culled_pct"], "Hi-Z culling percentage disagrees with trace")
     # The first paced interval begins after loading and audio setup. The
     # headless playback pass starts a new clock after its independent seeks.
-    last = 0 if offline else summary["playback_ready_ns"]
+    last = summary["playback_ready_ns"] if target_period_ns else 0
+    limit = target_period_ns + target_period_ns // 2 if target_period_ns else 16_600_000
     intervals, hitches = [], []
     for e in seeks:
         duration = ns(e["dur"])
@@ -496,7 +503,7 @@ def validate_frame_times(spans, summary, offline):
             require(elapsed >= duration, "overlapping frames")
             intervals.append(elapsed)
         last = end
-        if elapsed > 16_600_000:
+        if elapsed > limit:
             hitches.append((e, elapsed))
     check_distribution(intervals, summary["frame_interval_ns"])
     require(len(hitches) == summary["hitch_count"] and len(summary["hitches"]) == min(len(hitches), 32),
@@ -535,7 +542,7 @@ def validate_frame_times(spans, summary, offline):
             submitted.append(total - timings["gpu_complete"][-1])
             completed.append(total)
         require(index == len(children), "unexpected CPU phase")
-        if events and offline:
+        if events and not target_period_ns:
             check_distribution(submitted, summary[phase + "_submit_ns"])
             check_distribution(completed, summary[phase + "_complete_ns"])
         if lane == 200:
@@ -584,8 +591,9 @@ def validate_replay_open(spans, summary, offline, world):
         require(load <= begin <= end <= check, "assets validated before loading")
 
 
-def validate_replay_times(trace, summary, offline, world):
+def validate_replay_times(trace, summary, target_period_ns, world):
     """Match each completed Metal command to its enclosing CPU interval."""
+    offline = target_period_ns == 0
     spans = collections.defaultdict(list)
     for e in trace["traceEvents"]:
         if e["ph"] == "X":
@@ -593,7 +601,7 @@ def validate_replay_times(trace, summary, offline, world):
     for events in spans.values():
         events.sort(key=lambda e: e["ts"])
     validate_replay_open(spans, summary, offline, world)
-    snapshots = validate_frame_times(spans, summary, offline)
+    snapshots = validate_frame_times(spans, summary, target_period_ns)
     frames = sorted(spans["frame"] + spans["seek"], key=lambda e: e["ts"])
     for name, field, first, last, expected in (
         # Tracked render targets let the UI begin work before the world
@@ -748,7 +756,7 @@ def validate_run(report, trace, mode, camera, scale, demo_size, home, soak=False
         require(not f["hiz_tested"] and not f["gpu_device_ns"]["count"], "unexpected 3D work on radar")
     require(counts["event_pump"] == (0 if mode == "benchmark" else counts["frame"]),
             "wrong number of foreground event intervals")
-    validate_replay_times(trace, f, mode == "benchmark", camera != "radar")
+    validate_replay_times(trace, f, w.get("target_period_ns", 0), camera != "radar")
     if camera == "radar":
         require(w["view"] == w["renderer"] == "radar" and not w["camera"] and not w["quality"] and
                 f["camera_subject_changes"] == 0, "unexpected radar workload")
@@ -774,6 +782,13 @@ def validate_run(report, trace, mode, camera, scale, demo_size, home, soak=False
                 "incomplete live measurement")
 
 
+def check_trial_inputs(runs):
+    for r in runs[1:]:
+        require(all(r[k] == runs[0][k] for k in ("replay", "cpu_model", "bloodhound_rev")) and
+                r["import_summary"]["total_input_bytes"] == runs[0]["import_summary"]["total_input_bytes"],
+                "inputs changed within a trial")
+
+
 def median_profile(runs):
     # The comparator uses scalar measurements. The individual profiles retain
     # real snapshots. A synthetic median profile must not invent hitch events.
@@ -788,10 +803,7 @@ def median_profile(runs):
             return first
         return statistics.median(values)
 
-    for r in runs[1:]:
-        require(r["replay"] == runs[0]["replay"] and
-                r["import_summary"]["total_input_bytes"] == runs[0]["import_summary"]["total_input_bytes"],
-                "inputs changed within a trial")
+    check_trial_inputs(runs)
     result = aggregate(runs)
     f = result["frame_summary"]
     f["hitch_count"] = f["seek_hitches"] + statistics.median(
@@ -816,10 +828,13 @@ TARGET_PROFILES = {
 }
 
 
-def evaluate_import_targets(summary, trials, target_profile="baseline"):
+def evaluate_import_targets(trials, target_profile="baseline"):
     require(target_profile in TARGET_PROFILES, "unknown target profile")
     spec = TARGET_PROFILES[target_profile]
-    a = summary["import_summary"]
+    # Even pair counts can produce fractional medians. Only aggregate the three
+    # target measurements, never integer counters from a raw profile.
+    a = {key: statistics.median(t["import_summary"][key] for t in trials)
+         for key in ("wall_ns", "wall_throughput_gb_s", "import_wrapper_tax")}
     peak = max(t["import_summary"]["max_child_peak_rss_bytes"] for t in trials)
     wall_ok = spec["max_wall_ns"] is None or a["wall_ns"] < spec["max_wall_ns"]
     passed = (wall_ok and
@@ -840,7 +855,7 @@ def describe(r, trials, target_profile="baseline"):
     if r["mode"] == "import":
         worst = max(t["import_summary"]["wall_ns"] for t in trials)
         peak = max(t["import_summary"]["max_child_peak_rss_bytes"] for t in trials)
-        target = evaluate_import_targets(r, trials, target_profile)
+        target = evaluate_import_targets(trials, target_profile)
         suffix = f" [target {target_profile}]" if target_profile != "baseline" else ""
         print(f'wall median/p95 {a["wall_ns"]/1e6:.2f}/{worst/1e6:.2f} ms, '
               f'entry to ready {a["entry_to_ready_ns"]/1e6:.2f} ms, '
@@ -1597,8 +1612,8 @@ def run_import_comparison(opts, mode, candidate_bin):
                     json.dumps(events, separators=(",", ":"))
                 )
         pairs.append((samples[arm_labels["baseline"]], samples[arm_labels["candidate"]]))
-    cand_median = median_profile(cand_reports)
-    cand_target = evaluate_import_targets(cand_median, cand_reports, opts.target_profile)
+    check_trial_inputs(cand_reports)
+    cand_target = evaluate_import_targets(cand_reports, opts.target_profile)
     comparison = compare_import_pairs(
         pairs,
         mode=mode,
@@ -1857,7 +1872,10 @@ def pair_replay(opts, root):
         for binary in order:
             report, _, raw, failures = trial(opts, binary, home, opts.view, *REPLAY_VIEWS[opts.view],
                                              baseline if pair else None)
-            current = (report["replay"], report["frame_summary"]["excluded_seeks"],
+            # trial() already rejects missing live periods. Older offscreen builds
+            # omitted the zero period. Keep the original baseline bytes for the app.
+            replay = {"target_period_ns": 0, **report["replay"]}
+            current = (replay, report["frame_summary"]["excluded_seeks"],
                        report["import_summary"]["cached_count"], report["task_threads"])
             require(workload is None or current == workload, "paired replay workload changed")
             workload = current

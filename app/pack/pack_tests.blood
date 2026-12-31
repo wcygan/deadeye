@@ -678,6 +678,25 @@ test "pack NADESPK v5 container round-trip, collider visibility, and refusal of 
     } catch { Error.Truncated => true, _ => ? }
 }
 
+test "pack open_fd keeps the original file across replacement and borrows the descriptor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-pack-fd")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = "${dir.path()}/test.pack"
+        let src = Source { map: "de_test", game_build: "1", export_hash: "abc" }
+        write_pack(path, src, [SectionData { kind: .Collider, bytes: build_awmh_wall() }])?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_atomic(path, [1u8])?
+        let pack = Pack.open_fd(fd)?
+        let size = pack.len()
+        assert pack.contents.source.map == "de_test" && pack.has_section(.Collider)
+        pack.close()
+        let original = std.sys.Fs.stat_fd(fd)?
+        assert original.len == size && size > 1
+    }
+}
+
 test "pack scene validation refuses broken invariants" {
     let (good, geom, tex) = build_format5_sample()
     good.validate(geom.len(), tex.len())?
@@ -733,6 +752,7 @@ test "pack shared packs round-trip (SharedTextures, ViewModels, Players, Effects
 
     let (scene, _, _) = build_format5_sample()
     scene.textures[0].storage = .Shared { key: key }
+    assert (try resolve_mip(scene, SharedTextures.empty(), SharedTextureIndex.empty(), 0, 0)).is_err()
     let resolved = resolve_mip(scene, st_back, idx, 0, 0)?
     assert resolved.origin == .Shared && resolved.offset == 0 && resolved.len == 512
 
@@ -792,8 +812,24 @@ test "pack shared packs round-trip (SharedTextures, ViewModels, Players, Effects
     assert pp_back.ct.joints.len() == 1 && pp_back.t.parts.len() == 1 && pp_back.clips.len() == 1
 
     // Effects v2 (with grenades) and v1 (without grenades)
-    let fx = Effects {
-        noise: Vec.filled<u8>(8, 7),
+    let fx = sample_effects(8)
+    let fx_back = Effects.decode(encode_effects(fx).view_of())?
+    assert fx_back.noise.len() == 8 && fx_back.flipbooks.len() == 1 && fx_back.grenades.len() == 1
+
+    assert (try fx_back.validate()).is_err()
+    assert (try IndexedEffects.decode(encode_effects(fx).view_of())).is_err()
+
+    // Legacy v1 layout (no grenades trailing field)
+    let v1 = Encoder.new()
+    v1.write_bytes([7u8, 7, 7, 7, 7, 7, 7, 7])
+    v1.write_len(0)
+    let fx_v1 = Effects.decode(enc_view_of(v1))?
+    assert fx_v1.noise.len() == 8 && fx_v1.flipbooks.is_empty() && fx_v1.grenades.is_empty()
+}
+
+priv fn sample_effects(noise_len: u64) -> Effects {
+    Effects {
+        noise: Vec.filled<u8>(noise_len, 7),
         flipbooks: [Flipbook {
             name: "fire",
             cell: 1,
@@ -815,40 +851,102 @@ test "pack shared packs round-trip (SharedTextures, ViewModels, Players, Effects
             }],
         }],
     }
-    let fx_back = Effects.decode(encode_effects(fx).view_of())?
-    assert fx_back.noise.len() == 8 && fx_back.flipbooks.len() == 1 && fx_back.grenades.len() == 1
-
-    // Legacy v1 layout (no grenades trailing field)
-    let v1 = Encoder.new()
-    v1.write_bytes([7u8, 7, 7, 7, 7, 7, 7, 7])
-    v1.write_len(0)
-    let fx_v1 = Effects.decode(enc_view_of(v1))?
-    assert fx_v1.noise.len() == 8 && fx_v1.flipbooks.is_empty() && fx_v1.grenades.is_empty()
 }
 
-test "pack opt-in real packs verification (7 maps + 4 shared packs)" {
+test "pack indexed effects borrow each atlas and preserve owned v1 and v2 content" {
+    let fx = sample_effects(NOISE_SIZE * NOISE_SIZE * NOISE_SIZE)
+    fx.flipbooks.push(Flipbook {
+        name: "other", cell: 1, columns: 2, rows: 1,
+        sequences: [FlipbookSequence { first: 1, count: 1 }], rgba: [8, 7, 6, 5, 4, 3, 2, 1],
+    })
+    let v1 = Encoder.new()
+    v1.write_bytes(fx.noise.view_of())
+    v1.write_len(fx.flipbooks.len())
+    for f in fx.flipbooks { encode_flipbook(mut v1, f) }
+    let v2 = encode_effects(fx)
+    for legacy in [true, false] {
+        let bytes = if legacy { enc_view_of(v1) } else { v2.view_of() }
+        let owned = Effects.decode(bytes)?
+        owned.validate()?
+        let index = IndexedEffects.decode(bytes)?
+        assert std.bytes.eq(index.effects.noise.view_of(), owned.noise.view_of())
+        assert index.effects.flipbooks.len() == 2
+        for i in 0..2 {
+            let f = index.effects.flipbooks[i]
+            assert f.rgba.is_empty() && f.name == owned.flipbooks[i].name
+            assert f.sequences[0] == owned.flipbooks[i].sequences[0]
+            assert std.bytes.eq(index.pixels(bytes, i)?, owned.flipbooks[i].rgba.view_of())
+        }
+        assert (try index.pixels(bytes, std.u64.MAX)).is_err()
+        assert (try index.pixels(bytes[0..1], 1)).is_err()
+        if legacy { assert index.effects.grenades.is_empty() }
+        else { assert index.effects.grenades[0].parts[0].rgba[3] == 255 }
+        let short = bytes[0..bytes.len() - 1]
+        assert (try IndexedEffects.decode(short)).is_err()
+        assert (try Effects.decode(short)).is_err()
+    }
+}
+
+priv fn both_reject_effects(fx: Effects) -> bool fails { Error } {
+    let bytes = encode_effects(fx)
+    let owned = Effects.decode(bytes.view_of())?
+    (try owned.validate()).is_err() && (try IndexedEffects.decode(bytes.view_of())).is_err()
+}
+
+test "pack indexed and owned effects reject bad sequences, pixels, grenades and dimensions" {
+    let fx = sample_effects(NOISE_SIZE * NOISE_SIZE * NOISE_SIZE)
+    fx.grenades[0].parts[0].indices[2] = 3
+    assert both_reject_effects(fx)?
+    fx.grenades[0].parts[0].indices[2] = 2
+    fx.grenades[0].parts[0].width = std.u32.MAX
+    fx.grenades[0].parts[0].height = std.u32.MAX
+    assert both_reject_effects(fx)?
+    fx.grenades.clear()
+    fx.flipbooks[0].name = "unknown"
+    fx.flipbooks[0].sequences.push(FlipbookSequence { first: 1, count: 1 })
+    assert both_reject_effects(fx)?
+    fx.flipbooks[0].sequences.clear()
+    fx.flipbooks[0].rgba.truncate(3)
+    assert both_reject_effects(fx)?
+    fx.flipbooks[0].cell = std.u32.MAX
+    fx.flipbooks[0].columns = std.u32.MAX
+    assert both_reject_effects(fx)?
+    fx.flipbooks[0].rows = 0
+    fx.flipbooks[0].rgba.clear()
+    assert both_reject_effects(fx)?
+}
+
+test "pack opt-in real packs verification (7 maps, local or shared textures)" {
     assert map_pack_path("/packs", "de_mirage") == "/packs/de_mirage.pack"
     assert shared_pack_path("/packs", "textures.pack") == "/packs/shared/textures.pack"
     provide { std.sys.Host } {
         let .Some(dir) = std.sys.Env.var("DEADEYE_PACKS_DIR") else { return }
         if dir.is_empty() { return }
 
-        // 1. shared/textures.pack
-        let st_pack = open_shared_textures_pack(dir)?
-        defer st_pack.close()
-        let st = st_pack.shared_textures()?
-        let st_idx = SharedTextureIndex.build(st)
-        assert st.entries.len() > 0 && st.chunks.len() > 0
-        // Verify deterministic texture_key_in_section matches real pack hashes on first 8 entries
-        let check_n = if st.entries.len() < 8 { st.entries.len() } else { 8 }
-        let st_tex_bytes = st_pack.textures()
-        for i in 0..check_n {
-            let e = st.entries[i]
-            let .Some(ci) = e.texture.local_chunk() else { assert false; continue }
-            let computed = texture_key_in_section(e.texture, st_tex_bytes, st.chunks[ci.to_u64()].offset)?
-            assert computed[0] == e.key[0] && computed[1] == e.key[1]
+        // 1. A present shared/textures.pack must open and validate. An empty index rejects shared references.
+        let archive: Option<Pack> = match (try std.sys.Fs.lstat(shared_pack_path(dir, "textures.pack"))) {
+            .Ok(_) => .Some(open_shared_textures_pack(dir)?)
+            .Err(e) => {
+                assert e.kind is .NotFound
+                .None
+            }
         }
-        std.sys.Stdio.eprintln("shared/textures.pack: ${st.entries.len()} entries, ${st.chunks.len()} chunks, ${st_tex_bytes.len()}B textures")
+        defer { if move archive is .Some(pack) { pack.close() } }
+        let st = if archive is .Some(pack) { pack.shared_textures()? } else { SharedTextures.empty() }
+        let st_idx = SharedTextureIndex.build(st)
+        if archive is .Some(st_pack) {
+            assert st.entries.len() > 0 && st.chunks.len() > 0
+            // Verify deterministic texture_key_in_section matches real pack hashes on first 8 entries
+            let check_n = if st.entries.len() < 8 { st.entries.len() } else { 8 }
+            let st_tex_bytes = st_pack.textures()
+            for i in 0..check_n {
+                let e = st.entries[i]
+                let .Some(ci) = e.texture.local_chunk() else { assert false; continue }
+                let computed = texture_key_in_section(e.texture, st_tex_bytes, st.chunks[ci.to_u64()].offset)?
+                assert computed[0] == e.key[0] && computed[1] == e.key[1]
+            }
+            std.sys.Stdio.eprintln("shared/textures.pack: ${st.entries.len()} entries, ${st.chunks.len()} chunks, ${st_tex_bytes.len()}B textures")
+        }
 
         // 2. shared/players-v1.pack
         let players = open_players_from_dir(dir)?
@@ -894,12 +992,16 @@ test "pack opt-in real packs verification (7 maps + 4 shared packs)" {
                         local_count += 1
                     }
                     .Shared => {
-                        let sl = pack_textures_slice(st_pack, sp)?
-                        assert sl.len() == rm.len
-                        shared_count += 1
+                        if archive is .Some(st_pack) {
+                            let sl = pack_textures_slice(st_pack, sp)?
+                            assert sl.len() == rm.len
+                            shared_count += 1
+                        } else { assert false }
                     }
                 }
             }
+
+            assert local_count + shared_count == sc.textures.len()
 
             // Verify Collider and GrenadeCollider AWMH v1 sections
             let col = p.collider_mesh()?

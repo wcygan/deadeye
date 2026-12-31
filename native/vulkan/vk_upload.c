@@ -71,22 +71,82 @@ uint32_t deye_vk_bytes_per_row_default(uint32_t fmt, uint32_t width) {
 // Persistent 64 MB Staging Ring & Batched Upload Command Buffer
 // -----------------------------------------------------------------------------
 
-static bool vk_upload_begin_cmd(DeyeVkContext *ctx) {
-    if (ctx->upload_recording) return true;
+// Call only after older draws have retired.
+void deye_vk_discard_smoke(DeyeVkContext *ctx) {
+    for (uint32_t i = 0; i < DEYE_VK_MAX_SMOKE_SLOTS; i++) {
+        if (ctx->smoke_writes & (1u << i)) deye_vk_destroy_image(ctx->dev, &ctx->smoke_volumes[i]);
+        if (ctx->smoke_writes & (1u << (DEYE_VK_MAX_SMOKE_SLOTS + i))) deye_vk_destroy_image(ctx->dev, &ctx->smoke_masks[i]);
+    }
+    ctx->smoke_writes = 0;
+}
+
+// Blood observes transfer failures at end_upload, including failures during
+// an intermediate staging-ring flush. Never submit an abandoned recording.
+static bool vk_upload_error(DeyeVkContext *ctx) {
+    ctx->upload_recording = false;
+    ctx->upload_failed = true;
+    if (ctx->smoke_writes && !ctx->explicit_upload_batch && !ctx->upload_pending) {
+        // A discarded runtime batch may contain several slots Blood already
+        // accepted. Retire older draws before dropping their views so later
+        // frames use the fallback instead of sampling uninitialized images.
+        if (ctx->dev->vk.DeviceWaitIdle(ctx->dev->device) != VK_SUCCESS) return false;
+        deye_vk_discard_smoke(ctx);
+        ctx->upload_failed = false;
+    }
+    return false;
+}
+
+static bool vk_wait_upload(DeyeVkContext *ctx) {
+    if (!ctx->upload_pending) return true;
+    VkSemaphoreWaitInfo wi = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &ctx->upload_sem,
+        .pValues = &ctx->upload_fence,
+    };
     DeyeVkDevice *d = ctx->dev;
-    (void)d->vk.ResetCommandPool(d->device, ctx->upload_cmd_pool, 0);
+    bool waited = d->vk.WaitSemaphores(d->device, &wi, UINT64_MAX) == VK_SUCCESS;
+    if (!waited) {
+        // Callers may release failed uploads. Drain the queue before cleanup.
+        if (d->vk.DeviceWaitIdle(d->device) != VK_SUCCESS) return vk_upload_error(ctx);
+    }
+    ctx->upload_pending = false;
+    ctx->upload_staging_head = 0;
+    bool runtime = ctx->smoke_writes != 0;
+    ctx->smoke_writes = 0;
+    if (!waited && !runtime) return vk_upload_error(ctx);
+    return waited;
+}
+
+static bool vk_upload_begin_cmd(DeyeVkContext *ctx, bool runtime_smoke) {
+    if (ctx->upload_failed) return false;
+    // Smoke can fall back after a discarded recording. Meshes and textures
+    // cannot. Keep one failure policy per recording, in either upload order.
+    if (ctx->upload_recording) {
+        if (runtime_smoke == (ctx->smoke_writes != 0)) return true;
+        if (!deye_vk_flush_uploads(ctx, true)) return false;
+    }
+    // The asynchronous draw flush shares this command pool and staging ring.
+    if (!vk_wait_upload(ctx)) return false;
+    DeyeVkDevice *d = ctx->dev;
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (d->vk.BeginCommandBuffer(ctx->upload_cmd, &bi) != VK_SUCCESS) return false;
+    if (d->vk.ResetCommandPool(d->device, ctx->upload_cmd_pool, 0) != VK_SUCCESS ||
+        d->vk.BeginCommandBuffer(ctx->upload_cmd, &bi) != VK_SUCCESS) {
+        // Only the new, empty smoke recording can fail independently. Never
+        // clear an error inherited from a preceding submission or wait.
+        return runtime_smoke ? false : vk_upload_error(ctx);
+    }
     ctx->upload_recording = true;
     ctx->upload_staging_head = 0;
     return true;
 }
 
-void deye_vk_flush_uploads(DeyeVkContext *ctx, bool wait_for_completion) {
-    if (!ctx || !ctx->upload_recording) return;
+bool deye_vk_flush_uploads(DeyeVkContext *ctx, bool wait_for_completion) {
+    if (!ctx || ctx->upload_failed) return false;
+    if (!ctx->upload_recording) return !wait_for_completion || vk_wait_upload(ctx);
     DeyeVkDevice *d = ctx->dev;
 
     // Memory barrier ensuring all transfer writes are visible to graphics & compute shaders.
@@ -94,8 +154,7 @@ void deye_vk_flush_uploads(DeyeVkContext *ctx, bool wait_for_completion) {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
     };
     VkDependencyInfo dep = {
@@ -104,10 +163,9 @@ void deye_vk_flush_uploads(DeyeVkContext *ctx, bool wait_for_completion) {
         .pMemoryBarriers = &mb,
     };
     d->vk.CmdPipelineBarrier2(ctx->upload_cmd, &dep);
-    (void)d->vk.EndCommandBuffer(ctx->upload_cmd);
+    if (d->vk.EndCommandBuffer(ctx->upload_cmd) != VK_SUCCESS) return vk_upload_error(ctx);
     ctx->upload_recording = false;
 
-    ctx->upload_fence += 1u;
     VkCommandBufferSubmitInfo cbsi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
         .commandBuffer = ctx->upload_cmd,
@@ -115,8 +173,8 @@ void deye_vk_flush_uploads(DeyeVkContext *ctx, bool wait_for_completion) {
     VkSemaphoreSubmitInfo sig = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = ctx->upload_sem,
-        .value = ctx->upload_fence,
-        .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        .value = ctx->upload_fence + 1u,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
     };
     VkSubmitInfo2 si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
@@ -125,29 +183,21 @@ void deye_vk_flush_uploads(DeyeVkContext *ctx, bool wait_for_completion) {
         .signalSemaphoreInfoCount = 1,
         .pSignalSemaphoreInfos = &sig,
     };
-    (void)d->vk.QueueSubmit2(d->gfx_queue, 1, &si, VK_NULL_HANDLE);
-
-    if (wait_for_completion) {
-        VkSemaphoreWaitInfo wi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1,
-            .pSemaphores = &ctx->upload_sem,
-            .pValues = &ctx->upload_fence,
-        };
-        (void)d->vk.WaitSemaphores(d->device, &wi, UINT64_MAX);
-        ctx->upload_staging_head = 0;
-    }
+    if (d->vk.QueueSubmit2(d->gfx_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return vk_upload_error(ctx);
+    ctx->upload_fence = sig.value;
+    ctx->upload_pending = true;
+    return !wait_for_completion || vk_wait_upload(ctx);
 }
 
-static bool vk_stage_alloc(DeyeVkContext *ctx, VkDeviceSize bytes, VkDeviceSize align, VkDeviceSize *out_off) {
-    if (bytes > ctx->upload_staging.size) return false;
-    if (align < 16u) align = 16u;
+static bool vk_stage_alloc(DeyeVkContext *ctx, VkDeviceSize bytes, bool runtime_smoke, VkDeviceSize *out_off) {
+    if (!vk_upload_begin_cmd(ctx, runtime_smoke)) return false;
+    if (!bytes || bytes > ctx->upload_staging.size) return vk_upload_error(ctx);
+    const VkDeviceSize align = 16u;
     VkDeviceSize off = (ctx->upload_staging_head + align - 1u) & ~(align - 1u);
     if (off + bytes > ctx->upload_staging.size) {
-        deye_vk_flush_uploads(ctx, true);
+        if (!deye_vk_flush_uploads(ctx, true) || !vk_upload_begin_cmd(ctx, runtime_smoke)) return false;
         off = 0;
     }
-    if (!vk_upload_begin_cmd(ctx)) return false;
     ctx->upload_staging_head = off + bytes;
     *out_off = off;
     return true;
@@ -170,7 +220,7 @@ static bool vk_upload_device_buffer(DeyeVkContext *ctx, const void *src, size_t 
     while (remaining > 0) {
         size_t chunk = (remaining > ctx->upload_staging.size) ? (size_t)ctx->upload_staging.size : remaining;
         VkDeviceSize stg_off = 0;
-        if (!vk_stage_alloc(ctx, chunk, 16u, &stg_off)) {
+        if (!vk_stage_alloc(ctx, chunk, false, &stg_off)) {
             deye_vk_destroy_buffer(d, out);
             return false;
         }
@@ -184,28 +234,28 @@ static bool vk_upload_device_buffer(DeyeVkContext *ctx, const void *src, size_t 
     return true;
 }
 
-uint64_t deye_m3_begin_upload(uint64_t host) {
+uint64_t deye_m3_begin_upload(uint64_t host, int32_t fd, const uint8_t *pack, size_t pack_len) {
+    (void)fd; (void)pack; (void)pack_len;
     DeyeVkContext *ctx = deye_vk_lookup(host);
-    if (!ctx) return 0;
+    if (!ctx || ctx->explicit_upload_batch) return 0;
+    if (!vk_upload_begin_cmd(ctx, false)) return 0;
     ctx->explicit_upload_batch = true;
-    return vk_upload_begin_cmd(ctx) ? 1u : 0u;
+    return 1;
 }
 
 uint64_t deye_m3_end_upload(uint64_t host) {
     DeyeVkContext *ctx = deye_vk_lookup(host);
     if (!ctx) return 0;
     ctx->explicit_upload_batch = false;
-    deye_vk_flush_uploads(ctx, true);
-    deye_vk_sync_bindless_descriptors(ctx);
-    return 1u;
+    return deye_vk_flush_uploads(ctx, true) && deye_vk_sync_bindless_descriptors(ctx);
 }
 
 // -----------------------------------------------------------------------------
 // Bindless Descriptor Synchronization (Set 0)
 // -----------------------------------------------------------------------------
 
-void deye_vk_sync_bindless_descriptors(DeyeVkContext *ctx) {
-    if (!ctx || !ctx->dev || !ctx->bindless_set) return;
+bool deye_vk_sync_bindless_descriptors(DeyeVkContext *ctx) {
+    if (!ctx || !ctx->dev || !ctx->bindless_set) return false;
     DeyeVkDevice *d = ctx->dev;
 
     if (ctx->tex2d_dirty && ctx->def_white_2d.view) {
@@ -234,7 +284,7 @@ void deye_vk_sync_bindless_descriptors(DeyeVkContext *ctx) {
             };
             d->vk.UpdateDescriptorSets(d->device, 1, &w, 0, NULL);
             free(infos);
-        }
+        } else return false;
         ctx->tex2d_dirty = false;
     }
 
@@ -258,6 +308,7 @@ void deye_vk_sync_bindless_descriptors(DeyeVkContext *ctx) {
         d->vk.UpdateDescriptorSets(d->device, 1, &w, 0, NULL);
         ctx->parallax_dirty = false;
     }
+    return !ctx->tex2d_dirty && !ctx->parallax_dirty;
 }
 
 // -----------------------------------------------------------------------------
@@ -268,7 +319,7 @@ static bool vk_upload_2d_image(DeyeVkContext *ctx, uint32_t format, uint32_t wid
                                const DeyeM3MipSlice *mips, size_t mip_count,
                                bool persistent_slab, bool allow_mip_cap, DeyeVkImage *out) {
     VkFormat vf = deye_vk_pixel_format(format);
-    if (vf == VK_FORMAT_UNDEFINED || !width || !height || !mips || mip_count == 0) return false;
+    if (vf == VK_FORMAT_UNDEFINED || !width || !height || !mips || mip_count == 0 || mip_count > 32) return false;
 
     // Respect max_tex_dim (e.g. 1024 on Low/Medium -> skip mip 0 of 2048^2 BC7 textures = 4x VRAM savings!).
     // Never downcap single-mip textures, lightmaps (R16F/BC6H/R32F), or when max_tex_dim == 0.
@@ -287,6 +338,22 @@ static bool vk_upload_2d_image(DeyeVkContext *ctx, uint32_t format, uint32_t wid
     uint32_t base_w = mips[first_mip].width ? mips[first_mip].width : (width >> first_mip ? width >> first_mip : 1u);
     uint32_t base_h = mips[first_mip].height ? mips[first_mip].height : (height >> first_mip ? height >> first_mip : 1u);
     uint32_t levels = (uint32_t)(mip_count - first_mip);
+    const bool is_bc = deye_vk_format_is_bc(format);
+    const uint32_t blk_bytes = vk_texel_block_bytes(format);
+    const uint32_t block = is_bc ? 4u : 1u;
+    // Validate before recording a barrier referencing the destination. An
+    // invalid upgrade must neither submit a partial image nor retire its slot.
+    for (uint32_t m = 0; m < levels; m++) {
+        const DeyeM3MipSlice *s = &mips[first_mip + m];
+        uint32_t mw = base_w >> m ? base_w >> m : 1u;
+        uint32_t mh = base_h >> m ? base_h >> m : 1u;
+        uint64_t min_row = ((uint64_t)mw + block - 1u) / block * blk_bytes;
+        uint64_t rows = ((uint64_t)mh + block - 1u) / block;
+        uint64_t pitch = s->bytes_per_row ? s->bytes_per_row : min_row;
+        if (!s->data || (s->width && s->width != mw) || (s->height && s->height != mh) ||
+            pitch < min_row || pitch > UINT32_MAX || pitch % blk_bytes ||
+            (rows - 1u) * pitch + min_row > s->byte_len || s->byte_len > ctx->upload_staging.size) return false;
+    }
 
     VkImageCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -306,18 +373,15 @@ static bool vk_upload_2d_image(DeyeVkContext *ctx, uint32_t format, uint32_t wid
         return false;
     }
 
-    if (!vk_upload_begin_cmd(ctx)) {
+    if (!vk_upload_begin_cmd(ctx, false)) {
         deye_vk_destroy_image(ctx->dev, out);
         return false;
     }
     deye_vk_transition_image(&ctx->dev->vk, ctx->upload_cmd, out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                              VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
-    const bool is_bc = deye_vk_format_is_bc(format);
-    const uint32_t blk_bytes = vk_texel_block_bytes(format);
     for (uint32_t m = 0; m < levels; m++) {
         const DeyeM3MipSlice *s = &mips[first_mip + m];
-        if (!s->data || s->byte_len == 0) continue;
         uint32_t mw = s->width ? s->width : (base_w >> m ? base_w >> m : 1u);
         uint32_t mh = s->height ? s->height : (base_h >> m ? base_h >> m : 1u);
         uint32_t bpr = s->bytes_per_row ? s->bytes_per_row : deye_vk_bytes_per_row_default(format, mw);
@@ -325,7 +389,7 @@ static bool vk_upload_2d_image(DeyeVkContext *ctx, uint32_t format, uint32_t wid
         if (row_texels < mw) row_texels = mw;
 
         VkDeviceSize stg_off = 0;
-        if (!vk_stage_alloc(ctx, s->byte_len, 16u, &stg_off)) {
+        if (!vk_stage_alloc(ctx, s->byte_len, false, &stg_off)) {
             deye_vk_destroy_image(ctx->dev, out);
             return false;
         }
@@ -380,7 +444,7 @@ static bool vk_upload_cube_image(DeyeVkContext *ctx, uint32_t format, uint32_t s
         return false;
     }
 
-    if (!vk_upload_begin_cmd(ctx)) {
+    if (!vk_upload_begin_cmd(ctx, false)) {
         deye_vk_destroy_image(ctx->dev, out);
         return false;
     }
@@ -401,7 +465,7 @@ static bool vk_upload_cube_image(DeyeVkContext *ctx, uint32_t format, uint32_t s
                 if (row_texels < ms) row_texels = ms;
 
                 VkDeviceSize stg_off = 0;
-                if (!vk_stage_alloc(ctx, s->byte_len, 16u, &stg_off)) {
+                if (!vk_stage_alloc(ctx, s->byte_len, false, &stg_off)) {
                     deye_vk_destroy_image(ctx->dev, out);
                     return false;
                 }
@@ -429,9 +493,10 @@ static bool vk_upload_cube_image(DeyeVkContext *ctx, uint32_t format, uint32_t s
     return true;
 }
 
-static bool vk_upload_3d_image(DeyeVkContext *ctx, VkFormat vf, uint32_t w, uint32_t h, uint32_t d_sz,
-                               const uint8_t *bytes, size_t byte_len, bool persistent_slab, DeyeVkImage *out) {
-    if (vf == VK_FORMAT_UNDEFINED || !w || !h || !d_sz || !bytes || byte_len == 0) return false;
+static bool vk_upload_3d_rows(DeyeVkContext *ctx, VkFormat vf, uint32_t w, uint32_t h, uint32_t d_sz,
+                              const uint8_t *bytes, size_t byte_len, uint32_t row_texels,
+                              bool persistent_slab, bool runtime_smoke, DeyeVkImage *out) {
+    if (vf == VK_FORMAT_UNDEFINED || !w || !h || !d_sz || !bytes || byte_len == 0 || byte_len % d_sz) return false;
     VkImageCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_3D,
@@ -445,37 +510,63 @@ static bool vk_upload_3d_image(DeyeVkContext *ctx, VkFormat vf, uint32_t w, uint
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
-    if (!deye_vk_alloc_image(ctx, &ci, VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_ASPECT_COLOR_BIT,
-                             persistent_slab, false, false, out)) {
+    // Recycled smoke slots can still be sampled by older draws. Update the
+    // same image behind its read -> transfer barrier instead of freeing it.
+    const bool reuse = out->image != VK_NULL_HANDLE;
+    if (reuse && (out->width != w || out->height != h || out->depth != d_sz || out->format != vf)) return false;
+    if (!reuse && !deye_vk_alloc_image(ctx, &ci, VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_ASPECT_COLOR_BIT,
+                                       persistent_slab, false, false, out)) {
         return false;
     }
 
-    VkDeviceSize stg_off = 0;
-    if (!vk_stage_alloc(ctx, byte_len, 16u, &stg_off)) {
-        deye_vk_destroy_image(ctx->dev, out);
+    // Large volumes can exceed the staging ring. Split at depth boundaries
+    // so the source row pitch and compressed block layout stay unchanged.
+    const size_t slice_bytes = byte_len / d_sz;
+    if (!slice_bytes || slice_bytes > ctx->upload_staging.size) {
+        if (!reuse) deye_vk_destroy_image(ctx->dev, out);
         return false;
     }
-    memcpy((uint8_t *)ctx->upload_staging.mapped + stg_off, bytes, byte_len);
-
-    deye_vk_transition_image(&ctx->dev->vk, ctx->upload_cmd, out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    VkBufferImageCopy bic = {
-        .bufferOffset = stg_off,
-        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
-        .imageExtent = {w, h, d_sz},
-    };
-    ctx->dev->vk.CmdCopyBufferToImage(ctx->upload_cmd, ctx->upload_staging.buffer, out->image,
-                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    const VkDeviceSize capacity = ctx->upload_staging.size / slice_bytes;
+    for (uint32_t z = 0; z < d_sz; ) {
+        uint32_t count = d_sz - z;
+        if (count > capacity) count = (uint32_t)capacity;
+        const size_t chunk = slice_bytes * count;
+        VkDeviceSize stg_off = 0;
+        if (!vk_stage_alloc(ctx, chunk, runtime_smoke, &stg_off)) {
+            if (!reuse) deye_vk_destroy_image(ctx->dev, out);
+            return false;
+        }
+        memcpy((uint8_t *)ctx->upload_staging.mapped + stg_off, bytes + z * slice_bytes, chunk);
+        if (!z) {
+            deye_vk_transition_image(&ctx->dev->vk, ctx->upload_cmd, out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+        VkBufferImageCopy bic = {
+            .bufferOffset = stg_off,
+            .bufferRowLength = row_texels,
+            .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
+            .imageOffset = {0, 0, (int32_t)z},
+            .imageExtent = {w, h, count},
+        };
+        ctx->dev->vk.CmdCopyBufferToImage(ctx->upload_cmd, ctx->upload_staging.buffer, out->image,
+                                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        z += count;
+    }
     deye_vk_transition_image(&ctx->dev->vk, ctx->upload_cmd, out, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     return true;
+}
+
+static bool vk_upload_3d_image(DeyeVkContext *ctx, VkFormat vf, uint32_t w, uint32_t h, uint32_t d_sz,
+                               const uint8_t *bytes, size_t byte_len, bool persistent_slab, DeyeVkImage *out) {
+    return vk_upload_3d_rows(ctx, vf, w, h, d_sz, bytes, byte_len, 0, persistent_slab, false, out);
 }
 
 // -----------------------------------------------------------------------------
 // Default Fallback Textures & Dummy SSBO (Zero Null Bindings)
 // -----------------------------------------------------------------------------
 
-void deye_vk_make_defaults(DeyeVkContext *ctx) {
+bool deye_vk_make_defaults(DeyeVkContext *ctx) {
     const uint8_t white[4] = {255, 255, 255, 255};
     const uint8_t black[4] = {0, 0, 0, 0};
     const uint8_t flat_n[4] = {128, 128, 255, 255};
@@ -484,11 +575,11 @@ void deye_vk_make_defaults(DeyeVkContext *ctx) {
     DeyeM3MipSlice s_w = {white, 4, 1, 1, 1, 4, 4};
     DeyeM3MipSlice s_b = {black, 4, 1, 1, 1, 4, 4};
     DeyeM3MipSlice s_n = {flat_n, 4, 1, 1, 1, 4, 4};
-    (void)vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_w, 1, true, false, &ctx->def_white_2d);
-    (void)vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_b, 1, true, false, &ctx->def_black_2d);
-    (void)vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_n, 1, true, false, &ctx->def_flat_normal_2d);
-    (void)vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_n, 1, true, false, &ctx->def_noise_2d);
-    (void)vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_w, 1, true, false, &ctx->def_palette_2d);
+    if (!vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_w, 1, true, false, &ctx->def_white_2d)) return false;
+    if (!vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_b, 1, true, false, &ctx->def_black_2d)) return false;
+    if (!vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_n, 1, true, false, &ctx->def_flat_normal_2d)) return false;
+    if (!vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_n, 1, true, false, &ctx->def_noise_2d)) return false;
+    if (!vk_upload_2d_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, &s_w, 1, true, false, &ctx->def_palette_2d)) return false;
 
     DeyeM3MipSlice cube_s[6];
     DeyeM3MipSlice cube_b[6];
@@ -496,10 +587,10 @@ void deye_vk_make_defaults(DeyeVkContext *ctx) {
         cube_s[f] = (DeyeM3MipSlice){sky_px, 4, 1, 1, 1, 4, 4};
         cube_b[f] = (DeyeM3MipSlice){black, 4, 1, 1, 1, 4, 4};
     }
-    (void)vk_upload_cube_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, 1, cube_s, 6, false, true, &ctx->def_cube);
-    (void)vk_upload_cube_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, 1, cube_b, 6, true, true, &ctx->def_cube_array);
-    (void)vk_upload_3d_image(ctx, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, black, 4, true, &ctx->def_vol_3d);
-    (void)vk_upload_3d_image(ctx, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, flat_n, 4, true, &ctx->def_smoke_noise_3d);
+    if (!vk_upload_cube_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, 1, cube_s, 6, false, true, &ctx->def_cube)) return false;
+    if (!vk_upload_cube_image(ctx, DEYE_M3_TEX_RGBA8_UNORM, 1, 1, 1, cube_b, 6, true, true, &ctx->def_cube_array)) return false;
+    if (!vk_upload_3d_image(ctx, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, black, 4, true, &ctx->def_vol_3d)) return false;
+    if (!vk_upload_3d_image(ctx, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, flat_n, 4, true, &ctx->def_smoke_noise_3d)) return false;
 
     uint8_t lut2[2 * 2 * 2 * 4];
     for (uint32_t z = 0; z < 2; z++) {
@@ -513,18 +604,18 @@ void deye_vk_make_defaults(DeyeVkContext *ctx) {
             }
         }
     }
-    (void)vk_upload_3d_image(ctx, VK_FORMAT_R8G8B8A8_UNORM, 2, 2, 2, lut2, sizeof(lut2), true, &ctx->def_lut_3d);
+    if (!vk_upload_3d_image(ctx, VK_FORMAT_R8G8B8A8_UNORM, 2, 2, 2, lut2, sizeof(lut2), true, &ctx->def_lut_3d)) return false;
 
     uint8_t zero_block[1024];
     memset(zero_block, 0, sizeof(zero_block));
-    (void)vk_upload_device_buffer(ctx, zero_block, sizeof(zero_block),
+    if (!vk_upload_device_buffer(ctx, zero_block, sizeof(zero_block),
                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                                  true, &ctx->dummy_ssbo);
+                                  true, &ctx->dummy_ssbo)) return false;
 
-    deye_vk_flush_uploads(ctx, true);
+    if (!deye_vk_flush_uploads(ctx, true)) return false;
     ctx->tex2d_dirty = true;
     ctx->parallax_dirty = true;
-    deye_vk_sync_bindless_descriptors(ctx);
+    return deye_vk_sync_bindless_descriptors(ctx);
 }
 
 // -----------------------------------------------------------------------------
@@ -568,6 +659,13 @@ uint64_t deye_m3_upload_batches(uint64_t host, const DeyeM3DrawBatch *batches, s
     memcpy(ctx->batches, batches, count * sizeof(DeyeM3DrawBatch));
     ctx->batch_count = count;
     return 1u;
+}
+
+uint64_t deye_m3_upload_batch_bounds(uint64_t host, const float *aabb_min_max_6f, size_t batch_count) {
+    // Vulkan draws Blood's visible batch list. A nonzero return would allow
+    // Blood to omit the CPU list and require Metal-style GPU culling.
+    (void)host; (void)aabb_min_max_6f; (void)batch_count;
+    return 0;
 }
 
 uint64_t deye_m3_upload_probes(uint64_t host, const DeyeM3ProbeVolume *vols, size_t count) {
@@ -650,7 +748,8 @@ uint64_t deye_m3_upload_texture_2d(uint64_t host, uint32_t slot, uint32_t format
         uint32_t idx = slot & ~DEYE_M3_SHARED_TEX_FLAG;
         if (!vk_ensure_shared_tex_capacity(ctx, idx + 1u)) return 0;
         deye_vk_destroy_image(ctx->dev, &ctx->shared_tex_slots[idx]);
-        return vk_upload_2d_image(ctx, format, width, height, mips, mip_count, false, false, &ctx->shared_tex_slots[idx]) ? 1u : 0u;
+        // Shared texture slots outlive the map slabs reclaimed by reset_map.
+        return vk_upload_2d_image(ctx, format, width, height, mips, mip_count, true, false, &ctx->shared_tex_slots[idx]) ? 1u : 0u;
     }
     if (slot >= ctx->dev->max_bindless_2d) return 0;
     if (!vk_ensure_tex2d_capacity(ctx, slot + 1u)) return 0;
@@ -694,24 +793,21 @@ uint64_t deye_m3_upload_env_cube_array(uint64_t host, uint32_t format, uint32_t 
                                 slices, total_slice_count, true, false, &ctx->env_cube_array) ? 1u : 0u;
 }
 
-uint64_t deye_m3_upload_probe_volumes_3d(uint64_t host,
-                                         uint32_t irr_format, uint32_t irr_w, uint32_t irr_h, uint32_t irr_d,
-                                         const uint8_t *irr_bytes, size_t irr_len,
-                                         uint32_t sh_format, uint32_t sh_w, uint32_t sh_h, uint32_t sh_d,
-                                         const uint8_t *sh_bytes, size_t sh_len) {
+uint64_t deye_m3_upload_probe_3d(uint64_t host, uint32_t shadow, uint32_t format,
+                                 uint32_t width, uint32_t height, uint32_t depth, uint32_t bytes_per_row,
+                                 const uint8_t *bytes, size_t byte_len) {
     DeyeVkContext *ctx = deye_vk_lookup(host);
-    if (!ctx) return 0;
-    if (irr_bytes && irr_len > 0) {
-        deye_vk_destroy_image(ctx->dev, &ctx->probe_irradiance_3d);
-        if (!vk_upload_3d_image(ctx, deye_vk_pixel_format(irr_format), irr_w, irr_h, irr_d,
-                                irr_bytes, irr_len, false, &ctx->probe_irradiance_3d)) return 0;
-    }
-    if (sh_bytes && sh_len > 0) {
-        deye_vk_destroy_image(ctx->dev, &ctx->probe_shadows_3d);
-        if (!vk_upload_3d_image(ctx, deye_vk_pixel_format(sh_format), sh_w, sh_h, sh_d,
-                                sh_bytes, sh_len, false, &ctx->probe_shadows_3d)) return 0;
-    }
-    return 1u;
+    const uint32_t block = deye_vk_format_is_bc(format) ? 4u : 1u;
+    const uint32_t block_bytes = vk_texel_block_bytes(format);
+    if (!ctx || shadow > 1 || !width || !height || !depth || !bytes || !bytes_per_row ||
+        width % block || height % block || bytes_per_row % block_bytes) return 0;
+    const uint32_t row_texels = bytes_per_row / block_bytes * block;
+    const uint64_t rows = (uint64_t)(height / block) * depth;
+    if (row_texels < width || byte_len % bytes_per_row || byte_len / bytes_per_row != rows) return 0;
+    DeyeVkImage *out = shadow ? &ctx->probe_shadows_3d : &ctx->probe_irradiance_3d;
+    deye_vk_destroy_image(ctx->dev, out);
+    return vk_upload_3d_rows(ctx, deye_vk_pixel_format(format), width, height, depth,
+                             bytes, byte_len, row_texels, false, false, out) ? 1u : 0u;
 }
 
 uint64_t deye_m3_upload_lut_3d(uint64_t host, uint32_t dim, const uint8_t *rgba8, size_t byte_len) {
@@ -738,22 +834,33 @@ uint64_t deye_m3_upload_smoke_noise_3d(uint64_t host, uint32_t dim, const uint8_
     return 0;
 }
 
+static bool vk_upload_smoke(DeyeVkContext *ctx, DeyeVkImage *slot, uint32_t bit,
+                            uint32_t dim, const uint8_t *rgba8, size_t byte_len) {
+    const bool runtime = bit && !ctx->explicit_upload_batch;
+    if (ctx->upload_failed) return false;
+    // Each runtime grid fits in the staging ring. Never publish half a slot.
+    if (runtime && byte_len > ctx->upload_staging.size) return false;
+    bool ok = vk_upload_3d_rows(ctx, VK_FORMAT_R8G8B8A8_UNORM, dim, dim, dim,
+                                rgba8, byte_len, 0, true, runtime, slot);
+    if (ok && runtime) ctx->smoke_writes |= bit;
+    return ok;
+}
+
 uint64_t deye_m3_upload_smoke_volume_3d(uint64_t host, uint32_t volume_id, uint32_t dim,
                                         const uint8_t *rgba8, size_t byte_len) {
     DeyeVkContext *ctx = deye_vk_lookup(host);
     if (!ctx || volume_id >= DEYE_VK_MAX_SMOKE_SLOTS || dim == 0 || !rgba8 || byte_len < (size_t)dim * dim * dim * 4u) return 0;
-    deye_vk_destroy_image(ctx->dev, &ctx->smoke_volumes[volume_id]);
-    return vk_upload_3d_image(ctx, VK_FORMAT_R8G8B8A8_UNORM, dim, dim, dim,
-                              rgba8, (size_t)dim * dim * dim * 4u, true, &ctx->smoke_volumes[volume_id]) ? 1u : 0u;
+    // Volume zero is the map's default. It belongs to map preparation.
+    return vk_upload_smoke(ctx, &ctx->smoke_volumes[volume_id], volume_id ? 1u << volume_id : 0,
+                           dim, rgba8, (size_t)dim * dim * dim * 4u);
 }
 
 uint64_t deye_m3_upload_smoke_mask_3d(uint64_t host, uint32_t mask_id, uint32_t dim,
                                       const uint8_t *rgba8, size_t byte_len) {
     DeyeVkContext *ctx = deye_vk_lookup(host);
     if (!ctx || mask_id >= DEYE_VK_MAX_SMOKE_SLOTS || dim == 0 || !rgba8 || byte_len < (size_t)dim * dim * dim * 4u) return 0;
-    deye_vk_destroy_image(ctx->dev, &ctx->smoke_masks[mask_id]);
-    return vk_upload_3d_image(ctx, VK_FORMAT_R8G8B8A8_UNORM, dim, dim, dim,
-                              rgba8, (size_t)dim * dim * dim * 4u, true, &ctx->smoke_masks[mask_id]) ? 1u : 0u;
+    return vk_upload_smoke(ctx, &ctx->smoke_masks[mask_id], 1u << (DEYE_VK_MAX_SMOKE_SLOTS + mask_id),
+                           dim, rgba8, (size_t)dim * dim * dim * 4u);
 }
 
 uint64_t deye_m3_upload_fire_assets(uint64_t host,
@@ -807,58 +914,103 @@ static bool vk_descs_to_slices(const uint8_t *bytes, size_t bytes_len,
     return true;
 }
 
+// Individual texture results are optional to Blood. Its enclosing map batch
+// must still report a failed allocation or invalid transfer at end_upload.
+static uint64_t vk_texture_error(uint64_t host) {
+    DeyeVkContext *ctx = deye_vk_lookup(host);
+    if (ctx && ctx->explicit_upload_batch) vk_upload_error(ctx);
+    return 0;
+}
+
 uint64_t deye_m3_upload_texture_2d_buf(uint64_t host, uint32_t slot, uint32_t format,
                                        uint32_t width, uint32_t height,
                                        const uint8_t *bytes, size_t bytes_len,
                                        const DeyeM3MipDesc *mips, size_t mip_count) {
-    if (!mips || mip_count == 0 || mip_count > 32u) return 0;
+    if (!mips || mip_count == 0 || mip_count > 32u) return vk_texture_error(host);
+    DeyeM3MipSlice slices[32];
+    if (!vk_descs_to_slices(bytes, bytes_len, mips, mip_count, slices)) return vk_texture_error(host);
+    return deye_m3_upload_texture_2d(host, slot, format, width, height, slices, mip_count) ? 1u : vk_texture_error(host);
+}
+
+uint64_t deye_m3_upgrade_texture_2d_buf(uint64_t host, uint32_t slot, uint32_t format,
+                                        uint32_t width, uint32_t height,
+                                        const uint8_t *bytes, size_t bytes_len,
+                                        const DeyeM3MipDesc *mips, size_t mip_count) {
+    DeyeVkContext *ctx = deye_vk_lookup(host);
+    if (!ctx || ctx->explicit_upload_batch || ctx->upload_recording || ctx->upload_failed ||
+        !ctx->bindless_set || slot >= ctx->tex2d_capacity || !ctx->tex2d_slots[slot].image ||
+        !mips || !mip_count || mip_count > 32u) return 0;
     DeyeM3MipSlice slices[32];
     if (!vk_descs_to_slices(bytes, bytes_len, mips, mip_count, slices)) return 0;
-    return deye_m3_upload_texture_2d(host, slot, format, width, height, slices, mip_count);
+
+    // Upgrades are synchronous on Vulkan. The ALL_COMMANDS signal retires
+    // prior draws on this same queue before replacing their descriptor.
+    if (!vk_wait_upload(ctx)) return 0;
+    DeyeVkImage next = {.export_fd = -1};
+    if (!vk_upload_2d_image(ctx, format, width, height, slices, mip_count, false, true, &next) ||
+        !deye_vk_flush_uploads(ctx, true)) {
+        deye_vk_destroy_image(ctx->dev, &next);
+        // A failed standalone submit didn't modify the placeholder.
+        if (!ctx->upload_pending) ctx->upload_failed = false;
+        return 0;
+    }
+    VkDescriptorImageInfo info = {.imageView = next.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ctx->bindless_set,
+        .dstBinding = 0, .dstArrayElement = slot, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &info,
+    };
+    ctx->dev->vk.UpdateDescriptorSets(ctx->dev->device, 1, &w, 0, NULL);
+    deye_vk_destroy_image(ctx->dev, &ctx->tex2d_slots[slot]);
+    ctx->tex2d_slots[slot] = next;
+    return 1;
 }
 
 uint64_t deye_m3_upload_sky_cube_buf(uint64_t host, uint32_t format, uint32_t size, uint32_t mip_count,
                                      const uint8_t *bytes, size_t bytes_len,
                                      const DeyeM3MipDesc *slices, size_t slice_count) {
-    if (!slices || mip_count == 0 || slice_count < 6u * (size_t)mip_count) return 0;
+    if (!slices || !mip_count || mip_count > 32u || slice_count < 6u * (size_t)mip_count ||
+        slice_count > SIZE_MAX / sizeof(DeyeM3MipSlice)) return vk_texture_error(host);
     DeyeM3MipSlice stack_buf[192];
     DeyeM3MipSlice *tmp = (slice_count <= 192u) ? stack_buf : (DeyeM3MipSlice *)malloc(slice_count * sizeof(DeyeM3MipSlice));
-    if (!tmp) return 0;
+    if (!tmp) return vk_texture_error(host);
     uint64_t ok = vk_descs_to_slices(bytes, bytes_len, slices, slice_count, tmp)
         ? deye_m3_upload_sky_cube(host, format, size, tmp, mip_count)
         : 0u;
     if (tmp != stack_buf) free(tmp);
-    return ok;
+    return ok ? ok : vk_texture_error(host);
 }
 
 uint64_t deye_m3_upload_parallax_cube_buf(uint64_t host, uint32_t slot, uint32_t format, uint32_t size, uint32_t mip_count,
                                           const uint8_t *bytes, size_t bytes_len,
                                           const DeyeM3MipDesc *slices, size_t slice_count) {
-    if (!slices || mip_count == 0 || slice_count < 6u * (size_t)mip_count) return 0;
+    if (!slices || !mip_count || mip_count > 32u || slice_count < 6u * (size_t)mip_count ||
+        slice_count > SIZE_MAX / sizeof(DeyeM3MipSlice)) return vk_texture_error(host);
     DeyeM3MipSlice stack_buf[192];
     DeyeM3MipSlice *tmp = (slice_count <= 192u) ? stack_buf : (DeyeM3MipSlice *)malloc(slice_count * sizeof(DeyeM3MipSlice));
-    if (!tmp) return 0;
+    if (!tmp) return vk_texture_error(host);
     uint64_t ok = vk_descs_to_slices(bytes, bytes_len, slices, slice_count, tmp)
         ? deye_m3_upload_parallax_cube(host, slot, format, size, tmp, mip_count)
         : 0u;
     if (tmp != stack_buf) free(tmp);
-    return ok;
+    return ok ? ok : vk_texture_error(host);
 }
 
 uint64_t deye_m3_upload_env_cube_array_buf(uint64_t host, uint32_t format, uint32_t size,
                                            uint32_t cube_count, uint32_t mip_count,
                                            const uint8_t *bytes, size_t bytes_len,
                                            const DeyeM3MipDesc *slices, size_t slice_count) {
-    if (!slices || cube_count == 0 || mip_count == 0) return 0;
-    if (slice_count < (size_t)cube_count * 6u * (size_t)mip_count) return 0;
+    if (!slices || !cube_count || cube_count > UINT32_MAX / 6u || !mip_count || mip_count > 32u ||
+        slice_count > SIZE_MAX / sizeof(DeyeM3MipSlice)) return vk_texture_error(host);
+    if (slice_count < (size_t)cube_count * 6u * (size_t)mip_count) return vk_texture_error(host);
     DeyeM3MipSlice stack_buf[192];
     DeyeM3MipSlice *tmp = (slice_count <= 192u) ? stack_buf : (DeyeM3MipSlice *)malloc(slice_count * sizeof(DeyeM3MipSlice));
-    if (!tmp) return 0;
+    if (!tmp) return vk_texture_error(host);
     uint64_t ok = vk_descs_to_slices(bytes, bytes_len, slices, slice_count, tmp)
         ? deye_m3_upload_env_cube_array(host, format, size, cube_count, mip_count, tmp, slice_count)
         : 0u;
     if (tmp != stack_buf) free(tmp);
-    return ok;
+    return ok ? ok : vk_texture_error(host);
 }
 
 uint64_t deye_m3_upload_flipbook_buf(uint64_t host, uint32_t book_slot, uint32_t format,

@@ -257,6 +257,7 @@ struct App {
     logo: ui.ImageId = ui.ImageId.none()
     banner: ui.ImageId = ui.ImageId.none()
     avatars: Map<u64, ui.ImageId> = Map.new()
+    avatars_cache_only: bool = false
     avatar_requested: Map<u64, bool> = Map.new()
     world_dock_shown: bool = false
     world_dock_until_ns: u64 = 0

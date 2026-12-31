@@ -40,6 +40,8 @@ struct Start {
 
 fn Start.offscreen(opt: Start) -> bool { !opt.capture.is_empty() || opt.batch || opt.benchmark > 0 }
 
+fn Start.scripted(opt: Start) -> bool { opt.offscreen() || opt.pace > 0 }
+
 fn Start.has_explicit_target(opt: Start) -> bool {
     !opt.paths.is_empty() || !opt.key.is_empty() || opt.page_set || opt.round != 0 || opt.death != 0
         || opt.player != 0 || opt.tick >= 0 || opt.camera_set || opt.dialog != .None

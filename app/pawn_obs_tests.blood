@@ -146,44 +146,44 @@ test "missing, empty, known-zero and positive place and spotting fields stay dis
     let maybe: Option<bloodhound.datasets.PawnObservations> = .Some(move obs)
 
     let .Found(r1) = lookup_pawn_obs(maybe, s, 7, 110) else { assert false; return }
-    assert r1.place == .Missing && r1.place.as_raw_str().is_none()
+    assert r1.place == .Missing && raw_place(r1.place).is_none()
     assert r1.spotting.spotted.is_none()
     assert r1.spotting.low == .Missing && r1.spotting.high == .Missing
-    assert !r1.spotting.has_complete_mask()
-    assert r1.spotting.raw_mask_pair().is_none()
-    assert r1.spotting.raw_bit(0).is_none()
-    assert r1.spotting.raw_bit(32).is_none()
+    assert !has_complete_mask(r1.spotting)
+    assert raw_mask_pair(r1.spotting).is_none()
+    assert raw_bit(r1.spotting, 0).is_none()
+    assert raw_bit(r1.spotting, 32).is_none()
 
     let .Found(r2) = lookup_pawn_obs(maybe, s, 7, 111) else { assert false; return }
-    assert r2.place == .Empty && r2.place.as_raw_str() == .Some("")
+    assert r2.place == .Empty && raw_place(r2.place) == .Some("")
     assert r2.spotting.spotted == .Some(false)
     assert r2.spotting.low == .Zero && r2.spotting.high == .Missing
-    assert !r2.spotting.has_complete_mask()
-    assert r2.spotting.raw_mask_pair().is_none()
-    assert r2.spotting.raw_bit(0) == .Some(false)
-    assert r2.spotting.raw_bit(31) == .Some(false)
-    assert r2.spotting.raw_bit(32).is_none()
-    assert r2.spotting.raw_bit(63).is_none()
+    assert !has_complete_mask(r2.spotting)
+    assert raw_mask_pair(r2.spotting).is_none()
+    assert raw_bit(r2.spotting, 0) == .Some(false)
+    assert raw_bit(r2.spotting, 31) == .Some(false)
+    assert raw_bit(r2.spotting, 32).is_none()
+    assert raw_bit(r2.spotting, 63).is_none()
 
     let .Found(r3) = lookup_pawn_obs(maybe, s, 7, 112) else { assert false; return }
-    assert r3.place == .Named("Connector") && r3.place.as_raw_str() == .Some("Connector")
+    assert r3.place == .Named("Connector") && raw_place(r3.place) == .Some("Connector")
     assert r3.spotting.spotted == .Some(true)
     assert r3.spotting.low == .Missing && r3.spotting.high == .Positive(0x8000_0000)
-    assert !r3.spotting.has_complete_mask()
-    assert r3.spotting.raw_mask_pair().is_none()
-    assert r3.spotting.raw_bit(0).is_none()
-    assert r3.spotting.raw_bit(62) == .Some(false)
-    assert r3.spotting.raw_bit(63) == .Some(true)
-    assert r3.spotting.raw_bit(64).is_none()
+    assert !has_complete_mask(r3.spotting)
+    assert raw_mask_pair(r3.spotting).is_none()
+    assert raw_bit(r3.spotting, 0).is_none()
+    assert raw_bit(r3.spotting, 62) == .Some(false)
+    assert raw_bit(r3.spotting, 63) == .Some(true)
+    assert raw_bit(r3.spotting, 64).is_none()
 
     let .Found(r4) = lookup_pawn_obs(maybe, s, 7, 113) else { assert false; return }
     assert r4.place == .Missing
-    assert r4.spotting.has_complete_mask()
-    assert r4.spotting.raw_mask_pair() == .Some((0x8000_0001, 0))
-    assert r4.spotting.raw_bit(0) == .Some(true)
-    assert r4.spotting.raw_bit(1) == .Some(false)
-    assert r4.spotting.raw_bit(31) == .Some(true)
-    assert r4.spotting.raw_bit(32) == .Some(false)
+    assert has_complete_mask(r4.spotting)
+    assert raw_mask_pair(r4.spotting) == .Some((0x8000_0001, 0))
+    assert raw_bit(r4.spotting, 0) == .Some(true)
+    assert raw_bit(r4.spotting, 1) == .Some(false)
+    assert raw_bit(r4.spotting, 31) == .Some(true)
+    assert raw_bit(r4.spotting, 32) == .Some(false)
 }
 
 test "handle reuse and controller substitutions stay separated without leaking side" {
@@ -222,13 +222,13 @@ test "handle reuse and controller substitutions stay separated without leaking s
 
     assert same_pawn_lifetime(orig, sub)
     assert !same_controller(orig, sub)
-    assert orig.side == .Ct && orig.side.code() == 3
-    assert sub.side == .T && sub.side.code() == 2
+    assert orig.side == .Ct && side_at_tick_code(orig.side) == 3
+    assert sub.side == .T && side_at_tick_code(sub.side) == 2
 
     assert !same_pawn_lifetime(orig, reused)
     assert reused.pawn_serial == 5
     assert reused.controller == ctrl(3, 30, .None)
-    assert reused.side == .Unknown && reused.side.code() == 0
+    assert reused.side == .Unknown && side_at_tick_code(reused.side) == 0
 
     // Exact-lifetime lookup refuses to return the reused slot under the old serial.
     assert lookup_pawn_obs_exact_lifetime(maybe, s, 18, 4, 136) == .NotCovered
@@ -341,6 +341,6 @@ test "BHND cache roundtrip preserves independent pawn observation fields and sid
     assert r2.place == .Named("Tunnel")
     assert r2.spotting.spotted == .Some(true)
     assert r2.spotting.low == .Missing && r2.spotting.high == .Positive(4)
-    assert r2.spotting.raw_bit(2).is_none()
-    assert r2.spotting.raw_bit(34) == .Some(true)
+    assert raw_bit(r2.spotting, 2).is_none()
+    assert raw_bit(r2.spotting, 34) == .Some(true)
 }

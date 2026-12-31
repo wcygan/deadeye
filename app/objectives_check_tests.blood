@@ -1,4 +1,4 @@
-namespace deadeye.objectives_tests
+namespace deadeye.objectives
 
 priv fn make_round(
     round_num: i32,
@@ -79,7 +79,7 @@ test "native and legacy bomb aliases reconcile without double counting" {
         make_bomb(600, "defused", .Some(204)),
     ]
 
-    let c = deadeye.objectives.reconcile_objectives(m)
+    let c = reconcile_objectives(m)
     assert c.raw_plants == 2
     assert c.raw_defuses == 2
     assert c.duplicate_raw_keys == 2
@@ -104,14 +104,14 @@ test "default import without DS_C4_ARMING still resolves recorded completions" {
     ]
     assert m.c4_arming_status == .NotDecoded
 
-    let (status, obs) = deadeye.objectives.classify_c4_arming(m)
+    let (status, obs) = classify_c4_arming(m)
     assert status == .NotDecoded && obs.is_empty()
 
-    let c = deadeye.objectives.reconcile_objectives(m)
+    let c = reconcile_objectives(m)
     assert c.raw_plants == 1 && c.raw_defuses == 1
     assert c.unmatched_raw_plants == 0 && c.unmatched_raw_defuses == 0
 
-    let (keys, arming) = deadeye.objectives.resolve_at_tick(m, 120)
+    let (keys, arming) = resolve_at_tick(m, 120)
     assert keys.len() == 1 && keys[0].action == .Plant && keys[0].tick == 120
     assert arming.is_empty()
 }
@@ -120,7 +120,7 @@ test "missing stream, missing field, unknown prior, stopped attempt, and confirm
     // MissingField stays distinct from NotDecoded and Available.
     let mf = bloodhound.datasets.MatchData.empty()
     mf.c4_arming_status = .MissingField
-    let (mf_status, mf_obs) = deadeye.objectives.classify_c4_arming(mf)
+    let (mf_status, mf_obs) = classify_c4_arming(mf)
     assert mf_status == .MissingField && mf_obs.is_empty()
 
     // Available stream with:
@@ -145,7 +145,7 @@ test "missing stream, missing field, unknown prior, stopped attempt, and confirm
     // Completion belongs ONLY to entity 300/3 at tick 120.
     m.bomb = [make_bomb(120, "bomb_planted", .Some(77), .Some(300), .Some(3))]
 
-    let (status, obs) = deadeye.objectives.classify_c4_arming(m)
+    let (status, obs) = classify_c4_arming(m)
     assert status == .Available
 
     let saw_unknown_prior = false
@@ -175,14 +175,14 @@ test "missing stream, missing field, unknown prior, stopped attempt, and confirm
             return
         }
     }
-    let (keys_before, obs_before_120) = deadeye.objectives.resolve_at_tick(m, 120)
-    let (keys_after, obs_after_120) = deadeye.objectives.resolve_at_tick(decoded, 120)
+    let (keys_before, obs_before_120) = resolve_at_tick(m, 120)
+    let (keys_after, obs_after_120) = resolve_at_tick(decoded, 120)
     assert keys_before == keys_after && keys_after.len() == 1 && keys_after[0].action == .Plant
     assert obs_before_120 == obs_after_120
     assert obs_after_120.len() == 1 && obs_after_120[0].outcome == .ConfirmedCompletion
     assert obs_after_120[0].entity_id == 300
 
-    let (keys_121, obs_after_121) = deadeye.objectives.resolve_at_tick(decoded, 121)
+    let (keys_121, obs_after_121) = resolve_at_tick(decoded, 121)
     assert keys_121.is_empty()
     assert obs_after_121.len() == 1 && obs_after_121[0].outcome == .StoppedAttempt
     assert obs_after_121[0].entity_id == 200

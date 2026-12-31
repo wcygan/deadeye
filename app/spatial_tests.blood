@@ -295,28 +295,28 @@ test "spatial control weights the nav areas and responds to fire or blindness" {
     let a = corridor()
     let obs: [bloodhound.map_control.Observer; 2] = [player(0.0, true), player(1000.0, false)]
     let q = Queries {}
-    let .Some(reach) = q.control(a, obs, [], [], true) else { assert false; return }
+    let .Some(reach) = query_control(mut q, a, obs, [], [], true) else { assert false; return }
     assert reach.ct_fraction == 0.25 && reach.t_fraction == 0.25
     assert reach.areas[1].control == .Contested
     assert reach.areas[3].control == .Neutral
     let fires: [bloodhound.map_control.Occluder; 1] = [fire([500.0, 0.0, 0.0])]
-    let .Some(blocked) = q.control(a, obs, [], fires, true) else { assert false; return }
+    let .Some(blocked) = query_control(mut q, a, obs, [], fires, true) else { assert false; return }
     assert blocked.areas[1].control == .Neutral
     // A route ignores fires. Neither search may inherit the last set of blocked areas.
     let r = Route {}
     q.route_into(a, obs[0].pos, obs[1].pos, mut r)
     assert r.areas.len() == 3 && r.seconds == .Some(4.0)
-    let .Some(again) = q.control(a, obs, [], [], true) else { assert false; return }
+    let .Some(again) = query_control(mut q, a, obs, [], [], true) else { assert false; return }
     assert again.areas[1].control == .Contested
-    let .Some(vision) = q.control(a, obs, [], [], false) else { assert false; return }
+    let .Some(vision) = query_control(mut q, a, obs, [], [], false) else { assert false; return }
     assert vision.areas[1].control == .T
     obs[1].blind = true
-    let .Some(flashed) = q.control(a, obs, [], [], false) else { assert false; return }
+    let .Some(flashed) = query_control(mut q, a, obs, [], [], false) else { assert false; return }
     assert flashed.areas[1].control == .Neutral
     a.visibility = bloodhound.geometry.VisibilityMesh.build(bloodhound.geometry.Mesh.empty())
-    assert q.control(a, obs, [], [], false).is_none()
-    assert q.control(a, obs, [], [], true).is_some()
-    assert q.control(a, [], [], [], true).is_none() && q.reach_count() == 0
+    assert query_control(mut q, a, obs, [], [], false).is_none()
+    assert query_control(mut q, a, obs, [], [], true).is_some()
+    assert query_control(mut q, a, [], [], [], true).is_none() && q.reach_count() == 0
 }
 
 test "spatial reachability rejects missing floors and fire-covered origins" {
@@ -325,16 +325,16 @@ test "spatial reachability rejects missing floors and fire-covered origins" {
     assert s.find(2) == .Some(1)
     assert s.find(9).is_none()
     let q = Queries {}
-    assert q.control(a, s.observers, s.smokes, s.fires, true).is_some()
+    assert query_control(mut q, a, s.observers, s.smokes, s.fires, true).is_some()
     assert q.reach_count() == 2
     s.observers[0].pos[2] = 300.0
-    let .Some(one) = q.control(a, s.observers, s.smokes, s.fires, true) else { assert false; return }
+    let .Some(one) = query_control(mut q, a, s.observers, s.smokes, s.fires, true) else { assert false; return }
     assert q.reach_count() == 1 && one.ct_fraction == 0.0
     let r = Route {}
     q.route_into(a, s.observers[0].pos, s.observers[1].pos, mut r)
     assert r.seconds.is_none()
     s.fires.push(fire([1000.0, 0.0, 0.0]))
-    assert q.control(a, s.observers, s.smokes, s.fires, true).is_none()
+    assert query_control(mut q, a, s.observers, s.smokes, s.fires, true).is_none()
     assert q.reach_count() == 0
 }
 
@@ -425,12 +425,12 @@ priv fn measure(mut stats: Timings, a: Assets, s: Scene) needs { std.r#test.Asse
         assert stats.path.points.len() >= 2
     }
     let t3 = std.perf.now_ns()
-    let v = stats.queries.control(a, s.observers, s.smokes, s.fires, false)
+    let v = query_control(mut stats.queries, a, s.observers, s.smokes, s.fires, false)
     stats.vision.push(std.perf.now_ns() - t3)
     let .Some(vdata) = move v else { assert false; return }
     assert vdata.areas.len() == a.nav.area_count()
     let t4 = std.perf.now_ns()
-    let c = stats.queries.control(a, s.observers, s.smokes, s.fires, true)
+    let c = query_control(mut stats.queries, a, s.observers, s.smokes, s.fires, true)
     let reach_ns = std.perf.now_ns() - t4
     let sources = stats.queries.reach_count()
     stats.sources += sources
@@ -605,7 +605,7 @@ test "callout provenance separates fallback calibrated reviewed and recorded sit
     let .Some(ms) = bloodhound.map_space.MapSpace.for_map("de_nuke") else { assert false; return }
     let empty_nav = bloodhound.nav.Nav.from_areas([])
     let empty_cal = bloodhound.map_space.CalloutCalibration.empty()
-    let empty_rev = ReviewedCallouts.empty()
+    let empty_rev = empty_reviewed_callouts()
 
     // Upper A Site and lower B Site share the same horizontal position on Nuke.
     let upper_pos: [f32; 3] = [-200.0, -700.0, 0.0]
@@ -620,7 +620,7 @@ test "callout provenance separates fallback calibrated reviewed and recorded sit
     assert fb_upper.level == "default"
     assert fb_upper.source == .FallbackEstimated
     assert fb_upper.label == .Some("A Site")
-    assert fb_upper.is_estimated() && !fb_upper.is_calibrated()
+    assert is_estimated(fb_upper) && !is_calibrated(fb_upper)
     assert fb_upper.calibrated_name.is_none()
     assert fb_upper.nav_area_id.is_none()
 
@@ -632,19 +632,19 @@ test "callout provenance separates fallback calibrated reviewed and recorded sit
     let fb_split = resolve_callout_provenance(ms, empty_nav, empty_cal, empty_rev, .None, split_pos)
     assert fb_split.level == "lower|default"
 
-    // Invalid regions are rejected by ReviewedCallouts.from_regions.
-    assert ReviewedCallouts.from_regions(ms, [test_hull("area_1", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], 1)]).is_none()
-    assert ReviewedCallouts.from_regions(ms, [test_hull("BadBox", [10.0, 0.0, 0.0], [0.0, 10.0, 10.0], 1)]).is_none()
+    // Invalid regions are rejected by reviewed_callouts_from_regions.
+    assert reviewed_callouts_from_regions(ms, [test_hull("area_1", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], 1)]).is_none()
+    assert reviewed_callouts_from_regions(ms, [test_hull("BadBox", [10.0, 0.0, 0.0], [0.0, 10.0, 10.0], 1)]).is_none()
 
     // Reviewed custom region beats fallback bounds inside its inclusive boundary.
-    let .Some(reviewed) = ReviewedCallouts.from_regions(ms, [
+    let .Some(reviewed) = reviewed_callouts_from_regions(ms, [
         test_hull("A Default Box", [-250.0, -750.0, -50.0], [-150.0, -650.0, 50.0], 20),
     ]) else { assert false; return }
     let rev_in = resolve_callout_provenance(ms, empty_nav, empty_cal, reviewed, .None, [-150.0, -700.0, 50.0])
     assert rev_in.source == .ReviewedCustom
     assert rev_in.label == .Some("A Default Box")
     assert rev_in.fallback_name == .Some("A Site")
-    assert !rev_in.is_calibrated() && !rev_in.is_estimated()
+    assert !is_calibrated(rev_in) && !is_estimated(rev_in)
 
     let rev_out = resolve_callout_provenance(ms, empty_nav, empty_cal, reviewed, .None, [-149.0, -700.0, 50.0])
     assert rev_out.source == .FallbackEstimated
@@ -657,7 +657,7 @@ test "callout provenance separates fallback calibrated reviewed and recorded sit
     let cal_hit = resolve_callout_provenance(ms, empty_nav, cal, reviewed, .None, upper_pos)
     assert cal_hit.source == .Calibrated
     assert cal_hit.label == .Some("A Calibrated")
-    assert cal_hit.is_calibrated() && !cal_hit.is_estimated()
+    assert is_calibrated(cal_hit) && !is_estimated(cal_hit)
     assert cal_hit.reviewed_name == .Some("A Default Box")
     assert cal_hit.fallback_name == .Some("A Site")
 
@@ -672,7 +672,7 @@ test "callout provenance separates fallback calibrated reviewed and recorded sit
     assert stale_res.source == .FallbackEstimated
     assert stale_res.calibrated_name.is_none()
     assert stale_res.reviewed_name.is_none()
-    assert !stale_res.is_calibrated()
+    assert !is_calibrated(stale_res)
 
     // Fallback naming the opposite site NEVER overrides a recorded BombEvent site.
     let plant = bloodhound.datasets.BombEvent {
@@ -693,7 +693,7 @@ test "callout provenance separates fallback calibrated reviewed and recorded sit
     assert plant_res.recorded_site == .Some("B")
     assert plant_res.fallback_name == .Some("A Site")
     assert plant_res.calibrated_name == .Some("A Calibrated")
-    assert !plant_res.is_estimated() && !plant_res.is_calibrated()
+    assert !is_estimated(plant_res) && !is_calibrated(plant_res)
 
     // Missing plant coordinates still retain the recorded site and report empty level/nav.
     let no_pos_plant = bloodhound.datasets.BombEvent {

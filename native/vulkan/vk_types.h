@@ -577,13 +577,18 @@ static_assert(sizeof(DeyeM3MipDesc) == 24, "DeyeM3MipDesc size mismatch");
 // Narrow C ABI (matches package.blood "deye_*" wildcard 1:1 with Metal 3)
 // -----------------------------------------------------------------------------
 
+void     deye_m3_prefetch(const uint8_t *data, size_t len);
+uint64_t deye_m3_map_stage(uint64_t start_ns, const uint8_t *label, size_t len);
+void     deye_m3_trim_cached_maps(uint64_t host, uint64_t budget, uint64_t incoming, uint64_t *keys, size_t count);
 void     deye_m3_warm(const char *cache_dir, size_t cache_dir_len);
 uint64_t deye_m3_create(uint64_t host, const char *cache_dir, size_t cache_dir_len);
 void     deye_m3_release(uint64_t host);
 void     deye_m3_reset_map(uint64_t host);
+uint64_t deye_m3_activate_cached_map(uint64_t host, uint64_t map_key);
+void     deye_m3_cache_current_map(uint64_t host, uint64_t map_key);
 
 // Additive Wave A upload batching, VRAM mip-0 cap, and POV flash/scope FX.
-uint64_t deye_m3_begin_upload(uint64_t host);
+uint64_t deye_m3_begin_upload(uint64_t host, int32_t fd, const uint8_t *pack, size_t pack_len);
 uint64_t deye_m3_end_upload(uint64_t host);
 void     deye_m3_set_max_tex_dim(uint64_t host, uint32_t max_dim);
 void     deye_m3_set_pov_fx(uint64_t host, float flash_alpha, float scope_amount, float scope_zoom_blur);
@@ -592,6 +597,7 @@ uint64_t deye_m3_upload_geometry(uint64_t host, const uint8_t *bytes, size_t byt
 uint64_t deye_m3_upload_slots(uint64_t host, const DeyeM3Slot *slots, size_t count);
 uint64_t deye_m3_upload_materials(uint64_t host, const DeyeM3Material *mats, size_t count);
 uint64_t deye_m3_upload_batches(uint64_t host, const DeyeM3DrawBatch *batches, size_t count);
+uint64_t deye_m3_upload_batch_bounds(uint64_t host, const float *aabb_min_max_6f, size_t batch_count);
 uint64_t deye_m3_upload_probes(uint64_t host, const DeyeM3ProbeVolume *vols, size_t count);
 uint64_t deye_m3_upload_env_maps(uint64_t host, const DeyeM3EnvMapVolume *vols, size_t count);
 uint64_t deye_m3_upload_indoor_lights(uint64_t host, const DeyeM3IndoorLight *lights, size_t count);
@@ -609,11 +615,9 @@ uint64_t deye_m3_upload_parallax_cube(uint64_t host, uint32_t slot, uint32_t for
 uint64_t deye_m3_upload_env_cube_array(uint64_t host, uint32_t format, uint32_t size,
                                        uint32_t cube_count, uint32_t mip_count,
                                        const DeyeM3MipSlice *slices, size_t total_slice_count);
-uint64_t deye_m3_upload_probe_volumes_3d(uint64_t host,
-                                         uint32_t irr_format, uint32_t irr_w, uint32_t irr_h, uint32_t irr_d,
-                                         const uint8_t *irr_bytes, size_t irr_len,
-                                         uint32_t sh_format, uint32_t sh_w, uint32_t sh_h, uint32_t sh_d,
-                                         const uint8_t *sh_bytes, size_t sh_len);
+uint64_t deye_m3_upload_probe_3d(uint64_t host, uint32_t shadow, uint32_t format,
+                                 uint32_t width, uint32_t height, uint32_t depth, uint32_t bytes_per_row,
+                                 const uint8_t *bytes, size_t byte_len);
 uint64_t deye_m3_upload_lut_3d(uint64_t host, uint32_t dim, const uint8_t *rgba8, size_t byte_len);
 uint64_t deye_m3_upload_smoke_noise_3d(uint64_t host, uint32_t dim, const uint8_t *rgba8_or_r8, size_t byte_len);
 uint64_t deye_m3_upload_smoke_volume_3d(uint64_t host, uint32_t volume_id, uint32_t dim,
@@ -631,6 +635,10 @@ uint64_t deye_m3_upload_texture_2d_buf(uint64_t host, uint32_t slot, uint32_t fo
                                        uint32_t width, uint32_t height,
                                        const uint8_t *bytes, size_t bytes_len,
                                        const DeyeM3MipDesc *mips, size_t mip_count);
+uint64_t deye_m3_upgrade_texture_2d_buf(uint64_t host, uint32_t slot, uint32_t format,
+                                        uint32_t width, uint32_t height,
+                                        const uint8_t *bytes, size_t bytes_len,
+                                        const DeyeM3MipDesc *mips, size_t mip_count);
 uint64_t deye_m3_upload_sky_cube_buf(uint64_t host, uint32_t format, uint32_t size, uint32_t mip_count,
                                      const uint8_t *bytes, size_t bytes_len,
                                      const DeyeM3MipDesc *slices, size_t slice_count);
@@ -699,6 +707,7 @@ uint64_t deye_m3_export_handle(uint64_t host, int32_t *out_fd, uint64_t *out_win
 #define DEYE_VK_NUM_STAGES         8u
 #define DEYE_VK_MAX_FLIPBOOKS      8u
 #define DEYE_VK_MAX_SMOKE_SLOTS    16u
+static_assert(2u * DEYE_VK_MAX_SMOKE_SLOTS <= 32u, "Smoke writes must fit in one mask");
 #define DEYE_VK_MAX_MESHES         512u
 #define DEYE_VK_MAX_PARALLAX_CUBES 64u
 #define DEYE_VK_MAX_BINDLESS_2D    8192u
@@ -977,7 +986,10 @@ typedef struct DeyeVkContext {
     DeyeVkBuffer upload_staging;
     VkDeviceSize upload_staging_head;
     bool upload_recording;
+    bool upload_pending;
+    bool upload_failed;
     bool explicit_upload_batch;
+    uint32_t smoke_writes; // Runtime volumes in low 16 bits, masks in high 16.
 
     // Device-local slab allocator (map textures & static buffers)
     DeyeVkMemSlab map_slabs[DEYE_VK_MAX_SLABS];
@@ -1106,6 +1118,12 @@ typedef struct DeyeVkContext {
     double last_gpu_ms;
 } DeyeVkContext;
 
+// A failed submission can invalidate a volume ID already cached by Blood.
+static inline VkImageView deye_vk_smoke_view(const DeyeVkContext *ctx, uint32_t id) {
+    if (id < DEYE_VK_MAX_SMOKE_SLOTS && ctx->smoke_volumes[id].view) return ctx->smoke_volumes[id].view;
+    return ctx->smoke_volumes[0].view ? ctx->smoke_volumes[0].view : ctx->def_vol_3d.view;
+}
+
 // Internal cross-file helpers (vk_context.c <-> vk_upload.c <-> vk_passes.c).
 DeyeVkContext *deye_vk_lookup(uint64_t host);
 double         deye_vk_now_ms(void);
@@ -1132,9 +1150,10 @@ void deye_vk_transition_image(const DeyeVkDispatch *vk, VkCommandBuffer cmd, Dey
 
 bool deye_vk_ensure_targets(DeyeVkContext *ctx, uint32_t w, uint32_t h, uint32_t quality,
                             bool need_skybox, bool need_shadow);
-void deye_vk_make_defaults(DeyeVkContext *ctx);
-void deye_vk_flush_uploads(DeyeVkContext *ctx, bool wait_for_completion);
-void deye_vk_sync_bindless_descriptors(DeyeVkContext *ctx);
+bool deye_vk_make_defaults(DeyeVkContext *ctx);
+bool deye_vk_flush_uploads(DeyeVkContext *ctx, bool wait_for_completion);
+void deye_vk_discard_smoke(DeyeVkContext *ctx);
+bool deye_vk_sync_bindless_descriptors(DeyeVkContext *ctx);
 
 void *deye_vk_arena_alloc(DeyeVkContext *ctx, uint32_t slot, VkDeviceSize size,
                           VkDeviceSize *out_offset, VkBuffer *out_buf);

@@ -581,7 +581,14 @@ pub fn open_players_pack(path: str) -> PlayersPack needs { std.sys.Fs } fails { 
 
 // --- Effects (`shared/effects.pack`) ---
 
-priv fn decode_flipbook(mut d: Decoder) -> Flipbook fails { Error } {
+/// Own the effects metadata, noise and grenades. Flipbook RGBA stays in the
+/// original Effects section, with one byte range per flipbook in wire order.
+pub struct IndexedEffects {
+    pub effects: Effects
+    priv spans: Vec<Span>
+}
+
+priv fn decode_flipbook(mut d: Decoder, indexed: bool, mut spans: Vec<Span>) -> Flipbook fails { Error } {
     let name = d.read_str()?
     let cell = d.read_u32()?
     let columns = d.read_u32()?
@@ -593,7 +600,13 @@ priv fn decode_flipbook(mut d: Decoder) -> Flipbook fails { Error } {
         let count = d.read_u32()?
         sequences.push(FlipbookSequence { first: first, count: count })
     }
-    let rgba = d.read_bytes_vec()?
+    let rgba: Vec<u8> = if indexed {
+        let len = d.read_len()?
+        let offset = d.pos
+        d.skip_raw(len)?
+        spans.push(Span { offset, len })
+        []
+    } else { d.read_bytes_vec()? }
     Flipbook {
         name: move name,
         cell: cell,
@@ -646,13 +659,14 @@ priv fn encode_grenade_part(mut e: Encoder, p: GrenadePart) {
     e.write_bytes(p.rgba.view_of())
 }
 
-/// Decodes `Effects`, supporting both current packs (with grenades) and legacy v1 packs (without grenades).
-pub fn Effects.decode(bytes: [u8]) -> Effects fails { Error } {
+// Legacy v1 ends after the flipbooks. Current packs append grenade models.
+priv fn decode_effects(bytes: [u8], indexed: bool) -> IndexedEffects fails { Error } {
     let d = Decoder.new(bytes)
     let noise = d.read_bytes_vec()?
     let fn_count = d.read_count(6)?
     let flipbooks = Vec.with_capacity<Flipbook>(fn_count)
-    for _ in 0..fn_count { flipbooks.push(decode_flipbook(mut d)?) }
+    let spans: Vec<Span> = []
+    for _ in 0..fn_count { flipbooks.push(decode_flipbook(mut d, indexed, mut spans)?) }
     let grenades: Vec<GrenadeModel> = []
     if !d.is_empty() {
         let gn = d.read_count(2)?
@@ -665,7 +679,29 @@ pub fn Effects.decode(bytes: [u8]) -> Effects fails { Error } {
             grenades.push(GrenadeModel { name: move gname, parts: move parts })
         }
     }
-    Effects { noise: move noise, flipbooks: move flipbooks, grenades: move grenades }
+    let effects = Effects { noise: move noise, flipbooks: move flipbooks, grenades: move grenades }
+    IndexedEffects { effects: move effects, spans: move spans }
+}
+
+/// Decode the owned form. Call validate separately when reading a pack.
+pub fn Effects.decode(bytes: [u8]) -> Effects fails { Error } {
+    let decoded = decode_effects(bytes, false)?
+    move decoded.effects
+}
+
+pub fn IndexedEffects.decode(bytes: [u8]) -> IndexedEffects fails { Error } {
+    let fx = decode_effects(bytes, true)?
+    validate_effects(fx.effects, fx.spans.view_of())?
+    move fx
+}
+
+/// Borrow pixels from the same Effects section passed to decode.
+pub fn IndexedEffects.pixels(fx: IndexedEffects, bytes: [u8], i: u64) -> [u8] fails { Error } {
+    if i >= fx.spans.len() { fail .Truncated }
+    let span = fx.spans[i]
+    let end = checked_end(span.offset, span.len)?
+    if end > bytes.len() { fail .Truncated }
+    bytes[span.offset..end]
 }
 
 priv fn encode_effects(ef: Effects) -> std.bytes.Bytes {
@@ -683,18 +719,34 @@ priv fn encode_effects(ef: Effects) -> std.bytes.Bytes {
 }
 
 pub fn Effects.validate(ef: Effects) fails { Error } {
+    let owned: [Span; 0] = []
+    validate_effects(ef, owned)?
+}
+
+// Both row pitch and total RGBA bytes must fit the renderer's u32 fields.
+priv fn effects_rgba_size(w: u64, h: u64) -> u64 fails { Error } {
+    let max_pixels = std.u32.MAX.to_u64() / 4
+    if w == 0 || h == 0 || w > max_pixels || h > max_pixels / w {
+        fail .Invalid { message: "invalid effects texture dimensions ${w}x${h}" }
+    }
+    w * h * 4
+}
+
+priv fn validate_effects(ef: Effects, spans: [Span]) fails { Error } {
     let want_noise = NOISE_SIZE * NOISE_SIZE * NOISE_SIZE
     if ef.noise.len() != want_noise {
         fail .Invalid { message: "effects noise holds ${ef.noise.len()} bytes, expected $want_noise" }
     }
-    for f in ef.flipbooks {
+    for i in 0..ef.flipbooks.len() {
+        let f = ef.flipbooks[i]
         let w = f.columns.to_u64() * f.cell.to_u64()
         let h = f.rows.to_u64() * f.cell.to_u64()
-        let want = w * h * 4
-        if f.rgba.len() != want {
-            fail .Invalid { message: "flipbook ${f.name} holds ${f.rgba.len()} bytes, expected $want" }
-        }
+        let want = effects_rgba_size(w, h)?
         let frames = f.columns.to_u64() * f.rows.to_u64()
+        let actual = if spans.is_empty() { f.rgba.len() } else { spans[i].len }
+        if actual != want {
+            fail .Invalid { message: "flipbook ${f.name} holds $actual bytes, expected $want" }
+        }
         for seq in f.sequences {
             if seq.first.to_u64() + seq.count.to_u64() > frames {
                 fail .Invalid { message: "flipbook ${f.name} sequence exceeds atlas frames" }
@@ -704,7 +756,7 @@ pub fn Effects.validate(ef: Effects) fails { Error } {
     for g in ef.grenades {
         for p in g.parts {
             let n = p.positions.len()
-            let tex_bytes = p.width.to_u64() * p.height.to_u64() * 4
+            let tex_bytes = effects_rgba_size(p.width.to_u64(), p.height.to_u64())?
             if p.normals.len() != n || p.uvs.len() != n
                 || (p.indices.len() % 3) != 0 || p.rgba.len() != tex_bytes {
                 fail .Invalid { message: "grenade ${g.name} part streams or texture size do not agree" }

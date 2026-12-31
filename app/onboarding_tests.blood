@@ -200,8 +200,9 @@ test "one download installs every map, unlocks the open match, and pauses and re
             resources: root.clone(),
             page: .World,
             review: onboarding_review(),
+            // Keep this empty library independent of asset paths set by real-pack tests.
+            prefs: Preferences { automatic_maps: true },
         }
-        s.read_config()
         s.refresh_assets()
         s.library.maps = ["de_train", "de_workshop_map", "de_dust2"]
         assert s.replay_locked() && !s.assets_complete()
@@ -253,8 +254,6 @@ test "one download installs every map, unlocks the open match, and pauses and re
 
         s.audio.attempted = true
         s.world3d_attempted = true
-        s.prefs.automatic_maps = true
-        s.prefs.maps = ""
         let order_before = s.world3d_order
         let _ = j.pack_updates.try_send(PackProgress { phase: "ready", map: "de_nuke" })
         assert s.pump(j, mut sh, mut connection)

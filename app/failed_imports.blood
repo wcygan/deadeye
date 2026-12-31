@@ -9,8 +9,7 @@ priv const FAILED_SHOWN: u64 = 6
 /// Only the latest attempt at each file counts. Importing or canceling it clears an old failure.
 fn Queue.failures(q: Queue) -> Vec<u64> {
     let failed: Vec<u64> = []
-    let any = false
-    for row in q.rows { if row.status == .Failed { any = true; break } }
+    let any = for row in q.rows { if row.status == .Failed { break true } } else { false }
     if !any { return failed }
     let seen: Set<str> = Set.new()
     for n in 0..q.rows.len() {

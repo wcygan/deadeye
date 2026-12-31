@@ -107,9 +107,26 @@ A repeat gave 59.64 and 4.84 ms for decoding. Both methods produced identical ca
 
 ## Replay timing
 
+On Macs with 8 GiB of memory or less, interactive review defers uploading map textures and geometry until you open 3D. This saves memory and disk reads on radar and overview, at the cost of a longer first switch to 3D. Explicit 3D loads still run asynchronously and reuse cached maps at the selected quality. Macs with more memory continue to preload maps. Scripted radar runs always skip this preload, so use an interactive session to measure its memory cost.
+
 The [benchmark](../app/benchmark.blood) drives the visible scrubber at deterministic positions and verifies capture. It restores the opening moment for playback. First frame includes map loading and a completed full-surface readback. Each seek or playback step has separate cumulative times to submission and completion. Before the first 3D draw, an empty UI pass gives the renderer access to the composite queue. Its cost counts toward the first frame. The offscreen Metal renderer can submit the scene and UI composite to that same queue. This overlaps UI work with 3D rendering. Submission still includes waiting for the composite. A separate blit queues behind the composite and can run while the CPU returns from submission. Completion waits for the entire BGRA surface to reach CPU-readable storage. When the selected player loses a usable pose, both `--benchmark` and `--pace` can follow a different recorded player at the same tick. Eyes requires a living player. The profile records the number of these changes in `camera_subject_changes`. If no valid pose exists, the benchmark counts the seek as excluded and tries another position. Playback stops the measurement on a missing pose. Interactive review keeps the user’s selection.
 
-The release gate uses 60 valid seeks and 60 playback steps at 1440 × 900 points with 1× and 2× backing. High 3D needs a working map pack. The 2D targets include readback, under 2 ms p95 for seeking and under 1.8 ms for playback. The High 3D target is under 4.5 ms p95 through playback submission. Report full completion alongside submission. In a live window, `--pace 120` follows 120 tick advances on the 64 Hz recording. The frame ring also includes visual changes between ticks. Live `work_ns` measures CPU consumed on the UI thread, targeting under 1 ms p95 on radar and under 3.5 ms in 3D. Wall time includes scheduling and waits for presentation. A submitted frame gives no guarantee about physical scanout.
+The release gate uses 60 valid seeks and 60 playback steps at 1440 × 900 points with 1× and 2× backing. High 3D needs a working map pack. The 2D targets include readback, under 2 ms p95 for seeking and under 1.8 ms for playback. The High 3D target is under 4.5 ms p95 through playback submission. Report full completion alongside submission. In a live window, `--pace 120` counts 120 frames on which the playhead changed tick. A slow frame can cross several ticks and still count once. The frame ring also includes visual changes between ticks. Use measured elapsed time for throughput comparisons. Live `work_ns` measures CPU consumed on the UI thread, targeting under 1 ms p95 on radar and under 3.5 ms in 3D. Wall time includes scheduling and waits for presentation. A submitted frame gives no guarantee about physical scanout.
+
+### Apple M2 baseline at 60 Hz
+
+The M2 had 10 GPU cores and 8 GiB of unified memory. Both builds used Blood 0.0.25 with `--opt 3 --lto thin`. Each pass launched a 1440 × 900 window once per map and view across seven maps, using `--player 1 --death 1 --pace 120` for radar, High Follow and High Eyes.
+
+At `e3de640`, the fixed 16.6 ms threshold flagged 1,474 of 2,544 intervals. Applying the [live cadence rule](#finding-a-hitch) to **the same intervals** left five above 25 ms, all on Cache. The first measured Follow frame took 699 ms, including 587 ms of Metal scene work.
+
+A fresh set of 21 launches with the corrected counter recorded two hitches in 2,544 intervals and zero failed submissions. These single runs cannot distinguish a speedup from variation between launches. Eyes averaged 58.05 submissions/s on Ancient and 57.77 on Inferno. Their respective scene GPU p95 times of 15.58 and 16.06 ms left little room in a 16.67 ms period. These measurements stop at submission and cannot confirm what reached the display.
+
+Separate, matched interactive sessions measured physical footprint on paused radar and the wait to switch to 3D. Deferring uploads saved over 2 GiB on both maps and shifted about three seconds of work to the first 3D request.
+
+| Map | Radar with preload | Radar with deferral | First 3D with preload | First 3D with deferral | Return to 3D with deferral |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cache | 2,577 MiB | 229 MiB | 644 ms | 3,288 ms | 78 ms |
+| Inferno | 2,790 MiB | 227 MiB | 208 ms | 3,149 ms | 88 ms |
 
 ### Replay measurements
 
@@ -163,7 +180,25 @@ Cache verification and decoding start as soon as the catalog and preferences ide
 
 In the trace, `first_frame` covers process entry through the first complete offscreen readback or the first live submission. `review_load` includes three parallel jobs. The recording job verifies the complete cache before `bhc_decode` and then builds the playback index. `radar_load` and `spatial_load` read the map data. `map_validate` waits for all three. `review_install` brings the result into the window. For High 3D, `world_prepare` also covers loading map geometry, preparing materials and uploading resources. These costs belong to startup and are separate from timed seeks and playback.
 
-Shared assets decode while Metal uploads map geometry and textures. Deadeye closes the large viewmodel mapping before decoding the smaller packs in parallel and flushes copied staging data at 8 MiB. In nine alternating pairs this reduced median time to the first Retina frame from 258.7 to 226.4 ms in Follow and 270.4 to 234.1 ms in Eyes. Peak RSS in Eyes fell from 549.1 to 514.8 MiB. The same playback submissions took 1.97 and 1.98 ms p95 in Follow, and 1.94 ms in both Eyes runs.
+An earlier M5 Max build overlapped shared asset decoding with map uploads, closed the large viewmodel mapping before decoding the smaller packs in parallel and flushed copied staging data at 8 MiB. In nine alternating pairs this reduced median time to the first Retina frame from 258.7 to 226.4 ms in Follow and 270.4 to 234.1 ms in Eyes. Peak RSS in Eyes fell from 549.1 to 514.8 MiB. The same playback submissions took 1.97 and 1.98 ms p95 in Follow, and 1.94 ms in both Eyes runs.
+
+### Profile Metal startup
+
+Use a release build and an isolated library containing a cached match and its full map and shared packs. Set `test_library` to that copy and `match_key` to the local key you want to test. Run once per fresh process. Keep raw stderr private and outside Git and the performance gate. Leave this diagnostic off for timed comparisons.
+
+```sh
+scratch="$(mktemp -d)" &&
+  DEADEYE_HOME="${test_library:?}" DEADEYE_METAL_UPLOADS=1 ./deadeye \
+    --match "${match_key:?}" --page world --camera follow --quality high \
+    --benchmark 1 --profile-json >"$scratch/profile.json" 2>"$scratch/uploads.log" &&
+  python3 scripts/metal_uploads.py "$scratch/uploads.log"
+```
+
+[The summary](../scripts/metal_uploads.py) checks both upload scopes and completed Metal commands. `map` covers geometry and textures. `other` includes scene tables, shared resources and intervening CPU work. `map.source.read_staging_peak_bytes` measures only the buffers allocated for [direct map reads](perspective.md#loading-a-map). Their reuse in `other` counts toward `other.source.copy_ns`, with waits reported separately in `other.host.reuse_wait_ns`. Copies larger than one 16 MiB slot use extra memory outside that peak.
+
+A new process starts without a resident map. Its file pages, shader archive and metadata may still be warm. Compare `sidecar_hit` with `sidecar_miss` in `stages_ns` and record cache state with each run.
+
+Use `frame_summary.first_frame_ns` in the profile for end-to-end timing. Collider construction, shared asset decoding, map preparation and GPU transfers can overlap. Some stages contain others. Do not add stage durations or treat summed GPU command times as wall time. Device allocations and physical footprint also overlap. The start and end samples can miss a peak. RSS includes resident file mappings, so check system memory pressure and changes in swap alongside process footprint before attributing a delay to low memory.
 
 ### Import during playback
 
@@ -177,13 +212,46 @@ Press **P** in replay or launch with `--perf-hud`. [The HUD](../app/perf_hud.blo
 
 **Host** covers the work from the start of a live frame through submission, including waits. A presentation interval may be longer. **CPU** measures CPU time on the UI thread. **3D GPU** appears when the device supplied a scene duration. These three durations overlap. **Jobs** covers requests and worker results before advancing the clock. Tick, UI, draw and wait cover the subsequent work. Draw includes submission, which can block for a drawable. Fog and smoke are nested within other work. A dash means no positive sample. The HUD reports short durations in microseconds.
 
-[The telemetry ring](../app/telemetry.blood) holds 512 frame samples and the latest 32 hitches. For `--benchmark` and `--pace` profiles, Deadeye reserves space before drawing for frames evicted from the ring. Every measured frame contributes to the percentiles and the exported trace. Live runs reserve eight samples per requested tick, with a minimum of 512 slots. A run that exceeds this capacity fails without exporting a partial profile. The [long gate](../TESTING.md) uses `--soak` to check 600 seeks, 600 playback steps and 600 live tick advances per view. A playback hitch occurs when either wall time or the frame interval exceeds 16.6 ms. A seek hitch requires more than 10 ms through completion. Drops and hitches have separate counters.
+[The telemetry ring](../app/telemetry.blood) holds 512 frame samples and the latest 32 hitches. For `--benchmark` and `--pace` profiles, Deadeye reserves space before drawing for frames evicted from the ring. Every measured frame contributes to the percentiles and the exported trace. Live runs reserve eight samples per requested tick, with a minimum of 512 slots. A run that exceeds this capacity fails without exporting a partial profile. The [long gate](../TESTING.md) uses `--soak` to check 600 seeks, 600 playback steps and 600 live tick advances per view.
+
+A live hitch means the longer of host wall time and the interval between UI submissions exceeded **1.5 times the scheduled frame period**. This midpoint between one and two periods allows ordinary scheduling jitter. At 60 Hz the threshold is about 25 ms. At 120 Hz it is about 12.5 ms. The HUD and `--pace` use the same rule. The scheduler selects its period from the screen’s maximum frame rate at launch. Actual refresh and physical scanout can differ. A drop counts a failed submission. Zero drops alone cannot establish smooth playback.
+
+Live profiles record the target in `replay.target_period_ns`. Record a fresh live baseline when moving from the old fixed 16.6 ms threshold or changing the target period. The comparison still checks raw p95 intervals. A long run of slightly slow frames can miss the target without crossing the hitch threshold. Offscreen playback keeps the 16.6 ms limit. The seek limit remains 10 ms.
 
 The profile separates `seek_heap` and `playback_heap`. Each includes the number of samples, samples with a heap request, total requests, total requested bytes and single-sample maxima. The `heap_allocs` and `heap_bytes` arguments on each seek or frame cover the same UI thread interval as CPU time. They count Blood heap requests, including buffer growth. Native allocations, worker threads, GPU memory and profile serialization are outside these counts. Process RSS and GPU allocation totals are separate measurements.
 
 On Metal the trace uses hardware timestamps for the 3D scene on `deadeye.gpu` and the UI and readback on `deadeye.composite`. These commands can overlap. In an offscreen frame on a shared queue, `world_wait_ns` covers binding the pending texture and `gpu_encode_ns` includes the remaining wait for both commands. In a live window only world completion is available. Waiting for the other commands would change the workload. `gpu_device_ns` covers the world, `ui_device_ns` the offscreen composite and `readback_device_ns` the transfer. These intervals can overlap CPU activity. Visibility and smoke are nested costs. On offscreen frames, `after_readback_ns` measures the time from the GPU transfer ending until the CPU returns from the readback. This can include a wait for the UI completion callback. It overlaps the CPU intervals and cannot identify a scheduling cause on its own. The ring also records the Metal device’s current allocation in MiB and the fraction of tested batches culled by hierarchical depth. A pass without eligible batches has no culling sample.
 
 An extra High run with active smoke and X-ray measured Follow / Eyes p95 smoke work of 0.29 / 0.21 µs and visibility work of 1.79 / 1.96 µs. The GPU rejected 78% / 81% of tested batches. The radar sight layer used 74 µs p95. These numbers cover the measured view and effects. They do not estimate worst-case cost for another map.
+
+### Profile Metal passes
+
+For one 3D run on a Mac with stage timestamp support, use a populated, isolated test library. Keep stderr private. This diagnostic adds overhead, so leave it off for the normal performance gate.
+
+```sh
+DEADEYE_HOME="${test_library:?}" DEADEYE_METAL_PASSES=1 ./deadeye --page world \
+  --camera eyes --quality high --benchmark 60 2>"${scratch:?}/metal.log" &&
+  python3 scripts/metal_passes.py "$scratch/metal.log" --expect 121 --last 60
+```
+
+The [summary](../scripts/metal_passes.py) validates one stream of consecutive world frames starting at 1. Here the opening frame and 60 seeks precede the last 60 playback frames. For `--pace`, use the profile’s `frame_summary.frames_recorded` for `--last` because one tick can have several visual updates. Omit `--expect` when the total is unknown.
+
+The JSON reports p50 and p95 in nanoseconds. Each stage sums repeated executions within a frame and contributes zero when absent. `active_frames` counts frames containing that stage. `span` runs from the earliest stage start to the last end. `covered` counts each occupied interval once. `overlap` is the excess from summing concurrent stages. Compare these with the whole scene command’s `gpu` duration.
+
+### Check Hi-Z depth reduction
+
+On macOS 15+ with Metal 3, run the [standalone GPU test](../scripts/test-hiz.m) from the repository root. It compiles the production `hiz_spd_top` shader and checks every mip 0 pixel against a scalar CPU minimum. The inputs cover ascending, descending and seeded random Depth32Float values at sizes from single-pixel strips to 1440×900 and odd rectangles.
+
+The test also runs `cull_and_encode_icb_cut` on a synthetic scene with a wall and a gap. It reuses the same indirect command buffer across passes and checks rendered pixels. A costly detail omitted from the temporary depth pass must reappear through the gap when the full scene is drawn.
+
+```sh
+work="$(mktemp -d)" && xcrun clang -O2 -fobjc-arc -mmacosx-version-min=15.0 \
+  -framework Foundation -framework Metal scripts/test-hiz.m -o "$work/test-hiz" && "$work/test-hiz"
+```
+
+### Check map blending
+
+The [standalone blend test](../scripts/test-blend.m) compares the production Metal shader with a control that always shades the surface. It checks all four `RGBA16Float` channels for two materials under alpha and additive blending at 1× and 4× MSAA. Negative and zero alpha must preserve the destination. Positive alpha, including `1/4096`, must match the fully shaded control.
 
 ## Earlier release measurements
 

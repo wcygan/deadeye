@@ -1,0 +1,35 @@
+namespace deadeye.render3d
+
+test "render3d sidecar round-trips large environment arrays and rejects inconsistent face counts" {
+    provide { std.sys.MemFs } {
+        make_synthetic_pack("/test.pack")?
+        let pack = deadeye.pack.Pack.open("/test.pack")?
+        defer deadeye.pack.Pack.close(move pack)
+        let scene = pack.scene()?
+        let sc = build_sidecar_from_scene(pack.len(), pack, scene, Map.new())
+        // Inferno has 116 cubes, six faces each and seven levels per face.
+        sc.tex_entries[0] = CachedTexEntry {
+            slot: 0, kind: TEX_KIND_ENV_ARRAY, extra_slot: 116,
+            gpu_fmt: TEX_BC6H_RGB_UFLOAT, pack_fmt: pack_fmt_to_u8(.Bc6h),
+            width: 256, height: 256, mip_count: 7, is_shared: false,
+            shared_key: [0, 0], mips: Vec.filled(4872, GpuMipDesc {}),
+        }
+        sc.tex_entries[0].mips[4871].byte_offset = 256
+        let raw = encode_m3bin(sc)
+        let .Some(decoded) = decode_m3bin(raw.view_of(), pack.len(), sc.export_hash) else {
+            assert false
+            return
+        }
+        assert decoded.tex_entries[0].mips.len() == 4872
+        assert decoded.tex_entries[0].mips[4871].byte_offset == 256
+
+        // Re-encode so a valid checksum cannot mask a malformed array.
+        sc.tex_entries[0].mips.truncate(4871)
+        assert decode_m3bin(encode_m3bin(sc).view_of(), pack.len(), sc.export_hash).is_none()
+        sc.tex_entries[0].is_shared = true
+        sc.tex_entries[0].mips.clear()
+        assert decode_m3bin(encode_m3bin(sc).view_of(), pack.len(), sc.export_hash).is_some()
+        sc.tex_entries[0].extra_slot = 0xffff_ffff
+        assert decode_m3bin(encode_m3bin(sc).view_of(), pack.len(), sc.export_hash).is_none()
+    }
+}

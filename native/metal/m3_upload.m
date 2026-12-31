@@ -4,10 +4,14 @@
 #define DEYE_M3_INTERNAL 1
 #import "m3_types.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#import "m3_upload_profile.h"
 
 MTLPixelFormat deye_m3_pixel_format(uint32_t fmt) {
     switch (fmt) {
@@ -88,6 +92,109 @@ static const size_t kM3ZeroCopyFlushBytes = 128u * 1024u * 1024u;
 // 64 MB private MTLHeap slab size for bindless map 2D textures (useHeaps: O(slabs) vs O(textures)).
 static const NSUInteger kM3TexHeapSlabBytes = 64u * 1024u * 1024u;
 
+// On memory-constrained Macs the caller supplies the descriptor for the
+// mapped pack. Read only the requested ranges, keeping at most two staging
+// buffers live. The GPU can consume one while the CPU fills the other.
+static const size_t kM3StagingSlotBytes = 16u * 1024u * 1024u;
+
+@interface DYE3PackRead : NSObject {
+@public
+    int fd;
+    uintptr_t base;
+    size_t length, rangeStart, fileOffset;
+}
+@end
+@implementation DYE3PackRead
+@end
+
+// Only the buffers survive the first end_upload. Never borrow a pointer
+// from the decoded tables, meshes or textures uploaded in the second scope.
+@interface DYE3UploadRing : NSObject {
+@public
+    size_t used;
+    unsigned slot;
+    id<MTLBuffer> buffers[2];
+    id<MTLCommandBuffer> commands[2];
+}
+@end
+@implementation DYE3UploadRing
+@end
+
+static BOOL m3_open_read(DYE3Context *ctx, int fd, const uint8_t *pack, size_t length) {
+    if (fd < 0 || !pack || !length || length > UINTPTR_MAX - (uintptr_t)pack) return YES;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return YES;
+    // An unavailable descriptor permits mapped staging. A known size change
+    // invalidates the mapping itself, so reject before opening the scope.
+    if (st.st_size < 0 || (uint64_t)st.st_size != length) return NO;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY) return YES;
+    DYE3PackRead *r = [DYE3PackRead new];
+    r->fd = fd;
+    r->base = (uintptr_t)pack;
+    r->length = length;
+    ctx->packRead = r;
+    return YES;
+}
+
+static BOOL m3_pack_contains(DYE3PackRead *r, const void *src, size_t bytes) {
+    return r && (uintptr_t)src >= r->base && bytes <= r->length &&
+           (uintptr_t)src - r->base <= r->length - bytes;
+}
+
+// A source starting in this pack must never fall back to copying past EOF.
+static BOOL m3_pack_overrun(DYE3PackRead *r, const void *src, size_t bytes) {
+    return m3_pack_contains(r, src, 0) && !m3_pack_contains(r, src, bytes);
+}
+
+static void m3_wait_upload_slot(DYE3Context *ctx, unsigned slot, BOOL reuse) {
+    DYE3UploadRing *r = ctx->uploadRing;
+    id<MTLCommandBuffer> cmd = r->commands[slot];
+    if (!cmd) return;
+    uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
+    [cmd waitUntilCompleted];
+    if (reuse && ctx->uploadProfile) ctx->uploadProfile->reuseWaitNs += m3_upload_now() - start;
+    if (cmd.status != MTLCommandBufferStatusCompleted) ctx->uploadFailed = YES;
+    r->commands[slot] = nil;
+}
+
+// The encoder records addresses only. Fill a run of adjacent file ranges
+// directly into its final staging addresses before committing the command.
+static void m3_fill_pack_run(DYE3Context *ctx) {
+    DYE3PackRead *r = ctx->packRead;
+    DYE3UploadRing *ring = ctx->uploadRing;
+    if (ctx->uploadFailed || r->rangeStart == ring->used) return;
+    DYE3UploadProfile *p = ctx->uploadProfile;
+    uint64_t start = p ? m3_upload_now() : 0;
+    uint8_t *data = ring->buffers[ring->slot].contents;
+    while (r->rangeStart < ring->used) {
+        ssize_t got = pread(r->fd, data + r->rangeStart, ring->used - r->rangeStart, (off_t)r->fileOffset);
+        if (p) p->readCalls++;
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) {
+            if (p) p->readFailures++;
+            ctx->uploadFailed = YES;
+            break;
+        }
+        r->rangeStart += (size_t)got;
+        r->fileOffset += (size_t)got;
+        if (p) p->readBytes += (size_t)got;
+    }
+    if (p) p->readNs += m3_upload_now() - start;
+}
+
+// Non-ring batches may submit several commands before end_upload. Check
+// each result and release completed commands as the next batch arrives.
+static void m3_check_pending(DYE3Context *ctx, BOOL drain) {
+    while (ctx->pendingUploads.count) {
+        id<MTLCommandBuffer> cmd = ctx->pendingUploads.firstObject;
+        if (drain) [cmd waitUntilCompleted];
+        else if (cmd.status != MTLCommandBufferStatusCompleted && cmd.status != MTLCommandBufferStatusError) break;
+        if (cmd.status != MTLCommandBufferStatusCompleted) ctx->uploadFailed = YES;
+        [ctx->pendingUploads removeObjectAtIndex:0];
+    }
+}
+
 void deye_m3_flush_uploads(DYE3Context *ctx, BOOL waitForCompletion) {
     if (!ctx) return;
     if (ctx->uploadCmd) {
@@ -97,29 +204,67 @@ void deye_m3_flush_uploads(DYE3Context *ctx, BOOL waitForCompletion) {
         }
         id<MTLCommandBuffer> cmd = ctx->uploadCmd;
         NSArray<id<MTLBuffer>> *retained = [ctx->uploadStaging copy];
+        size_t payload = ctx->uploadStagingBytes + ctx->uploadBlitBytes;
+        DYE3UploadRing *r = ctx->uploadRing;
+        if (r) {
+            m3_wait_upload_slot(ctx, r->slot, YES);
+            if (ctx->packRead) {
+                m3_fill_pack_run(ctx);
+                ctx->packRead->rangeStart = 0;
+            }
+            r->used = 0;
+        }
         ctx->uploadCmd = nil;
-        [ctx->uploadStaging removeAllObjects];
-        ctx->uploadStagingBytes = 0;
-        ctx->uploadBlitBytes = 0;
         // Keep staging buffers alive until GPU finishes the blit, then release automatically.
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             (void)cb;
             (void)retained;
         }];
-        [cmd commit];
-        ctx->lastUploadCmd = cmd;
+        // A failed or truncated read must never submit partially filled bytes.
+        if (ctx->pendingUploads) m3_check_pending(ctx, NO);
+        if (!ctx->uploadFailed) {
+            if (ctx->uploadProfile) m3_profile_upload_commit(ctx->uploadProfile, cmd, payload);
+            else [cmd commit];
+            ctx->lastUploadCmd = cmd;
+            if (r) {
+                r->commands[r->slot] = cmd;
+                r->slot ^= 1u;
+            } else {
+                [ctx->pendingUploads addObject:cmd];
+            }
+        }
     }
+    // Staging precedes command creation. Release it even if the queue failed
+    // to return a command buffer and there was nothing to submit.
+    [ctx->uploadStaging removeAllObjects];
+    ctx->uploadStagingBytes = 0;
+    ctx->uploadBlitBytes = 0;
     if (waitForCompletion && ctx->lastUploadCmd) {
-        [ctx->lastUploadCmd waitUntilCompleted];
+        uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
+        if (ctx->uploadRing) {
+            // Drain both slots even on early return or a failed read.
+            m3_wait_upload_slot(ctx, 0, NO);
+            m3_wait_upload_slot(ctx, 1, NO);
+        } else if (ctx->pendingUploads) {
+            m3_check_pending(ctx, YES);
+        } else {
+            [ctx->lastUploadCmd waitUntilCompleted];
+        }
+        if (ctx->uploadProfile) ctx->uploadProfile->waitNs += m3_upload_now() - start;
         ctx->lastUploadCmd = nil;
     }
 }
 
-uint64_t deye_m3_begin_upload(uint64_t host) {
+uint64_t deye_m3_begin_upload(uint64_t host, int32_t fd, const uint8_t *pack, size_t pack_len) {
     @autoreleasepool {
         DYE3Context *ctx = deye_m3_lookup(host);
-        if (!ctx) return 0;
+        if (!ctx || ctx->zeroCopyUpload || !m3_open_read(ctx, fd, pack, pack_len)) return 0;
         ctx->zeroCopyUpload = YES;
+        ctx->uploadFailed = NO;
+        m3_begin_upload_profile(ctx, YES);
+        ctx->uploadRing = ctx->packRead ? [DYE3UploadRing new] : nil;
+        ctx->pendingUploads = ctx->uploadRing ? nil : [NSMutableArray new];
+        if (ctx->uploadProfile && ctx->packRead) ctx->uploadProfile->readBlock = kM3StagingSlotBytes;
         return 1;
     }
 }
@@ -128,8 +273,16 @@ uint64_t deye_m3_end_upload(uint64_t host) {
     @autoreleasepool {
         DYE3Context *ctx = deye_m3_lookup(host);
         if (!ctx) return 0;
-        id<MTLCommandBuffer> checkCmd = ctx->uploadCmd ? ctx->uploadCmd : ctx->lastUploadCmd;
+        id<MTLCommandBuffer> last = ctx->uploadCmd ?: ctx->lastUploadCmd;
         deye_m3_flush_uploads(ctx, YES);
+        BOOL failed = ctx->uploadFailed || (last && last.status != MTLCommandBufferStatusCompleted);
+        if (ctx->packRead && ctx->uploadProfile) ctx->uploadProfile->readFailed = failed;
+        ctx->packRead = nil;
+        // Only a successful direct map load keeps the two slots for the
+        // following scene-table and shared-asset uploads. No frame uses them.
+        if (!ctx->zeroCopyUpload || failed) ctx->uploadRing = nil;
+        ctx->pendingUploads = ctx->zeroCopyUpload && !failed && !ctx->uploadRing ? [NSMutableArray new] : nil;
+        ctx->uploadFailed = NO;
         for (uint32_t i = 0; i < 4u; i++) {
             ctx->noCopyPtr[i] = NULL;
             ctx->noCopyLen[i] = 0;
@@ -138,8 +291,8 @@ uint64_t deye_m3_end_upload(uint64_t host) {
         }
         ctx->noCopyCount = 0;
         ctx->zeroCopyUpload = NO;
-        if (checkCmd && checkCmd.status != MTLCommandBufferStatusCompleted) return 0;
-        return 1;
+        if (ctx->uploadProfile) m3_end_upload_profile(ctx, failed);
+        return !failed;
     }
 }
 
@@ -154,16 +307,84 @@ void deye_m3_set_max_tex_dim(uint64_t host, uint32_t max_dim) {
 static id<MTLBlitCommandEncoder> m3_upload_blit(DYE3Context *ctx) {
     if (!ctx->uploadBlit) {
         ctx->uploadCmd = [ctx->queue commandBuffer];
-        if (!ctx->uploadCmd) return nil;
         ctx->uploadBlit = [ctx->uploadCmd blitCommandEncoder];
+        if (!ctx->uploadBlit && (ctx->uploadRing || ctx->pendingUploads)) ctx->uploadFailed = YES;
     }
     return ctx->uploadBlit;
 }
 
-static id<MTLBuffer> m3_stage_bytes(DYE3Context *ctx, const void *src, size_t byteLen) {
-    id<MTLBuffer> stg = [ctx->program->device newBufferWithBytes:src length:byteLen options:MTLResourceStorageModeShared];
-    if (!stg) return nil;
-    [ctx->uploadStaging addObject:stg];
+// Align each source offset for buffer and texture blits. The caller advances
+// used only after filling the bytes or registering their deferred file range.
+static id<MTLBuffer> m3_reserve_slot(DYE3Context *ctx, size_t bytes, NSUInteger *offset) {
+    DYE3UploadRing *r = ctx->uploadRing;
+    if (ctx->uploadFailed || !bytes || bytes > kM3StagingSlotBytes) {
+        ctx->uploadFailed = YES;
+        return nil;
+    }
+    size_t next = (r->used + 255u) & ~(size_t)255u;
+    if (bytes > kM3StagingSlotBytes - next) {
+        deye_m3_flush_uploads(ctx, NO);
+        next = 0;
+    }
+    if (!r->used) {
+        m3_wait_upload_slot(ctx, r->slot, YES);
+        if (ctx->uploadFailed) return nil;
+        if (!r->buffers[r->slot]) {
+            r->buffers[r->slot] = [ctx->program->device newBufferWithLength:kM3StagingSlotBytes options:MTLResourceStorageModeShared];
+            if (!r->buffers[r->slot]) { ctx->uploadFailed = YES; return nil; }
+            if (ctx->packRead && ctx->uploadProfile) ctx->uploadProfile->stagingPeak += r->buffers[r->slot].allocatedSize;
+        }
+    }
+    *offset = next;
+    return r->buffers[r->slot];
+}
+
+static id<MTLBuffer> m3_stage_read(DYE3Context *ctx, const void *src, size_t bytes, NSUInteger *offset) {
+    DYE3PackRead *r = ctx->packRead;
+    if (!m3_pack_contains(r, src, bytes)) { ctx->uploadFailed = YES; return nil; }
+    id<MTLBuffer> buffer = m3_reserve_slot(ctx, bytes, offset);
+    if (!buffer) return nil;
+    size_t used = ctx->uploadRing->used;
+    size_t fileOffset = (uintptr_t)src - r->base;
+    if (!used || *offset != used || fileOffset != r->fileOffset + (used - r->rangeStart)) {
+        m3_fill_pack_run(ctx);
+        if (ctx->uploadFailed) return nil;
+        r->fileOffset = fileOffset;
+        r->rangeStart = *offset;
+    }
+    ctx->uploadRing->used = *offset + bytes;
+    ctx->uploadBlitBytes += bytes;
+    if (ctx->uploadProfile) ctx->uploadProfile->readPayload += bytes;
+    return buffer;
+}
+
+static id<MTLBuffer> m3_stage_bytes(DYE3Context *ctx, const void *src, size_t byteLen, NSUInteger *offset) {
+    *offset = 0;
+    if (ctx->uploadFailed) return nil;
+    // Oversize decoded payloads keep their original one-off staging buffer.
+    BOOL reuse = ctx->uploadRing && !ctx->zeroCopyUpload && byteLen <= kM3StagingSlotBytes;
+    id<MTLBuffer> stg = reuse ? m3_reserve_slot(ctx, byteLen, offset) : nil;
+    if (reuse && !stg) return nil;
+    // Measure slot waits separately from the synchronous copy.
+    uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
+    if (reuse) {
+        memcpy((uint8_t *)stg.contents + *offset, src, byteLen);
+        ctx->uploadRing->used = *offset + byteLen;
+    } else {
+        stg = [ctx->program->device newBufferWithBytes:src length:byteLen options:MTLResourceStorageModeShared];
+    }
+    if (ctx->uploadProfile) {
+        ctx->uploadProfile->copyNs += m3_upload_now() - start;
+        if (stg) {
+            ctx->uploadProfile->copiedBytes += byteLen;
+            ctx->uploadProfile->copiedCalls++;
+        }
+    }
+    if (!stg) {
+        if (ctx->uploadRing || ctx->pendingUploads) ctx->uploadFailed = YES;
+        return nil;
+    }
+    if (!reuse) [ctx->uploadStaging addObject:stg];
     ctx->uploadStagingBytes += byteLen;
     return stg;
 }
@@ -186,7 +407,7 @@ static id<MTLBuffer> m3_stage_or_nocopy(DYE3Context *ctx,
                                         uint32_t alignReq, NSUInteger *outOffset) {
     *outOffset = 0;
     if (!ctx->zeroCopyUpload) {
-        return m3_stage_bytes(ctx, src, byteLen);
+        return m3_stage_bytes(ctx, src, byteLen, outOffset);
     }
     id<MTLDevice> dev = ctx->program->device;
     const size_t ps = m3_page_size();
@@ -195,7 +416,7 @@ static id<MTLBuffer> m3_stage_or_nocopy(DYE3Context *ctx,
     // 1. Fast path: reuse whole-region zero-copy MTLBuffer (e.g. entire mmap'd .pack textures slice).
     if (regionBase && regionLen >= 4096u) {
         const uintptr_t regStart = (uintptr_t)regionBase;
-        if (srcAddr >= regStart && (srcAddr - regStart) + byteLen <= regionLen) {
+        if (srcAddr >= regStart && byteLen <= regionLen && srcAddr - regStart <= regionLen - byteLen) {
             id<MTLBuffer> cached = nil;
             uintptr_t cachedBase = 0;
             for (uint32_t i = 0; i < ctx->noCopyCount; i++) {
@@ -210,6 +431,7 @@ static id<MTLBuffer> m3_stage_or_nocopy(DYE3Context *ctx,
                 size_t delta = (size_t)(regStart - base);
                 size_t span = (delta + regionLen + ps - 1u) & ~(ps - 1u);
                 if (span > 0 && span <= (size_t)dev.maxBufferLength) {
+                    uint64_t t = ctx->uploadProfile ? m3_upload_now() : 0;
                     if (span >= 65536u) {
                         (void)madvise((void *)base, span, MADV_SEQUENTIAL);
                     }
@@ -217,6 +439,7 @@ static id<MTLBuffer> m3_stage_or_nocopy(DYE3Context *ctx,
                                                                length:span
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
+                    if (ctx->uploadProfile) m3_record_upload_wrap(&ctx->uploadProfile->region, t, regionLen, buf);
                     if (buf) {
                         uint32_t idx = ctx->noCopyCount++;
                         ctx->noCopyPtr[idx] = regionBase;
@@ -230,9 +453,13 @@ static id<MTLBuffer> m3_stage_or_nocopy(DYE3Context *ctx,
             }
             if (cached) {
                 size_t off = (size_t)(srcAddr - cachedBase);
-                if ((alignReq <= 1u || (off % alignReq) == 0u) && (off + byteLen <= cached.length)) {
+                if ((alignReq <= 1u || (off % alignReq) == 0u) && off <= cached.length && byteLen <= cached.length - off) {
                     *outOffset = (NSUInteger)off;
                     ctx->uploadBlitBytes += byteLen;
+                    if (ctx->uploadProfile) {
+                        ctx->uploadProfile->regionBytes += byteLen;
+                        ctx->uploadProfile->regionCalls++;
+                    }
                     return cached;
                 }
             }
@@ -245,13 +472,20 @@ static id<MTLBuffer> m3_stage_or_nocopy(DYE3Context *ctx,
         size_t delta = (size_t)(srcAddr - base);
         size_t span = (delta + byteLen + ps - 1u) & ~(ps - 1u);
         if ((alignReq <= 1u || (delta % alignReq) == 0u) && span > 0 && span <= (size_t)dev.maxBufferLength) {
-            if (span >= 65536u) {
-                (void)madvise((void *)base, span, MADV_SEQUENTIAL);
-            }
+            uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
+            if (span >= 65536u) (void)madvise((void *)base, span, MADV_SEQUENTIAL);
             id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:(void *)base
                                                        length:span
                                                       options:MTLResourceStorageModeShared
                                                   deallocator:nil];
+            if (ctx->uploadProfile) {
+                DYE3UploadProfile *p = ctx->uploadProfile;
+                m3_record_upload_wrap(p->inGeometry ? &p->geometry : &p->slice, start, byteLen, buf);
+                if (buf) {
+                    p->singleBytes += byteLen;
+                    p->singleCalls++;
+                }
+            }
             if (buf) {
                 [ctx->uploadStaging addObject:buf];
                 *outOffset = (NSUInteger)delta;
@@ -262,30 +496,57 @@ static id<MTLBuffer> m3_stage_or_nocopy(DYE3Context *ctx,
     }
 
     // 3. Safe fallback (small or unaligned slice, or VM wrap unavailable).
-    return m3_stage_bytes(ctx, src, byteLen);
+    return m3_stage_bytes(ctx, src, byteLen, outOffset);
 }
 
 static void m3_maybe_flush_uploads(DYE3Context *ctx) {
-    const size_t limit = ctx->zeroCopyUpload ? kM3MappedFlushBytes : kM3CopiedFlushBytes;
+    const size_t limit = ctx->zeroCopyUpload ? kM3MappedFlushBytes :
+                         ctx->uploadRing ? kM3StagingSlotBytes : kM3CopiedFlushBytes;
     if (ctx->uploadStagingBytes >= limit || ctx->uploadBlitBytes >= kM3ZeroCopyFlushBytes) {
         deye_m3_flush_uploads(ctx, NO);
     }
 }
 
-static id<MTLBuffer> m3_upload_private_buffer(DYE3Context *ctx, const void *src, size_t byteLen) {
+static id<MTLBuffer> m3_upload_buffer(DYE3Context *ctx, const void *src, size_t byteLen, BOOL required) {
     if (!ctx || !src || byteLen == 0) return nil;
     id<MTLDevice> dev = ctx->program->device;
-    if (byteLen > dev.maxBufferLength) return nil;
+    if (byteLen > dev.maxBufferLength || m3_pack_overrun(ctx->packRead, src, byteLen)) return nil;
     id<MTLBuffer> priv = [dev newBufferWithLength:byteLen options:MTLResourceStorageModePrivate];
+    if (!priv) {
+        // An unavailable optional destination can fall back to CPU visibility.
+        // Staging or command failures still invalidate the whole upload.
+        if (required && ctx->uploadRing) ctx->uploadFailed = YES;
+        return nil;
+    }
+    DYE3PackRead *r = ctx->packRead;
+    if (byteLen >= 256u * 1024u && !(byteLen & 3u) && m3_pack_contains(r, src, byteLen)) {
+        for (size_t dest = 0; dest < byteLen; ) {
+            size_t n = MIN(kM3StagingSlotBytes, byteLen - dest);
+            NSUInteger srcOff = 0;
+            id<MTLBuffer> staging = m3_stage_read(ctx, (const uint8_t *)src + dest, n, &srcOff);
+            if (!staging) return nil;
+            id<MTLBlitCommandEncoder> blit = m3_upload_blit(ctx);
+            if (!blit) return nil;
+            [blit copyFromBuffer:staging sourceOffset:srcOff toBuffer:priv destinationOffset:dest size:n];
+            deye_m3_flush_uploads(ctx, NO);
+            if (ctx->uploadFailed) return nil;
+            dest += n;
+        }
+        return priv;
+    }
     NSUInteger srcOff = 0;
     id<MTLBuffer> staging = ((byteLen & 3u) == 0u)
         ? m3_stage_or_nocopy(ctx, NULL, 0, src, byteLen, 4u, &srcOff)
-        : m3_stage_bytes(ctx, src, byteLen);
+        : m3_stage_bytes(ctx, src, byteLen, &srcOff);
     id<MTLBlitCommandEncoder> blit = m3_upload_blit(ctx);
-    if (!staging || !priv || !blit) return nil;
+    if (!staging || !blit) return nil;
     [blit copyFromBuffer:staging sourceOffset:srcOff toBuffer:priv destinationOffset:0 size:byteLen];
     m3_maybe_flush_uploads(ctx);
     return priv;
+}
+
+static id<MTLBuffer> m3_upload_private_buffer(DYE3Context *ctx, const void *src, size_t byteLen) {
+    return m3_upload_buffer(ctx, src, byteLen, YES);
 }
 
 static id<MTLTexture> m3_alloc_heap_tex2d(DYE3Context *ctx, MTLTextureDescriptor *td, BOOL *outOnHeap) {
@@ -326,8 +587,8 @@ id<MTLBuffer> deye_m3_upload_ring_buf(id<MTLDevice> dev, id<MTLBuffer> __strong 
     return *slotBuf;
 }
 
-void deye_m3_rebuild_tex2d_table_slot(DYE3Context *ctx, uint32_t slot) {
-    if (!ctx || slot >= DEYE_M3_OUTPUT_RING_SIZE) return;
+BOOL deye_m3_rebuild_tex2d_table_slot(DYE3Context *ctx, uint32_t slot) {
+    if (!ctx || slot >= DEYE_M3_OUTPUT_RING_SIZE) return NO;
     id<MTLDevice> dev = ctx->program->device;
     uint32_t count = (uint32_t)ctx->tex2dObjs.count;
     if (count < ctx->tex2dCapacity) count = ctx->tex2dCapacity;
@@ -337,23 +598,18 @@ void deye_m3_rebuild_tex2d_table_slot(DYE3Context *ctx, uint32_t slot) {
         ctx->tex2dTable[slot] = [dev newBufferWithLength:needed options:MTLResourceStorageModeShared];
     }
     MTLResourceID *ids = (MTLResourceID *)ctx->tex2dTable[slot].contents;
+    if (!ids) return NO;
     MTLResourceID fallback = ctx->defWhite2D.gpuResourceID;
     for (uint32_t i = 0; i < count; i++) {
         id<MTLTexture> t = (i < ctx->tex2dObjs.count) ? ctx->tex2dObjs[i] : nil;
         ids[i] = t ? t.gpuResourceID : fallback;
     }
     ctx->tex2dTableDirty[slot] = NO;
+    return YES;
 }
 
-void deye_m3_rebuild_tex2d_table(DYE3Context *ctx) {
-    if (!ctx) return;
-    for (uint32_t i = 0; i < DEYE_M3_OUTPUT_RING_SIZE; i++) {
-        deye_m3_rebuild_tex2d_table_slot(ctx, i);
-    }
-}
-
-void deye_m3_rebuild_parallax_table(DYE3Context *ctx) {
-    if (!ctx) return;
+BOOL deye_m3_rebuild_parallax_table(DYE3Context *ctx) {
+    if (!ctx) return NO;
     id<MTLDevice> dev = ctx->program->device;
     uint32_t count = (uint32_t)ctx->parallaxCubeObjs.count;
     if (count == 0) count = 1;
@@ -362,12 +618,14 @@ void deye_m3_rebuild_parallax_table(DYE3Context *ctx) {
         ctx->parallaxCubeTable = [dev newBufferWithLength:needed options:MTLResourceStorageModeShared];
     }
     MTLResourceID *ids = (MTLResourceID *)ctx->parallaxCubeTable.contents;
+    if (!ids) return NO;
     MTLResourceID fallback = ctx->defCube.gpuResourceID;
     for (uint32_t i = 0; i < count; i++) {
         id<MTLTexture> t = (i < ctx->parallaxCubeObjs.count) ? ctx->parallaxCubeObjs[i] : nil;
         ids[i] = t ? t.gpuResourceID : fallback;
     }
     ctx->parallaxTableDirty = NO;
+    return YES;
 }
 
 static id<MTLTexture> m3_make_solid_2d(DYE3Context *ctx, const uint8_t rgba[4]) {
@@ -381,7 +639,7 @@ static id<MTLTexture> m3_make_solid_2d(DYE3Context *ctx, const uint8_t rgba[4]) 
     return tex;
 }
 
-void deye_m3_make_defaults(DYE3Context *ctx) {
+BOOL deye_m3_make_defaults(DYE3Context *ctx) {
     id<MTLDevice> dev = ctx->program->device;
     const uint8_t white[4] = {255, 255, 255, 255};
     const uint8_t black[4] = {0, 0, 0, 0};
@@ -402,6 +660,7 @@ void deye_m3_make_defaults(DYE3Context *ctx) {
             rp.depthAttachment.storeAction = MTLStoreActionStore;
             rp.depthAttachment.clearDepth = 0.0;
             id<MTLRenderCommandEncoder> clr = [cb renderCommandEncoderWithDescriptor:rp];
+            if (!clr) return NO;
             [clr endEncoding];
             [cb commit];
         }
@@ -480,8 +739,9 @@ void deye_m3_make_defaults(DYE3Context *ctx) {
     ctx->indoorLightsBuf = [dev newBufferWithBytes:zeroWords length:sizeof(DeyeM3IndoorLight) options:MTLResourceStorageModeShared];
     ctx->slotListsBuf    = [dev newBufferWithBytes:zeroWords length:16 options:MTLResourceStorageModeShared];
 
-    deye_m3_rebuild_tex2d_table(ctx);
-    deye_m3_rebuild_parallax_table(ctx);
+    return ctx->defWhite2D && ctx->defBlack2D && ctx->defDepth2D && ctx->defFlatNormal2D &&
+           ctx->defNoise2D && ctx->defPalette2D && ctx->defCube && ctx->defCubeArray &&
+           ctx->defVol3D && ctx->defSmokeNoise3D && ctx->defLut3D;
 }
 
 // -----------------------------------------------------------------------------
@@ -492,7 +752,15 @@ uint64_t deye_m3_upload_geometry(uint64_t host, const uint8_t *bytes, size_t byt
     @autoreleasepool {
         DYE3Context *ctx = deye_m3_lookup(host);
         if (!ctx || !bytes || byte_len == 0) return 0;
+        uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
+        if (ctx->uploadProfile) ctx->uploadProfile->inGeometry = YES;
         ctx->geomBuf = m3_upload_private_buffer(ctx, bytes, byte_len);
+        if (!ctx->geomBuf && ctx->zeroCopyUpload) ctx->uploadFailed = YES;
+        if (ctx->uploadProfile) {
+            ctx->uploadProfile->inGeometry = NO;
+            ctx->uploadProfile->geometryNs += m3_upload_now() - start;
+            ctx->uploadProfile->geometryBytes += byte_len;
+        }
         return ctx->geomBuf ? 1 : 0;
     }
 }
@@ -515,40 +783,105 @@ uint64_t deye_m3_upload_materials(uint64_t host, const DeyeM3Material *mats, siz
     }
 }
 
+void deye_m3_clear_batch_bounds(DYE3Context *ctx) {
+    ctx->batchBoundsBuf = nil;
+    ctx->batchBoundsCount = 0;
+    ctx->mapOrderBuf = nil;
+    ctx->mapOrderTotal = 0;
+    memset(ctx->mapStageOffset, 0, sizeof(ctx->mapStageOffset));
+    memset(ctx->mapStageCount, 0, sizeof(ctx->mapStageCount));
+    for (uint32_t s = 0; s < DEYE_M3_OUTPUT_RING_SIZE; s++) {
+        ctx->mapIcb[s] = nil;
+        ctx->mapIcbArgBuf[s] = nil;
+    }
+    ctx->hizValid = NO;
+}
+
 uint64_t deye_m3_upload_batches(uint64_t host, const DeyeM3DrawBatch *batches, size_t count) {
     @autoreleasepool {
         DYE3Context *ctx = deye_m3_lookup(host);
         if (!ctx) return 0;
-        if (ctx->batches) { free(ctx->batches); ctx->batches = NULL; }
+        ctx->batches = NULL;
+        ctx->batchData = nil;
         ctx->batchesBuf = nil;
         ctx->batchCount = 0;
-        ctx->hizValid = NO;
-        if (!batches || count == 0) return 1;
-        ctx->batches = (DeyeM3DrawBatch *)malloc(count * sizeof(DeyeM3DrawBatch));
-        if (!ctx->batches) return 0;
-        memcpy(ctx->batches, batches, count * sizeof(DeyeM3DrawBatch));
+        deye_m3_clear_batch_bounds(ctx);
+        if (count == 0) return 1;
+        if (!batches || count > UINT32_MAX || count > ctx->program->device.maxBufferLength / sizeof(*batches)) return 0;
+        NSData *data = [[NSData alloc] initWithBytes:batches length:count * sizeof(*batches)];
+        if (!data.bytes) return 0;
+        ctx->batchesBuf = m3_upload_private_buffer(ctx, data.bytes, data.length);
+        if (!ctx->batchesBuf) return 0;
+        ctx->batchData = data;
+        ctx->batches = data.bytes;
         ctx->batchCount = count;
-        ctx->batchesBuf = m3_upload_private_buffer(ctx, ctx->batches, count * sizeof(DeyeM3DrawBatch));
-        return ctx->batchesBuf ? 1 : 0;
+        return 1;
     }
+}
+
+static BOOL m3_map_drawable(const DeyeM3DrawBatch *b) {
+    return !(b->flags & DEYE_M3_BATCH_SKYBOX) && b->index_count && b->instance_count &&
+           b->stage < DEYE_M3_NUM_STAGES;
+}
+
+// A successful upload tells Blood to skip its CPU visibility list. Publish the
+// draw order only after every slot can actually cull and encode the map.
+static BOOL m3_prepare_batch_order(DYE3Context *ctx) {
+    for (size_t i = 0; i < ctx->batchCount; i++) {
+        const DeyeM3DrawBatch *b = &ctx->batches[i];
+        if (!m3_map_drawable(b)) continue;
+        int cull = (b->flags & DEYE_M3_BATCH_DOUBLE_SIDED) ? 1 : 0;
+        ctx->mapStageCount[b->stage][cull]++;
+    }
+    uint32_t cursor[DEYE_M3_NUM_STAGES][2];
+    uint32_t total = 0;
+    for (uint32_t st = 0; st < DEYE_M3_NUM_STAGES; st++) {
+        for (int c = 0; c < 2; c++) {
+            cursor[st][c] = total;
+            ctx->mapStageOffset[st][c] = total;
+            total += ctx->mapStageCount[st][c];
+        }
+    }
+    if (!total) return NO;
+    uint32_t *order = malloc((size_t)total * sizeof(*order));
+    if (!order) return NO;
+    for (size_t i = 0; i < ctx->batchCount; i++) {
+        const DeyeM3DrawBatch *b = &ctx->batches[i];
+        if (!m3_map_drawable(b)) continue;
+        int cull = (b->flags & DEYE_M3_BATCH_DOUBLE_SIDED) ? 1 : 0;
+        order[cursor[b->stage][cull]++] = (uint32_t)i;
+    }
+    ctx->mapOrderBuf = m3_upload_buffer(ctx, order, (size_t)total * sizeof(*order), NO);
+    free(order);
+    if (!ctx->mapOrderBuf) return NO;
+
+    id<MTLDevice> dev = ctx->program->device;
+    MTLIndirectCommandBufferDescriptor *icbd = [MTLIndirectCommandBufferDescriptor new];
+    icbd.commandTypes = MTLIndirectCommandTypeDrawIndexed;
+    icbd.inheritBuffers = YES;
+    icbd.inheritPipelineState = YES;
+    icbd.maxVertexBufferBindCount = 0;
+    icbd.maxFragmentBufferBindCount = 0;
+    for (uint32_t s = 0; s < DEYE_M3_OUTPUT_RING_SIZE; s++) {
+        ctx->mapIcb[s] = [dev newIndirectCommandBufferWithDescriptor:icbd maxCommandCount:total
+                                                            options:MTLResourceStorageModePrivate];
+        if (!ctx->mapIcb[s]) return NO;
+        ctx->mapIcbArgBuf[s] = [dev newBufferWithLength:sizeof(MTLResourceID) options:MTLResourceStorageModeShared];
+        MTLResourceID *rid = ctx->mapIcbArgBuf[s].contents;
+        if (!rid) return NO;
+        *rid = ctx->mapIcb[s].gpuResourceID;
+    }
+    ctx->mapOrderTotal = total;
+    return YES;
 }
 
 uint64_t deye_m3_upload_batch_bounds(uint64_t host, const float *aabb_min_max_6f, size_t batch_count) {
     @autoreleasepool {
         DYE3Context *ctx = deye_m3_lookup(host);
         if (!ctx) return 0;
-        ctx->batchBoundsBuf = nil;
-        ctx->batchBoundsCount = 0;
-        ctx->mapOrderBuf = nil;
-        ctx->mapOrderTotal = 0;
-        memset(ctx->mapStageOffset, 0, sizeof(ctx->mapStageOffset));
-        memset(ctx->mapStageCount, 0, sizeof(ctx->mapStageCount));
-        for (uint32_t s = 0; s < DEYE_M3_OUTPUT_RING_SIZE; s++) {
-            ctx->mapIcb[s] = nil;
-            ctx->mapIcbArgBuf[s] = nil;
-        }
-        ctx->hizValid = NO;
-        if (!aabb_min_max_6f || batch_count == 0) return 1;
+        deye_m3_clear_batch_bounds(ctx);
+        if (!aabb_min_max_6f || !batch_count || batch_count != ctx->batchCount ||
+            !ctx->batches || !ctx->batchesBuf || !ctx->program->cullAndEncodeIcbPipe) return 0;
         // Pack 6 floats/batch into 2x float4 (32 bytes/batch) for coalesced GPU loads.
         float *packed = (float *)calloc(batch_count * 8u, sizeof(float));
         if (!packed) return 0;
@@ -558,78 +891,14 @@ uint64_t deye_m3_upload_batch_bounds(uint64_t host, const float *aabb_min_max_6f
             d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 0.0f;
             d[4] = s[3]; d[5] = s[4]; d[6] = s[5]; d[7] = 0.0f;
         }
-        ctx->batchBoundsBuf = m3_upload_private_buffer(ctx, packed, batch_count * 32u);
+        ctx->batchBoundsBuf = m3_upload_buffer(ctx, packed, batch_count * 32u, NO);
         free(packed);
         if (!ctx->batchBoundsBuf) return 0;
         ctx->batchBoundsCount = batch_count;
 
-        // Build sorted non-skybox map batch order + triple-ringed MTLIndirectCommandBuffers for GPU-driven culling.
-        if (ctx->batches && ctx->batchCount >= batch_count) {
-            uint32_t counts[DEYE_M3_NUM_STAGES][2];
-            memset(counts, 0, sizeof(counts));
-            uint32_t total = 0;
-            for (size_t i = 0; i < ctx->batchCount; i++) {
-                const DeyeM3DrawBatch *b = &ctx->batches[i];
-                if ((b->flags & DEYE_M3_BATCH_SKYBOX) != 0u) continue;
-                if (b->index_count == 0 || b->instance_count == 0 || b->stage >= DEYE_M3_NUM_STAGES) continue;
-                int cull = (b->flags & DEYE_M3_BATCH_DOUBLE_SIDED) ? 1 : 0;
-                counts[b->stage][cull] += 1u;
-                total += 1u;
-            }
-            if (total > 0) {
-                uint32_t cursor[DEYE_M3_NUM_STAGES][2];
-                uint32_t off = 0;
-                for (uint32_t st = 0; st < DEYE_M3_NUM_STAGES; st++) {
-                    for (int c = 0; c < 2; c++) {
-                        ctx->mapStageOffset[st][c] = off;
-                        ctx->mapStageCount[st][c] = counts[st][c];
-                        cursor[st][c] = off;
-                        off += counts[st][c];
-                    }
-                }
-                uint32_t *order = (uint32_t *)malloc((size_t)total * sizeof(uint32_t));
-                if (order) {
-                    for (size_t i = 0; i < ctx->batchCount; i++) {
-                        const DeyeM3DrawBatch *b = &ctx->batches[i];
-                        if ((b->flags & DEYE_M3_BATCH_SKYBOX) != 0u) continue;
-                        if (b->index_count == 0 || b->instance_count == 0 || b->stage >= DEYE_M3_NUM_STAGES) continue;
-                        int cull = (b->flags & DEYE_M3_BATCH_DOUBLE_SIDED) ? 1 : 0;
-                        order[cursor[b->stage][cull]++] = (uint32_t)i;
-                    }
-                    ctx->mapOrderBuf = m3_upload_private_buffer(ctx, order, (size_t)total * sizeof(uint32_t));
-                    free(order);
-                    if (ctx->mapOrderBuf) {
-                        id<MTLDevice> dev = ctx->program->device;
-                        MTLIndirectCommandBufferDescriptor *icbd = [MTLIndirectCommandBufferDescriptor new];
-                        icbd.commandTypes = MTLIndirectCommandTypeDrawIndexed;
-                        icbd.inheritBuffers = YES;
-                        icbd.inheritPipelineState = YES;
-                        icbd.maxVertexBufferBindCount = 0;
-                        icbd.maxFragmentBufferBindCount = 0;
-                        BOOL icbOk = YES;
-                        for (uint32_t s = 0; s < DEYE_M3_OUTPUT_RING_SIZE; s++) {
-                            id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:icbd
-                                                                                           maxCommandCount:total
-                                                                                                   options:MTLResourceStorageModePrivate];
-                            id<MTLBuffer> arg = [dev newBufferWithLength:sizeof(MTLResourceID)
-                                                                 options:MTLResourceStorageModeShared];
-                            if (!icb || !arg) { icbOk = NO; break; }
-                            MTLResourceID rid = icb.gpuResourceID;
-                            memcpy(arg.contents, &rid, sizeof(MTLResourceID));
-                            ctx->mapIcb[s] = icb;
-                            ctx->mapIcbArgBuf[s] = arg;
-                        }
-                        if (icbOk) {
-                            ctx->mapOrderTotal = total;
-                        } else {
-                            for (uint32_t s = 0; s < DEYE_M3_OUTPUT_RING_SIZE; s++) {
-                                ctx->mapIcb[s] = nil;
-                                ctx->mapIcbArgBuf[s] = nil;
-                            }
-                        }
-                    }
-                }
-            }
+        if (!m3_prepare_batch_order(ctx)) {
+            deye_m3_clear_batch_bounds(ctx);
+            return 0;
         }
         return 1;
     }
@@ -679,6 +948,70 @@ uint64_t deye_m3_upload_slot_lists(uint64_t host, const uint32_t *indices, size_
 // Bindless 2D & Cubemap / 3D Texture Uploads (Blit to MTLStorageModePrivate)
 // -----------------------------------------------------------------------------
 
+static size_t m3_block_dim(uint32_t format) {
+    return format >= DEYE_M3_TEX_BC1_UNORM && format <= DEYE_M3_TEX_BC7_SRGB ? 4u : 1u;
+}
+
+static BOOL m3_valid_mip(uint32_t format, const DeyeM3MipSlice *s) {
+    size_t block = m3_block_dim(format), align = m3_format_align_bytes(format);
+    size_t stride = s->bytes_per_row;
+    size_t plane = ((s->height + block - 1u) / block) * stride;
+    return s->width && s->height && s->depth && stride >= ((s->width + block - 1u) / block) * align &&
+           stride % align == 0 && plane <= s->byte_len / s->depth && plane * s->depth == s->byte_len;
+}
+
+// The pack stores one padded row per four vertical pixels for BC formats.
+// Keep each blit on a block boundary except for the final partial block.
+static BOOL m3_copy_mip(DYE3Context *ctx, id<MTLTexture> tex, uint32_t format,
+                        const DeyeM3MipSlice *s, size_t level, uint32_t face,
+                        uint32_t expectedW, uint32_t expectedH, const void *regionBase, size_t regionLen) {
+    if (ctx->uploadFailed || m3_pack_overrun(ctx->packRead, regionBase, regionLen)) return NO;
+    DYE3PackRead *r = m3_pack_contains(ctx->packRead, regionBase, regionLen) ? ctx->packRead : nil;
+    BOOL volume = tex.textureType == MTLTextureType3D;
+    if (!s->data || !s->byte_len) return !r && !volume;
+    uint32_t width = s->width ? s->width : expectedW;
+    uint32_t height = s->height ? s->height : expectedH;
+    size_t depth = volume ? s->depth : 1u;
+    uint32_t align = m3_format_align_bytes(format);
+    size_t stride = s->bytes_per_row ? s->bytes_per_row : m3_bytes_per_row_default(format, width);
+    size_t block = m3_block_dim(format);
+    size_t rows = (height + block - 1u) / block;
+    size_t plane = rows * stride;
+    if (r && !volume && (s->width != expectedW || s->height != expectedH || !m3_valid_mip(format, s))) return NO;
+    // Group whole depth planes when possible. A plane larger than a
+    // staging slot uses multiple row runs, each at the same destination z.
+    if (r && stride > kM3StagingSlotBytes) return NO;
+    size_t rowsPerBlit = r ? MIN(rows, kM3StagingSlotBytes / stride) : rows;
+    size_t planesPerBlit = r ? MAX(1u, kM3StagingSlotBytes / plane) : depth;
+    for (size_t z = 0; z < depth; z += planesPerBlit) {
+        size_t planes = MIN(planesPerBlit, depth - z);
+        for (size_t row = 0; row < rows; row += rowsPerBlit) {
+            size_t count = MIN(rowsPerBlit, rows - row);
+            size_t pitch = r || volume ? count * stride : s->byte_len;
+            NSUInteger offset = 0;
+            id<MTLBuffer> src;
+            if (r) {
+                const uint8_t *data = s->data + z * plane + row * stride;
+                src = m3_stage_read(ctx, data, pitch * planes, &offset);
+            } else if (volume) {
+                // External and decoded probe bytes may expire before end_upload.
+                src = m3_stage_bytes(ctx, s->data, s->byte_len, &offset);
+            } else {
+                src = m3_stage_or_nocopy(ctx, regionBase, regionLen, s->data, s->byte_len, align, &offset);
+            }
+            if (!src) return NO;
+            // Reserving rows may have committed the previous batch.
+            id<MTLBlitCommandEncoder> blit = m3_upload_blit(ctx);
+            if (!blit) return NO;
+            size_t y = row * block;
+            [blit copyFromBuffer:src sourceOffset:offset sourceBytesPerRow:stride sourceBytesPerImage:pitch
+                      sourceSize:MTLSizeMake(width, MIN(count * block, height - y), planes)
+                       toTexture:tex destinationSlice:face destinationLevel:level destinationOrigin:MTLOriginMake(0, y, z)];
+        }
+    }
+    return YES;
+}
+
 static id<MTLTexture> m3_create_and_upload_2d(DYE3Context *ctx, uint32_t format,
                                               uint32_t width, uint32_t height,
                                               const DeyeM3MipSlice *mips, size_t mipCount,
@@ -712,25 +1045,15 @@ static id<MTLTexture> m3_create_and_upload_2d(DYE3Context *ctx, uint32_t format,
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead;
     BOOL onHeap = NO;
+    uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
     id<MTLTexture> tex = useHeap ? m3_alloc_heap_tex2d(ctx, td, &onHeap) : [dev newTextureWithDescriptor:td];
+    if (ctx->uploadProfile) m3_record_upload_texture(ctx->uploadProfile, start, tex);
     if (outOnHeap) *outOnHeap = onHeap;
     if (!tex) return nil;
 
-    id<MTLBlitCommandEncoder> blit = m3_upload_blit(ctx);
-    if (!blit) return nil;
-    const uint32_t alignReq = m3_format_align_bytes(format);
     for (size_t m = 0; m < effMipCount; m++) {
-        const DeyeM3MipSlice *s = &mips[skip + m];
-        if (!s->data || s->byte_len == 0) continue;
-        uint32_t mw = s->width ? s->width : ((effW >> m) ? (effW >> m) : 1u);
-        uint32_t mh = s->height ? s->height : ((effH >> m) ? (effH >> m) : 1u);
-        uint32_t bpr = s->bytes_per_row ? s->bytes_per_row : m3_bytes_per_row_default(format, mw);
-        NSUInteger srcOff = 0;
-        id<MTLBuffer> stg = m3_stage_or_nocopy(ctx, regionBase, regionLen, s->data, s->byte_len, alignReq, &srcOff);
-        if (!stg) return nil;
-        [blit copyFromBuffer:stg sourceOffset:srcOff sourceBytesPerRow:bpr sourceBytesPerImage:s->byte_len
-                  sourceSize:MTLSizeMake(mw, mh, 1)
-                   toTexture:tex destinationSlice:0 destinationLevel:m destinationOrigin:MTLOriginMake(0, 0, 0)];
+        if (!m3_copy_mip(ctx, tex, format, &mips[skip + m], m, 0, MAX(1u, effW >> m), MAX(1u, effH >> m),
+                         regionBase, regionLen)) return nil;
     }
     m3_maybe_flush_uploads(ctx);
     return tex;
@@ -803,7 +1126,7 @@ static id<MTLTexture> m3_create_and_upload_cube(DYE3Context *ctx, uint32_t forma
                                                 const void *regionBase, size_t regionLen,
                                                 BOOL isArray) {
     MTLPixelFormat pf = deye_m3_pixel_format(format);
-    if (pf == MTLPixelFormatInvalid || !size || !cubeCount || !mipCount || !slices) return nil;
+    if (pf == MTLPixelFormatInvalid || !size || !cubeCount || !mipCount || mipCount > 32u || !slices) return nil;
     if (totalSlices < (size_t)cubeCount * 6u * (size_t)mipCount) return nil;
     id<MTLDevice> dev = ctx->program->device;
     MTLTextureDescriptor *td = [MTLTextureDescriptor new];
@@ -815,28 +1138,22 @@ static id<MTLTexture> m3_create_and_upload_cube(DYE3Context *ctx, uint32_t forma
     td.mipmapLevelCount = mipCount;
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead;
+    uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    if (ctx->uploadProfile) m3_record_upload_texture(ctx->uploadProfile, start, tex);
     if (!tex) return nil;
 
-    id<MTLBlitCommandEncoder> blit = m3_upload_blit(ctx);
-    if (!blit) return nil;
-    const uint32_t alignReq = m3_format_align_bytes(format);
-    for (uint32_t c = 0; c < cubeCount; c++) {
-        for (uint32_t f = 0; f < 6u; f++) {
-            uint32_t dstSlice = c * 6u + f;
-            for (uint32_t m = 0; m < mipCount; m++) {
-                size_t idx = ((size_t)dstSlice) * (size_t)mipCount + m;
-                const DeyeM3MipSlice *s = &slices[idx];
-                if (!s->data || s->byte_len == 0) continue;
-                uint32_t ms = s->width ? s->width : (size >> m ? size >> m : 1);
-                uint32_t bpr = s->bytes_per_row ? s->bytes_per_row : m3_bytes_per_row_default(format, ms);
-                NSUInteger srcOff = 0;
-                id<MTLBuffer> stg = m3_stage_or_nocopy(ctx, regionBase, regionLen, s->data, s->byte_len, alignReq, &srcOff);
-                if (!stg) return nil;
-                [blit copyFromBuffer:stg sourceOffset:srcOff sourceBytesPerRow:bpr sourceBytesPerImage:s->byte_len
-                          sourceSize:MTLSizeMake(ms, ms, 1)
-                           toTexture:tex destinationSlice:dstSlice destinationLevel:m destinationOrigin:MTLOriginMake(0, 0, 0)];
-            }
+    // Pack payloads group all faces of a mip together. Descriptors remain
+    // face-major in both orders, so every destination gets the same bytes.
+    const BOOL mipFirst = m3_pack_contains(ctx->packRead, regionBase, regionLen);
+    const uint32_t faces = cubeCount * 6u;
+    for (uint32_t outer = 0; outer < (mipFirst ? mipCount : faces); outer++) {
+        for (uint32_t inner = 0; inner < (mipFirst ? faces : mipCount); inner++) {
+            uint32_t m = mipFirst ? outer : inner;
+            uint32_t dstSlice = mipFirst ? inner : outer;
+            const DeyeM3MipSlice *s = &slices[(size_t)dstSlice * mipCount + m];
+            uint32_t side = MAX(1u, size >> m);
+            if (!m3_copy_mip(ctx, tex, format, s, m, dstSlice, side, side, regionBase, regionLen)) return nil;
         }
     }
     m3_maybe_flush_uploads(ctx);
@@ -909,11 +1226,7 @@ uint64_t deye_m3_upload_env_cube_array(uint64_t host, uint32_t format, uint32_t 
     return m3_upload_env_cube_array_impl(host, format, size, cube_count, mip_count, slices, total_slice_count, NULL, 0);
 }
 
-static id<MTLTexture> m3_upload_3d(DYE3Context *ctx, uint32_t format,
-                                   uint32_t w, uint32_t h, uint32_t d,
-                                   const uint8_t *bytes, size_t byteLen) {
-    MTLPixelFormat pf = deye_m3_pixel_format(format);
-    if (pf == MTLPixelFormatInvalid || !w || !h || !d || !bytes || byteLen == 0) return nil;
+static id<MTLTexture> m3_make_volume(DYE3Context *ctx, MTLPixelFormat pf, uint32_t w, uint32_t h, uint32_t d) {
     id<MTLDevice> dev = ctx->program->device;
     MTLTextureDescriptor *td = [MTLTextureDescriptor new];
     td.textureType = MTLTextureType3D;
@@ -921,38 +1234,52 @@ static id<MTLTexture> m3_upload_3d(DYE3Context *ctx, uint32_t format,
     td.width = w; td.height = h; td.depth = d; td.mipmapLevelCount = 1;
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead;
+    uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    if (ctx->uploadProfile) m3_record_upload_texture(ctx->uploadProfile, start, tex);
+    return tex;
+}
+
+static id<MTLTexture> m3_upload_3d(DYE3Context *ctx, uint32_t format,
+                                   uint32_t w, uint32_t h, uint32_t d,
+                                   const uint8_t *bytes, size_t byteLen) {
+    MTLPixelFormat pf = deye_m3_pixel_format(format);
+    if (pf == MTLPixelFormatInvalid || !w || !h || !d || !bytes || byteLen == 0) return nil;
+    id<MTLTexture> tex = m3_make_volume(ctx, pf, w, h, d);
     if (!tex) return nil;
     uint32_t bpr = m3_bytes_per_row_default(format, w);
     uint32_t rows = (format >= DEYE_M3_TEX_BC1_UNORM && format <= DEYE_M3_TEX_BC7_SRGB) ? ((h + 3u) / 4u) : h;
     if (rows == 0) rows = 1;
     uint32_t bpi = bpr * rows;
-    id<MTLBuffer> stg = m3_stage_bytes(ctx, bytes, byteLen);
+    NSUInteger offset = 0;
+    id<MTLBuffer> stg = m3_stage_bytes(ctx, bytes, byteLen, &offset);
     id<MTLBlitCommandEncoder> blit = m3_upload_blit(ctx);
     if (!stg || !blit) return nil;
-    [blit copyFromBuffer:stg sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bpi
+    [blit copyFromBuffer:stg sourceOffset:offset sourceBytesPerRow:bpr sourceBytesPerImage:bpi
               sourceSize:MTLSizeMake(w, h, d)
                toTexture:tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     m3_maybe_flush_uploads(ctx);
     return tex;
 }
 
-uint64_t deye_m3_upload_probe_volumes_3d(uint64_t host,
-                                         uint32_t irr_format, uint32_t irr_w, uint32_t irr_h, uint32_t irr_d,
-                                         const uint8_t *irr_bytes, size_t irr_len,
-                                         uint32_t sh_format, uint32_t sh_w, uint32_t sh_h, uint32_t sh_d,
-                                         const uint8_t *sh_bytes, size_t sh_len) {
+uint64_t deye_m3_upload_probe_3d(uint64_t host, uint32_t shadow, uint32_t format,
+                                 uint32_t width, uint32_t height, uint32_t depth, uint32_t bytes_per_row,
+                                 const uint8_t *bytes, size_t byte_len) {
     @autoreleasepool {
         DYE3Context *ctx = deye_m3_lookup(host);
         if (!ctx) return 0;
-        if (irr_bytes && irr_len > 0) {
-            ctx->probeIrradiance3D = m3_upload_3d(ctx, irr_format, irr_w, irr_h, irr_d, irr_bytes, irr_len);
-            if (!ctx->probeIrradiance3D) return 0;
+        MTLPixelFormat pf = deye_m3_pixel_format(format);
+        DeyeM3MipSlice mip = {bytes, byte_len, width, height, depth, bytes_per_row, 0};
+        BOOL valid = shadow <= 1u && pf != MTLPixelFormatInvalid && bytes && m3_valid_mip(format, &mip) &&
+                     !m3_pack_overrun(ctx->packRead, bytes, byte_len);
+        id<MTLTexture> tex = valid ? m3_make_volume(ctx, pf, width, height, depth) : nil;
+        if (!tex || !m3_copy_mip(ctx, tex, format, &mip, 0, 0, width, height, bytes, byte_len)) {
+            if (ctx->zeroCopyUpload) ctx->uploadFailed = YES;
+            return 0;
         }
-        if (sh_bytes && sh_len > 0) {
-            ctx->probeShadows3D = m3_upload_3d(ctx, sh_format, sh_w, sh_h, sh_d, sh_bytes, sh_len);
-            if (!ctx->probeShadows3D) return 0;
-        }
+        m3_maybe_flush_uploads(ctx);
+        if (shadow) ctx->probeShadows3D = tex;
+        else ctx->probeIrradiance3D = tex;
         return 1;
     }
 }
@@ -984,11 +1311,14 @@ uint64_t deye_m3_upload_smoke_noise_3d(uint64_t host, uint32_t dim, const uint8_
             td.width = dim; td.height = dim; td.depth = dim; td.mipmapLevelCount = 1;
             td.storageMode = MTLStorageModePrivate;
             td.usage = MTLTextureUsageShaderRead;
+            uint64_t start = ctx->uploadProfile ? m3_upload_now() : 0;
             id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
-            id<MTLBuffer> stg = m3_stage_bytes(ctx, rgba8_or_r8, voxels);
+            if (ctx->uploadProfile) m3_record_upload_texture(ctx->uploadProfile, start, tex);
+            NSUInteger offset = 0;
+            id<MTLBuffer> stg = m3_stage_bytes(ctx, rgba8_or_r8, voxels, &offset);
             id<MTLBlitCommandEncoder> blit = m3_upload_blit(ctx);
             if (!tex || !stg || !blit) return 0;
-            [blit copyFromBuffer:stg sourceOffset:0 sourceBytesPerRow:dim sourceBytesPerImage:dim * dim
+            [blit copyFromBuffer:stg sourceOffset:offset sourceBytesPerRow:dim sourceBytesPerImage:dim * dim
                       sourceSize:MTLSizeMake(dim, dim, dim)
                        toTexture:tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
             m3_maybe_flush_uploads(ctx);
@@ -1084,78 +1414,92 @@ static BOOL m3_descs_to_slices(const uint8_t *bytes, size_t bytes_len,
     return YES;
 }
 
+// Some callers ignore individual return values. A failed map texture
+// upload must still invalidate the batch at end_upload.
+static uint64_t m3_texture_error(uint64_t host) {
+    DYE3Context *ctx = deye_m3_lookup(host);
+    if (ctx && ctx->zeroCopyUpload) ctx->uploadFailed = YES;
+    return 0;
+}
+
 uint64_t deye_m3_upload_texture_2d_buf(uint64_t host, uint32_t slot, uint32_t format,
                                        uint32_t width, uint32_t height,
                                        const uint8_t *bytes, size_t bytes_len,
                                        const DeyeM3MipDesc *mips, size_t mip_count) {
-    if (!mips || mip_count == 0 || mip_count > 32u) return 0;
+    if (!mips || mip_count == 0 || mip_count > 32u) return m3_texture_error(host);
     DeyeM3MipSlice slices[32];
-    if (!m3_descs_to_slices(bytes, bytes_len, mips, mip_count, slices)) return 0;
-    return m3_upload_texture_2d_impl(host, slot, format, width, height, slices, mip_count, bytes, bytes_len, NO);
+    if (!m3_descs_to_slices(bytes, bytes_len, mips, mip_count, slices)) return m3_texture_error(host);
+    uint64_t ok = m3_upload_texture_2d_impl(host, slot, format, width, height, slices, mip_count, bytes, bytes_len, NO);
+    return ok ? ok : m3_texture_error(host);
 }
 
 uint64_t deye_m3_upgrade_texture_2d_buf(uint64_t host, uint32_t slot, uint32_t format,
                                         uint32_t width, uint32_t height,
                                         const uint8_t *bytes, size_t bytes_len,
                                         const DeyeM3MipDesc *mips, size_t mip_count) {
-    if (!mips || mip_count == 0 || mip_count > 32u) return 0;
+    if (!mips || mip_count == 0 || mip_count > 32u) return m3_texture_error(host);
     DeyeM3MipSlice slices[32];
-    if (!m3_descs_to_slices(bytes, bytes_len, mips, mip_count, slices)) return 0;
-    return m3_upload_texture_2d_impl(host, slot, format, width, height, slices, mip_count, bytes, bytes_len, YES);
+    if (!m3_descs_to_slices(bytes, bytes_len, mips, mip_count, slices)) return m3_texture_error(host);
+    uint64_t ok = m3_upload_texture_2d_impl(host, slot, format, width, height, slices, mip_count, bytes, bytes_len, YES);
+    return ok ? ok : m3_texture_error(host);
 }
 
 uint64_t deye_m3_upload_sky_cube_buf(uint64_t host, uint32_t format, uint32_t size, uint32_t mip_count,
                                      const uint8_t *bytes, size_t bytes_len,
                                      const DeyeM3MipDesc *slices, size_t slice_count) {
-    if (!slices || mip_count == 0 || slice_count < 6u * (size_t)mip_count) return 0;
+    if (!slices || !mip_count || mip_count > 32u || slice_count < 6u * (size_t)mip_count ||
+        slice_count > SIZE_MAX / sizeof(DeyeM3MipSlice)) return m3_texture_error(host);
     DeyeM3MipSlice stackBuf[192];
     DeyeM3MipSlice *tmp = (slice_count <= 192u) ? stackBuf : (DeyeM3MipSlice *)malloc(slice_count * sizeof(DeyeM3MipSlice));
-    if (!tmp) return 0;
+    if (!tmp) return m3_texture_error(host);
     uint64_t ok = m3_descs_to_slices(bytes, bytes_len, slices, slice_count, tmp)
         ? m3_upload_sky_cube_impl(host, format, size, tmp, mip_count, bytes, bytes_len)
         : 0u;
     if (tmp != stackBuf) free(tmp);
-    return ok;
+    return ok ? ok : m3_texture_error(host);
 }
 
 uint64_t deye_m3_upload_parallax_cube_buf(uint64_t host, uint32_t slot, uint32_t format, uint32_t size, uint32_t mip_count,
                                           const uint8_t *bytes, size_t bytes_len,
                                           const DeyeM3MipDesc *slices, size_t slice_count) {
-    if (!slices || mip_count == 0 || slice_count < 6u * (size_t)mip_count) return 0;
+    if (!slices || !mip_count || mip_count > 32u || slice_count < 6u * (size_t)mip_count ||
+        slice_count > SIZE_MAX / sizeof(DeyeM3MipSlice)) return m3_texture_error(host);
     DeyeM3MipSlice stackBuf[192];
     DeyeM3MipSlice *tmp = (slice_count <= 192u) ? stackBuf : (DeyeM3MipSlice *)malloc(slice_count * sizeof(DeyeM3MipSlice));
-    if (!tmp) return 0;
+    if (!tmp) return m3_texture_error(host);
     uint64_t ok = m3_descs_to_slices(bytes, bytes_len, slices, slice_count, tmp)
         ? m3_upload_parallax_cube_impl(host, slot, format, size, tmp, mip_count, bytes, bytes_len)
         : 0u;
     if (tmp != stackBuf) free(tmp);
-    return ok;
+    return ok ? ok : m3_texture_error(host);
 }
 
 uint64_t deye_m3_upload_env_cube_array_buf(uint64_t host, uint32_t format, uint32_t size,
                                            uint32_t cube_count, uint32_t mip_count,
                                            const uint8_t *bytes, size_t bytes_len,
                                            const DeyeM3MipDesc *slices, size_t slice_count) {
-    if (!slices || cube_count == 0 || mip_count == 0) return 0;
-    if (slice_count < (size_t)cube_count * 6u * (size_t)mip_count) return 0;
+    if (!slices || !cube_count || cube_count > UINT32_MAX / 6u || !mip_count || mip_count > 32u ||
+        slice_count > SIZE_MAX / sizeof(DeyeM3MipSlice)) return m3_texture_error(host);
+    if (slice_count < (size_t)cube_count * 6u * (size_t)mip_count) return m3_texture_error(host);
     DeyeM3MipSlice stackBuf[192];
     DeyeM3MipSlice *tmp = (slice_count <= 192u) ? stackBuf : (DeyeM3MipSlice *)malloc(slice_count * sizeof(DeyeM3MipSlice));
-    if (!tmp) return 0;
+    if (!tmp) return m3_texture_error(host);
     uint64_t ok = m3_descs_to_slices(bytes, bytes_len, slices, slice_count, tmp)
         ? m3_upload_env_cube_array_impl(host, format, size, cube_count, mip_count, tmp, slice_count, bytes, bytes_len)
         : 0u;
     if (tmp != stackBuf) free(tmp);
-    return ok;
+    return ok ? ok : m3_texture_error(host);
 }
 
 uint64_t deye_m3_upload_flipbook_buf(uint64_t host, uint32_t book_slot, uint32_t format,
                                      uint32_t width, uint32_t height,
                                      const uint8_t *bytes, size_t bytes_len,
                                      const DeyeM3MipDesc *mips, size_t mip_count) {
-    if (!mips || mip_count == 0 || mip_count > 32u) return 0;
+    if (!mips || mip_count == 0 || mip_count > 32u) return m3_texture_error(host);
     DeyeM3MipSlice slices[32];
-    if (!m3_descs_to_slices(bytes, bytes_len, mips, mip_count, slices)) return 0;
-    return m3_upload_flipbook_impl(host, book_slot, format, width, height, slices, mip_count, bytes, bytes_len);
+    if (!m3_descs_to_slices(bytes, bytes_len, mips, mip_count, slices)) return m3_texture_error(host);
+    uint64_t ok = m3_upload_flipbook_impl(host, book_slot, format, width, height, slices, mip_count, bytes, bytes_len);
+    return ok ? ok : m3_texture_error(host);
 }
 
 // -----------------------------------------------------------------------------

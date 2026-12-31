@@ -36,7 +36,7 @@ priv fn is_finite_pos(x: f32, y: f32, z: f32) -> bool {
 }
 
 /// Response window duration in ticks capped at 5.25 s (336 ticks at 64 Hz).
-pub fn response_window_ticks(tickrate: f32) -> i32 {
+priv fn response_window_ticks(tickrate: f32) -> i32 {
     let ticks = std.f32.round(RESPONSE_WINDOW_SECONDS * valid_tickrate(tickrate)).to_i32()
     if ticks > 0 { ticks } else { 1 }
 }
@@ -51,7 +51,7 @@ pub struct ResponseWindow {
     pub shortened: bool
 }
 
-pub fn capped_response_window(death_tick: i32, round_end_tick: i32, tickrate: f32) -> ResponseWindow {
+priv fn capped_response_window(death_tick: i32, round_end_tick: i32, tickrate: f32) -> ResponseWindow {
     let max_ticks = response_window_ticks(tickrate)
     let uncapped_end_64 = death_tick.to_i64() + max_ticks.to_i64()
     let end_64 = round_end_tick.to_i64()
@@ -115,7 +115,7 @@ pub struct SampleCheck {
     pub first_reject: Option<RejectReason>
 }
 
-pub fn check_sample(input: SampleCheckInput) -> SampleCheck {
+priv fn check_sample(input: SampleCheckInput) -> SampleCheck {
     let identity_ok = input.has_sample
         && input.has_steamid
         && input.sample_steamid != 0
@@ -180,7 +180,7 @@ pub fn check_sample(input: SampleCheckInput) -> SampleCheck {
 /// Compute 3D Euclidean distance only when the teammate sample passes all five
 /// independent checks and the target position is present and finite.
 /// Identical valid coordinates yield `.Some(0.0)`.
-pub fn qualified_distance(input: SampleCheckInput, target: Option<[f32; 3]>) -> Option<f32> {
+priv fn qualified_distance(input: SampleCheckInput, target: Option<[f32; 3]>) -> Option<f32> {
     if !check_sample(input).valid { return .None }
     let .Some(tp) = target else { return .None }
     if !is_finite_pos(tp[0], tp[1], tp[2]) { return .None }
@@ -287,7 +287,7 @@ priv fn round_end_for_num(rounds: [bloodhound.datasets.Round], round_num: i32) -
 /// independently validate every teammate position sample against `max_age_ticks`,
 /// clear proximity on invalid/stale samples, cap every response window at
 /// 5.25 s or round end, and preserve every death row including zero-edge deaths.
-pub fn audit_match_rosters(
+priv fn audit_match_rosters(
     m: bloodhound.datasets.MatchData,
     max_age_ticks: i32,
 ) -> MatchRosterAudit {
@@ -304,13 +304,9 @@ pub fn audit_match_rosters(
     for ri in 0..m.rounds.len() {
         let r = m.rounds[ri]
         let is_surrender = bloodhound.datasets.is_terminal_freeze_surrender(m.rounds.view_of(), ri)
-        let raw_live = false
-        for iv in tl.intervals {
-            if iv.round_num == r.round_num && iv.phase == .Live {
-                raw_live = true
-                break
-            }
-        }
+        let raw_live = for iv in tl.intervals {
+            if iv.round_num == r.round_num && iv.phase == .Live { break true }
+        } else { false }
         round_audits.push(RoundPhaseAudit {
             round_num: r.round_num,
             terminal_freeze_surrender: is_surrender,

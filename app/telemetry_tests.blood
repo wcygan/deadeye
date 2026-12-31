@@ -610,6 +610,30 @@ test "compare_baseline fails when fallback_sequential_count is nonzero" {
     assert res.failures[0].contains("fallback_sequential")
 }
 
+test "live cadence uses one and a half target periods and retains raw timing" {
+    let r = FrameRing.new()
+    r.target_period_ns = 16_666_666
+    for interval in [16_666_667u64, 24_999_999, 25_000_000] {
+        r.record_frame(FrameSample { frame_interval_ns: interval }, "de_nuke", 1, 0, VIEW_RADAR_2D)
+    }
+    let summary = summarize_frames(r, 0, [], [], [], [])
+    assert summary.hitch_count == 1 && summary.hitches[0].frame_ns == 25_000_000
+    assert summary.frame_interval_ns.count == 3 && summary.frame_interval_ns.p50_ns == 24_999_999
+    let hud = PerfHud.open()
+    hud.update(r, 1_000_000_000, 500)
+    assert hud.resources.starts_with("1 hitch ") && hud.last.contains("25.0 ms")
+
+    let fast = FrameRing.new()
+    fast.target_period_ns = 8_333_333
+    fast.record_frame(FrameSample { frame_interval_ns: 12_499_999 }, "", 0, 0, VIEW_WORLD_3D)
+    assert fast.total_hitches == 0
+    // The first frame after a pause only has host time.
+    fast.record_frame(FrameSample { world_wait_ns: 12_500_000 }, "", 0, 0, VIEW_WORLD_3D)
+    assert fast.total_hitches == 1 && fast.hitches[0].frame_ns == 12_500_000
+    fast.record_seek(SEEK_HITCH_NS + 1, FrameSample {}, "", 1, 0, VIEW_WORLD_3D)
+    assert fast.total_hitches == 2 && fast.seek_hitches == 1
+}
+
 test "frame attribution separates wall CPU and GPU and never exports arbitrary map text" {
     let r = FrameRing.new()
     let s = FrameSample {
@@ -714,6 +738,7 @@ priv fn replay_report(mode: str) -> ProfileReport {
         replay: ReplayWorkload {
             view: "world", renderer: "pack", camera: "follow", quality: "high",
             width_px: 2880, height_px: 1800, samples: 60, recording_bytes: 16384,
+            target_period_ns: if mode == "pace" { 16_666_666 } else { 0 },
         },
         frame_summary: FrameSummary {
             frames_recorded: 60, tick_advances: 60, frame_interval_ns: samples,
@@ -763,6 +788,20 @@ test "compare_baseline refuses missing, cached, undersampled and incompatible me
     cur.replay.height_px = 1800
     cur.frame_summary.seek_complete_ns.count = 59
     assert !compare_baseline(cur, bench).passed
+}
+
+test "live comparisons require the same known pacing target" {
+    let current = replay_report("pace")
+    let base = replay_report("pace")
+    assert compare_baseline(current, base).passed
+    base.replay.target_period_ns = 8_333_333
+    assert !compare_baseline(current, base).passed
+    base.replay.target_period_ns = 0
+    assert !compare_baseline(current, base).passed
+    assert !compare_baseline(base, base).passed
+    let bench = replay_report("benchmark")
+    bench.replay.target_period_ns = 16_666_666
+    assert !compare_baseline(bench, bench).passed
 }
 
 test "interrupted pace measurements cannot be used for either side of a comparison" {

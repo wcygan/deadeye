@@ -24,7 +24,13 @@ trap 'rm -rf "$scratch"' EXIT
 export DEADEYE_HOME="$scratch/data"
 db="$DEADEYE_HOME/library.sqlite3"
 offline=(/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$bin")
-query() { /usr/bin/sqlite3 -bail -readonly "$db" "$1"; }
+query() {
+  # Only called after writer exit. macOS SQLite can reject a read-only open
+  # with no WAL. Immutable mode would hide outstanding WAL frames.
+  local target=library.sqlite3
+  if [[ ! -s "$db-wal" ]]; then target='file:library.sqlite3?immutable=1'; fi
+  (cd "$DEADEYE_HOME" && /usr/bin/sqlite3 -batch -bail -readonly -init /dev/null "$target" "$1")
+}
 echo 'Importing into a new local library with networking disabled.'
 if ! /usr/bin/time -l "${offline[@]}" --import "$1" >"$scratch/import" 2>&1; then
   grep -E '^failed|[Ee]rror|[Uu]nreadable|No demos' "$scratch/import" >&2 || :

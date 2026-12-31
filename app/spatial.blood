@@ -318,7 +318,7 @@ pub fn sight(
 /// Sight query combining static geometry with validated recorded smoke occupancy.
 /// Unsupported, missing, or unknown smoke frames produce `SmokeEvidence.UnknownUnsupported`
 /// and never fabricate a clear smoke verdict.
-pub fn sight_with_recorded_smoke(
+priv fn sight_with_recorded_smoke(
     a: Assets,
     viewer: bloodhound.map_control.Observer,
     target: bloodhound.map_control.Observer,
@@ -605,7 +605,7 @@ pub fn Queries.control_into(
 /// Area-weighted control for known living players. Vision uses the
 /// horizontal field and active smoke. Reachability uses path distance
 /// and the estimated burning areas instead.
-pub fn Queries.control(
+priv fn query_control(
     mut q: Queries,
     a: Assets,
     observers: [bloodhound.map_control.Observer],
@@ -688,7 +688,7 @@ pub struct ReviewedCallouts {
     pub regions: Vec<bloodhound.map_space.CalloutHull>
 }
 
-pub fn ReviewedCallouts.empty() -> ReviewedCallouts {
+priv fn empty_reviewed_callouts() -> ReviewedCallouts {
     ReviewedCallouts {
         map_name: "",
         build_num: 0,
@@ -726,7 +726,7 @@ priv fn resolve_hulls_checked(regions: [bloodhound.map_space.CalloutHull], pos: 
 }
 
 /// Pin caller-reviewed custom regions to one map name, build number, and asset digests.
-pub fn ReviewedCallouts.from_regions(
+priv fn reviewed_callouts_from_regions(
     ms: bloodhound.map_space.MapSpace,
     move regions: Vec<bloodhound.map_space.CalloutHull>,
 ) -> Option<ReviewedCallouts> {
@@ -743,7 +743,7 @@ pub fn ReviewedCallouts.from_regions(
 }
 
 /// Resolve a reviewed custom region only when map identity and asset digests match.
-pub fn ReviewedCallouts.resolve(
+priv fn ReviewedCallouts.resolve(
     r: ReviewedCallouts,
     ms: bloodhound.map_space.MapSpace,
     pos: [f32; 3],
@@ -774,11 +774,11 @@ pub struct CalloutProvenance {
     pub nav_area_id: Option<u32>
 }
 
-pub fn CalloutProvenance.is_calibrated(p: CalloutProvenance) -> bool {
+priv fn is_calibrated(p: CalloutProvenance) -> bool {
     p.source == .Calibrated && p.calibrated_name.is_some()
 }
 
-pub fn CalloutProvenance.is_estimated(p: CalloutProvenance) -> bool {
+priv fn is_estimated(p: CalloutProvenance) -> bool {
     p.source == .FallbackEstimated
 }
 
@@ -805,7 +805,7 @@ priv fn level_at(ms: bloodhound.map_space.MapSpace, z: f32) -> str {
 /// 3. `ReviewedCustom` (via `ReviewedCallouts.resolve`)
 /// 4. `FallbackEstimated` (default manifest hulls / generated `area_*` names)
 /// 5. `Unknown`
-pub fn resolve_callout_provenance(
+priv fn resolve_callout_provenance(
     ms: bloodhound.map_space.MapSpace,
     nav: bloodhound.nav.Nav,
     calibration: bloodhound.map_space.CalloutCalibration,
@@ -854,7 +854,7 @@ pub fn resolve_callout_provenance(
 
 /// Resolve callout provenance for a recorded bomb event without letting coarse
 /// fallback bounds override `event.bombsite`.
-pub fn resolve_bomb_site_callout(
+priv fn resolve_bomb_site_callout(
     ms: bloodhound.map_space.MapSpace,
     nav: bloodhound.nav.Nav,
     calibration: bloodhound.map_space.CalloutCalibration,
@@ -961,7 +961,7 @@ priv fn volume_has_occupied_cells(vol: bloodhound.dynamic_scene.SmokeVoxelVolume
 
 /// Inspect one smoke entity slot at `tick` using Bloodhound's inclusive lifetime
 /// retirement (`smoke_frame_at_tick`) and checked voxel conversion (`from_voxel_frame_checked`).
-pub fn smoke_occupancy_at_tick(
+priv fn smoke_occupancy_at_tick(
     m: bloodhound.datasets.MatchData,
     entity_id: i32,
     tick: i32,
@@ -1069,7 +1069,7 @@ priv fn smoke_slots(m: bloodhound.datasets.MatchData) -> Vec<i32> {
 
 /// Summarize smoke occupancy coverage at `tick`, reporting unsupported voxel payloads
 /// separately from lifetime failures and inactive retired slots.
-pub fn smoke_coverage_at_tick(
+priv fn smoke_coverage_at_tick(
     m: bloodhound.datasets.MatchData,
     tick: i32,
     cell_size: f32,
@@ -1094,7 +1094,7 @@ pub fn smoke_coverage_at_tick(
 /// Inactive/retired smokes are ignored; confirmed occupied voxel hits return `Blocked`;
 /// unsupported payloads, missing frames, or unknown lifetimes return `Unknown` rather
 /// than fabricating a `Clear` ray.
-pub fn smoke_ray_verdict(
+priv fn smoke_ray_verdict(
     m: bloodhound.datasets.MatchData,
     tick: i32,
     start: [f32; 3],

@@ -2005,6 +2005,15 @@ pub fn Pack.open(path: str) -> Pack needs { std.sys.Fs } fails { Error } {
     parse_mapped(move map)?
 }
 
+/// Map the caller's open file so metadata and direct reads use the same pack
+/// even after a path replacement. The caller retains ownership of the descriptor.
+pub fn Pack.open_fd(fd: std.os.Fd) -> Pack needs { std.sys.Fs } fails { Error } {
+    let map = try { std.sys.Fs.mmap_ro_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot map open pack" }
+    }
+    parse_mapped(move map)?
+}
+
 /// Opens a `NADESPK` v5 container from an owned `std.bytes.Bytes` buffer (zero copy).
 priv fn pack_from_bytes(move bytes: std.bytes.Bytes) -> Pack fails { Error } {
     parse_mapped(std.ReadMap.from_bytes(move bytes))?
@@ -2125,6 +2134,14 @@ priv fn pack_collider_visibility(p: Pack) -> bloodhound.geometry.VisibilityMesh 
 /// Extracts the `GrenadeCollider` (`AWMH` v1) section directly into a Bloodhound `Mesh`.
 pub fn Pack.grenade_collider_mesh(p: Pack) -> bloodhound.geometry.Mesh fails { Error } {
     parse_awmh(p.section(.GrenadeCollider)?, "GrenadeCollider")?
+}
+
+/// Decode borrowed sections without sharing the linear Pack with a worker.
+/// Prefer the full-precision grenade collider for Follow camera clearance.
+pub fn decode_solid(grenade: [u8], collider: [u8]) -> bloodhound.geometry.Mesh {
+    if !grenade.is_empty() && (try parse_awmh(grenade, "GrenadeCollider")) is .Ok(gm) { return move gm }
+    if !collider.is_empty() && (try parse_awmh(collider, "Collider")) is .Ok(cm) { return move cm }
+    bloodhound.geometry.Mesh.empty()
 }
 
 // --- NADESPK v5 Container Writer ---

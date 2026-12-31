@@ -290,7 +290,7 @@ fn App.execute_dev_command(mut s: App, j: Lanes, cmd: DevCommand) -> DevOutcome 
                     return out
                 }
                 let dest = parse_page_slug(cmd.page) ?? .Overview
-                s.start_open(j, cmd.key.clone(), dest, 0, false)
+                s.start_open(j, cmd.key, dest, 0, false)
                 out.changed = true
                 out.message = "opening ${cmd.key}"
                 return out

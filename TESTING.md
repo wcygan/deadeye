@@ -2,13 +2,13 @@
 
 Run from the repository root on an Apple Silicon Mac with a Metal device, Xcode Command Line Tools and Blood 0.0.25. The native tests need a graphical session even in headless mode. The initial dependency fetch needs network access unless the packages are cached. Tests of actual recordings use local files you have permission to review.
 
-## Verification of the performance changes
+## Historical performance checks on M5 Max
 
 Both `blood test --all-reaching` and `blood test --release --all-reaching` passed 274 of 274 tests on the 18-core Apple M5 Max. The release run used a local recording and an isolated catalog of 11 matches. `blood check` and `blood lint` passed with zero warnings. Lint still reports advisory items. The C23 and Objective-C sources passed `-Wall -Wextra -Werror` syntax checks. The replay measurements used Metal. Vulkan was compile-checked only.
 
 The [performance report](docs/performance.md#release-checks) covers the worker, interruption and real offline review checks. The app was built directly from the checkout. The package and installation checks below describe an earlier build.
 
-## Earlier local verification for 0.1.0
+## Historical local verification for 0.1.0
 
 On an Apple Silicon Mac with macOS 26.5.2 and Blood 0.0.19, all **191 tests** passed (`blood test --release`), including the `app/pack`, `worker/s2` (bootstrap, audio/radar extractors, streaming depot fetcher, shared dependency walker), `app/onboarding_tests`, `app/smoke_sim`, `app/audio`, and `app/render3d` suites. Check, lint and the optimized build succeeded with **0 Deadeye lint findings**, and strict `-Wall -Wextra -Werror -std=c23` checks passed with 0 warnings across `native/metal/`, `native/audio.m`, and `native/vulkan/`.
 
@@ -28,23 +28,31 @@ Visible window checks included the macOS picker with one and multiple files, lau
 
 ## Build and package
 
+Start with the locked dependencies in the local Blood store. If needed, run `blood pkg fetch` once with network access. Use a fresh shell and an isolated library. These commands build the executable once and package it without local game assets.
+
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+export DEADEYE_HOME="$(mktemp -d)"
 blood --version
-blood pkg fetch
-blood check
-BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching
-blood lint
-blood build --opt 3 --lto thin -o ./deadeye
+blood check --frozen
+blood lint --frozen
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --all-reaching
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --release --all-reaching
+python3 -B -m unittest discover -s scripts -p 'test_*.py'
+just test-metal
+scripts/test-vulkan.sh
+blood build --frozen --opt 3 --lto thin -o ./deadeye
 scripts/package.sh --no-build
 codesign --verify --deep --strict --verbose=2 dist/Deadeye.app
 plutil -lint dist/Deadeye.app/Contents/Info.plist
-./deadeye --help
+test ! -e dist/Deadeye.app/Contents/Resources/maps
+export DEADEYE_EXE="$PWD/dist/Deadeye.app/Contents/MacOS/Deadeye"
+"$DEADEYE_EXE" --help
 ```
 
-The [package script](scripts/package.sh) normally checks and builds the executable before assembling the bundle. Use `--no-build` only after building it. Pass `--maps "$HOME/Maps"` to include authorized, per-map radar artwork for personal use. The default bundle contains Deadeye’s own artwork and looks for locally installed [map files](docs/guide.md#map-files). Without them, 2D and 3D show the setup panel. The 3D renderer also needs geometry. The bundle is ad hoc signed. Distribution signing and notarization are separate work.
+The [package script](scripts/package.sh) normally checks and rebuilds the executable. Only use `--no-build` immediately after a successful build. Omit `--maps` for the default bundle, which uses Deadeye’s own artwork and looks for locally installed [map files](docs/guide.md#map-files). Without them, 2D and 3D show the setup panel. The 3D renderer also needs geometry. The bundle is ad hoc signed. Distribution signing and notarization are separate work.
 
-Check that [package.blood](package.blood), [package.lock](package.lock) and the revision in [worker/cache.blood](worker/cache.blood) agree. A dependency update needs a cache compatibility decision and a repeat of the real-file and offline checks. Never edit the package cache to fix a dependency.
+Keep the absolute `DEADEYE_EXE` above for the [foundations checks](#foundations-checks) to exercise the signed bundle. Check that [package.blood](package.blood), [package.lock](package.lock) and the revision in [worker/cache.blood](worker/cache.blood) agree. A dependency update needs a cache compatibility decision and a repeat of the real-file and offline checks. Never edit the package cache to fix a dependency.
 
 ## Exercise actual recordings
 
@@ -56,7 +64,7 @@ export DEADEYE_EXE="$PWD/dist/Deadeye.app/Contents/MacOS/Deadeye"
 BLOOD_NO_VERDICT_CACHE=1 DEADEYE_TEST_DEMO="$demo" \
   blood test --release --show-output --timeout 120
 BLOOD_NO_VERDICT_CACHE=1 DEADEYE_PACKS_DIR="/path/to/packs" \
-  blood test --show-output -k pack
+  blood test --frozen --show-output -k pack
 BLOOD_NO_VERDICT_CACHE=1 DEADEYE_PACKS_DIR="/path/to/packs" \
   blood test --show-output -k render3d
 BLOOD_NO_VERDICT_CACHE=1 DEADEYE_LIBRARY_BENCH=10000 \
@@ -68,6 +76,8 @@ scripts/test-interruption.sh "$demo"
 sandbox-exec -p '(version 1)(allow default)(deny network*)' \
   env DEADEYE_PACKS_DIR="/path/to/packs" "$DEADEYE_EXE" --fetch-maps de_mirage --out "$(mktemp -d)"
 ```
+
+For the real-pack test, set `DEADEYE_PACKS_DIR` to the folder containing all seven map packs and the shared player, viewmodel and effects packs. Run the same command for each available layout. Map textures can be local or reference `shared/textures.pack`. The test resolves mip 0 of every texture in both layouts. It validates a present archive and samples its content keys, and fails on any unresolved shared reference.
 
 The default suite uses generated fixtures. The opt-in tests exercise the actual parser and cache in private temporary libraries. See the [score example](docs/metrics.md#check-a-recording). The cache bypass matters when changing inputs between runs.
 
@@ -93,12 +103,13 @@ The default suite uses generated fixtures. The opt-in tests exercise the actual 
 Run from the repository root with `just` and Python 3 on macOS. Use a folder of distinct recordings and one complete demo from that folder. Recovery runs without a window. Soak and the full comparison need an active desktop, at least two rounds, a first-player death, and matching radar and High 3D assets. Set `DEADEYE_MAPS` and `DEADEYE_PACKS_DIR` to your local asset folders.
 
 ```sh
+export DEADEYE_EXE="$PWD/dist/Deadeye.app/Contents/MacOS/Deadeye"
 just recovery "$demo"
 just soak "$demo"         # 3 warmup cycles, then 12 measured cycles
 just soak "$demo" 1200    # extended run, minimum 9 measured cycles
 ```
 
-Each recipe builds one temporary optimized release and uses disposable libraries. Set `DEADEYE_EXE` only to test a specific prebuilt executable. The [runner](scripts/test-foundations.sh) stops on the first failing stage.
+Each recipe uses disposable libraries. If `DEADEYE_EXE` is unset, it builds a temporary optimized release. The [runner](scripts/test-foundations.sh) stops on the first failing stage.
 
 Record a baseline **once from a reference release** with the current measurement scripts. Use a fresh private directory outside the checkout. Keep the corpus, demo, machine, assets, display and power conditions the same for the candidate.
 
@@ -106,11 +117,11 @@ Record a baseline **once from a reference release** with the current measurement
 run_dir="$(mktemp -d)"
 baseline="$run_dir/reference"
 DEADEYE_EXE="$reference_exe" scripts/perf-gate.sh --record "$baseline" "$folder" "$demo"
-unset DEADEYE_EXE
+export DEADEYE_EXE="$PWD/dist/Deadeye.app/Contents/MacOS/Deadeye"
 just foundations "$folder" "$demo" "$baseline"
 ```
 
-The full run requires a prior baseline including both populated libraries. It runs recovery, Python tests for the comparison and soak logic, the Settings storage review, the default replay soak and the [full performance comparison](#performance-regression-checks). It never records a replacement baseline. Keep the standalone offline review below as a separate release check.
+The full run requires a prior baseline including both populated libraries. It runs recovery, all `scripts/test_*.py` unit tests including the Metal pass and upload analyzers, the Settings storage review, the default replay soak and the [full performance comparison](#performance-regression-checks). It never records a replacement baseline. Keep the standalone offline review below as a separate release check.
 
 ### What the recovery and storage tests cover
 
@@ -179,9 +190,24 @@ Choose `radar`, `follow` or `eyes` with a `-live`, `-1x` or `-2x` suffix. Use an
 
 A metric fails if a strict majority of pairs exceed its limit. The limits allow 10% more latency, 5% more peak resident memory and no increase in allocations, allocated bytes or hitches. Dropped frames, missing measurements and incompatible workloads fail the diagnostic. A passing diagnostic can help isolate timing noise. **It does not override a failed release check.** Repeat the full comparison against the original reference after investigating the cause.
 
+## Metal renderer checks
+
+Run `just test-metal` on macOS 15 or later with Metal 3. The [runner](scripts/test-metal.sh) builds the standalone checks in a private temporary directory with warnings treated as errors, runs them with `MTL_DEBUG_LAYER=1` and removes the binaries on exit. It needs no app bundle, map assets or existing library.
+
+- [Blend](scripts/test-blend.m) compares the production shader with full lighting at 1× and 4× MSAA, including transparent texels and tiny positive alpha.
+- [Hi-Z](scripts/test-hiz.m) checks every first-level depth value against a CPU reference and reuses one indirect command buffer across temporary camera-cut depth and final visibility passes.
+- [Uploads](scripts/test-uploads.m) reads synthetic geometry, padded mips, cube arrays, a compressed lightmap and pitched 3D probes back from the GPU. It checks direct and mapped uploads, invalid ranges, early EOF, context reuse and release of both staging slots. Overwriting each shared texture’s source immediately exercises the copy path, including oversized inputs.
+- [Recovery](scripts/test-metal-recovery.m) exercises the renderer after a resource allocation failure.
+
+For a real pack, [profile Metal startup](docs/performance.md#profile-metal-startup) in an isolated library. Use the same match and camera for each launch. Check that a valid saved sidecar is reused on the next launch.
+
+## Vulkan smoke check
+
+Run [`scripts/test-vulkan.sh`](scripts/test-vulkan.sh) with C23 Clang. It links the renderer symbols imported by Blood and checks upload and recovery behavior with a fake Vulkan dispatch table. No Vulkan SDK or device is required. Live driver and window tests still require Linux or Windows hardware.
+
 ## Rendering and timing
 
-Use an empty test library for UI experiments. Captures include player names. Keep them private. Each `--capture` requires a new, writable PNG path. The command-line importer prints local content keys and scores to standard error.
+Use an empty test library for UI experiments. `--benchmark`, `--pace` and `--capture` use cached avatars or the usual placeholder and skip avatar downloads. Captures include player names. Keep them private. Each `--capture` requires a new, writable PNG path. The command-line importer prints local content keys and scores to standard error.
 
 ```sh
 scratch="$(mktemp -d)"

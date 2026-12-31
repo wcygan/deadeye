@@ -487,7 +487,8 @@ void deye_vk_destroy_image(DeyeVkDevice *d, DeyeVkImage *img) {
         CloseHandle((HANDLE)(uintptr_t)img->export_win32_handle);
     }
 #else
-    if (img->export_fd >= 0) {
+    // Empty images in a calloc'd context have export_fd == 0 and own no fd.
+    if (img->image && img->export_fd >= 0) {
         close(img->export_fd);
     }
 #endif
@@ -1589,6 +1590,32 @@ VkDescriptorSet deye_vk_alloc_frame_set(DeyeVkContext *ctx, uint32_t slot, VkDes
 // Public C ABI Lifecycle & Configuration
 // -----------------------------------------------------------------------------
 
+void deye_m3_prefetch(const uint8_t *data, size_t len) {
+    (void)data; (void)len;
+}
+
+uint64_t deye_m3_map_stage(uint64_t start_ns, const uint8_t *label, size_t len) {
+    (void)start_ns; (void)label; (void)len;
+    return 0;
+}
+
+// Only the active map is resident on Vulkan. Report misses to Blood so it
+// never treats CPU metadata as a live set of GPU allocations.
+uint64_t deye_m3_activate_cached_map(uint64_t host, uint64_t map_key) {
+    (void)host; (void)map_key;
+    return 0;
+}
+
+void deye_m3_cache_current_map(uint64_t host, uint64_t map_key) {
+    (void)host; (void)map_key;
+}
+
+void deye_m3_trim_cached_maps(uint64_t host, uint64_t budget, uint64_t incoming,
+                              uint64_t *keys, size_t count) {
+    (void)host; (void)budget; (void)incoming;
+    if (keys) for (size_t i = 0; i < count; i++) keys[i] = 0;
+}
+
 void deye_m3_warm(const char *cache_dir, size_t cache_dir_len) {
     (void)vk_shared_device(cache_dir, cache_dir_len);
 }
@@ -1739,7 +1766,10 @@ uint64_t deye_m3_create(uint64_t host, const char *cache_dir, size_t cache_dir_l
     }
 
     g_contexts[free_idx] = ctx;
-    deye_vk_make_defaults(ctx);
+    if (!deye_vk_make_defaults(ctx)) {
+        deye_m3_release(host);
+        return 0;
+    }
     return 1;
 
 fail:
@@ -1752,8 +1782,14 @@ void deye_m3_reset_map(uint64_t host) {
     DeyeVkContext *ctx = deye_vk_lookup(host);
     if (!ctx) return;
     DeyeVkDevice *d = ctx->dev;
-    deye_vk_flush_uploads(ctx, true);
-    (void)d->vk.DeviceWaitIdle(d->device);
+    bool uploaded = deye_vk_flush_uploads(ctx, true);
+    ctx->upload_failed = d->vk.DeviceWaitIdle(d->device) != VK_SUCCESS;
+    ctx->upload_pending = false;
+    ctx->upload_recording = false;
+    ctx->explicit_upload_batch = false;
+    if (!ctx->upload_failed && ctx->smoke_writes) deye_vk_discard_smoke(ctx);
+    if (!ctx->upload_failed && !uploaded) deye_vk_destroy_image(d, &ctx->smoke_volumes[0]);
+    ctx->upload_staging_head = 0;
 
     deye_vk_destroy_buffer(d, &ctx->geom_buf);
     deye_vk_destroy_buffer(d, &ctx->slots_buf);

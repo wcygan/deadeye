@@ -2263,7 +2263,11 @@ priv layer FixtureValve(dir: str): depotfetch.Valve needs { std.sys.Fs } {
             let to = std.path.join(plan.dir, file.path)
             try {
                 let source = std.sys.Fs.read(std.path.join(dir, file.path))?
-                std.sys.Fs.make_dir_all(std.path.parent(to) ?? plan.dir.clone())?
+                if (try std.path.parent(to)) is .Ok(parent) {
+                    std.sys.Fs.make_dir_all(parent)?
+                } else {
+                    std.sys.Fs.make_dir_all(plan.dir)?
+                }
                 let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .ReadWriteCreateNoFollow, 0o600)?
                 defer std.sys.Fs.close_quiet(move fd)
                 std.sys.Fs.truncate(fd, file.size)?

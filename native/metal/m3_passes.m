@@ -12,6 +12,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#import "m3_pass_profile.h"
 
 typedef struct {
     float dims[4];
@@ -75,8 +76,15 @@ typedef struct {
     float eye[4];
     float planes[6][4];
     uint32_t meta[4]; // [draw_count, hiz_w, hiz_h, max_mip]
-    uint32_t flags[4]; // [hiz_enabled, 0, 0, 0]
+    uint32_t flags[4]; // [hiz_enabled, cut_seed, 0, 0]
 } M3GpuCullUniform;
+
+typedef enum {
+    M3CullFrustum,
+    M3CullPreviousDepth,
+    M3CullCutSeed,
+    M3CullCutDepth,
+} M3CullMode;
 
 static void m3_extract_frustum_planes(const float m[16], float planes[6][4]) {
     // Column-major 4x4 matrix m: row r is {m[r], m[4+r], m[8+r], m[12+r]}.
@@ -223,15 +231,16 @@ static void m3_bind_world_common(DYE3Context *ctx, id<MTLRenderCommandEncoder> e
     m3_make_bindless_resident(ctx, enc);
 }
 
-static inline void m3_bucket_push(uint32_t **buf, size_t *count, size_t *cap, uint32_t val) {
+static inline BOOL m3_bucket_push(uint32_t **buf, size_t *count, size_t *cap, uint32_t val) {
     if (*count >= *cap) {
         size_t nc = (*cap > 0) ? (*cap * 2u) : 128u;
         uint32_t *nb = (uint32_t *)realloc(*buf, nc * sizeof(uint32_t));
-        if (!nb) return;
+        if (!nb) return NO;
         *buf = nb;
         *cap = nc;
     }
     (*buf)[(*count)++] = val;
+    return YES;
 }
 
 static inline float m3_clamp01(float v) {
@@ -310,24 +319,25 @@ static void m3_dispatch_2d(id<MTLComputeCommandEncoder> comp, uint32_t w, uint32
     [comp dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
-static void m3_encode_gpu_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
-                               const DeyeM3FrameUniform *wf, const float cullVP[16],
-                               uint32_t slot, BOOL enableHiz) {
+static BOOL m3_encode_gpu_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd, DYE3PassProfile *profile,
+                               const DeyeM3FrameUniform *wf, uint32_t slot, M3CullMode mode) {
     DYE3Program *p = ctx->program;
     M3GpuCullUniform gu;
     memcpy(gu.view_proj, wf->view_proj, 64);
-    memcpy(gu.prev_vp, cullVP, 64);
+    memcpy(gu.prev_vp, mode == M3CullPreviousDepth ? ctx->prevViewProj : wf->view_proj, 64);
     gu.eye[0] = wf->eye[0]; gu.eye[1] = wf->eye[1]; gu.eye[2] = wf->eye[2]; gu.eye[3] = 1.0f;
     m3_extract_frustum_planes(wf->view_proj, gu.planes);
     gu.meta[0] = ctx->mapOrderTotal;
     gu.meta[1] = ctx->hizW;
     gu.meta[2] = ctx->hizH;
     gu.meta[3] = (ctx->hizMipCount > 0u) ? (ctx->hizMipCount - 1u) : 0u;
-    gu.flags[0] = enableHiz ? 1u : 0u;
-    gu.flags[1] = 0u; gu.flags[2] = 0u; gu.flags[3] = 0u;
+    gu.flags[0] = mode == M3CullPreviousDepth || mode == M3CullCutDepth;
+    gu.flags[1] = mode == M3CullCutSeed;
+    gu.flags[2] = 0u;
+    gu.flags[3] = 0u;
 
-    id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
-    if (!comp) return;
+    id<MTLComputeCommandEncoder> comp = m3_compute_pass(cmd, profile, "cull_icb");
+    if (!comp) return NO;
     [comp setComputePipelineState:p->cullAndEncodeIcbPipe];
     [comp useResource:ctx->mapIcb[slot] usage:MTLResourceUsageWrite];
     [comp setBytes:&gu length:sizeof(gu) atIndex:0];
@@ -337,14 +347,15 @@ static void m3_encode_gpu_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
     [comp setBuffer:ctx->mapIcbArgBuf[slot] offset:0 atIndex:4];
     [comp setBuffer:ctx->geomBuf offset:0 atIndex:5];
     [comp setBuffer:ctx->hizStatsBuf[slot] offset:0 atIndex:6];
-    [comp setTexture:ctx->hizPyramid atIndex:0];
+    [comp setTexture:ctx->hizPyramid ?: ctx->defWhite2D atIndex:0];
     const uint32_t tg = 64u;
     [comp dispatchThreadgroups:MTLSizeMake((ctx->mapOrderTotal + tg - 1u) / tg, 1, 1)
          threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     [comp endEncoding];
+    return YES;
 }
 
-static void m3_encode_hiz_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
+static BOOL m3_encode_hiz_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd, DYE3PassProfile *profile,
                                const DeyeM3FrameUniform *wf, const float cullVP[16],
                                uint32_t slot, uint32_t totalWorldDraws, id<MTLBuffer> visBuf) {
     DYE3Program *p = ctx->program;
@@ -355,8 +366,8 @@ static void m3_encode_hiz_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
     hu.meta[1] = ctx->hizW;
     hu.meta[2] = ctx->hizH;
     hu.meta[3] = (ctx->hizMipCount > 0u) ? (ctx->hizMipCount - 1u) : 0u;
-    id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
-    if (!comp) return;
+    id<MTLComputeCommandEncoder> comp = m3_compute_pass(cmd, profile, "cull_indirect");
+    if (!comp) return NO;
     [comp setComputePipelineState:p->hizCullBatchesPipe];
     [comp setBytes:&hu length:sizeof(hu) atIndex:0];
     [comp setBuffer:visBuf offset:0 atIndex:1];
@@ -369,33 +380,32 @@ static void m3_encode_hiz_cull(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
     [comp dispatchThreadgroups:MTLSizeMake((totalWorldDraws + tg - 1u) / tg, 1, 1)
          threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     [comp endEncoding];
+    return YES;
 }
 
-// Conservative depth-only opaque occluder pass for camera cuts / frame 0.
-// Never touches color targets, fragment shaders, or Pass 5 state so rendered
-// pixels remain bit-exact while restoring ~80% Hi-Z occlusion culling immediately.
-static void m3_encode_cut_depth_pass(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
+// Temporary opaque depth only. The prepass or forward pass clears depth again.
+static BOOL m3_encode_cut_depth_pass(DYE3Context *ctx, id<MTLCommandBuffer> cmd, DYE3PassProfile *profile,
                                      const DeyeM3FrameUniform *wf, uint32_t slot, int msaaIdx,
                                      BOOL gpuDriven, const M3DrawRange stageOpaque[2]) {
     DYE3Program *p = ctx->program;
-    if (!p->depthOnlyPipe[msaaIdx] || !ctx->slotsBuf || !ctx->geomBuf) return;
+    if (!p->depthOnlyPipe[msaaIdx] || !ctx->slotsBuf || !ctx->geomBuf) return NO;
     MTLRenderPassDescriptor *dp = [MTLRenderPassDescriptor renderPassDescriptor];
     if (msaaIdx == 1) {
-        if (!ctx->skyDepthMsaa || !ctx->hizDepth1x) return;
+        if (!ctx->skyDepthMsaa || !ctx->hizDepth1x) return NO;
         dp.depthAttachment.texture = ctx->skyDepthMsaa;
         dp.depthAttachment.resolveTexture = ctx->hizDepth1x;
         dp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterMin;
         dp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
     } else {
-        if (!ctx->msaaDepth) return;
+        if (!ctx->msaaDepth) return NO;
         dp.depthAttachment.texture = ctx->msaaDepth;
         dp.depthAttachment.storeAction = MTLStoreActionStore;
     }
     dp.depthAttachment.loadAction = MTLLoadActionClear;
     dp.depthAttachment.clearDepth = 0.0;
 
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:dp];
-    if (!enc) return;
+    id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, dp, profile, "cut_depth");
+    if (!enc) return NO;
     [enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [enc setDepthStencilState:p->dsReversedGreaterWrite];
     [enc setRenderPipelineState:p->depthOnlyPipe[msaaIdx]];
@@ -412,45 +422,47 @@ static void m3_encode_cut_depth_pass(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
                            ctx->stageBucketCount[DEYE_M3_STAGE_OPAQUE]);
     }
     [enc endEncoding];
+    return YES;
 }
 
-static void m3_build_hiz_pyramid(DYE3Context *ctx, id<MTLCommandBuffer> cmd, id<MTLTexture> srcDepthTex, int mode) {
+static BOOL m3_build_hiz_pyramid(DYE3Context *ctx, id<MTLCommandBuffer> cmd, DYE3PassProfile *profile, id<MTLTexture> srcDepthTex, int mode) {
     // mode: 0 = R32Float 1x, 1 = Depth32Float 1x (hizDepth1x / msaaDepth 1x), 2 = Depth32Float MSAA4
-    if (!ctx->hizPyramid || ctx->hizMipCount == 0 || !ctx->hizMipViews[0] || !srcDepthTex) return;
+    if (!ctx->hizPyramid || !srcDepthTex || !ctx->hizMipCount || ctx->hizMipCount > 12u) return NO;
+    for (uint32_t m = 0; m < ctx->hizMipCount; ++m) {
+        if (!ctx->hizMipViews[m]) return NO;
+    }
     DYE3Program *p = ctx->program;
-    id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
-    if (!comp) return;
+    const BOOL spd = mode == 1 && ctx->hizMipCount <= 11u && p->hizSpdTopPipe && p->hizSpdTailPipe;
+    id<MTLComputePipelineState> first = mode == 2 ? p->hizBuildMip0Msaa4Pipe :
+                                        mode == 1 ? p->hizBuildMip0Depth1xPipe : p->hizBuildMip01xPipe;
+    if (!spd && (!first || !p->hizDownsamplePipe)) return NO;
+    id<MTLComputeCommandEncoder> comp = m3_compute_pass(cmd, profile, "hiz");
+    if (!comp) return NO;
     // 2-pass SPD path for Depth32Float 1x when mipCount <= 11 (collapses 11 barriers -> 2!).
-    if (mode == 1 && ctx->hizMipCount <= 11u && p->hizSpdTopPipe && p->hizSpdTailPipe) {
+    if (spd) {
         uint32_t meta[4] = {ctx->hizMipCount, 0u, 0u, 0u};
         [comp setComputePipelineState:p->hizSpdTopPipe];
         [comp setBytes:meta length:sizeof(meta) atIndex:0];
         [comp setTexture:srcDepthTex atIndex:0];
         for (uint32_t m = 0; m < 6u; m++) {
-            [comp setTexture:(m < ctx->hizMipCount && ctx->hizMipViews[m]) ? ctx->hizMipViews[m] : ctx->hizMipViews[0] atIndex:1 + m];
+            [comp setTexture:m < ctx->hizMipCount ? ctx->hizMipViews[m] : ctx->hizMipViews[0] atIndex:1 + m];
         }
         MTLSize tg = MTLSizeMake(16, 16, 1);
         MTLSize grid = MTLSizeMake((ctx->hizW + 31u) / 32u, (ctx->hizH + 31u) / 32u, 1);
         [comp dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-        if (ctx->hizMipCount > 6u && ctx->hizMipViews[5]) {
+        if (ctx->hizMipCount > 6u) {
             [comp setComputePipelineState:p->hizSpdTailPipe];
             [comp setBytes:meta length:sizeof(meta) atIndex:0];
             [comp setTexture:ctx->hizMipViews[5] atIndex:0];
             for (uint32_t m = 6u; m < 11u; m++) {
-                [comp setTexture:(m < ctx->hizMipCount && ctx->hizMipViews[m]) ? ctx->hizMipViews[m] : ctx->hizMipViews[5] atIndex:1 + (m - 6u)];
+                [comp setTexture:m < ctx->hizMipCount ? ctx->hizMipViews[m] : ctx->hizMipViews[5] atIndex:1 + (m - 6u)];
             }
             [comp dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:tg];
         }
         [comp endEncoding];
-        return;
+        return YES;
     }
-    if (mode == 2) {
-        [comp setComputePipelineState:p->hizBuildMip0Msaa4Pipe];
-    } else if (mode == 1) {
-        [comp setComputePipelineState:p->hizBuildMip0Depth1xPipe];
-    } else {
-        [comp setComputePipelineState:p->hizBuildMip01xPipe];
-    }
+    [comp setComputePipelineState:first];
     [comp setTexture:srcDepthTex atIndex:0];
     [comp setTexture:ctx->hizMipViews[0] atIndex:1];
     m3_dispatch_2d(comp, ctx->hizW, ctx->hizH, 8, 8);
@@ -465,9 +477,10 @@ static void m3_build_hiz_pyramid(DYE3Context *ctx, id<MTLCommandBuffer> cmd, id<
         m3_dispatch_2d(comp, mw, mh, 8, 8);
     }
     [comp endEncoding];
+    return YES;
 }
 
-static void m3_draw_fire_and_post_smoke(DYE3Context *ctx, id<MTLCommandBuffer> cmd,
+static void m3_draw_fire_and_post_smoke(DYE3Context *ctx, id<MTLCommandBuffer> cmd, DYE3PassProfile *profile,
                                         id<MTLTexture> colorTarget, id<MTLTexture> sceneDepth1x,
                                         id<MTLTexture> smokeDepthTex,
                                         const DeyeM3DrawParams *params, uint32_t ringSlot) {
@@ -483,7 +496,7 @@ static void m3_draw_fire_and_post_smoke(DYE3Context *ctx, id<MTLCommandBuffer> c
     rp.colorAttachments[0].texture = colorTarget;
     rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+    id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, rp, profile, "fire_overlay");
     if (!enc) return;
     [enc setCullMode:MTLCullModeNone];
 
@@ -581,19 +594,21 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         if (ctx->slotCmd[slot] && ctx->slotFence[slot] > 0 && ctx->ringEvent.signaledValue < ctx->slotFence[slot]) {
             [ctx->slotCmd[slot] waitUntilCompleted];
         }
+        if (ctx->slotCmd[slot].status == MTLCommandBufferStatusError) ctx->hizValid = NO;
         ctx->slotCmd[slot] = nil;
         // Release textures retired when this slot was last active (guaranteed unused now!).
         if (ctx->retiredTex[slot].count > 0) [ctx->retiredTex[slot] removeAllObjects];
 
         // Flush any queued map/texture upload blits asynchronously on the same queue (FIFO before frame, zero CPU stall).
         deye_m3_flush_uploads(ctx, NO);
-        if (ctx->tex2dTableDirty[slot]) deye_m3_rebuild_tex2d_table_slot(ctx, slot);
-        if (ctx->parallaxTableDirty) deye_m3_rebuild_parallax_table(ctx);
+        if (ctx->tex2dTableDirty[slot] && !deye_m3_rebuild_tex2d_table_slot(ctx, slot)) return 0;
+        if (ctx->parallaxTableDirty && !deye_m3_rebuild_parallax_table(ctx)) return 0;
 
         DYE3Program *p = ctx->program;
         id<MTLDevice> dev = p->device;
         id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
         if (!cmd) return 0;
+        DYE3PassProfile *profile = m3_pass_profile(ctx, slot, YES);
 
         // Upload dynamic per-frame buffers into this ring slot (zero stall across frames).
         id<MTLBuffer> bonesBuf = (params->bones && params->bone_matrix_count > 0)
@@ -629,14 +644,12 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             ctx->skyBucketCount[s][0] = 0;
             ctx->skyBucketCount[s][1] = 0;
         }
-        const BOOL gpuDriven = ((params->flags & DEYE_M3_DRAW_GPU_DRIVEN) != 0u) &&
-                               ctx->mapOrderTotal > 0u &&
-                               ctx->mapOrderBuf != nil &&
-                               ctx->batchesBuf != nil &&
-                               ctx->batchBoundsBuf != nil &&
-                               ctx->mapIcb[slot] != nil &&
-                               ctx->mapIcbArgBuf[slot] != nil &&
-                               p->cullAndEncodeIcbPipe != nil;
+        const BOOL gpuDriven = (params->flags & DEYE_M3_DRAW_GPU_DRIVEN) != 0u;
+        // The caller omits the CPU visibility list in this mode. Never
+        // present an empty map as a successful fallback.
+        if (gpuDriven && (!ctx->mapOrderTotal || !ctx->mapOrderBuf || !ctx->batchesBuf ||
+            !ctx->batchBoundsBuf || !ctx->mapIcb[slot] || !ctx->mapIcbArgBuf[slot] ||
+            !p->cullAndEncodeIcbPipe)) return 0;
 
         const size_t visCount = (!gpuDriven && params->visible_batches && ctx->batches) ? params->visible_batch_count : 0;
         const size_t skyVisCount = (hasSkybox && params->visible_sky_batches && ctx->batches) ? params->visible_sky_batch_count : 0;
@@ -649,7 +662,8 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                 uint32_t st = b->stage;
                 if (st < DEYE_M3_NUM_STAGES) {
                     int cull = (b->flags & DEYE_M3_BATCH_DOUBLE_SIDED) ? 1 : 0;
-                    m3_bucket_push(&ctx->stageBuckets[st][cull], &ctx->stageBucketCount[st][cull], &ctx->stageBucketCap[st][cull], bi);
+                    if (!m3_bucket_push(&ctx->stageBuckets[st][cull], &ctx->stageBucketCount[st][cull],
+                                        &ctx->stageBucketCap[st][cull], bi)) return 0;
                 }
             }
         }
@@ -662,7 +676,8 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                 uint32_t st = b->stage;
                 if (st < 4u) {
                     int cull = (b->flags & DEYE_M3_BATCH_DOUBLE_SIDED) ? 1 : 0;
-                    m3_bucket_push(&ctx->skyBuckets[st][cull], &ctx->skyBucketCount[st][cull], &ctx->skyBucketCap[st][cull], bi);
+                    if (!m3_bucket_push(&ctx->skyBuckets[st][cull], &ctx->skyBucketCount[st][cull],
+                                        &ctx->skyBucketCap[st][cull], bi)) return 0;
                 }
             }
         }
@@ -700,6 +715,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             ? ((ctx->mapStageCount[DEYE_M3_STAGE_OPAQUE][0] + ctx->mapStageCount[DEYE_M3_STAGE_OPAQUE][1]) > 0u)
             : ((ctx->stageBucketCount[DEYE_M3_STAGE_OPAQUE][0] + ctx->stageBucketCount[DEYE_M3_STAGE_OPAQUE][1]) > 0u);
         BOOL cutFrameHiz = hasHizBounds && !hizActive && cutDepthReady && cutHasOpaque;
+        BOOL cutSeedReady = !gpuDriven;
 
         id<MTLBuffer> hizIndirectBuf = nil;
         id<MTLBuffer> cutVisBuf = nil;
@@ -708,7 +724,11 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         // that a different in-flight slot could still be incrementing.
         memset(ctx->hizStatsBuf[slot].contents, 0, 16);
         if (gpuDriven) {
-            m3_encode_gpu_cull(ctx, cmd, &wf, ctx->prevViewProj, slot, hizActive);
+            if (cutFrameHiz) {
+                cutSeedReady = m3_encode_gpu_cull(ctx, cmd, profile, &wf, slot, M3CullCutSeed);
+            } else if (!m3_encode_gpu_cull(ctx, cmd, profile, &wf, slot, hizActive ? M3CullPreviousDepth : M3CullFrustum)) {
+                return 0;
+            }
         } else if (hizActive || cutFrameHiz) {
             uint32_t totalWorldDraws = 0;
             for (uint32_t s = 0; s < DEYE_M3_NUM_STAGES; s++) {
@@ -745,8 +765,8 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                     }
                     if (visBuf && ctx->dynIndirectArgs[slot]) {
                         if (hizActive) {
-                            m3_encode_hiz_cull(ctx, cmd, &wf, ctx->prevViewProj, slot, totalWorldDraws, visBuf);
-                            hizIndirectBuf = ctx->dynIndirectArgs[slot];
+                            if (m3_encode_hiz_cull(ctx, cmd, profile, &wf, ctx->prevViewProj, slot, totalWorldDraws, visBuf))
+                                hizIndirectBuf = ctx->dynIndirectArgs[slot];
                         } else {
                             cutVisBuf = visBuf;
                             cutTotalWorldDraws = totalWorldDraws;
@@ -771,7 +791,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             sp.depthAttachment.loadAction = MTLLoadActionClear;
             sp.depthAttachment.storeAction = MTLStoreActionStore;
             sp.depthAttachment.clearDepth = 1.0;
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:sp];
+            id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, sp, profile, "shadow");
             [enc setDepthStencilState:p->dsShadowLessWrite];
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
             [enc setCullMode:MTLCullModeBack];
@@ -839,7 +859,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             skp.depthAttachment.storeAction = MTLStoreActionDontCare;
             skp.depthAttachment.clearDepth = 0.0;
 
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:skp];
+            id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, skp, profile, "sky");
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
             [enc setDepthStencilState:p->dsNone];
             [enc setCullMode:MTLCullModeNone];
@@ -865,17 +885,19 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         // =====================================================================
         // PASS 2b (Camera Cut / Frame 0): Conservative Depth-Only Two-Phase Hi-Z
         // =====================================================================
-        // Runs after Pass 2 so memoryless 4x skyDepthMsaa is free, and before
-        // Pass 3/5 so all downstream passes stay bit-exact while culling ~80%
-        // of occluded world batches on the very first frame after a camera cut.
+        // Sky has finished using the memoryless depth target. Never execute
+        // the temporary occluder list in a normal render pass, even on error.
         id<MTLTexture> sceneDepth1x = (msaaIdx == 1) ? ctx->hizDepth1x : ctx->msaaDepth;
-        if (cutFrameHiz && sceneDepth1x) {
-            m3_encode_cut_depth_pass(ctx, cmd, &wf, slot, msaaIdx, gpuDriven, stageRanges[DEYE_M3_STAGE_OPAQUE]);
-            m3_build_hiz_pyramid(ctx, cmd, sceneDepth1x, 1);
+        if (cutFrameHiz) {
+            const BOOL haveDepth = cutSeedReady && sceneDepth1x &&
+                m3_encode_cut_depth_pass(ctx, cmd, profile, &wf, slot, msaaIdx, gpuDriven, stageRanges[DEYE_M3_STAGE_OPAQUE]) &&
+                m3_build_hiz_pyramid(ctx, cmd, profile, sceneDepth1x, 1);
             if (gpuDriven) {
-                m3_encode_gpu_cull(ctx, cmd, &wf, wf.view_proj, slot, YES);
-            } else if (cutVisBuf && cutTotalWorldDraws > 0) {
-                m3_encode_hiz_cull(ctx, cmd, &wf, wf.view_proj, slot, cutTotalWorldDraws, cutVisBuf);
+                // Rebuild every ICB entry. Without usable depth, frustum culling alone is safe.
+                if (!m3_encode_gpu_cull(ctx, cmd, profile, &wf, slot, haveDepth ? M3CullCutDepth : M3CullFrustum))
+                    return 0;
+            } else if (haveDepth && cutVisBuf && cutTotalWorldDraws > 0 &&
+                       m3_encode_hiz_cull(ctx, cmd, profile, &wf, wf.view_proj, slot, cutTotalWorldDraws, cutVisBuf)) {
                 hizIndirectBuf = ctx->dynIndirectArgs[slot];
             }
         }
@@ -904,7 +926,8 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             }
             pp.depthAttachment.clearDepth = 0.0;
 
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pp];
+            id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, pp, profile, "prepass");
+            if (!enc) return 0;
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
             [enc setDepthStencilState:p->dsReversedGreaterWrite];
             if (ctx->batches && ctx->geomBuf && ctx->slotsBuf && ctx->materialsBuf) {
@@ -940,7 +963,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             // =================================================================
             // PASS 4: Compute Normal Resolve + Intel XeGTAO + Cross-Bilateral Denoise
             // =================================================================
-            id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
+            id<MTLComputeCommandEncoder> comp = m3_compute_pass(cmd, profile, "gtao");
             [comp setComputePipelineState:(msaaIdx == 1) ? p->resolveMsaa4Pipe : p->resolve1xPipe];
             [comp setTexture:ctx->msaaDepth atIndex:0];
             [comp setTexture:ctx->msaaNormal atIndex:1];
@@ -1017,7 +1040,8 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             }
             fp.depthAttachment.clearDepth = 0.0;
 
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:fp];
+            id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, fp, profile, "forward");
+            if (!enc) return 0;
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
 
             // 5a. Forward PBR Map Opaque & Mask FIRST (invariant Equal-Z zero overdraw when prepass ran;
@@ -1047,7 +1071,8 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                         [enc useResource:ctx->geomBuf usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
                     }
                     if (nOp > 0) {
-                        [enc setRenderPipelineState:p->mapPipe[msaaIdx][0]];
+                        const BOOL useDirectOpaque = !runPrepass && msaaIdx == 1 && wf.quality_flags[1] == 0u && p->mapOpaqueDirectPipe;
+                        [enc setRenderPipelineState:useDirectOpaque ? p->mapOpaqueDirectPipe : p->mapPipe[msaaIdx][0]];
                         [enc setDepthStencilState:runPrepass ? p->dsReversedEqualNoWrite : p->dsReversedGreaterWrite];
                         if (gpuDriven) m3_icb_draw_stage(ctx, enc, slot, 0);
                         else m3_draw_stage_cull(ctx, enc, hizIndirectBuf, stageRanges[0], ctx->stageBuckets[0], ctx->stageBucketCount[0]);
@@ -1223,30 +1248,24 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         }
 
         // Build Hi-Z min-depth pyramid for NEXT frame's GPU occlusion culling (only when batch bounds uploaded!).
-        if (hasHizBounds && sceneDepth1x) {
-            m3_build_hiz_pyramid(ctx, cmd, sceneDepth1x, 1);
-            memcpy(ctx->prevViewProj, wf.view_proj, 64);
-            ctx->prevEye[0] = wf.eye[0]; ctx->prevEye[1] = wf.eye[1]; ctx->prevEye[2] = wf.eye[2];
-            ctx->prevForward[0] = curFwd[0]; ctx->prevForward[1] = curFwd[1]; ctx->prevForward[2] = curFwd[2];
-            ctx->hizValid = YES;
-        }
+        const BOOL nextHizValid = hasHizBounds && sceneDepth1x && m3_build_hiz_pyramid(ctx, cmd, profile, sceneDepth1x, 1);
 
         // 5g. Single-sample Transparent & Refractive Pass (Water, Glass, Effects).
         if ((hasWaterOrGlass || hasEffects) && ctx->batches && (gpuDriven || params->visible_batches) && ctx->geomBuf) {
             if (hasWaterOrGlass && ((wf.quality_flags[0] & (DEYE_M3_Q_WATER | DEYE_M3_Q_GLASS)) != 0u)) {
-                id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+                id<MTLBlitCommandEncoder> blit = m3_blit_pass(cmd, profile, "scene_copy");
                 [blit copyFromTexture:ctx->sceneResolved sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                            sourceSize:MTLSizeMake(w, h, 1)
-                            toTexture:ctx->sceneCopy destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                            toTexture:ctx->sceneScratch destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
                 [blit endEncoding];
             }
             MTLRenderPassDescriptor *tp = [MTLRenderPassDescriptor renderPassDescriptor];
             tp.colorAttachments[0].texture = ctx->sceneResolved;
             tp.colorAttachments[0].loadAction = MTLLoadActionLoad;
             tp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:tp];
+            id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, tp, profile, "transparent");
             [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-            m3_bind_world_common(ctx, enc, &wf, quality, slot, ctx->sceneCopy,
+            m3_bind_world_common(ctx, enc, &wf, quality, slot, ctx->sceneScratch,
                                  sceneDepth1x ? sceneDepth1x : ctx->defDepth2D,
                                  (runAo && ctx->aoDenoised) ? ctx->aoDenoised : ctx->defWhite2D);
             if (gpuDriven) {
@@ -1272,6 +1291,9 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         // =====================================================================
         // PASS 6: 32^3 Volumetric Smoke Composite + Post-Smoke Fire/X-Ray + Post
         // =====================================================================
+        // Transparency has finished reading the opaque copy in sceneScratch.
+        // Both smoke paths read sceneResolved and fully overwrite sceneScratch.
+        // Without smoke, post-processing stays on sceneResolved.
         id<MTLTexture> postSrc = ctx->sceneResolved;
         if (hasSmoke) {
             M3MultiSmokeGpu sg;
@@ -1325,7 +1347,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                 hp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
                 hp.colorAttachments[1].storeAction = MTLStoreActionStore;
 
-                id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:hp];
+                id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, hp, profile, "smoke_half");
                 [enc setRenderPipelineState:(ccount > 1u) ? p->smokeMultiHalfPipe : p->smokeSingleHalfPipe];
                 [enc setFragmentBytes:&sg length:sizeof(sg) atIndex:0];
                 [enc setFragmentTexture:ctx->sceneResolved atIndex:0];
@@ -1349,14 +1371,14 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                 [enc endEncoding];
 
                 MTLRenderPassDescriptor *up = [MTLRenderPassDescriptor renderPassDescriptor];
-                up.colorAttachments[0].texture = ctx->hdrPost;
+                up.colorAttachments[0].texture = ctx->sceneScratch;
                 up.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 up.colorAttachments[0].storeAction = MTLStoreActionStore;
                 up.colorAttachments[1].texture = ctx->smokeDepth;
                 up.colorAttachments[1].loadAction = MTLLoadActionDontCare;
                 up.colorAttachments[1].storeAction = MTLStoreActionStore;
 
-                id<MTLRenderCommandEncoder> uenc = [cmd renderCommandEncoderWithDescriptor:up];
+                id<MTLRenderCommandEncoder> uenc = m3_render_pass(cmd, up, profile, "smoke_upsample");
                 [uenc setRenderPipelineState:p->smokeUpsamplePipe];
                 [uenc setFragmentTexture:ctx->sceneResolved atIndex:0];
                 [uenc setFragmentTexture:(sceneDepth1x ? sceneDepth1x : ctx->defDepth2D) atIndex:1];
@@ -1366,7 +1388,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                 [uenc endEncoding];
             } else {
                 MTLRenderPassDescriptor *smp = [MTLRenderPassDescriptor renderPassDescriptor];
-                smp.colorAttachments[0].texture = ctx->hdrPost;
+                smp.colorAttachments[0].texture = ctx->sceneScratch;
                 smp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 smp.colorAttachments[0].storeAction = MTLStoreActionStore;
                 smp.colorAttachments[1].texture = ctx->smokeDepth;
@@ -1374,7 +1396,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                 smp.colorAttachments[1].storeAction = MTLStoreActionStore;
                 smp.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
 
-                id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:smp];
+                id<MTLRenderCommandEncoder> enc = m3_render_pass(cmd, smp, profile, "smoke_full");
                 [enc setRenderPipelineState:(ccount > 1u) ? p->smokeMultiPipe : p->smokeSinglePipe];
                 [enc setFragmentBytes:&sg length:sizeof(sg) atIndex:0];
                 [enc setFragmentTexture:ctx->sceneResolved atIndex:0];
@@ -1398,10 +1420,10 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
                 [enc endEncoding];
             }
 
-            postSrc = ctx->hdrPost;
-            m3_draw_fire_and_post_smoke(ctx, cmd, postSrc, sceneDepth1x, ctx->smokeDepth, params, slot);
+            postSrc = ctx->sceneScratch;
+            m3_draw_fire_and_post_smoke(ctx, cmd, profile, postSrc, sceneDepth1x, ctx->smokeDepth, params, slot);
         } else {
-            m3_draw_fire_and_post_smoke(ctx, cmd, postSrc, sceneDepth1x, ctx->defBlack2D, params, slot);
+            m3_draw_fire_and_post_smoke(ctx, cmd, profile, postSrc, sceneDepth1x, ctx->defBlack2D, params, slot);
         }
 
         // 6b. GPU Auto-Exposure + 4-Level Compute Bloom (single compute pass).
@@ -1445,12 +1467,12 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             ep.colorAttachments[0].loadAction = MTLLoadActionClear;
             ep.colorAttachments[0].storeAction = MTLStoreActionStore;
             ep.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 0.0, 0.0, 1.0);
-            id<MTLRenderCommandEncoder> clr = [cmd renderCommandEncoderWithDescriptor:ep];
+            id<MTLRenderCommandEncoder> clr = m3_render_pass(cmd, ep, profile, "exposure_clear");
             [clr endEncoding];
         }
 
         if (adapts || hasBloom) {
-            id<MTLComputeCommandEncoder> comp = [cmd computeCommandEncoder];
+            id<MTLComputeCommandEncoder> comp = m3_compute_pass(cmd, profile, "exposure_bloom");
             [comp setSamplerState:p->clampLinearSampler atIndex:0];
 
             // Quarter-res bloom-mip auto-exposure: when both adapts && hasBloom, downsample postSrc ONCE
@@ -1536,7 +1558,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         prp.colorAttachments[0].texture = ctx->outputRing[slot];
         prp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         prp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> pres = [cmd renderCommandEncoderWithDescriptor:prp];
+        id<MTLRenderCommandEncoder> pres = m3_render_pass(cmd, prp, profile, "present");
         if (!pres) return 0;
         [pres setRenderPipelineState:p->postPresentPipe];
         [pres setFragmentBytes:&pp length:sizeof(pp) atIndex:0];
@@ -1548,6 +1570,14 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         [pres setFragmentSamplerState:p->clampLinearSampler atIndex:0];
         [pres drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [pres endEncoding];
+
+        // Keep the previous camera and pyramid paired if encoding aborts.
+        ctx->hizValid = nextHizValid;
+        if (ctx->hizValid) {
+            memcpy(ctx->prevViewProj, wf.view_proj, 64);
+            ctx->prevEye[0] = wf.eye[0]; ctx->prevEye[1] = wf.eye[1]; ctx->prevEye[2] = wf.eye[2];
+            ctx->prevForward[0] = curFwd[0]; ctx->prevForward[1] = curFwd[1]; ctx->prevForward[2] = curFwd[2];
+        }
 
         // Signal shared event for ring synchronization & commit asynchronously.
         ctx->nextFence += 1u;
@@ -1584,9 +1614,13 @@ uint64_t deye_m3_finish(uint64_t host) {
                     ctx->lastGpuStartNs = (uint64_t)(a * 1e9);
                 }
             }
+            if (st == MTLCommandBufferStatusCompleted) m3_report_passes(ctx);
             if (ctx->pendingCmd == waitCmd) ctx->pendingCmd = nil;
             if (ctx->slotCmd[ctx->activeSlot] == waitCmd) ctx->slotCmd[ctx->activeSlot] = nil;
-            if (st != MTLCommandBufferStatusCompleted) return 0;
+            if (st != MTLCommandBufferStatusCompleted) {
+                ctx->hizValid = NO;
+                return 0;
+            }
         }
         id<MTLTexture> out = ctx->outputRing[ctx->activeSlot];
         return out ? (uint64_t)(uintptr_t)(__bridge void *)out : 0;

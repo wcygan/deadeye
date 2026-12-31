@@ -40,7 +40,7 @@ scripts/test-interruption.sh "$demo"
 python3 -B scripts/test-recovery.py "$demo"
 python3 -B scripts/test-upgrades.py "$demo"
 if [[ $1 == foundations ]]; then
-  (cd scripts && python3 -B -m unittest test_perf_gate test_soak)
+  python3 -B -m unittest discover -s scripts -p 'test_*.py'
   python3 -B scripts/verify-storage.py "$demo"
   python3 -B scripts/soak.py "$demo"
   scripts/perf-gate.sh --compare="$4" -- "$2" "$demo"

@@ -537,8 +537,8 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
     if (!deye_vk_ensure_targets(ctx, w, h, quality, has_skybox, has_shadow)) return 0;
 
     // Flush any pending uploads asynchronously (same graphics queue FIFO -> zero CPU stall).
-    deye_vk_flush_uploads(ctx, false);
-    if (ctx->tex2d_dirty || ctx->parallax_dirty) deye_vk_sync_bindless_descriptors(ctx);
+    if (!deye_vk_flush_uploads(ctx, false)) return 0;
+    if ((ctx->tex2d_dirty || ctx->parallax_dirty) && !deye_vk_sync_bindless_descriptors(ctx)) return 0;
 
     // Advance 3-slot output ring; wait ONLY if this slot from 3 frames ago is still in flight.
     const uint32_t slot = ctx->current_slot;
@@ -551,7 +551,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             .pSemaphores = &ctx->timeline_sem,
             .pValues = &ctx->slot_fence[slot],
         };
-        (void)vk->WaitSemaphores(d->device, &wi, UINT64_MAX);
+        if (vk->WaitSemaphores(d->device, &wi, UINT64_MAX) != VK_SUCCESS) return 0;
         // Read previous GPU timestamp from this slot cleanly without stalling!
         if (ctx->timestamp_pool[slot]) {
             uint64_t ts[2] = {0, 0};
@@ -1317,7 +1317,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
             if (ci < ccount) {
                 uint32_t vid = params->smoke_frame.clouds[ci].volume_id;
                 uint32_t mid = params->smoke_frame.clouds[ci].blast_mask_id;
-                if (vid < DEYE_VK_MAX_SMOKE_SLOTS && ctx->smoke_volumes[vid].view) vols[ci] = ctx->smoke_volumes[vid].view;
+                vols[ci] = deye_vk_smoke_view(ctx, vid);
                 if (mid < DEYE_VK_MAX_SMOKE_SLOTS && ctx->smoke_masks[mid].view) masks[ci] = ctx->smoke_masks[mid].view;
             }
         }
@@ -1564,8 +1564,6 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
     if (vk->EndCommandBuffer(cmd) != VK_SUCCESS) return 0;
 
     // Submit via Synchronization2 + Timeline Semaphore!
-    ctx->next_fence += 1u;
-    ctx->slot_fence[slot] = ctx->next_fence;
     VkCommandBufferSubmitInfo cbsi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
         .commandBuffer = cmd,
@@ -1573,7 +1571,7 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
     VkSemaphoreSubmitInfo sig = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = ctx->timeline_sem,
-        .value = ctx->next_fence,
+        .value = ctx->next_fence + 1u,
         .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
     };
     VkSubmitInfo2 si = {
@@ -1584,6 +1582,8 @@ uint64_t deye_m3_begin(uint64_t host, const DeyeM3DrawParams *params) {
         .pSignalSemaphoreInfos = &sig,
     };
     if (vk->QueueSubmit2(d->gfx_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return 0;
+    ctx->next_fence = sig.value;
+    ctx->slot_fence[slot] = sig.value;
     ctx->has_pending_frame = true;
     ctx->last_cpu_encode_ms = deye_vk_now_ms() - t_start;
     return 1u;
@@ -1764,7 +1764,7 @@ uint64_t deye_m3_last_timings(uint64_t host, DeyeM3Timings *out_timings) {
 uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len,
                                 uint32_t *out_w, uint32_t *out_h) {
     DeyeVkContext *ctx = deye_vk_lookup(host);
-    if (!ctx || !dst_bgra) return 0;
+    if (!ctx || !dst_bgra || ctx->explicit_upload_batch) return 0;
     if (!deye_m3_finish(host)) return 0;
 
     DeyeVkDevice *d = ctx->dev;
@@ -1777,8 +1777,8 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     if (dst_len < needed || ctx->readback_buf.size < needed) return 0;
 
     // Use upload command buffer for synchronous one-shot readback copy into host-cached buffer.
-    deye_vk_flush_uploads(ctx, true);
-    (void)vk->ResetCommandPool(d->device, ctx->upload_cmd_pool, 0);
+    if (!deye_vk_flush_uploads(ctx, true) ||
+        vk->ResetCommandPool(d->device, ctx->upload_cmd_pool, 0) != VK_SUCCESS) return 0;
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -1808,14 +1808,17 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     vk->CmdPipelineBarrier2(ctx->upload_cmd, &dep);
     if (vk->EndCommandBuffer(ctx->upload_cmd) != VK_SUCCESS) return 0;
 
-    ctx->upload_fence += 1u;
     VkCommandBufferSubmitInfo cbsi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = ctx->upload_cmd};
-    VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = ctx->upload_sem, .value = ctx->upload_fence, .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT};
+    VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = ctx->upload_sem, .value = ctx->upload_fence + 1u, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbsi, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig};
     if (vk->QueueSubmit2(d->gfx_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return 0;
-
-    VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &ctx->upload_sem, .pValues = &ctx->upload_fence};
-    if (vk->WaitSemaphores(d->device, &wi, UINT64_MAX) != VK_SUCCESS) return 0;
+    ctx->upload_fence = sig.value;
+    ctx->upload_pending = true;
+    if (!deye_vk_flush_uploads(ctx, true)) {
+        // A drained readback can fail independently of the loaded map.
+        if (!ctx->upload_pending) ctx->upload_failed = false;
+        return 0;
+    }
 
     memcpy(dst_bgra, ctx->readback_buf.mapped, needed);
     if (out_w) *out_w = w;

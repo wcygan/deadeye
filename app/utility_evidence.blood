@@ -150,7 +150,7 @@ pub struct FlashEvidence {
 }
 
 /// Request DS_FLASH_EVIDENCE only when flash attribution is actually needed.
-pub fn flash_evidence_mask(
+priv fn flash_evidence_mask(
     base: bloodhound.datasets.DatasetMask, need_flash: bool,
 ) -> bloodhound.datasets.DatasetMask {
     if need_flash {
@@ -171,21 +171,21 @@ pub fn classify_event_phase(s: deadeye.game.Summary, tick: i32) -> (Option<u64>,
 }
 
 /// Return separate release and bloom ticks for independent timeline seeking.
-pub fn SmokeRecord.seek_ticks(r: SmokeRecord) -> (Option<i32>, i32) {
+priv fn seek_ticks(r: SmokeRecord) -> (Option<i32>, i32) {
     (r.throw_tick, r.bloom_tick)
 }
 
 /// An unlinked or ambiguous victim on the same tick forbids calling a live flash wasted.
-pub fn FlashDetonationRecord.can_classify_wasted(d: FlashDetonationRecord) -> bool {
+priv fn can_classify_wasted(d: FlashDetonationRecord) -> bool {
     d.phase == .Live && d.confirmed_zero_victims
 }
 
-pub fn FlashEvidence.find_detonation(ev: FlashEvidence, key: FlashKey) -> Option<u64> {
+priv fn find_detonation(ev: FlashEvidence, key: FlashKey) -> Option<u64> {
     ev.detonation_index.lookup((key.round_num, key.tick, key.ordinal))
 }
 
 /// Verify equal event keys and identities across import and cache reload.
-pub fn FlashEvidence.event_keys_equal(a: FlashEvidence, b: FlashEvidence) -> bool {
+priv fn event_keys_equal(a: FlashEvidence, b: FlashEvidence) -> bool {
     if a.availability != b.availability { return false }
     if a.detonations.len() != b.detonations.len() || a.attributions.len() != b.attributions.len() {
         return false
@@ -486,7 +486,7 @@ priv fn blind_row_matches(b: bloodhound.datasets.Blind, a: bloodhound.datasets.B
 /// When `requested` is false, returns `.Unavailable` with empty vectors so callers
 /// never confuse an unrequested or missing cache stream with an empty match result.
 /// Kill-feed credit (`MatchData.kills`) is intentionally kept separate.
-pub fn reconcile_flashes(
+priv fn reconcile_flashes(
     m: bloodhound.datasets.MatchData, s: deadeye.game.Summary, requested: bool,
 ) -> FlashEvidence {
     let ev = FlashEvidence { availability: if requested { .Available } else { .Unavailable } }
@@ -647,7 +647,7 @@ pub fn reconcile_flashes(
 }
 
 /// Convenience entry point gated directly by the DatasetMask used for decoding.
-pub fn reconcile_flashes_for_mask(
+priv fn reconcile_flashes_for_mask(
     m: bloodhound.datasets.MatchData, s: deadeye.game.Summary, mask: bloodhound.datasets.DatasetMask,
 ) -> FlashEvidence {
     reconcile_flashes(m, s, mask.has(bloodhound.datasets.DS_FLASH_EVIDENCE))

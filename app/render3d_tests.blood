@@ -441,6 +441,49 @@ test "render3d Wave B POV FX, mip-0 cap, X-ray, tracers, pose cache, and smoke s
     }
 }
 
+test "probe slices include row padding and reject malformed dimensions and offsets" {
+    // Two BC6H block rows per slice, six slices, 256-byte padded rows.
+    let mip = GpuMipDesc { byte_offset: 256, byte_len: 3072, width: 12, height: 8, bytes_per_row: 256 }
+    assert valid_probe_span(3328, .Bc6h, 6, mip)
+    assert !valid_probe_span(3327, .Bc6h, 6, mip)
+    assert !valid_probe_span(3328, .Bc6h, 0, mip)
+    assert !valid_probe_span(3328, .Bc6h, 5, mip)
+    mip.byte_offset = std.u64.MAX - 255
+    assert !valid_probe_span(std.u64.MAX, .Bc6h, 6, mip)
+    mip.byte_offset = 0
+    mip.bytes_per_row = 0
+    assert !valid_probe_span(3072, .Bc6h, 6, mip)
+    mip.bytes_per_row = 256
+    mip.width = 68
+    assert !valid_probe_span(3072, .Bc6h, 6, mip)
+    assert valid_probe_span(3072, .Bc4, 6, mip)
+    mip.height = 7
+    assert !valid_probe_span(3072, .Bc4, 6, mip)
+    mip.height = std.u32.MAX - 3
+    assert !valid_probe_span(std.u64.MAX, .Bc4, std.u32.MAX, mip)
+}
+
+test "render3d skips missing shared probes but rejects malformed entries" {
+    provide { Metal3 } {
+        let entries = [CachedTexEntry {
+            slot: 0, kind: TEX_KIND_PROBE_IRR, extra_slot: 6,
+            gpu_fmt: TEX_BC6H_RGB_UFLOAT, pack_fmt: pack_fmt_to_u8(.Bc6h),
+            width: 4, height: 4, mip_count: 1, is_shared: true, shared_key: [1, 2], mips: [],
+        }]
+        let shared = deadeye.pack.SharedTextures.empty()
+        assert upload_probe_textures(0, entries, b"", true, shared, deadeye.pack.SharedTextureIndex.empty(), b"")
+        shared.entries.push(deadeye.pack.SharedEntry {
+            key: [1, 2], texture: deadeye.pack.Texture {
+                name: "invalid", format: .Bc6h, srgb: false, semantic: .Color,
+                width: 4, height: 4, layers: 6, volume: true, storage: .Local { chunk: 0 },
+                mips: [], source: .ByName { file: "invalid", first_mip: 0 },
+            },
+        })
+        let index = deadeye.pack.SharedTextureIndex.build(shared)
+        assert !upload_probe_textures(0, entries, b"", true, shared, index, b"")
+    }
+}
+
 test "lighting ranges allow empty volumes and reject gaps, overlap and wraparound" {
     let slot = GpuSlot { probe_offset: 1, probe_count: 3, env_offset: 4, env_count: 0,
         light_offset: 4, light_count: 2 }
@@ -586,6 +629,41 @@ test "render3d Wave C .m3bin sidecar round-trip, corrupt rejection, VRAM LRU cac
             mcache.clear()
             std.sys.Stdio.write_out("de_mirage.pack Wave C OK: cold=${cold_ms}ms warm_m3bin_prog=${warm_prog_ms}ms prog_upgraded=${queued} (${frames} steps) vram_lru=${mlru_us}us\n")?
         }
+    }
+}
+
+test "render3d cold viewmodel scans keep the mapping only for oversized selected spans" {
+    let small = deadeye.pack.Span { offset: 0, len: VM_READ_LIMIT }
+    let large = deadeye.pack.Span { offset: 0, len: VM_READ_LIMIT + 1 }
+    let idx = deadeye.pack.ViewModelIndex { version: deadeye.pack.VIEWMODEL_VERSION, arms: small, items: Map.new() }
+    idx.items.insert("ak47", deadeye.pack.ViewModelItemSpan { model: small, clips: large })
+    idx.items.insert("awp", deadeye.pack.ViewModelItemSpan { model: large, clips: small })
+    let plan = WeaponPlan { held: ["ak47"] }
+    assert !vm_needs_mapping(idx, plan)
+    plan.eyes.push("ak47")
+    assert vm_needs_mapping(idx, plan)
+    assert vm_needs_mapping(idx, WeaponPlan { held: ["awp"] })
+    idx.arms = large
+    assert vm_needs_mapping(idx, WeaponPlan {})
+}
+
+test "render3d viewmodel reads honor section offsets and reject stale spans and short reads" {
+    provide { std.sys.Host, Metal3 } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-vm-read")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = "${dir.path()}/vm.pack"
+        std.sys.Fs.write(path, b"__abcd")?
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Only the validated section span survives the cold scan. Simulate
+        // a file one byte shorter than it was when the index was read.
+        let empty: [u8; 0] = []
+        let reader = VmReader { section: deadeye.pack.Span { offset: 2, len: 5 }, mapped: empty[..], direct: true }
+        assert std.bytes.eq(read_vm_span(mut reader, fd, deadeye.pack.Span { offset: 1, len: 3 })?, b"bcd")
+        assert std.bytes.eq(read_vm_span(mut reader, fd, deadeye.pack.Span { offset: 0, len: 1 })?, b"a")
+        assert (try read_vm_span(mut reader, fd, deadeye.pack.Span { offset: 3, len: 2 })).is_err()
+        assert (try read_vm_span(mut reader, fd, deadeye.pack.Span { offset: std.u64.MAX, len: 1 })).is_err()
+        assert (try read_vm_span(mut reader, fd, deadeye.pack.Span { offset: 1, len: std.u64.MAX })).is_err()
     }
 }
 
@@ -841,6 +919,121 @@ test "recorded weapons prime held props once and limit Eyes meshes to the select
     assert empty.held.is_empty() && empty.eyes.is_empty()
 }
 
+test "small Mac map budget keeps affordable revisits and evicts both CPU and GPU on a miss" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, Metal3 } {
+        let gib = 1_073_741_824u64
+        assert WorldCache.empty().map_budget_bytes == 0
+        assert WorldCache.for_memory(0).map_budget_bytes == 0
+        assert WorldCache.for_memory(16 * gib).map_budget_bytes == 0
+        let cache = WorldCache.for_memory(8 * gib)
+        assert cache.map_budget_bytes == 1536 * 1024 * 1024
+        let dir = std.r#test.TempDir.with_prefix("deadeye-map-budget")?
+        defer std.r#test.TempDir.close(move dir)?
+        let host: u64 = 7404
+        defer Metal3.release(host)
+        let a = "${dir.path()}/a.pack"
+        let b = "${dir.path()}/b.pack"
+        let c = "${dir.path()}/c.pack"
+        make_synthetic_pack(a)?
+        make_synthetic_pack(b)?
+        make_synthetic_pack(c)?
+        let src = PackSources { pack_path: a.clone(), cache_dir: dir.path() }
+        let first = prepare_cached(host, src, mut cache)
+        assert first.ready && !first.lru_hit
+        let a_key = first.map_key
+        assert !ensure_held_prop_uploaded(host, mut first, "absent")
+        stash_world(mut first, mut cache)
+
+        src.pack_path = b.clone()
+        let second = prepare_cached(host, src, mut cache)
+        assert second.ready && !second.lru_hit && second.shared.held_missing.contains("absent")
+        let b_key = second.map_key
+        stash_world(mut second, mut cache)
+        src.pack_path = a.clone()
+        let warm = prepare_cached(host, src, mut cache, true)
+        assert warm.ready && warm.lru_hit && warm.map_key == a_key
+        stash_world(mut warm, mut cache)
+
+        // Simulate a pack larger than the entire budget without allocating GiB.
+        cache.map_budget_bytes = 1
+        src.pack_path = c.clone()
+        let third = prepare_cached(host, src, mut cache)
+        assert third.ready && !third.lru_hit && third.shared.held_missing.contains("absent")
+        assert cache.entries.is_empty()
+        assert Metal3.activate_cached_map(host, a_key) == 0
+        assert Metal3.activate_cached_map(host, b_key) == 0
+        stash_world(mut third, mut cache)
+        let same = prepare_cached(host, src, mut cache, true)
+        assert same.ready && same.lru_hit
+        stash_world(mut same, mut cache)
+
+        src.pack_path = a.clone()
+        let miss = prepare_cached(host, src, mut cache, true)
+        assert !miss.ready && cache.has_cached_map(host, c, src.quality)
+        let reload = prepare_cached(host, src, mut cache)
+        assert reload.ready && !reload.lru_hit && reload.sidecar_hit
+        assert reload.shared.held_missing.contains("absent") && cache.entries.is_empty()
+    }
+}
+
+test "render3d failed context creation leaves a cold cache ready to retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Metal3 } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-context-retry")?
+        defer std.r#test.TempDir.close(move dir)?
+        let src = PackSources { cache_dir: dir.path(), pack_path: "${dir.path()}/synthetic.pack" }
+        make_synthetic_pack(src.pack_path)?
+        let cache = WorldCache.empty()
+        let host: u64 = 7405
+        defer Metal3.release(host)
+        let miss = prepare_cached(host, src, mut cache, true)
+        assert !miss.ready && cache.host == 0
+
+        // Both native backends reject a zero host. Exercise the inner path
+        // directly so the worker tasks are already running at that failure.
+        let pack = deadeye.pack.Pack.open(src.pack_path)?
+        defer deadeye.pack.Pack.close(move pack)
+        let failed = prepare_host_with_pack(0, -1, src, pack, 1, mut cache)
+        assert !failed.ready && !failed.solid_loaded && cache.host == 0 && cache.shared.is_none()
+        let retry = prepare_cached(host, src, mut cache)
+        assert retry.ready && cache.host == host
+    }
+}
+
+test "render3d failed texture uploads release partial geometry and allow retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Metal3 } {
+        let dir = std.r#test.TempDir.with_prefix("deadeye-upload-retry")?
+        defer std.r#test.TempDir.close(move dir)?
+        let src = PackSources { cache_dir: dir.path(), pack_path: "${dir.path()}/synthetic.pack", quality: QUALITY_HIGH }
+        make_synthetic_pack(src.pack_path)?
+        let cache = WorldCache.empty()
+        let host: u64 = 7406
+        defer Metal3.release(host)
+        let first = prepare_cached(host, src, mut cache)
+        assert first.ready
+        assert !ensure_held_prop_uploaded(host, mut first, "absent")
+        stash_world(mut first, mut cache)
+
+        // Force a cache miss and fail probe validation after geometry was queued.
+        src.quality = QUALITY_MEDIUM
+        let path = sidecar_path(src.cache_dir, src.pack_path, "0000000000000001")
+        let size = std.sys.Fs.stat(src.pack_path)?
+        let .Some(sc) = load_m3bin(path, size.len, "0000000000000001") else { assert false; return }
+        sc.tex_entries[0].kind = TEX_KIND_PROBE_IRR
+        assert write_m3bin_atomic(path, sc)
+        let failed = prepare_cached(host, src, mut cache)
+        assert !failed.ready && cache.host == host && cache.has_cached_map(host, src.pack_path, QUALITY_HIGH)
+        // Metal only stashes maps with resident geometry.
+        Metal3.cache_current_map(host, 1)
+        assert Metal3.activate_cached_map(host, 1) == 0
+
+        sc.tex_entries[0].kind = TEX_KIND_2D
+        assert write_m3bin_atomic(path, sc)
+        let retry = prepare_cached(host, src, mut cache)
+        assert retry.ready && retry.sidecar_hit && retry.shared.held_missing.contains("absent")
+    }
+}
+
 test "world reloads reuse weapon lookups only for the same shared pack roots" {
     provide { std.sys.Host, std.tasks.PoolTasks, Metal3 } {
         let dir = std.r#test.TempDir.with_prefix("deadeye-shared-world")?
@@ -856,6 +1049,7 @@ test "world reloads reuse weapon lookups only for the same shared pack roots" {
         make_synthetic_pack(src.pack_path)?
         let first = prepare_cached(host, src, mut cache)
         assert first.ready && first.shared.c4_mesh.is_some()
+        assert !first.has_effects
         assert !ensure_held_prop_uploaded(host, mut first, "absent")
         assert first.shared.held_missing.contains("absent")
         stash_world(mut first, mut cache)
@@ -871,9 +1065,15 @@ test "world reloads reuse weapon lookups only for the same shared pack roots" {
         stash_world(mut warm, mut cache)
 
         src.fallback_shared_dir = "${dir.path()}/different"
+        // A mapped but truncated optional effects section must not block the map.
+        std.sys.Fs.make_dir_all(src.fallback_shared_dir)?
+        let source = deadeye.pack.Source { map: "shared", game_build: "test", export_hash: "0000000000000002" }
+        let fx = deadeye.pack.encode_pack(source, [deadeye.pack.SectionData { kind: .Effects, bytes: [8u8, 1u8] }])?
+        std.sys.Fs.write(std.path.join(src.fallback_shared_dir, "effects.pack"), std.bytes.Bytes.into_vec(move fx))?
         let fresh = prepare_cached(host, src, mut cache)
         defer release_host(host, mut fresh)
         assert fresh.ready && !fresh.lru_hit && !fresh.shared.held_missing.contains("absent")
+        assert !fresh.has_effects
     }
 }
 

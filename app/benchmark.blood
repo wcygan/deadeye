@@ -274,8 +274,10 @@ fn App.measure(mut s: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, count: u64, 
     // Only the portable backend needs an additional host buffer.
     let cap = if readback == 0 { n } else { 0 }
     let pixels: Vec<u8> = Vec.filled(cap, 0)
+    let stage = if s.page == .World && s.world3d.ready { deadeye.render3d.Metal3.map_stage(0, b"") } else { 0u64 }
     if read_frame(sh, mut pixels.items.slice_mut(0, cap), readback, n).is_none() { return false }
     s.first_frame_ns = std.perf.now_ns() - start
+    if stage != 0 { let _ = deadeye.render3d.Metal3.map_stage(stage, b"first_readback") }
     let first = s.first_frame_ns / 1000
     std.sys.Stdio.eprintln("first_frame_us=$first  pixels=${size.w}x${size.h}  rounds=${s.review.summary.rounds.len()}")
     let initial = s.review.tick
@@ -409,6 +411,7 @@ fn App.emit_telemetry(s: App, opt: Start, mode: str, t0_ns: u64) -> u8
             height_px: s.measured_height,
             recording_bytes: if s.catalog.find(s.review.key) is .Some(idx) { s.catalog.entries[idx].size } else { 0 },
             samples: if mode == "pace" { opt.pace } else { opt.benchmark },
+            target_period_ns: s.frame_ring.target_period_ns,
             layers: layer_bitmask(s.layer),
             xray: world && s.prefs.xray,
             hud: s.hud.enabled,

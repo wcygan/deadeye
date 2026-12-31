@@ -582,15 +582,19 @@ _Static_assert(sizeof(DeyeM3MipDesc) == 24, "DeyeM3MipDesc size mismatch");
 // -----------------------------------------------------------------------------
 
 // Context lifecycle & async pipeline warmup (MTLBinaryArchive cached on disk).
+void     deye_m3_prefetch(const uint8_t *data, size_t len);
+uint64_t deye_m3_map_stage(uint64_t start_ns, const uint8_t *label, size_t len);
+void     deye_m3_trim_cached_maps(uint64_t host, uint64_t budget, uint64_t incoming, uint64_t *keys, size_t count);
 void     deye_m3_warm(const char *cache_dir, size_t cache_dir_len);
 uint64_t deye_m3_create(uint64_t host, const char *cache_dir, size_t cache_dir_len);
 void     deye_m3_release(uint64_t host);
 void     deye_m3_reset_map(uint64_t host);
 
 // Map geometry & scene tables upload (MTLStorageModePrivate via blit staging).
-// Optional scoped zero-copy upload batching: wrap caller-pinned / mmap memory
-// via newBufferWithBytesNoCopy and wait once in deye_m3_end_upload before unmap.
-uint64_t deye_m3_begin_upload(uint64_t host);
+// begin_upload permits borrowing caller-owned sources until end_upload
+// drains all blits. For bounded staging, fd must back the offset-zero pack
+// mapping and stay open for this scope. Other sources pass -1 and [].
+uint64_t deye_m3_begin_upload(uint64_t host, int32_t fd, const uint8_t *pack, size_t pack_len);
 uint64_t deye_m3_end_upload(uint64_t host);
 void     deye_m3_set_max_tex_dim(uint64_t host, uint32_t max_dim);
 
@@ -626,11 +630,9 @@ uint64_t deye_m3_upload_parallax_cube(uint64_t host, uint32_t slot, uint32_t for
 uint64_t deye_m3_upload_env_cube_array(uint64_t host, uint32_t format, uint32_t size,
                                        uint32_t cube_count, uint32_t mip_count,
                                        const DeyeM3MipSlice *slices, size_t total_slice_count);
-uint64_t deye_m3_upload_probe_volumes_3d(uint64_t host,
-                                         uint32_t irr_format, uint32_t irr_w, uint32_t irr_h, uint32_t irr_d,
-                                         const uint8_t *irr_bytes, size_t irr_len,
-                                         uint32_t sh_format, uint32_t sh_w, uint32_t sh_h, uint32_t sh_d,
-                                         const uint8_t *sh_bytes, size_t sh_len);
+uint64_t deye_m3_upload_probe_3d(uint64_t host, uint32_t shadow, uint32_t format,
+                                 uint32_t width, uint32_t height, uint32_t depth, uint32_t bytes_per_row,
+                                 const uint8_t *bytes, size_t byte_len);
 uint64_t deye_m3_upload_lut_3d(uint64_t host, uint32_t dim, const uint8_t *rgba8, size_t byte_len);
 uint64_t deye_m3_upload_smoke_noise_3d(uint64_t host, uint32_t dim, const uint8_t *rgba8_or_r8, size_t byte_len);
 uint64_t deye_m3_upload_smoke_volume_3d(uint64_t host, uint32_t volume_id, uint32_t dim,
@@ -764,7 +766,7 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     uint32_t mapOrderTotal;
     id<MTLIndirectCommandBuffer> mapIcb[DEYE_M3_OUTPUT_RING_SIZE];
     id<MTLBuffer> mapIcbArgBuf[DEYE_M3_OUTPUT_RING_SIZE];
-    DeyeM3DrawBatch *batches;
+    NSData *batchData;
     size_t batchCount;
     size_t batchBoundsCount;
     NSMutableArray<id<MTLTexture>> *tex2dObjs;
@@ -795,6 +797,7 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
 
     // Forward PBR map [msaaIndex: 0=1x, 1=4x][stage: 0=opaque,1=mask,2=blend,3=additive]
     id<MTLRenderPipelineState> mapPipe[2][4];
+    id<MTLRenderPipelineState> mapOpaqueDirectPipe; // Optional 4x MSAA opaque variant without prepass or debug views.
     id<MTLRenderPipelineState> mapMaskA2CPipe; // 4x MSAA mask with A2C + alphaToOne (for High TBDR HSR)
 
     // Depth-only opaque occluder PSO for cut-frame two-phase Hi-Z [msaaIndex: 0=1x, 1=4x]
@@ -871,6 +874,7 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
 }
 @end
 
+@class DYE3UploadProfile, DYE3PackRead, DYE3UploadRing;
 @interface DYE3Context : NSObject {
 @public
     DYE3Program *program;
@@ -900,8 +904,7 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     id<MTLTexture> aoRaw;              // RGBA16Float (half or full res)
     id<MTLTexture> aoDenoised;         // RGBA16Float (half or full res)
     id<MTLTexture> sceneResolved;      // 1x RGBA16Float
-    id<MTLTexture> sceneCopy;          // 1x RGBA16Float (opaque copy for water/glass)
-    id<MTLTexture> hdrPost;            // 1x RGBA16Float (smoke composite output)
+    id<MTLTexture> sceneScratch;       // 1x RGBA16Float, refraction source then smoke composite
     id<MTLTexture> smokeDepth;         // 1x R32Float (smoke opaque-front depth)
     id<MTLTexture> smokeHalfColor;     // half-res RGBA16Float (premultiplied volumetric smoke)
     id<MTLTexture> smokeHalfDepth;     // half-res RG32Float (r=front_depth, g=scene_depth)
@@ -953,7 +956,10 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     id<MTLBuffer> slotListsBuf;
     id<MTLBuffer> batchesBuf;
     id<MTLBuffer> batchBoundsBuf;
-    DeyeM3DrawBatch *batches;
+    // Immutable CPU mirror shared with the cache. The typed view is valid
+    // while batchData is retained and never aliases the caller's storage.
+    NSData *batchData;
+    const DeyeM3DrawBatch *batches;
     size_t batchCount;
     size_t batchBoundsCount;
 
@@ -994,15 +1000,19 @@ uint64_t deye_m3_readback_bgra8(uint64_t host, uint8_t *dst_bgra, size_t dst_len
     id<MTLBuffer> parallaxCubeTable;
     BOOL parallaxTableDirty;
 
-    // Batched async GPU upload encoder (zero per-texture sync stalls; 64 MB staging cap)
-    // + optional zero-copy mmap region cache for deye_m3_begin_upload / deye_m3_end_upload.
+    // Batched async GPU uploads. zeroCopyUpload signals that borrowing is
+    // safe for this scope. A matching packRead uses bounded staging instead.
     id<MTLCommandBuffer> uploadCmd;
     id<MTLCommandBuffer> lastUploadCmd;
+    DYE3UploadProfile *uploadProfile;
     id<MTLBlitCommandEncoder> uploadBlit;
     NSMutableArray<id<MTLBuffer>> *uploadStaging;
     size_t uploadStagingBytes;
     size_t uploadBlitBytes;
-    BOOL zeroCopyUpload;
+    DYE3PackRead *packRead;
+    DYE3UploadRing *uploadRing;
+    NSMutableArray<id<MTLCommandBuffer>> *pendingUploads;
+    BOOL zeroCopyUpload, uploadFailed;
     const void *noCopyPtr[4];
     size_t noCopyLen[4];
     uintptr_t noCopyBase[4];
@@ -1080,11 +1090,11 @@ MTLPixelFormat deye_m3_pixel_format(uint32_t fmt);
 uint32_t deye_m3_quality_shader_flags(uint32_t quality);
 BOOL deye_m3_ensure_targets(DYE3Context *ctx, uint32_t w, uint32_t h, uint32_t quality, BOOL needSkybox, BOOL needShadow);
 id<MTLBuffer> deye_m3_upload_ring_buf(id<MTLDevice> dev, id<MTLBuffer> __strong *slotBuf, const void *src, size_t bytes);
-void deye_m3_rebuild_tex2d_table(DYE3Context *ctx);
-void deye_m3_rebuild_tex2d_table_slot(DYE3Context *ctx, uint32_t slot);
-void deye_m3_rebuild_parallax_table(DYE3Context *ctx);
+BOOL deye_m3_rebuild_tex2d_table_slot(DYE3Context *ctx, uint32_t slot);
+BOOL deye_m3_rebuild_parallax_table(DYE3Context *ctx);
+void deye_m3_clear_batch_bounds(DYE3Context *ctx);
 void deye_m3_flush_uploads(DYE3Context *ctx, BOOL waitForCompletion);
-void deye_m3_make_defaults(DYE3Context *ctx);
+BOOL deye_m3_make_defaults(DYE3Context *ctx);
 
 #endif // __OBJC__ && DEYE_M3_INTERNAL
 

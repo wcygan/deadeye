@@ -1,4 +1,4 @@
-namespace deadeye.roster_check_tests
+namespace deadeye.roster_check
 
 const CT: str = "counter-terrorist"
 const T: str = "terrorist"
@@ -74,8 +74,8 @@ priv fn make_dmg(
     }
 }
 
-priv fn base_sample_input(event_tick: i32, sample_tick: i32) -> deadeye.roster_check.SampleCheckInput {
-    deadeye.roster_check.SampleCheckInput {
+priv fn base_sample_input(event_tick: i32, sample_tick: i32) -> SampleCheckInput {
+    SampleCheckInput {
         expected_steamid: 102,
         expected_side: 3,
         event_tick,
@@ -101,22 +101,22 @@ priv fn has_id(ids: [u64], target: u64) -> bool {
 }
 
 test "response window is capped at 5.25s (336 ticks at 64 Hz) and reports shortened windows" {
-    assert deadeye.roster_check.response_window_ticks(64.0) == 336
-    assert deadeye.roster_check.response_window_ticks(128.0) == 672
-    assert deadeye.roster_check.response_window_ticks(0.0) == 336
+    assert response_window_ticks(64.0) == 336
+    assert response_window_ticks(128.0) == 672
+    assert response_window_ticks(0.0) == 336
 
-    let full = deadeye.roster_check.capped_response_window(1000, 1500, 64.0)
+    let full = capped_response_window(1000, 1500, 64.0)
     assert full.max_ticks == 336
     assert full.end_tick == 1336
     assert full.actual_ticks == 336
     assert !full.shortened
 
-    let exact = deadeye.roster_check.capped_response_window(1000, 1336, 64.0)
+    let exact = capped_response_window(1000, 1336, 64.0)
     assert exact.end_tick == 1336
     assert exact.actual_ticks == 336
     assert !exact.shortened
 
-    let short = deadeye.roster_check.capped_response_window(1000, 1120, 64.0)
+    let short = capped_response_window(1000, 1120, 64.0)
     assert short.max_ticks == 336
     assert short.end_tick == 1120
     assert short.actual_ticks == 120
@@ -126,28 +126,28 @@ test "response window is capped at 5.25s (336 ticks at 64 Hz) and reports shorte
 test "independent sample checks exercise age 4 vs 5, health, identity, side, coords, missing and future" {
     // Age 4 ticks at a 4-tick limit passes.
     let at_limit = base_sample_input(200, 196)
-    let c4 = deadeye.roster_check.check_sample(at_limit)
+    let c4 = check_sample(at_limit)
     assert c4.valid
     assert c4.age_ticks == .Some(4)
     assert c4.health_ok && c4.identity_ok && c4.side_ok && c4.coords_ok && c4.age_ok
     assert c4.first_reject.is_none()
 
     // Identical valid coordinates produce distance 0.0.
-    let d_zero = deadeye.roster_check.qualified_distance(at_limit, .Some([100.0, 200.0, 0.0]))
+    let d_zero = qualified_distance(at_limit, .Some([100.0, 200.0, 0.0]))
     assert d_zero == .Some(0.0)
 
     // Age 5 ticks at a 4-tick limit fails age only and clears distance.
     let stale = base_sample_input(200, 195)
-    let c5 = deadeye.roster_check.check_sample(stale)
+    let c5 = check_sample(stale)
     assert !c5.valid
     assert c5.age_ticks == .Some(5)
     assert c5.health_ok && c5.identity_ok && c5.side_ok && c5.coords_ok && !c5.age_ok
     assert c5.first_reject == .Some(.StaleSample)
-    assert deadeye.roster_check.qualified_distance(stale, .Some([100.0, 200.0, 0.0])).is_none()
+    assert qualified_distance(stale, .Some([100.0, 200.0, 0.0])).is_none()
 
     // Future sample fails age only and reports no age ticks.
     let future = base_sample_input(200, 201)
-    let cf = deadeye.roster_check.check_sample(future)
+    let cf = check_sample(future)
     assert !cf.valid && cf.age_ticks.is_none()
     assert cf.health_ok && cf.identity_ok && cf.side_ok && cf.coords_ok && !cf.age_ok
     assert cf.first_reject == .Some(.FutureSample)
@@ -155,7 +155,7 @@ test "independent sample checks exercise age 4 vs 5, health, identity, side, coo
     // Missing sample fails all checks.
     let missing = base_sample_input(200, 200)
     missing.has_sample = false
-    let cm = deadeye.roster_check.check_sample(missing)
+    let cm = check_sample(missing)
     assert !cm.valid && cm.age_ticks.is_none()
     assert !cm.health_ok && !cm.identity_ok && !cm.side_ok && !cm.coords_ok && !cm.age_ok
     assert cm.first_reject == .Some(.MissingSample)
@@ -163,7 +163,7 @@ test "independent sample checks exercise age 4 vs 5, health, identity, side, coo
     // Non-positive health fails health only even on exact tick.
     let dead_hp = base_sample_input(200, 200)
     dead_hp.sample_health = 0
-    let ch = deadeye.roster_check.check_sample(dead_hp)
+    let ch = check_sample(dead_hp)
     assert !ch.valid
     assert !ch.health_ok && ch.identity_ok && ch.side_ok && ch.coords_ok && ch.age_ok
     assert ch.first_reject == .Some(.NonPositiveHealth)
@@ -171,7 +171,7 @@ test "independent sample checks exercise age 4 vs 5, health, identity, side, coo
     // Identity mismatch fails identity only.
     let wrong_id = base_sample_input(200, 200)
     wrong_id.sample_steamid = 999
-    let ci = deadeye.roster_check.check_sample(wrong_id)
+    let ci = check_sample(wrong_id)
     assert !ci.valid
     assert ci.health_ok && !ci.identity_ok && ci.side_ok && ci.coords_ok && ci.age_ok
     assert ci.first_reject == .Some(.IdentityMismatch)
@@ -179,7 +179,7 @@ test "independent sample checks exercise age 4 vs 5, health, identity, side, coo
     // Wrong side fails side only.
     let wrong_side = base_sample_input(200, 200)
     wrong_side.sample_side = 2
-    let cs = deadeye.roster_check.check_sample(wrong_side)
+    let cs = check_sample(wrong_side)
     assert !cs.valid
     assert cs.health_ok && cs.identity_ok && !cs.side_ok && cs.coords_ok && cs.age_ok
     assert cs.first_reject == .Some(.WrongSide)
@@ -187,7 +187,7 @@ test "independent sample checks exercise age 4 vs 5, health, identity, side, coo
     // Non-finite coordinate fails coords only.
     let nan_pos = base_sample_input(200, 200)
     nan_pos.sample_x = std.f32.NAN
-    let cc = deadeye.roster_check.check_sample(nan_pos)
+    let cc = check_sample(nan_pos)
     assert !cc.valid
     assert cc.health_ok && cc.identity_ok && cc.side_ok && !cc.coords_ok && cc.age_ok
     assert cc.first_reject == .Some(.InvalidCoords)
@@ -211,7 +211,7 @@ test "confirmed living player is restored after freeze-time death" {
     m.snapshots.push(make_snap(300, 201, 2, 100, true, 400.0, 0.0, 0.0))
     m.kills.push(make_kill(300, .Some(201), .Some(T), 102, CT, .Some(60.0), .Some(0.0), .Some(0.0)))
 
-    let audit = deadeye.roster_check.audit_match_rosters(m, 4)
+    let audit = audit_match_rosters(m, 4)
     let live_state = audit.timeline.state_at(1, 200)
     assert live_state.is_some()
     let .Some(iv) = live_state else { return }
@@ -267,7 +267,7 @@ test "world kills, team kills, post-result deaths, and terminal surrender do not
     // Post-result death at tick 910 (> end_tick 900).
     m.kills.push(make_kill(910, .Some(201), .Some(T), 102, CT, .Some(50.0), .Some(0.0), .Some(0.0)))
 
-    let audit = deadeye.roster_check.audit_match_rosters(m, 4)
+    let audit = audit_match_rosters(m, 4)
     assert audit.rounds.len() == 2
     assert !audit.rounds[0].terminal_freeze_surrender && audit.rounds[0].has_live_phase
     assert audit.rounds[1].terminal_freeze_surrender && !audit.rounds[1].has_live_phase
@@ -293,7 +293,7 @@ test "distinguishes recorded trade credit, later damage, incomplete window, and 
     m.snapshots.push(make_snap(1450, 201, 2, 100, true, 300.0, 0.0, 0.0))
     m.kills.push(make_kill(1450, .Some(201), .Some(T), 103, CT, .Some(20.0), .Some(0.0), .Some(0.0)))
 
-    let audit = deadeye.roster_check.audit_match_rosters(m, 4)
+    let audit = audit_match_rosters(m, 4)
     assert audit.deaths.len() == 2
     assert audit.deaths[0].outcome == .LaterDamage
     assert audit.deaths[1].outcome == .IncompleteWindow
@@ -329,7 +329,7 @@ test "distinguishes recorded trade credit and later uncredited kill" {
     m.snapshots.push(make_snap(360, 201, 2, 100, true, 300.0, 0.0, 0.0))
     m.kills.push(make_kill(360, .Some(102), .Some(CT), 201, T, .Some(300.0), .Some(0.0), .Some(0.0)))
 
-    let audit = deadeye.roster_check.audit_match_rosters(m, 4)
+    let audit = audit_match_rosters(m, 4)
     assert audit.deaths.len() == 2
     assert audit.deaths[0].outcome == .Traded
     assert audit.deaths[0].recorded_trade_by == .Some(1)

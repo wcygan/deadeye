@@ -192,7 +192,7 @@ def _import_sample(
     )
 
 
-def _replay_fixture(mode="pace", camera="eyes", soak=True, camera_subject_changes=1):
+def _replay_fixture(mode="pace", camera="eyes", soak=True, camera_subject_changes=1, frame_gap_ns=100_000):
     """Build a self-consistent replay profile and Chrome trace matching validate_run."""
     requested = perf_gate.replay_samples(mode, soak)
     is_radar = camera == "radar"
@@ -215,6 +215,7 @@ def _replay_fixture(mode="pace", camera="eyes", soak=True, camera_subject_change
         "height_px": 900 * scale,
         "recording_bytes": demo_size,
         "samples": requested,
+        "target_period_ns": 0 if is_offline else 16_666_666,
         "layers": 0,
         "xray": False,
         "hud": False,
@@ -366,7 +367,7 @@ def _replay_fixture(mode="pace", camera="eyes", soak=True, camera_subject_change
                 if last_end:
                     intervals.append(end_t - last_end)
                 last_end = end_t
-            cur += total + (100_000 if name == "frame" else 50_000)
+            cur += total + (frame_gap_ns if name == "frame" else 50_000)
         counters = {
             "cpu_times": cpu_times,
             "fog_times": fog_times,
@@ -634,12 +635,13 @@ class CpuServiceComparisonTests(unittest.TestCase):
         with self.assertRaises(perf_gate.GateFailure):
             perf_gate.compare_import_pairs([(b, c)], mode="alternating_revision")
 
-    def test_alternating_order_and_warmup_excluded(self):
+    def run_alternating(self, candidates):
         calls = []
+        reports = iter(candidates)
 
         def fake_run(binary, corpus, demo_size, inputs):
             calls.append(Path(binary).name)
-            r = _base_profile("import")
+            r = next(reports) if len(calls) > 2 and binary == cand_bin else _base_profile("import")
             return r, {"displayTimeUnit": "ms", "traceEvents": []}, 250_000_000, {
                 "user_cpu_ns": 2_000_000_000, "sys_cpu_ns": 500_000_000,
                 "cpu_time_ns": 2_500_000_000, "page_ins": 1, "minor_faults": 10,
@@ -659,7 +661,7 @@ class CpuServiceComparisonTests(unittest.TestCase):
             out.mkdir()
             opts = mock.Mock(
                 binary=base_bin, corpus=corpus, demo=demo, output=out,
-                pairs=3, workload_id="import_resident",
+                pairs=len(candidates), workload_id="import_resident",
                 cpu_match_tol=0.05, gap_threshold=0.25, cpu_time_threshold=0.10,
                 page_in_threshold=64, min_matched_pairs=3,
                 target_profile="baseline", require_targets=False,
@@ -669,17 +671,38 @@ class CpuServiceComparisonTests(unittest.TestCase):
                  mock.patch.object(perf_gate, "corpus_files", return_value={demo: 4}), \
                  contextlib.redirect_stdout(buf):
                 perf_gate.run_import_comparison(opts, "alternating_revision", cand_bin)
-            # 2 warmup runs + 3 alternating pairs (even: base,cand; odd: cand,base; even: base,cand)
-            self.assertEqual(calls, [
-                "base_bin", "cand_bin",
-                "base_bin", "cand_bin",
-                "cand_bin", "base_bin",
-                "base_bin", "cand_bin",
-            ])
             saved = json.loads((out / "comparison.json").read_text())
             perf_gate.validate_comparison_report(saved)
             self.assertEqual(saved["verdict"], "PASS")
-            self.assertEqual(saved["raw_summary"]["pair_count"], 3)
+            self.assertEqual(saved["raw_summary"]["pair_count"], len(candidates))
+            return calls, saved["target_check"]["passed"]
+
+    def test_alternating_order_and_warmup_excluded(self):
+        calls, passed = self.run_alternating([_base_profile() for _ in range(3)])
+        self.assertTrue(passed)
+        # 2 warmup runs + 3 alternating pairs (even: base,cand; odd: cand,base; even: base,cand)
+        self.assertEqual(calls, [
+            "base_bin", "cand_bin",
+            "base_bin", "cand_bin",
+            "cand_bin", "base_bin",
+            "base_bin", "cand_bin",
+        ])
+
+    def test_even_import_pairs_use_exact_target_medians(self):
+        reports = [_base_profile() for _ in range(4)]
+        for report, rate in zip(reports, (8.0, 8.0, 9.0, 9.0)):
+            report["import_summary"]["wall_throughput_gb_s"] = rate
+        # 8.5 passes exactly. Rounding down or including an extra slow arm would fail.
+        self.assertTrue(self.run_alternating(reports)[1])
+        reports[2]["import_summary"]["wall_throughput_gb_s"] = 8.9
+        self.assertFalse(self.run_alternating(reports)[1])
+
+    def test_even_import_pairs_reject_invalid_raw_profiles(self):
+        for field, value in (("cpu_cores", 18.0), ("private_path", "/private/example")):
+            with self.subTest(field=field), self.assertRaises(perf_gate.GateFailure):
+                reports = [_base_profile() for _ in range(4)]
+                reports[-1][field] = value
+                self.run_alternating(reports)
 
     def test_rusage_delta_rejects_negative_delta(self):
         self.assertIsNone(perf_gate._rusage_delta((100, 10, 5, 5), (90, 10, 5, 5)))
@@ -728,8 +751,8 @@ class TargetProfileTests(unittest.TestCase):
     def test_baseline_vs_target_11gbs_profiles(self):
         # DE #18 current baseline: ~9.86 GB/s, 1.538x wrapper tax, 476.4 MiB child RSS.
         current = _base_profile("import")
-        base_check = perf_gate.evaluate_import_targets(current, [current], "baseline")
-        target_check = perf_gate.evaluate_import_targets(current, [current], "target-11gbs")
+        base_check = perf_gate.evaluate_import_targets([current], "baseline")
+        target_check = perf_gate.evaluate_import_targets([current], "target-11gbs")
         self.assertTrue(base_check["passed"])
         self.assertFalse(target_check["passed"])
 
@@ -738,8 +761,8 @@ class TargetProfileTests(unittest.TestCase):
         fast["import_summary"]["wall_ns"] = 200_000_000
         fast["import_summary"]["wall_throughput_gb_s"] = 11.36
         fast["import_summary"]["import_wrapper_tax"] = 1.35
-        self.assertTrue(perf_gate.evaluate_import_targets(fast, [fast], "baseline")["passed"])
-        self.assertTrue(perf_gate.evaluate_import_targets(fast, [fast], "target-11gbs")["passed"])
+        self.assertTrue(perf_gate.evaluate_import_targets([fast], "baseline")["passed"])
+        self.assertTrue(perf_gate.evaluate_import_targets([fast], "target-11gbs")["passed"])
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -750,7 +773,7 @@ class TargetProfileTests(unittest.TestCase):
     def test_unknown_target_profile_rejected(self):
         current = _base_profile("import")
         with self.assertRaises(perf_gate.GateFailure):
-            perf_gate.evaluate_import_targets(current, [current], "nonexistent")
+            perf_gate.evaluate_import_targets([current], "nonexistent")
 
 
 class PiiAndPathScrubbingTests(unittest.TestCase):
@@ -805,6 +828,33 @@ class PiiAndPathScrubbingTests(unittest.TestCase):
 class TraceCounterReconciliationTests(unittest.TestCase):
     def _first_frame(self, trace):
         return next(e for e in trace["traceEvents"] if e.get("name") == "frame")
+
+    def test_live_hitches_follow_the_scheduled_period(self):
+        # Radar work is 800 us. A 16.667 ms interval is ordinary on a 60 Hz
+        # target but would require hitch snapshots on a 120 Hz target.
+        report, trace, size = _replay_fixture(camera="radar", soak=False, camera_subject_changes=0,
+                                             frame_gap_ns=15_866_667)
+        self.assertEqual(report["frame_summary"]["frame_interval_ns"]["p95_ns"], 16_666_667)
+        perf_gate.validate_run(report, trace, "pace", "radar", 1, size, Path("."))
+        report["replay"]["target_period_ns"] = 8_333_333
+        with self.assertRaisesRegex(perf_gate.GateFailure, "hitch count"):
+            perf_gate.validate_run(report, trace, "pace", "radar", 1, size, Path("."))
+
+    def test_rejects_missing_or_invalid_live_period(self):
+        report, _, _ = _replay_fixture(soak=False)
+        del report["replay"]["target_period_ns"]
+        with self.assertRaises(perf_gate.GateFailure):
+            perf_gate.validate_profile(report)
+        for period in (0, 3_999_999, 20_000_001, 16_666_666.0):
+            report["replay"]["target_period_ns"] = period
+            with self.assertRaises(perf_gate.GateFailure):
+                perf_gate.validate_profile(report)
+        bench, _, _ = _replay_fixture(mode="benchmark", soak=False)
+        bench["replay"]["target_period_ns"] = 16_666_666
+        with self.assertRaises(perf_gate.GateFailure):
+            perf_gate.validate_profile(bench)
+        del bench["replay"]["target_period_ns"]
+        perf_gate.validate_profile(bench)
 
     def test_rejects_all_six_cpu_p50_p95_1ns_counterexamples(self):
         for mode in ("pace", "benchmark"):
@@ -1061,8 +1111,9 @@ class ImportWorkerBudgetTests(unittest.TestCase):
 
 
 class PairedReplayTests(unittest.TestCase):
-    def run_pairs(self, slow=(), fault=None, pairs=4):
-        report, trace, demo_size = _replay_fixture(camera="follow", soak=False)
+    def run_pairs(self, slow=(), fault=None, pairs=4, mode="pace", legacy_candidate=None):
+        report, trace, demo_size = _replay_fixture(mode=mode, camera="follow", soak=False)
+        period = report["replay"]["target_period_ns"]
         old, new = 500_000_000, 550_000_000
         calls = []
         reference = str(Path(sys.executable).resolve())
@@ -1071,6 +1122,10 @@ class PairedReplayTests(unittest.TestCase):
             index = len(calls) // 2
             candidate = command[0] != reference
             calls.append(candidate)
+            if candidate == legacy_candidate:
+                report["replay"].pop("target_period_ns", None)
+            else:
+                report["replay"]["target_period_ns"] = period
             report["peak_rss_bytes"] = new if candidate and index in slow else old
             status, stderr = 0, b""
             if "--compare-baseline" in command:
@@ -1086,6 +1141,10 @@ class PairedReplayTests(unittest.TestCase):
                     stderr = b"Baseline check passed (within +10% p95 latency, +5% RSS, 0 sequential fallbacks)."
                 if fault == "mismatch":
                     report["replay"]["width_px"] += 1
+                if fault == "period":
+                    report["replay"]["target_period_ns"] += 1
+                if fault == "threads":
+                    report["task_threads"] += 1
                 if fault == "drop":
                     report["frame_summary"]["dropped_frames"] = 1
             Path(command[command.index("--trace") + 1]).write_text(json.dumps(trace))
@@ -1094,7 +1153,8 @@ class PairedReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             demo = Path(d) / "private.dem"
             demo.write_bytes(bytes(demo_size))
-            argv = ["gate", "candidate", "--pair-replay", reference, "--view", "follow-live",
+            view = "follow-live" if mode == "pace" else "follow-1x"
+            argv = ["gate", "candidate", "--pair-replay", reference, "--view", view,
                     "--pairs", str(pairs), d, str(demo)]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(perf_gate, "seed_replay"), \
                     mock.patch.object(perf_gate.subprocess, "run", side_effect=run):
@@ -1109,6 +1169,17 @@ class PairedReplayTests(unittest.TestCase):
         self.assertNotIn("private.dem", output.getvalue())
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(perf_gate.GateFailure, "regression"):
             self.run_pairs(slow=(1, 2, 4))
+
+    def test_legacy_period_only_matches_offscreen_zero(self):
+        for legacy in (False, True):
+            with self.subTest(legacy_candidate=legacy), contextlib.redirect_stdout(io.StringIO()):
+                self.run_pairs(mode="benchmark", legacy_candidate=legacy)
+                with self.assertRaisesRegex(perf_gate.GateFailure, "pacing period"):
+                    self.run_pairs(legacy_candidate=legacy)
+                with self.assertRaisesRegex(perf_gate.GateFailure, "paired replay workload changed"):
+                    self.run_pairs(mode="benchmark", legacy_candidate=legacy, fault="threads")
+        with self.assertRaisesRegex(perf_gate.GateFailure, "paired replay workload changed"):
+            self.run_pairs(fault="period")
 
     def test_bad_pairs_fail_immediately(self):
         for fault in ("missing", "disagree", "mismatch", "drop"):

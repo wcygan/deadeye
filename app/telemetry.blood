@@ -174,7 +174,7 @@ pub fn is_sqlite_busy_error(message: str) -> bool {
     low.contains("another process is using the library") || low.contains("busy") || low.contains("locked")
 }
 
-/// Hitch thresholds (nanoseconds): 16.6 ms for frames, 10.0 ms for seeks.
+/// Fixed thresholds for unpaced playback and seeks.
 pub const FRAME_HITCH_NS: u64 = 16_600_000
 pub const SEEK_HITCH_NS: u64 = 10_000_000
 
@@ -543,6 +543,8 @@ priv fn pack_map_name(map: str) -> ([u8; 32], u8) {
 pub struct FrameRing {
     pub seek_heap: HeapSummary = HeapSummary {}
     pub playback_heap: HeapSummary = HeapSummary {}
+    // The live scheduler's target, shared by the HUD and --pace. Zero for offscreen work.
+    pub target_period_ns: u64 = 0
     pub samples: [FrameSample; 512]
     // Opt-in measurements keep evicted frames in the space reserved before
     // the first draw. Ordinary HUD sessions always use the fixed ring alone.
@@ -587,9 +589,11 @@ priv fn FrameRing.push_hitch(mut r: FrameRing, h: HitchSnapshot) {
     r.total_hitches += 1
 }
 
+pub fn valid_target_period(ns: u64) -> bool { ns >= 4_000_000 && ns <= 20_000_000 }
+
 /// Record one rendered frame into the 512-slot ring. Zero heap allocations.
-/// Automatically freezes a hitch snapshot when `frame_interval_ns > 16.6 ms`
-/// or total frame work exceeds `16.6 ms`.
+/// The midpoint between one and two scheduled frames tolerates ordinary
+/// pacing jitter. Submission timestamps cannot establish physical scanout.
 pub fn FrameRing.record_frame(
     mut r: FrameRing,
     sample: FrameSample,
@@ -609,7 +613,9 @@ pub fn FrameRing.record_frame(
     r.total_dropped += sample.dropped_frames.to_u64()
     let work = sample.wall_ns()
     let observed = if sample.frame_interval_ns > work { sample.frame_interval_ns } else { work }
-    if observed > FRAME_HITCH_NS {
+    let period = r.target_period_ns
+    let limit = if valid_target_period(period) { period + period / 2 } else { FRAME_HITCH_NS }
+    if observed > limit {
         let (map_name, map_len) = pack_map_name(map)
         r.push_hitch(HitchSnapshot {
             map_name,
@@ -1152,6 +1158,7 @@ pub struct ReplayWorkload {
     pub height_px: u32 = 0
     pub recording_bytes: u64 = 0
     pub samples: u64 = 0
+    pub target_period_ns: u64 = 0
     pub layers: u32 = 0
     pub xray: bool = false
     pub hud: bool = false
@@ -1462,6 +1469,11 @@ priv fn HeapSummary.complete(h: HeapSummary, samples: u64) -> bool {
 
 priv fn comparable(r: ProfileReport) -> bool {
     if r.schema_version != 2 { return false }
+    // Older live profiles counted every interval over 16.6 ms. Never compare
+    // those totals with a cadence-aware capture, even on the same machine.
+    if r.mode == "pace" {
+        if !valid_target_period(r.replay.target_period_ns) { return false }
+    } else if r.replay.target_period_ns != 0 { return false }
     let a = r.import_summary
     if r.mode == "import" {
         return a.demo_count > 0 && a.total_input_bytes > 0 && a.cached_count <= a.demo_count &&
@@ -1501,7 +1513,7 @@ pub fn compare_baseline(current: ProfileReport, baseline: ProfileReport) -> Base
     let b = baseline.import_summary
     if a.demo_count != b.demo_count || a.total_input_bytes != b.total_input_bytes || a.cached_count != b.cached_count ||
         current.replay != baseline.replay {
-        res.fail("Workload mismatch. Match the input size, cache hits, view, pixels and sample count.")
+        res.fail("Workload mismatch. Match the input size, cache hits, view, pixels, pacing and sample count.")
         return res
     }
     if a.fallback_sequential_count > 0 { res.fail("fallback_sequential triggered on ${a.fallback_sequential_count} demo(s)") }

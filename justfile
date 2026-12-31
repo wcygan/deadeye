@@ -34,6 +34,10 @@ run maps=maps: (package maps) launch
 test:
     blood test --release
 
+# Check renderer shaders, uploads and recovery on a Metal device
+test-metal:
+    @scripts/test-metal.sh
+
 # Check integrity, interrupted writes, recovery and upgrades in disposable libraries
 recovery demo:
     @bash scripts/test-foundations.sh recovery {{quote(demo)}}

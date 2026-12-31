@@ -89,14 +89,14 @@ priv fn action_rank(a: bloodhound.datasets.BombAction) -> u8 {
 
 /// Classify both native and legacy bomb event names without mutating labels.
 @budget(max_heap_allocs: 0)
-pub fn classify_bomb_action(event: str) -> bloodhound.datasets.BombAction {
+priv fn classify_bomb_action(event: str) -> bloodhound.datasets.BombAction {
     bloodhound.datasets.bomb_action(event)
 }
 
 /// Map a tick to its round number across all phases (`live_start..=end_tick`),
 /// matching Bloodhound's `moments` round span bounds.
 @budget(max_heap_allocs: 0)
-pub fn round_for_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> Option<i32> {
+priv fn round_for_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> Option<i32> {
     if rounds.is_empty() { return .Some(0) }
     for r in rounds {
         let start = r.live_start()
@@ -111,7 +111,7 @@ pub fn round_for_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> Option<
 /// Return true only when `tick` falls inside a live, non-knife round phase
 /// (`freeze_end_tick..=end_tick`).
 @budget(max_heap_allocs: 0)
-pub fn is_live_round_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> bool {
+priv fn is_live_round_tick(rounds: [bloodhound.datasets.Round], tick: i32) -> bool {
     for r in rounds {
         if r.is_knife_round { continue }
         let .Some(freeze_end) = r.freeze_end_tick else { continue }
@@ -195,7 +195,7 @@ priv fn has_spatial_key(
 /// `moments` queries (checking actor) and `spatial_eval.select_key_ticks`
 /// (checking trigger), keeping live and all-phase denominators separate.
 /// Works even when `DS_C4_ARMING` is not decoded.
-pub fn reconcile_objectives(m: bloodhound.datasets.MatchData) -> ObjectiveCounts {
+priv fn reconcile_objectives(m: bloodhound.datasets.MatchData) -> ObjectiveCounts {
     let counts = ObjectiveCounts {}
     let (raw, duplicates) = collect_raw_objectives(m)
     counts.duplicate_raw_keys = duplicates
@@ -287,7 +287,7 @@ priv fn matching_plant_completion(
 /// Classify optional C4 arming runs while keeping missing stream, missing field,
 /// unknown prior state, simultaneous C4s, stopped attempts, and confirmed
 /// completions distinct. Never infers completion from run duration.
-pub fn classify_c4_arming(
+priv fn classify_c4_arming(
     m: bloodhound.datasets.MatchData,
 ) -> (bloodhound.datasets.C4ArmingStatus, Vec<ArmingObservation>) {
     if m.c4_arming_status != .Available {
@@ -446,7 +446,7 @@ pub fn classify_c4_arming(
 /// Resolve recorded bomb completions and C4 arming observations at their own
 /// exact recording tick. Always returns recorded completions even when
 /// `DS_C4_ARMING` is not decoded.
-pub fn resolve_at_tick(
+priv fn resolve_at_tick(
     m: bloodhound.datasets.MatchData,
     tick: i32,
 ) -> (Vec<ObjectiveKey>, Vec<ArmingObservation>) {
@@ -458,13 +458,9 @@ pub fn resolve_at_tick(
         if action == .Other { continue }
         let .Some(round_num) = round_for_tick(rounds, b.tick) else { continue }
         let key = ObjectiveKey { round_num, tick: b.tick, action }
-        let exists = false
-        for existing in keys {
-            if existing == key {
-                exists = true
-                break
-            }
-        }
+        let exists = for existing in keys {
+            if existing == key { break true }
+        } else { false }
         if !exists {
             keys.push(key)
         }

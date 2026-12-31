@@ -15,7 +15,7 @@ namespace deadeye.game
 /// Effective dataset mask with DS_PAWN_OBSERVATIONS strictly opt-in.
 /// When `enabled` is false, the DS_PAWN_OBSERVATIONS bit is cleared so callers
 /// preserve default behavior even if `base_mask` came from a broader preset.
-pub fn pawn_obs_mask(base_mask: u32, enabled: bool) -> u32 {
+priv fn pawn_obs_mask(base_mask: u32, enabled: bool) -> u32 {
     if enabled {
         base_mask | bloodhound.datasets.DS_PAWN_OBSERVATIONS
     } else {
@@ -24,12 +24,12 @@ pub fn pawn_obs_mask(base_mask: u32, enabled: bool) -> u32 {
 }
 
 /// True when `mask` requests Bloodhound's DS_PAWN_OBSERVATIONS stream.
-pub fn has_pawn_obs(mask: u32) -> bool {
+priv fn has_pawn_obs(mask: u32) -> bool {
     (mask & bloodhound.datasets.DS_PAWN_OBSERVATIONS) != 0
 }
 
 /// Build the default Deadeye DatasetMask, optionally enabling DS_PAWN_OBSERVATIONS.
-pub fn default_dataset_mask(include_pawn_obs: bool) -> bloodhound.datasets.DatasetMask {
+priv fn default_dataset_mask(include_pawn_obs: bool) -> bloodhound.datasets.DatasetMask {
     bloodhound.datasets.DatasetMask.of(pawn_obs_mask(bloodhound.datasets.DS_ALL, include_pawn_obs))
 }
 
@@ -42,7 +42,7 @@ pub enum SideAtTick {
     Ct
 }
 
-pub fn SideAtTick.code(s: SideAtTick) -> u8 {
+priv fn side_at_tick_code(s: SideAtTick) -> u8 {
     match s {
         .Ct => 3
         .T => 2
@@ -54,7 +54,7 @@ pub fn SideAtTick.code(s: SideAtTick) -> u8 {
 /// Returns `.Unknown` when steamid is missing/zero, the player has no team
 /// assignment, the tick is outside all rounds (warmup/gap), or the round is
 /// unconfirmed. Never falls back to the final player directory.
-pub fn side_at_tick(summary: Summary, steamid: Option<u64>, tick: i32) -> SideAtTick {
+priv fn side_at_tick(summary: Summary, steamid: Option<u64>, tick: i32) -> SideAtTick {
     let .Some(id) = steamid else { return .Unknown }
     if id == 0 { return .Unknown }
     let .Some(ri) = summary.round_at(tick) else { return .Unknown }
@@ -80,7 +80,7 @@ pub enum PlaceState {
 }
 
 /// Convert `PlaceState` to `Option<str>` without collapsing missing and empty.
-pub fn PlaceState.as_raw_str(p: PlaceState) -> Option<str> {
+priv fn raw_place(p: PlaceState) -> Option<str> {
     match p {
         .Missing => .None
         .Empty => .Some("")
@@ -101,7 +101,7 @@ pub enum MaskWord {
     Positive(u32)
 }
 
-pub fn MaskWord.from_option(raw: Option<u32>) -> MaskWord {
+priv fn MaskWord.from_option(raw: Option<u32>) -> MaskWord {
     match raw {
         .None => .Missing
         .Some(0) => .Zero
@@ -109,7 +109,7 @@ pub fn MaskWord.from_option(raw: Option<u32>) -> MaskWord {
     }
 }
 
-pub fn MaskWord.raw(w: MaskWord) -> Option<u32> {
+priv fn MaskWord.raw(w: MaskWord) -> Option<u32> {
     match w {
         .Missing => .None
         .Zero => .Some(0)
@@ -119,7 +119,7 @@ pub fn MaskWord.raw(w: MaskWord) -> Option<u32> {
 
 /// Query a single raw bit (0..31) inside this word without fabricating missing data.
 /// Returns `.None` when the word is `Missing` or `bit >= 32`.
-pub fn MaskWord.has_bit(w: MaskWord, bit: u32) -> Option<bool> {
+priv fn MaskWord.has_bit(w: MaskWord, bit: u32) -> Option<bool> {
     if bit >= 32 { return .None }
     match w {
         .Missing => .None
@@ -138,13 +138,13 @@ pub struct SpottingState {
 }
 
 /// True only when both `m_bSpottedByMask` words were observed.
-pub fn SpottingState.has_complete_mask(s: SpottingState) -> bool {
+priv fn has_complete_mask(s: SpottingState) -> bool {
     s.low != .Missing && s.high != .Missing
 }
 
 /// Returns both raw words only when both were independently observed.
 /// Never synthesizes an absent word as zero.
-pub fn SpottingState.raw_mask_pair(s: SpottingState) -> Option<(u32, u32)> {
+priv fn raw_mask_pair(s: SpottingState) -> Option<(u32, u32)> {
     let .Some(lo) = s.low.raw() else { return .None }
     let .Some(hi) = s.high.raw() else { return .None }
     .Some((lo, hi))
@@ -153,7 +153,7 @@ pub fn SpottingState.raw_mask_pair(s: SpottingState) -> Option<(u32, u32)> {
 /// Query a raw `m_bSpottedByMask` slot bit (0..63) without filling an absent word.
 /// Returns `.None` if the covering word is `Missing` or `slot >= 64`.
 /// Neither `.Some(false)` nor `.None` proves the pawn was unseen by a human.
-pub fn SpottingState.raw_bit(s: SpottingState, slot: u32) -> Option<bool> {
+priv fn raw_bit(s: SpottingState, slot: u32) -> Option<bool> {
     if slot < 32 { s.low.has_bit(slot) }
     else if slot < 64 { s.high.has_bit(slot - 32) }
     else { .None }
@@ -178,13 +178,13 @@ pub struct ResolvedPawnObs {
 
 /// True only when both observations refer to the exact same pawn entity handle
 /// AND serial. Prevents conflating distinct lifetimes across handle reuse.
-pub fn same_pawn_lifetime(a: ResolvedPawnObs, b: ResolvedPawnObs) -> bool {
+priv fn same_pawn_lifetime(a: ResolvedPawnObs, b: ResolvedPawnObs) -> bool {
     a.pawn_id == b.pawn_id && a.pawn_serial == b.pawn_serial
 }
 
 /// True only when both observations have identical controller handle, serial,
 /// and steamid presence/value. Detects substitutions even when pawn serial holds.
-pub fn same_controller(a: ResolvedPawnObs, b: ResolvedPawnObs) -> bool {
+priv fn same_controller(a: ResolvedPawnObs, b: ResolvedPawnObs) -> bool {
     a.controller == b.controller
 }
 
@@ -238,7 +238,7 @@ priv fn resolve_run_at_tick(
 /// Look up `(pawn_id, tick)` inside a present `PawnObservations` table using
 /// Bloodhound's `PawnObservations.at_tick`. Never interpolates across gaps,
 /// handle reuse, substitutions, or end-of-lifetime boundaries.
-pub fn lookup_pawn_obs_table(
+priv fn lookup_pawn_obs_table(
     obs: bloodhound.datasets.PawnObservations,
     summary: Summary,
     pawn_id: i32,
@@ -254,7 +254,7 @@ pub fn lookup_pawn_obs_table(
 
 /// Look up `(pawn_id, tick)` from an optional `PawnObservations` table.
 /// Preserves `.DatasetAbsent` when `maybe_obs` is `.None`.
-pub fn lookup_pawn_obs(
+priv fn lookup_pawn_obs(
     maybe_obs: Option<bloodhound.datasets.PawnObservations>,
     summary: Summary,
     pawn_id: i32,
@@ -265,7 +265,7 @@ pub fn lookup_pawn_obs(
 }
 
 /// Look up `(pawn_id, tick)` directly from `MatchData.pawn_observations`.
-pub fn lookup_match_pawn_obs(
+priv fn lookup_match_pawn_obs(
     m: bloodhound.datasets.MatchData,
     summary: Summary,
     pawn_id: i32,
@@ -276,7 +276,7 @@ pub fn lookup_match_pawn_obs(
 
 /// Look up `(pawn_id, tick)` requiring an exact match on `pawn_serial`.
 /// Returns `.NotCovered` if the entity slot is occupied by a different lifetime.
-pub fn lookup_pawn_obs_exact_lifetime(
+priv fn lookup_pawn_obs_exact_lifetime(
     maybe_obs: Option<bloodhound.datasets.PawnObservations>,
     summary: Summary,
     pawn_id: i32,
@@ -293,7 +293,7 @@ pub fn lookup_pawn_obs_exact_lifetime(
 /// Return all observations covering `tick`.
 /// Returns `.None` when the dataset itself is absent, distinct from `.Some([])`
 /// when the dataset is present but has no run covering `tick`.
-pub fn observations_at_tick(
+priv fn observations_at_tick(
     maybe_obs: Option<bloodhound.datasets.PawnObservations>,
     summary: Summary,
     tick: i32,
